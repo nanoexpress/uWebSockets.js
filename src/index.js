@@ -16,6 +16,10 @@
  */
 
 module.exports = (() => {
+	/* Bun does not load the addon: there uWS.App is built on Bun.serve */
+	if (process.versions.bun) {
+		return require('./bun.js');
+	}
 	try {
 		return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node');
 	} catch (e) {
