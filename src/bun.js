@@ -559,6 +559,7 @@ const websocketHandlers = (behavior = {}) => ({
 });
 
 class TemplatedApp {
+    /* options are those of SSLApp: App takes none, as with the addon */
     constructor(options) {
         this._options = options;
         /* the trees of use(), of each method and of any() */
@@ -798,7 +799,7 @@ for (const [name, method] of [['get', 'GET'], ['post', 'POST'], ['options', 'OPT
 }
 
 module.exports = {
-    App: (options) => new TemplatedApp(options),
+    App: () => new TemplatedApp(undefined),
     SSLApp: (options) => new TemplatedApp(options),
     us_listen_socket_close: (listenSocket) => listenSocket.stop(),
     us_socket_local_port: (socket) => socket.port,
