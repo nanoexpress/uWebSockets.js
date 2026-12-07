@@ -29,30 +29,6 @@ const scenarios = [
     },
   },
   {
-    // three handlers in front of the route, each leaving something on req; a build without use()
-    // calls them from the route
-    name: 'http/use',
-    tool: 'http_load_test',
-    route: (app, stats) => {
-      const handlers = [0, 1, 2].map((i) => (res, req) => {
-        req['step' + i] = i;
-      });
-      if (app.use) {
-        handlers.forEach((handler) => app.use('/*', handler));
-        app.get('/', (res, req) => {
-          stats.requests++;
-          res.end(`Hello World! ${req.step0}${req.step1}${req.step2}`);
-        });
-      } else {
-        app.get('/', (res, req) => {
-          stats.requests++;
-          for (let i = 0; i < handlers.length; i++) handlers[i](res, req);
-          res.end(`Hello World! ${req.step0}${req.step1}${req.step2}`);
-        });
-      }
-    },
-  },
-  {
     name: 'http/headers',
     tool: 'http_load_test',
     route: (app, stats) => {

@@ -5,7 +5,6 @@ on:
 jobs:
   build-asan:
     runs-on: ${{ matrix.os }}
-    # the token of the run pushes the binaries, no other secret is used
     permissions:
       contents: write
     strategy:
@@ -23,9 +22,9 @@ jobs:
           cd uWebSockets.js
           cc build.c -DWITH_ASAN && ./a.out
           ls dist
-          # On first run, nanoexpress-binaries-asan doesn't exist yet; seed it from binaries so git history is preserved
-          git fetch origin nanoexpress-binaries-asan:nanoexpress-binaries-asan 2>/dev/null || git fetch origin binaries:nanoexpress-binaries-asan
-          git checkout nanoexpress-binaries-asan
+          # On first run, binaries-asan doesn't exist yet; seed it from binaries so git history is preserved
+          git fetch origin binaries-asan:binaries-asan 2>/dev/null || git fetch origin binaries:binaries-asan
+          git checkout binaries-asan
           cp dist/*.node .
           cp dist/*.js .
           git rev-parse nanoexpress > source_commit
@@ -39,4 +38,4 @@ jobs:
           # times. One line, because PowerShell and bash both read && and || left to right. -X theirs keeps
           # this job's version of a file both changed, like source_commit
           git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
-          git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan
+          git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan
