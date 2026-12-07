@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [ master ]
+    branches: [ nanoexpress ]
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -25,22 +25,23 @@ jobs:
           node-version: 26
       - name: Update binaries
         run: |
-          git clone --recursive https://github.com/uNetworking/uWebSockets.js.git
+          git clone --recursive -b nanoexpress https://github.com/nanoexpress/uWebSockets.js.git
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node esm.mjs && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && cd ..
           ls dist
-          git fetch origin binaries:binaries
-          git checkout binaries
+          # On first run, nanoexpress-binaries does not exist yet; seed it from binaries so git history is preserved
+          git fetch origin nanoexpress-binaries:nanoexpress-binaries 2>/dev/null || git fetch origin binaries:nanoexpress-binaries
+          git checkout nanoexpress-binaries
           cp dist/*.node .
           cp dist/*.js .
           cp dist/*.mjs .
           # commit -a takes only files the branch already has
           git add index.js index.mjs
-          git rev-parse master > source_commit
+          git rev-parse nanoexpress > source_commit
           ls
-          ${{ matrix.os != 'windows-latest' && 'git checkout master docs/index.d.ts && mv docs/index.d.ts .' || '' }}
+          ${{ matrix.os != 'windows-latest' && 'git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .' || '' }}
           git status
           git config --global user.email "alexhultman@gmail.com"
           git config --global user.name "Alex Hultman"
@@ -48,5 +49,5 @@ jobs:
           # Another job can push in between: then its commit is taken and the push tried again, up to three
           # times. One line, because PowerShell and bash both read && and || left to right. -X theirs keeps
           # this job's version of a file both changed, like source_commit
-          git remote set-url --push origin "https://unetworkingab:${{ secrets.SECRET }}@github.com/uNetworking/uWebSockets.js"
-          git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries
+          git remote set-url --push origin "https://nanoexpress:${{ secrets.SECRET }}@github.com/nanoexpress/uWebSockets.js"
+          git push origin nanoexpress-binaries || git pull --rebase -X theirs origin nanoexpress-binaries && git push origin nanoexpress-binaries || git pull --rebase -X theirs origin nanoexpress-binaries && git push origin nanoexpress-binaries || git pull --rebase -X theirs origin nanoexpress-binaries && git push origin nanoexpress-binaries
