@@ -5,8 +5,9 @@ on:
 jobs:
   build-asan:
     runs-on: ${{ matrix.os }}
+    # the token of the run pushes the binaries, no other secret is used
     permissions:
-      contents: read
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -31,11 +32,11 @@ jobs:
           ls
           git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .
           git status
-          git config --global user.email "alexhultman@gmail.com"
-          git config --global user.name "Alex Hultman"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
           git commit -a -m "[GitHub Actions] Updated ${{ matrix.os }} ASAN binaries" || true
           # Another job can push in between: then its commit is taken and the push tried again, up to three
           # times. One line, because PowerShell and bash both read && and || left to right. -X theirs keeps
           # this job's version of a file both changed, like source_commit
-          git remote set-url --push origin "https://nanoexpress:${{ secrets.SECRET }}@github.com/nanoexpress/uWebSockets.js"
+          git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
           git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan || git pull --rebase -X theirs origin nanoexpress-binaries-asan && git push origin nanoexpress-binaries-asan
