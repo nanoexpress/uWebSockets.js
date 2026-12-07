@@ -34,8 +34,9 @@ jobs:
           ls dist
           cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && cd ..
           ls dist
-          # On first run, nanoexpress-binaries does not exist yet; seed it from binaries so git history is preserved
-          git fetch origin nanoexpress-binaries:nanoexpress-binaries 2>/dev/null || git fetch origin binaries:nanoexpress-binaries
+          # On first run, nanoexpress-binaries does not exist yet; seed it from binaries so git history is preserved.
+          # No redirect to /dev/null: this line is also run by PowerShell
+          git fetch origin nanoexpress-binaries:nanoexpress-binaries || git fetch origin binaries:nanoexpress-binaries
           git checkout nanoexpress-binaries
           cp dist/*.node .
           cp dist/*.js .
