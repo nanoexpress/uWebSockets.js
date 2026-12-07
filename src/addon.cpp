@@ -403,6 +403,25 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     perContextData->wsTemplate[0].Reset(isolate, WebSocketWrapper::init<0>(isolate));
     perContextData->wsTemplate[1].Reset(isolate, WebSocketWrapper::init<1>(isolate));
 
+    /* The object whose internal fields hold the res and req a handler hands over when it yields */
+    Local<ObjectTemplate> holderTemplate = ObjectTemplate::New(isolate);
+    holderTemplate->SetInternalFieldCount(3);
+    perContextData->yielded.holder.Reset(isolate, holderTemplate->NewInstance(isolate->GetCurrentContext()).ToLocalChecked());
+
+    /* Once per loop iteration, for what the handlers that yielded in it left to do: nothing of a
+     * request is handed over past the iteration it was parsed in, so the objects are let go of,
+     * and what use() handlers queued with process.nextTick is run */
+    uWS::Loop::get()->addPostHandler(perContextData, [perContextData](uWS::Loop *) {
+        if (perContextData->yielded.holds) {
+            HandleScope hs(perContextData->isolate);
+            dropYielded(perContextData, perContextData->isolate);
+        }
+        if (perContextData->ticksPending) {
+            perContextData->ticksPending = false;
+            RunPendingTicks(perContextData->isolate);
+        }
+    });
+
     /* Refer to per context data via External */
     Local<External> externalPerContextData = External::New(isolate, perContextData);
 

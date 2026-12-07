@@ -16,16 +16,301 @@
  */
 
 #include "App.h"
+#include <tuple>
 #include <v8.h>
 #include "Utilities.h"
 using namespace v8;
+
+/* Lets go of the res and req a handler left for a next handler that did not come: the request
+ * ended in a handler that is not JS, or in none. The res object is invalidated, as the JS handler
+ * that took it over would have done by responding: whoever kept it must not reach a socket that
+ * was closed or upgraded since */
+static inline void dropYielded(PerContextData *perContextData, Isolate *isolate) {
+    PerContextData::Yielded &yielded = perContextData->yielded;
+    Local<Object> holder = yielded.holder.Get(isolate);
+    Local<Value> resObject = holder->GetInternalField(0).As<Value>();
+    if (yielded.res && resObject->IsObject()) {
+        setInternalPointer(resObject.As<Object>(), nullptr);
+    }
+    holder->SetInternalField(0, Undefined(isolate));
+    holder->SetInternalField(1, Undefined(isolate));
+    holder->SetInternalField(2, Undefined(isolate));
+    yielded.res = nullptr;
+    yielded.holds = false;
+}
+
+/* The res and req objects of a handler, and whether they were handed over: a handler that yielded
+ * hands its own two objects to the next handler of the same request; any other gets new ones */
+template <typename APP, typename RES, typename REQ>
+static inline std::tuple<Local<Object>, Local<Object>, bool> getResReqObjects(PerContextData *perContextData, Isolate *isolate, RES *res, REQ *req) {
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        PerContextData::Yielded &yielded = perContextData->yielded;
+        if (yielded.res) {
+            if (yielded.res == res && yielded.req == req && yielded.url == req->getUrl().data()) {
+                yielded.res = nullptr;
+                Local<Object> holder = yielded.holder.Get(isolate);
+                Local<Object> resObject = holder->GetInternalField(0).template As<Value>().template As<Object>();
+                Local<Object> reqObject = holder->GetInternalField(1).template As<Value>().template As<Object>();
+                /* req was invalidated when its handler returned */
+                setInternalPointer(reqObject, req);
+                return {resObject, reqObject, true};
+            }
+            dropYielded(perContextData, isolate);
+        }
+    }
+
+    Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
+    setInternalPointer(resObject, res);
+
+    Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
+    setInternalPointer(reqObject, req);
+
+    return {resObject, reqObject, false};
+}
+
+/* Keeps the objects of a handler that yielded for the next handler of the request.
+ * They are matched by res, req and where the url of the request lies in the receive buffer:
+ * two requests parsed out of one chunk share res and req, but not that. A request whose last
+ * handler yields leaves them behind; the loop post handler set up in Main drops those */
+template <typename RES, typename REQ>
+static inline void keepYielded(PerContextData *perContextData, Isolate *isolate, RES *res, REQ *req, Local<Object> resObject, Local<Object> reqObject) {
+    PerContextData::Yielded &yielded = perContextData->yielded;
+    yielded.res = res;
+    yielded.req = req;
+    yielded.url = req->getUrl().data();
+    yielded.holds = true;
+    /* Already there when they were handed over to this handler */
+    Local<Object> holder = yielded.holder.Get(isolate);
+    if (holder->GetInternalField(0) != resObject) {
+        holder->SetInternalField(0, resObject);
+        holder->SetInternalField(1, reqObject);
+    }
+}
+
+/* Calls the handler of a route or of an upgrade. One that was handed its objects comes after
+ * handlers that were called without MakeCallback, and is called so itself: the promise reactions
+ * are run here as MakeCallback would, what process.nextTick queued by the loop post handler */
+static inline void callRouteHandler(PerContextData *perContextData, Isolate *isolate, Local<Function> f, int argc, Local<Value> *argv, bool handedOver) {
+    if (handedOver) {
+        Local<Context> context = isolate->GetCurrentContext();
+        insideCorkCallback++;
+        f->Call(context, context->Global(), argc, argv).IsEmpty();
+        MicrotasksScope::PerformCheckpoint(isolate);
+        insideCorkCallback--;
+        perContextData->ticksPending = true;
+    } else {
+        CallJS(isolate, f, argc, argv);
+    }
+}
+
+/* Called when the handler of a route returned */
+template <typename APP, typename RES, typename REQ>
+static inline void keepIfYielded(PerContextData *perContextData, Isolate *isolate, RES *res, REQ *req, Local<Object> resObject, Local<Object> reqObject) {
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        if (req->getYield()) {
+            keepYielded(perContextData, isolate, res, req, resObject, reqObject);
+        }
+    }
+}
+
+/* Routes cannot be added or removed by a use() handler: the router is in the middle of them */
+static inline bool routesLocked(const FunctionCallbackInfo<Value> &args) {
+    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+    if (perContextData->insideUseHandler) {
+        args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::Error(String::NewFromUtf8(args.GetIsolate(), "Routes cannot be changed from inside a uWS.App.use handler.", NewStringType::kNormal).ToLocalChecked())));
+        return true;
+    }
+    return false;
+}
+
+/* What became of the request in the use() handler that just returned */
+enum UseOutcome : int {
+    /* On to the next handler. The runner tests for 0 */
+    USE_GOES_ON = 0,
+    /* The handler responded, or attached an abort handler to respond later: the request is its own */
+    USE_KEEPS,
+    /* It threw, or returned a promise without either */
+    USE_FAILED
+};
+
+static inline UseOutcome useHandlerOutcome(Local<Object> holder, Local<Object> resObject, uWS::HttpRequest *req, Local<Value> returned) {
+    /* The JS object of res tells whether it responded: res itself may be gone by now */
+    if (!getInternalPointer(resObject)) {
+        return USE_KEEPS;
+    }
+    if (req->getYield()) {
+        /* It says so itself. The abort handler it may have attached is not a claim on the request
+         * then, also not for the handlers after it */
+        req->setYield(false);
+        holder->SetInternalField(2, resObject->GetInternalField(1));
+        return USE_GOES_ON;
+    }
+    /* Field 1 of res is its abort handler */
+    if (resObject->GetInternalField(1) != holder->GetInternalField(2)) {
+        return USE_KEEPS;
+    }
+    return returned->IsPromise() ? USE_FAILED : USE_GOES_ON;
+}
+
+/* What the runner of a UseChain calls after every handler: res, req, what the handler returned */
+static void uWS_useHandlerOutcome(const FunctionCallbackInfo<Value> &args) {
+    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+    args.GetReturnValue().Set((int) useHandlerOutcome(perContextData->yielded.holder.Get(args.GetIsolate()), Local<Object>::Cast(args[0]),
+        (uWS::HttpRequest *) getInternalPointer(Local<Object>::Cast(args[1])), args[2]));
+}
+
+/* The runner is JS so that the handlers of a pattern cost one entry into JS and not one each: a call
+ * from JS to JS is close to free, a call from C++ is most of what a handler of a few lines costs */
+static inline Local<Function> createUseRunner(Isolate *isolate, Local<Value> externalPerContextData) {
+    Local<Context> context = isolate->GetCurrentContext();
+    const char *source =
+        "(function (outcome) {"
+        "  return function (res, req, handlers) {"
+        "    let result = 0;"
+        "    for (let i = 0; i < handlers.length && result === 0; i++) {"
+        "      const handler = handlers[i];"
+        "      result = outcome(res, req, handler(res, req));"
+        "    }"
+        "    return result;"
+        "  };"
+        "})";
+    Local<Function> factory = Local<Function>::Cast(Script::Compile(context, String::NewFromUtf8(isolate, source, NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()->Run(context).ToLocalChecked());
+    Local<Value> argv[] = {FunctionTemplate::New(isolate, uWS_useHandlerOutcome, externalPerContextData)->GetFunction(context).ToLocalChecked()};
+    return Local<Function>::Cast(factory->Call(context, context->Global(), 1, argv).ToLocalChecked());
+}
+
+/* uWS.App.use('/pattern', handler): a handler that runs before the routes and goes on to the next
+ * handler by itself, unless it responded or attached an abort handler to respond later */
+template <typename APP>
+void uWS_App_use(const FunctionCallbackInfo<Value> &args) {
+    APP *app = (APP *) getInternalPointer(args.This());
+    Isolate *isolate = args.GetIsolate();
+
+    if (routesLocked(args)) {
+        return;
+    }
+    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+
+    NativeString pattern(isolate, args[0]);
+    if (pattern.isInvalid(args)) {
+        return;
+    }
+
+    /* The router has one handler per pattern and takes "/:a" and "/:b" for the same pattern */
+    std::string key;
+    for (size_t i = 0; i < pattern.getString().length(); i++) {
+        key += pattern.getString()[i];
+        if (pattern.getString()[i] == ':') {
+            while (i + 1 < pattern.getString().length() && pattern.getString()[i + 1] != '/') {
+                i++;
+            }
+        }
+    }
+    auto &chains = perContextData->useChains[app->getRouter()];
+
+    /* Null removes the handlers of the pattern */
+    if (args[1]->IsNull()) {
+        app->use(std::string(pattern.getString()), nullptr);
+        chains.erase(key);
+        args.GetReturnValue().Set(args.This());
+        return;
+    }
+
+    Callback checkedCallback(isolate, args[1]);
+    if (checkedCallback.isInvalid(args)) {
+        return;
+    }
+    Local<Function> handler = Local<Function>::Cast(args[1]);
+
+    /* One more for a pattern that has some: the handler the router has for it calls this one too */
+    auto it = chains.find(key);
+    if (it != chains.end()) {
+        PerContextData::UseChain *chain = &it->second;
+        if (!chain->many) {
+            if (perContextData->useRunner.IsEmpty()) {
+                perContextData->useRunner.Reset(isolate, createUseRunner(isolate, args.Data()));
+            }
+            Local<Value> handlers[] = {chain->handlers.Get(isolate), handler};
+            chain->handlers.Reset(isolate, Array::New(isolate, handlers, 2));
+            chain->many = true;
+        } else {
+            Local<Array> handlers = Local<Array>::Cast(chain->handlers.Get(isolate));
+            handlers->Set(isolate->GetCurrentContext(), handlers->Length(), handler).ToChecked();
+        }
+        args.GetReturnValue().Set(args.This());
+        return;
+    }
+
+    PerContextData::UseChain *chain = &chains[key];
+    chain->handlers.Reset(isolate, handler);
+
+    app->use(std::string(pattern.getString()), [chain, perContextData](auto *res, auto *req) {
+        Isolate *isolate = perContextData->isolate;
+        HandleScope hs(isolate);
+
+        auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
+
+        /* The abort handler res has by now, which a handler before this one may have attached */
+        Local<Object> holder = perContextData->yielded.holder.Get(isolate);
+        Local<Data> abortHandler = resObject->GetInternalField(1);
+        if (holder->GetInternalField(2) != abortHandler) {
+            holder->SetInternalField(2, abortHandler);
+        }
+        perContextData->yielded.holds = true;
+
+        /* Called directly, MakeCallback costs more than a short handler does. What the handler
+         * queued is run after the route, or by the loop post handler */
+        Local<Context> context = isolate->GetCurrentContext();
+        Local<Value> handlers = chain->handlers.Get(isolate);
+        Local<Value> argv[] = {resObject, reqObject, handlers};
+        Local<Value> returned;
+        UseOutcome outcome = USE_FAILED;
+        insideCorkCallback++;
+        perContextData->insideUseHandler = true;
+        if (chain->many) {
+            if (perContextData->useRunner.Get(isolate)->Call(context, context->Global(), 3, argv).ToLocal(&returned)) {
+                outcome = (UseOutcome) returned.As<Int32>()->Value();
+            }
+        } else if (Local<Function>::Cast(handlers)->Call(context, context->Global(), 2, argv).ToLocal(&returned)) {
+            outcome = useHandlerOutcome(holder, resObject, req, returned);
+        }
+        perContextData->insideUseHandler = false;
+        insideCorkCallback--;
+        perContextData->ticksPending = true;
+
+        /* Properly invalidate req */
+        setInternalPointer(reqObject, nullptr);
+
+        if (outcome == USE_GOES_ON) {
+            req->setYield(true);
+            keepYielded(perContextData, isolate, res, req, resObject, reqObject);
+            return;
+        }
+
+        req->setYield(false);
+        if (outcome == USE_FAILED) {
+            /* It threw, or it is async and did not say what to do with the request before its first
+             * await. Either way the request must not go on past it: this handler may be the one
+             * that decides who gets in */
+            if (!returned.IsEmpty()) {
+                std::cerr << "Error: An async uWS.App.use handler must attach uWS.HttpResponse.onAborted before its first await, and respond. The request was closed." << std::endl;
+            }
+            if (getInternalPointer(resObject)) {
+                setInternalPointer(resObject, nullptr);
+                res->close();
+            }
+        }
+    });
+
+    args.GetReturnValue().Set(args.This());
+}
 
 /* uWS.App.ws('/pattern', behavior) */
 template <typename APP>
 void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
 
     /* pattern, behavior */
-    if (missingArguments(2, args)) {
+    if (missingArguments(2, args) || routesLocked(args)) {
         return;
     }
 
@@ -127,20 +412,16 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             HandleScope hs(isolate);
 
             Local<Function> upgradeLf = Local<Function>::New(isolate, upgradePf);
-            Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-            //resObject->SetAlignedPointerInInternalField(0, res);
-            setInternalPointer(resObject, res);
-
-            Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
-            //reqObject->SetAlignedPointerInInternalField(0, req);
-            setInternalPointer(reqObject, req);
+            auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
 
             Local<Value> argv[3] = {resObject, reqObject, External::New(isolate, (void *) context)};
-            CallJS(isolate, upgradeLf, 3, argv);
+            callRouteHandler(perContextData, isolate, upgradeLf, 3, argv, handedOver);
 
             /* Properly invalidate req */
             //reqObject->SetAlignedPointerInInternalField(0, nullptr);
             setInternalPointer(reqObject, nullptr);
+
+            keepIfYielded<APP>(perContextData, isolate, res, req, resObject, reqObject);
 
             /* µWS itself will terminate if not responded and not attached
             * onAborted handler, so we can assume it's done */
@@ -318,6 +599,10 @@ template <typename APP, typename F>
 void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
+    if (routesLocked(args)) {
+        return;
+    }
+
     /* Pattern */
     NativeString pattern(args.GetIsolate(), args[0]);
     if (pattern.isInvalid(args)) {
@@ -468,20 +753,16 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = perContextData->isolate;
         HandleScope hs(isolate);
 
-        Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-        //resObject->SetAlignedPointerInInternalField(0, res);
-        setInternalPointer(resObject, res);
-
-        Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
-        //reqObject->SetAlignedPointerInInternalField(0, req);
-        setInternalPointer(reqObject, req);
+        auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
 
         Local<Value> argv[] = {resObject, reqObject};
-        CallJS(isolate, cb.Get(isolate), 2, argv);
+        callRouteHandler(perContextData, isolate, cb.Get(isolate), 2, argv, handedOver);
 
         /* Properly invalidate req */
         //reqObject->SetAlignedPointerInInternalField(0, nullptr);
         setInternalPointer(reqObject, nullptr);
+
+        keepIfYielded<APP>(perContextData, isolate, res, req, resObject, reqObject);
 
         /* µWS itself will terminate if not responded and not attached
          * onAborted handler, so we can assume it's done */
@@ -873,6 +1154,10 @@ void uWS_App_removeServerName(const FunctionCallbackInfo<Value> &args) {
         hostnamePattern = hostnamePatternValue.getString();
     }
 
+    /* The handlers use() keeps for its router go with it */
+    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+    perContextData->useChains.erase(app->getRouter(hostnamePattern));
+
     app->removeServerName(hostnamePattern.c_str());
 
     args.GetReturnValue().Set(args.This());
@@ -978,6 +1263,10 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
                 APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
+                if (routesLocked(args)) {
+                    return;
+                }
+
                 /* Pattern */
                 NativeString pattern(args.GetIsolate(), args[0]);
                 if (pattern.isInvalid(args)) {
@@ -998,6 +1287,10 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
                     Isolate *isolate = perContextData->isolate;
                     HandleScope hs(isolate);
 
+                    /* The res of a cached route is of another class: it takes no objects over */
+                    if (perContextData->yielded.res) {
+                        dropYielded(perContextData, isolate);
+                    }
 
                     // this needs to be cachedresponse wrapper (for both cached tcp and cached SSL?)
                     Local<Object> resObject = perContextData->resTemplate[/*getAppTypeIndex<APP>()*/3].Get(isolate)->Clone();
@@ -1080,6 +1373,11 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "any", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::any, args);
     }, args.Data()));
+
+    /* Handlers that run before all of the above */
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "use", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_use<APP>, args.Data()));
+    }
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen<APP>, args.Data()));
     

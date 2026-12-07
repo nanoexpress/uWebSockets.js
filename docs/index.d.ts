@@ -272,7 +272,9 @@ export interface HttpRequest {
     getQuery(key: string) : string | undefined;
     /** Loops over all headers. */
     forEach(cb: (key: string, value: string) => void) : void;
-    /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail. */
+    /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
+     * The next matching handler of this request (a WebSocket upgrade handler included) is called with the same res and req objects, so properties set on them are passed on.
+     * Must be called before the handler returns: a handler cannot yield after an await. */
     setYield(_yield: boolean) : HttpRequest;
 }
 
@@ -367,6 +369,14 @@ export interface TemplatedApp {
     trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP handler matching specified URL pattern on any HTTP method. */
     any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    /** Registers a handler that runs before the handlers of get, post, any and so on, and before a WebSocket upgrade, on any HTTP method.
+     * All matching handlers run: at every segment of the URL a wildcard before a parameter before a static one ("/*", then "/api/*", then "/api/user"), and those of one pattern in the order they were registered.
+     * A handler does not call req.setYield: the request goes on to the next handler by itself, which gets the same res and req objects, with the properties set on them.
+     * The request stops at a handler that responds (end, close, upgrade), or that attaches res.onAborted to respond later; one that attaches res.onAborted and calls req.setYield(true) lets it go on.
+     * An async handler must attach res.onAborted before its first await and respond itself; otherwise, or if a handler throws, the connection is closed.
+     * process.nextTick callbacks queued by these handlers, and by the route called after them, run at the end of the event loop iteration.
+     * Routes cannot be added or removed from inside a handler. Passing null removes the handlers registered for the pattern. */
+    use(pattern: RecognizedString, handler: ((res: HttpResponse, req: HttpRequest) => void) | null) : TemplatedApp;
     /** Registers a handler matching specified URL pattern where WebSocket upgrade requests are caught. */
     ws<UserData>(pattern: RecognizedString, behavior: WebSocketBehavior<UserData>) : TemplatedApp;
     /** Publishes a message under topic, for all WebSockets under this app. See WebSocket.publish. */

@@ -1,3 +1,4 @@
 [submodule "uWebSockets"]
 	path = uWebSockets
-	url = https://github.com/uNetworking/uWebSockets
+	url = https://github.com/nanoexpress/uWebSockets
+	branch = nanoexpress

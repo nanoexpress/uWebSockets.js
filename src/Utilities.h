@@ -20,6 +20,8 @@
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <map>
+#include <string>
 #include <v8.h>
 using namespace v8;
 
@@ -54,6 +56,12 @@ MaybeLocal<Value> CallJS(Isolate *isolate, Local<Function> f, int argc, Local<Va
     auto ret = node::MakeCallback(isolate, isolate->GetCurrentContext()->Global(), f, argc, argv, {0, 0});
     insideCorkCallback--;
     return ret;
+}
+
+/* Runs what process.nextTick and promises have queued, as returning from CallJS does */
+static inline void RunPendingTicks(Isolate *isolate) {
+    HandleScope hs(isolate);
+    node::CallbackScope scope(isolate, isolate->GetCurrentContext()->Global(), {0, 0});
 }
 
 Local<v8::ArrayBuffer> ArrayBuffer_New(Isolate *isolate, void *data, size_t length) {
@@ -113,6 +121,42 @@ struct PerContextData {
     NoexceptPersistent<Object> reqTemplate[2]; // 0 = non-SSL/SSL, 1 = Http3
     NoexceptPersistent<Object> resTemplate[4]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> wsTemplate[2];
+
+    /* What a handler that yielded leaves for the next handler of the same request: its res and req
+     * objects, so that what it put on them is still there. The three pointers only tell the request
+     * apart, they are never dereferenced. Nothing is handed over while res is null.
+     * The objects sit in internal fields 0 and 1 of holder: writing a field in place costs a
+     * fraction of the two global handles it would otherwise take to make and drop per handler.
+     * Field 2 is for use(): the abort handler res had before the use() handler being called */
+    struct Yielded {
+        void *res = nullptr;
+        void *req = nullptr;
+        const char *url = nullptr;
+        NoexceptPersistent<Object> holder;
+        /* holder still refers to objects: the loop post handler lets go of them */
+        bool holds = false;
+    } yielded;
+
+    /* A use() handler is called without MakeCallback, which leaves what it queued with
+     * process.nextTick waiting. The loop post handler runs that, once for all the requests of the
+     * loop iteration */
+    bool ticksPending = false;
+
+    /* Set while a use() handler runs: the router goes on routing the request when it returns, and
+     * cannot have its routes changed under it */
+    bool insideUseHandler = false;
+
+    /* The use() handlers of one pattern: the router has a single handler for them, which enters JS
+     * once however many they are. The function, or an array of them once there are more */
+    struct UseChain {
+        NoexceptPersistent<Value> handlers;
+        bool many = false;
+    };
+    /* By router (an app has one per server name) and pattern */
+    std::map<void *, std::map<std::string, UseChain>> useChains;
+    /* function (res, req, handlers): calls the handlers of a UseChain in turn, until one of them
+     * keeps the request. Made when the first pattern gets a second handler */
+    NoexceptPersistent<Function> useRunner;
 
     /* We hold all apps until free */
     std::vector<std::unique_ptr<uWS::App>> apps;
