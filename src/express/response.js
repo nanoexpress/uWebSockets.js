@@ -1,0 +1,395 @@
+'use strict';
+
+/* The prototype of responses: what lib/response.js of Express defines, over http.js */
+
+const path = require('path');
+const contentDisposition = require('./lib/content-disposition');
+const createError = require('./lib/http-errors');
+const deprecate = require('./lib/depd')('express');
+const encodeUrl = require('./lib/encodeurl');
+const escapeHtml = require('./lib/escape-html');
+const onFinished = require('./lib/on-finished');
+const mime = require('./lib/mime-types');
+const statuses = require('./lib/statuses');
+const { sign } = require('./lib/cookie-signature');
+const cookie = require('./lib/cookie');
+const send = require('./lib/send');
+const vary = require('./lib/vary');
+const { normalizeType, normalizeTypes, setCharset } = require('./utils');
+const { ServerResponse } = require('./http');
+
+const res = Object.create(ServerResponse.prototype);
+
+module.exports = res;
+
+res.status = function status(code) {
+    if (!Number.isInteger(code)) {
+        throw new TypeError(`Invalid status code: ${JSON.stringify(code)}. Status code must be an integer.`);
+    }
+    if (code < 100 || code > 999) {
+        throw new RangeError(`Invalid status code: ${JSON.stringify(code)}. Status code must be greater than 99 and less than 1000.`);
+    }
+    this.statusCode = code;
+    return this;
+};
+
+res.links = function (links) {
+    let link = this.get('Link') || '';
+    if (link) link += ', ';
+    return this.set('Link', link + Object.keys(links).map((rel) => (Array.isArray(links[rel])
+        ? links[rel].map((single) => `<${single}>; rel="${rel}"`).join(', ')
+        : `<${links[rel]}>; rel="${rel}"`)).join(', '));
+};
+
+res.send = function send(body) {
+    let chunk = body;
+    let encoding;
+    const req = this.req;
+    const app = this.app;
+
+    switch (typeof chunk) {
+        case 'string': {
+            encoding = 'utf8';
+            const type = this.get('Content-Type');
+            if (typeof type === 'string') this.set('Content-Type', setCharset(type, 'utf-8'));
+            else this.type('html');
+            break;
+        }
+        case 'boolean':
+        case 'number':
+        case 'object':
+            if (chunk === null) {
+                chunk = '';
+            } else if (ArrayBuffer.isView(chunk)) {
+                if (!this.get('Content-Type')) this.type('bin');
+            } else {
+                return this.json(chunk);
+            }
+            break;
+    }
+
+    const etagFn = app.get('etag fn');
+    const generateETag = !this.get('ETag') && typeof etagFn === 'function';
+    let len;
+    if (chunk !== undefined) {
+        if (Buffer.isBuffer(chunk)) {
+            len = chunk.length;
+        } else if (!generateETag && chunk.length < 1000) {
+            len = Buffer.byteLength(chunk, encoding);
+        } else {
+            chunk = Buffer.from(chunk, encoding);
+            encoding = undefined;
+            len = chunk.length;
+        }
+        /* Content-Length and Transfer-Encoding do not go together */
+        if (!this.get('Transfer-Encoding')) this.set('Content-Length', len);
+    }
+
+    if (generateETag && len !== undefined) {
+        const etag = etagFn(chunk, encoding);
+        if (etag) this.set('ETag', etag);
+    }
+
+    if (req.fresh) this.status(304);
+
+    if (this.statusCode === 204 || this.statusCode === 304) {
+        this.removeHeader('Content-Type');
+        this.removeHeader('Content-Length');
+        this.removeHeader('Transfer-Encoding');
+        chunk = '';
+    }
+
+    if (this.statusCode === 205) {
+        this.set('Content-Length', '0');
+        this.removeHeader('Transfer-Encoding');
+        chunk = '';
+    }
+
+    if (req.method === 'HEAD') this.end();
+    else this.end(chunk, encoding);
+    return this;
+};
+
+function stringify(value, replacer, spaces, escape) {
+    const json = replacer || spaces ? JSON.stringify(value, replacer, spaces) : JSON.stringify(value);
+    if (escape && typeof json === 'string') {
+        return json.replace(/[<>&]/g, (c) => (c === '<' ? '\\u003c' : c === '>' ? '\\u003e' : '\\u0026'));
+    }
+    return json;
+}
+
+res.json = function json(obj) {
+    const app = this.app;
+    const body = stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
+    if (!this.get('Content-Type')) this.set('Content-Type', 'application/json');
+    return this.send(body);
+};
+
+res.jsonp = function jsonp(obj) {
+    const app = this.app;
+    let body = stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
+    let callback = this.req.query[app.get('jsonp callback name')];
+    if (!this.get('Content-Type')) {
+        this.set('X-Content-Type-Options', 'nosniff');
+        this.set('Content-Type', 'application/json');
+    }
+    if (Array.isArray(callback)) callback = callback[0];
+    if (typeof callback === 'string' && callback.length !== 0) {
+        this.set('X-Content-Type-Options', 'nosniff');
+        this.set('Content-Type', 'text/javascript');
+        callback = callback.replace(/[^[\]\w$.]/g, '');
+        if (body === undefined) {
+            body = '';
+        } else if (typeof body === 'string') {
+            /* characters JSON allows and JavaScript does not */
+            body = body.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+        }
+        /* the comment guards against "Rosetta Flash" JSONP abuse */
+        body = '/**/ typeof ' + callback + " === 'function' && " + callback + '(' + body + ');';
+    }
+    return this.send(body);
+};
+
+res.sendStatus = function sendStatus(statusCode) {
+    const body = statuses.message[statusCode] || String(statusCode);
+    this.status(statusCode);
+    this.type('txt');
+    return this.send(body);
+};
+
+/* Pipes the file stream of send into the response; callback(err) once, with ECONNABORTED or EISDIR as Express sets them */
+function sendfile(response, file, options, callback) {
+    let done = false;
+    let streaming;
+
+    const finish = (err) => {
+        if (done) return;
+        done = true;
+        callback(err);
+    };
+    const codeError = (message, code) => {
+        const err = new Error(message);
+        err.code = code;
+        return err;
+    };
+    const onaborted = () => finish(codeError('Request aborted', 'ECONNABORTED'));
+
+    file.on('directory', () => finish(codeError('EISDIR, read', 'EISDIR')));
+    file.on('end', () => finish());
+    file.on('error', finish);
+    file.on('file', () => {
+        streaming = false;
+    });
+    file.on('stream', () => {
+        streaming = true;
+    });
+    onFinished(response, (err) => {
+        if (err && err.code === 'ECONNRESET') return onaborted();
+        if (err) return finish(err);
+        if (done) return;
+        setImmediate(() => {
+            if (streaming !== false && !done) {
+                onaborted();
+                return;
+            }
+            finish();
+        });
+    });
+    if (options.headers) {
+        file.on('headers', (target) => {
+            for (const key of Object.keys(options.headers)) target.setHeader(key, options.headers[key]);
+        });
+    }
+    file.pipe(response);
+}
+
+res.sendFile = function sendFile(filePath, options, callback) {
+    let done = callback;
+    const req = this.req;
+    const next = req.next;
+    let opts = options || {};
+    if (!filePath) throw new TypeError('path argument is required to res.sendFile');
+    if (typeof filePath !== 'string') throw new TypeError('path must be a string to res.sendFile');
+    if (typeof options === 'function') {
+        done = options;
+        opts = {};
+    }
+    if (!opts.root && !path.isAbsolute(filePath)) throw new TypeError('path must be absolute or specify root to res.sendFile');
+    const pathname = encodeURI(filePath);
+    opts.etag = this.app.enabled('etag');
+    const file = send(req, pathname, opts);
+    sendfile(this, file, opts, (err) => {
+        if (done) return done(err);
+        if (err && err.code === 'EISDIR') return next();
+        /* all but write errors go on */
+        if (err && err.code !== 'ECONNABORTED' && err.syscall !== 'write') next(err);
+    });
+};
+
+res.download = function download(filePath, filename, options, callback) {
+    let done = callback;
+    let name = filename;
+    let opts = options || null;
+    if (typeof filename === 'function') {
+        done = filename;
+        name = null;
+        opts = null;
+    } else if (typeof options === 'function') {
+        done = options;
+        opts = null;
+    }
+    /* the options may be where the filename is */
+    if (typeof filename === 'object' && (typeof options === 'function' || options === undefined)) {
+        name = null;
+        opts = filename;
+    }
+    const headers = { 'Content-Disposition': contentDisposition.create(path.basename(name || filePath)) };
+    if (opts && opts.headers) {
+        for (const key of Object.keys(opts.headers)) {
+            if (key.toLowerCase() !== 'content-disposition') headers[key] = opts.headers[key];
+        }
+    }
+    opts = Object.create(opts);
+    opts.headers = headers;
+    const fullPath = !opts.root ? path.resolve(filePath) : filePath;
+    return this.sendFile(fullPath, opts, done);
+};
+
+res.contentType = res.type = function contentType(type) {
+    const ct = type.indexOf('/') === -1 ? mime.contentType(type) || 'application/octet-stream' : type;
+    return this.set('Content-Type', ct);
+};
+
+res.format = function (obj) {
+    const req = this.req;
+    const next = req.next;
+    const keys = Object.keys(obj).filter((v) => v !== 'default');
+    const key = keys.length > 0 ? req.accepts(keys) : false;
+    this.vary('Accept');
+    if (key) {
+        this.set('Content-Type', normalizeType(key).value);
+        obj[key](req, this, next);
+    } else if (obj.default) {
+        obj.default(req, this, next);
+    } else {
+        next(createError(406, { types: normalizeTypes(keys).map((o) => o.value) }));
+    }
+    return this;
+};
+
+res.attachment = function attachment(filename) {
+    const name = filename !== undefined ? path.basename(filename) : undefined;
+    if (name) this.type(path.extname(name));
+    this.set('Content-Disposition', contentDisposition.create(name));
+    return this;
+};
+
+res.append = function append(field, val) {
+    const prev = this.get(field);
+    let value = val;
+    if (prev) {
+        value = Array.isArray(prev) ? prev.concat(val) : Array.isArray(val) ? [prev].concat(val) : [prev, val];
+    }
+    return this.set(field, value);
+};
+
+res.set = res.header = function header(field, val) {
+    if (arguments.length === 2) {
+        let value = Array.isArray(val) ? val.map(String) : String(val);
+        if (field.toLowerCase() === 'content-type') {
+            if (Array.isArray(value)) throw new TypeError('Content-Type cannot be set to an Array');
+            value = mime.contentType(value);
+        }
+        this.setHeader(field, value);
+    } else {
+        for (const key in field) this.set(key, field[key]);
+    }
+    return this;
+};
+
+res.get = function (field) {
+    return this.getHeader(field);
+};
+
+res.clearCookie = function clearCookie(name, options) {
+    /* expires in the past, and no maxAge to override it */
+    const opts = { path: '/', ...options, expires: new Date(1) };
+    delete opts.maxAge;
+    return this.cookie(name, '', opts);
+};
+
+res.cookie = function (name, value, options) {
+    const opts = { ...options };
+    const secret = this.req.secret;
+    const signed = opts.signed;
+    if (signed && !secret) throw new Error('cookieParser("secret") required for signed cookies');
+    let val = typeof value === 'object' ? 'j:' + JSON.stringify(value) : String(value);
+    if (signed) val = 's:' + sign(val, secret);
+    if (opts.maxAge != null) {
+        const maxAge = opts.maxAge - 0;
+        if (!isNaN(maxAge)) {
+            opts.expires = new Date(Date.now() + maxAge);
+            opts.maxAge = Math.floor(maxAge / 1000);
+        }
+    }
+    if (opts.path == null) opts.path = '/';
+    this.append('Set-Cookie', cookie.serialize(name, String(val), opts));
+    return this;
+};
+
+res.location = function location(url) {
+    return this.set('Location', encodeUrl(url));
+};
+
+res.redirect = function redirect(url) {
+    let address = url;
+    let body;
+    let status = 302;
+    if (arguments.length === 2) {
+        status = arguments[0];
+        address = arguments[1];
+    }
+    if (!address) deprecate('Provide a url argument');
+    if (typeof address !== 'string') deprecate('Url must be a string');
+    if (typeof status !== 'number') deprecate('Status must be a number');
+    address = this.location(address).get('Location');
+    this.format({
+        text() {
+            body = statuses.message[status] + '. Redirecting to ' + address;
+        },
+        html() {
+            const u = escapeHtml(address);
+            body = '<!DOCTYPE html><head><title>' + statuses.message[status] + '</title></head>'
+                + '<body><p>' + statuses.message[status] + '. Redirecting to ' + u + '</p></body>';
+        },
+        default() {
+            body = '';
+        },
+    });
+    this.status(status);
+    this.set('Content-Length', Buffer.byteLength(body));
+    if (this.req.method === 'HEAD') this.end();
+    else this.end(body);
+};
+
+res.vary = function (field) {
+    vary(this, field);
+    return this;
+};
+
+res.render = function render(view, options, callback) {
+    const app = this.req.app;
+    let done = callback;
+    let opts = options || {};
+    const req = this.req;
+    if (typeof options === 'function') {
+        done = options;
+        opts = {};
+    }
+    opts._locals = this.locals;
+    done = done || ((err, str) => {
+        if (err) return req.next(err);
+        this.send(str);
+    });
+    app.render(view, opts, done);
+};

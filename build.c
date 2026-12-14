@@ -145,11 +145,15 @@ void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const
 }
 
 void copy_files() {
+    /* dist/express is replaced as a whole, so that no file removed from src/express stays behind */
 #ifdef IS_WINDOWS
     run("copy \"src\\index.js\" dist /Y");
     run("copy \"src\\bun.js\" dist /Y");
+    run("if exist \"dist\\express\" rmdir /S /Q \"dist\\express\"");
+    run("xcopy \"src\\express\" \"dist\\express\" /E /I /Y /Q");
 #else
     run("cp src/index.js src/bun.js dist");
+    run("rm -rf dist/express && cp -R src/express dist");
 #endif
     /* The ESM entry is written from what dist/index.js exports, so it cannot go out of date */
     run("node src/esm.js");

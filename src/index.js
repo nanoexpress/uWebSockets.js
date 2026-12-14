@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-module.exports = (() => {
+const uWS = (() => {
 	/* Bun does not load the addon: there uWS.App is built on Bun.serve */
 	if (process.versions.bun) {
 		return require('./bun.js');
@@ -26,6 +26,30 @@ module.exports = (() => {
 		throw new Error('This version of uWS.js (v20.70.0) supports only Node.js versions 22, 24 and 26 on (glibc) Linux, macOS and Windows, on Tier 1 platforms (https://github.com/nodejs/node/blob/master/BUILDING.md#platform-list).\n\n' + e.toString());
 	}
 })();
+
+/* The package is Express 5 as well: express() makes an application, and the exports of Express are
+ * next to those of uWS, so an application runs unchanged when 'express' resolves to this package.
+ * The layer (./express) is loaded when express() is first called or an export of Express first read */
+let layer = null;
+const loadLayer = () => (layer ??= require('./express/index.js'));
+
+module.exports = Object.assign(function express() {
+  return loadLayer()();
+}, uWS);
+
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'json', 'raw', 'static', 'text', 'urlencoded']) {
+  const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
+  Object.defineProperty(module.exports, name, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const value = loadLayer()[name];
+      define(value);
+      return value;
+    },
+    set: define,
+  });
+}
 
 const MAX_U8 = Math.pow(2, 8) - 1;
 const MAX_U16 = Math.pow(2, 16) - 1;

@@ -1,0 +1,229 @@
+'use strict';
+
+/* The prototype of applications: what lib/application.js of Express defines. listen() serves the
+ * application on uWS, see server.js */
+
+const { resolve } = require('path');
+const finalhandler = require('./finalhandler');
+const Router = require('./router');
+const View = require('./view');
+const Server = require('./server');
+const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
+
+const app = module.exports = {};
+
+/* Whether "trust proxy" was left at its default, so that a mounted app inherits it. A string key, as in Express */
+const trustProxyDefaultSymbol = '@@symbol:trust_proxy_default';
+
+app.init = function init() {
+    let router = null;
+    this.cache = Object.create(null);
+    this.engines = Object.create(null);
+    this.settings = Object.create(null);
+    this.defaultConfiguration();
+    /* the base router is made when first used */
+    Object.defineProperty(this, 'router', {
+        configurable: true,
+        enumerable: true,
+        get() {
+            router ??= new Router({
+                caseSensitive: this.enabled('case sensitive routing'),
+                strict: this.enabled('strict routing'),
+            });
+            return router;
+        },
+    });
+};
+
+app.defaultConfiguration = function defaultConfiguration() {
+    const env = process.env.NODE_ENV || 'development';
+    this.enable('x-powered-by');
+    this.set('etag', 'weak');
+    this.set('env', env);
+    this.set('query parser', 'simple');
+    this.set('subdomain offset', 2);
+    this.set('trust proxy', false);
+    Object.defineProperty(this.settings, trustProxyDefaultSymbol, { configurable: true, value: true });
+
+    this.on('mount', function onmount(parent) {
+        /* a "trust proxy" left at its default comes from the parent */
+        if (this.settings[trustProxyDefaultSymbol] === true && typeof parent.settings['trust proxy fn'] === 'function') {
+            delete this.settings['trust proxy'];
+            delete this.settings['trust proxy fn'];
+        }
+        Object.setPrototypeOf(this.request, parent.request);
+        Object.setPrototypeOf(this.response, parent.response);
+        Object.setPrototypeOf(this.engines, parent.engines);
+        Object.setPrototypeOf(this.settings, parent.settings);
+    });
+
+    this.locals = Object.create(null);
+    this.mountpath = '/';
+    this.locals.settings = this.settings;
+    this.set('view', View);
+    this.set('views', resolve('views'));
+    this.set('jsonp callback name', 'callback');
+    if (env === 'production') this.enable('view cache');
+};
+
+app.handle = function handle(req, res, callback) {
+    const done = callback || finalhandler(req, res, this);
+    if (this.enabled('x-powered-by')) res.setHeader('X-Powered-By', 'Express');
+    req.res = res;
+    res.req = req;
+    if (Object.getPrototypeOf(req) !== this.request) Object.setPrototypeOf(req, this.request);
+    if (Object.getPrototypeOf(res) !== this.response) Object.setPrototypeOf(res, this.response);
+    if (!res.locals) res.locals = Object.create(null);
+    this.router.handle(req, res, done);
+};
+
+app.use = function use(...args) {
+    const { path, callbacks } = Router.useArguments(args);
+    if (callbacks.length === 0) throw new TypeError('app.use() requires a middleware function');
+    const router = this.router;
+    for (const fn of callbacks) {
+        /* not an Express application */
+        if (!fn || !fn.handle || !fn.set) {
+            router.use(path, fn);
+            continue;
+        }
+        fn.mountpath = path;
+        fn.parent = this;
+        router.use(path, function mounted_app(req, res, next) {
+            const orig = req.app;
+            fn.handle(req, res, (err) => {
+                Object.setPrototypeOf(req, orig.request);
+                Object.setPrototypeOf(res, orig.response);
+                next(err);
+            });
+        });
+        fn.emit('mount', this);
+    }
+    return this;
+};
+
+app.route = function route(path) {
+    return this.router.route(path);
+};
+
+app.engine = function engine(ext, fn) {
+    if (typeof fn !== 'function') throw new Error('callback function required');
+    this.engines[ext[0] !== '.' ? '.' + ext : ext] = fn;
+    return this;
+};
+
+app.param = function param(name, fn) {
+    if (Array.isArray(name)) {
+        for (const each of name) this.param(each, fn);
+        return this;
+    }
+    this.router.param(name, fn);
+    return this;
+};
+
+app.set = function set(setting, val) {
+    if (arguments.length === 1) return this.settings[setting];
+    this.settings[setting] = val;
+    switch (setting) {
+        case 'etag':
+            this.set('etag fn', compileETag(val));
+            break;
+        case 'query parser':
+            this.set('query parser fn', compileQueryParser(val));
+            break;
+        case 'trust proxy':
+            this.set('trust proxy fn', compileTrust(val));
+            Object.defineProperty(this.settings, trustProxyDefaultSymbol, { configurable: true, value: false });
+            break;
+    }
+    return this;
+};
+
+app.path = function path() {
+    return this.parent ? this.parent.path() + this.mountpath : '';
+};
+
+app.enabled = function enabled(setting) {
+    return Boolean(this.set(setting));
+};
+
+app.disabled = function disabled(setting) {
+    return !this.set(setting);
+};
+
+app.enable = function enable(setting) {
+    return this.set(setting, true);
+};
+
+app.disable = function disable(setting) {
+    return this.set(setting, false);
+};
+
+for (const method of methods) {
+    app[method] = function (path, ...handlers) {
+        /* app.get(setting) */
+        if (method === 'get' && arguments.length === 1) return this.set(path);
+        const route = this.route(path);
+        route[method](...handlers);
+        return this;
+    };
+}
+
+app.all = function all(path, ...handlers) {
+    const route = this.route(path);
+    for (const method of methods) route[method](...handlers);
+    return this;
+};
+
+function tryRender(view, options, callback) {
+    try {
+        view.render(options, callback);
+    } catch (err) {
+        callback(err);
+    }
+}
+
+app.render = function render(name, options, callback) {
+    const cache = this.cache;
+    let done = callback;
+    let opts = options || {};
+    if (typeof options === 'function') {
+        done = options;
+        opts = {};
+    }
+    const renderOptions = { ...this.locals, ...opts._locals, ...opts };
+    if (renderOptions.cache == null) renderOptions.cache = this.enabled('view cache');
+    let view = renderOptions.cache ? cache[name] : undefined;
+    if (!view) {
+        const ViewType = this.get('view');
+        view = new ViewType(name, { defaultEngine: this.get('view engine'), root: this.get('views'), engines: this.engines });
+        if (!view.path) {
+            const dirs = Array.isArray(view.root) && view.root.length > 1
+                ? 'directories "' + view.root.slice(0, -1).join('", "') + '" or "' + view.root[view.root.length - 1] + '"'
+                : 'directory "' + view.root + '"';
+            const err = new Error('Failed to lookup view "' + name + '" in views ' + dirs);
+            err.view = view;
+            return done(err);
+        }
+        if (renderOptions.cache) cache[name] = view;
+    }
+    tryRender(view, renderOptions, done);
+};
+
+/* Serves the application on uWS: listen() as net.Server takes it, a server as node:http returns it */
+app.listen = function listen(...args) {
+    const server = new Server(this);
+    const last = args.length - 1;
+    if (typeof args[last] === 'function') {
+        const callback = args[last];
+        let called = false;
+        const once = function (...results) {
+            if (called) return;
+            called = true;
+            return callback.apply(this, results);
+        };
+        args[last] = once;
+        server.once('error', once);
+    }
+    return server.listen(...args);
+};
