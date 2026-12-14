@@ -1,0 +1,157 @@
+/* Do unchanged Express applications behave the same on this package? Each scenario (an ordinary
+ * Express program with its client, scenarios/<area>/<name>.js) runs twice, each time in a process of
+ * its own: on the reference, Express 5.3.0 over node:http under Node, and on the target, this
+ * package standing in for express. What the client observed and what the scenario recorded are
+ * compared, with only the differences of lib/normalize.js accepted. Nothing is stored: the
+ * reference runs every time.
+ *
+ *   node tests/express/compat/run.js [--target <file>] [--engine node|bun] [--only <text>] [--list]
+ *     --target  the package's main (default dist/index.js, the package as built); "express" puts the
+ *               reference on both sides, where every scenario must pass (the check of the scenarios)
+ *     --engine  what runs the target (default node; under Bun the package serves with src/bun.js)
+ *     --only    the scenarios whose name (area/name) contains the text
+ *     --list    the names of the scenarios
+ *
+ * Install the reference first: cd tests/express && npm install --ignore-scripts. One line per failing
+ * scenario with its first difference, then a summary; the exit code is 1 when one failed. To see a
+ * whole transcript, run one side by hand:
+ *   NODE_PATH=tests/express/node_modules node tests/express/compat/lib/child.js <scenario> <express|file> */
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+const { normalize } = require('./lib/normalize');
+const { compare } = require('./lib/compare');
+
+const HERE = __dirname;
+const CHILD = path.join(HERE, 'lib', 'child.js');
+const SCENARIOS = path.join(HERE, 'scenarios');
+const MODULES = path.join(HERE, '..', 'node_modules');
+const JOBS = 4;
+const CHILD_TIMEOUT_MS = 40000;
+
+function options(argv) {
+  const result = { target: path.join(HERE, '..', '..', '..', 'dist', 'index.js'), engine: 'node', only: '', list: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--target') result.target = argv[++i] === 'express' ? 'express' : path.resolve(argv[i]);
+    else if (arg === '--engine') result.engine = argv[++i];
+    else if (arg === '--only') result.only = argv[++i];
+    else if (arg === '--list') result.list = true;
+    else throw new Error(`unknown argument ${arg}`);
+  }
+  if (result.engine !== 'node' && result.engine !== 'bun') throw new Error('--engine is node or bun');
+  return result;
+}
+
+function scenarios(only) {
+  const names = [];
+  for (const area of fs.readdirSync(SCENARIOS).sort()) {
+    for (const file of fs.readdirSync(path.join(SCENARIOS, area)).sort()) {
+      if (file.endsWith('.js')) names.push(`${area}/${file.slice(0, -3)}`);
+    }
+  }
+  return names.filter((name) => name.includes(only));
+}
+
+/* One side of a scenario: its transcript, or what happened instead */
+function runChild(executable, name, express, dir) {
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const out = `${dir}.json`;
+  /* NODE_PATH: as if the package were installed as node_modules/express beside the modules of the
+   * applications, where what it requires by name (a view engine) is found */
+  const env = { ...process.env, COMPAT_SCRATCH: dir, NODE_PATH: MODULES };
+  for (const variable of ['NODE_ENV', 'DEBUG', 'FORCE_COLOR', 'NODE_OPTIONS']) delete env[variable];
+  return new Promise((resolve) => {
+    const child = spawn(executable, [CHILD, path.join(SCENARIOS, `${name}.js`), express, out], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    const keep = (data) => {
+      output = (output + data).slice(-4000);
+    };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const timer = setTimeout(() => child.kill('SIGKILL'), CHILD_TIMEOUT_MS);
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      try {
+        resolve(JSON.parse(fs.readFileSync(out, 'utf8')));
+      } catch {
+        const how = signal ? `killed by ${signal}` : `exit code ${code}`;
+        const last = output.trim().split('\n').filter(Boolean).slice(-2).join(' | ');
+        resolve({ crashed: `${how}: ${last}`, exchanges: [], records: [], ports: { server: [], client: [] } });
+      }
+      fs.rmSync(out, { force: true });
+    });
+  });
+}
+
+async function runScenario(name, opts, scratch) {
+  const dir = path.join(scratch, name.replace('/', '__'));
+  const reference = await runChild(process.execPath, name, 'express', dir);
+  const target = await runChild(opts.engine === 'bun' ? 'bun' : process.execPath, name, opts.target, dir);
+  fs.rmSync(dir, { recursive: true, force: true });
+  const [ref, tgt] = normalize(reference, target);
+  if (ref.crashed !== undefined || ref.error !== undefined) {
+    return { name, broken: `the scenario fails on the reference: ${ref.crashed ?? ref.error.message}` };
+  }
+  return { name, differences: compare(ref, tgt) };
+}
+
+/* The target must load before anything is compared */
+function probe(opts) {
+  if (opts.target === 'express') return null;
+  if (!fs.existsSync(opts.target)) return `${opts.target} does not exist`;
+  const run = spawnSync(opts.engine === 'bun' ? 'bun' : process.execPath, ['-e', `require(${JSON.stringify(opts.target)})()`], { encoding: 'utf8', timeout: 30000 });
+  if (run.status === 0) return null;
+  return (run.stderr || run.error?.message || '').trim().split('\n').filter((line) => /Error|error/.test(line))[0] || `exit code ${run.status}`;
+}
+
+async function main() {
+  const opts = options(process.argv.slice(2));
+  const names = scenarios(opts.only);
+  if (opts.list) {
+    for (const name of names) console.log(name);
+    return;
+  }
+  const problem = probe(opts);
+  if (problem) {
+    console.log(`the target does not load: ${problem}`);
+    process.exitCode = 2;
+    return;
+  }
+  const started = Date.now();
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'uws-express-compat-'));
+  const results = new Array(names.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < names.length) {
+      const i = next++;
+      results[i] = await runScenario(names[i], opts, scratch);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: JOBS }, worker));
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  let failed = 0;
+  for (const result of results) {
+    if (result.broken) {
+      failed++;
+      console.log(`BROKEN ${result.name}: ${result.broken}`);
+    } else if (result.differences.length) {
+      failed++;
+      const more = result.differences.length > 1 ? ` (+${result.differences.length - 1} more)` : '';
+      console.log(`FAIL ${result.name}: ${result.differences[0]}${more}`);
+    }
+  }
+  const target = opts.target === 'express' ? 'the reference' : path.relative(process.cwd(), opts.target) || opts.target;
+  const seconds = ((Date.now() - started) / 1000).toFixed(1);
+  console.log(`${names.length - failed} of ${names.length} scenarios behave the same (target ${target} on ${opts.engine}, ${seconds} s)`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
+
+main();
