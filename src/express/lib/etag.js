@@ -8,6 +8,16 @@ const { Stats } = require('fs');
 
 const toString = Object.prototype.toString;
 
+/* uWS.etag of the bindings, which hashes without leaving them. Not there under Node when this file is
+ * loaded from src/, where no addon is built next to index.js */
+const nativeTag = (() => {
+    try {
+        return require('../../index.js').etag;
+    } catch {
+        return undefined;
+    }
+})();
+
 /* the tag of an empty body, without hashing it */
 const EMPTY_TAG = '"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"';
 
@@ -35,6 +45,8 @@ function etag(entity, options) {
     const stats = isStats(entity);
     const weak = options && typeof options.weak === 'boolean' ? options.weak : stats;
     if (!stats && typeof entity !== 'string' && !Buffer.isBuffer(entity)) throw new TypeError('argument entity must be string, Buffer, or fs.Stats');
+    /* the bindings hash the UTF-8 of a string as uWS sends it, which is Node's for a well-formed one */
+    if (!stats && nativeTag !== undefined && (typeof entity !== 'string' || entity.isWellFormed())) return nativeTag(entity, weak);
     const tag = stats ? statTag(entity) : entityTag(entity);
     return weak ? 'W/' + tag : tag;
 }

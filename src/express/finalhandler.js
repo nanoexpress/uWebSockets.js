@@ -30,6 +30,13 @@ function resourceName(req) {
     }
 }
 
+/* Whether a request has a body, as RFC 9112 6.3 says: a Transfer-Encoding, or a Content-Length but 0 */
+function hasBody(req) {
+    const headers = req.headers;
+    const length = headers['content-length'];
+    return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
+}
+
 function send(req, res, status, headers, message) {
     const write = () => {
         const body = htmlDocument(message);
@@ -38,7 +45,7 @@ function send(req, res, status, headers, message) {
         res.removeHeader('Content-Encoding');
         res.removeHeader('Content-Language');
         res.removeHeader('Content-Range');
-        for (const [key, value] of Object.entries(headers ?? {})) res.setHeader(key, value);
+        if (headers !== undefined) for (const key of Object.keys(headers)) res.setHeader(key, headers[key]);
         res.setHeader('Content-Security-Policy', "default-src 'none'");
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -46,7 +53,8 @@ function send(req, res, status, headers, message) {
         if (req.method === 'HEAD') res.end();
         else res.end(body, 'utf8');
     };
-    if (onFinished.isFinished(req)) {
+    /* a request without a body has nothing to read: it is left alone, and the response goes now */
+    if (!hasBody(req) || onFinished.isFinished(req)) {
         write();
         return;
     }

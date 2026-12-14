@@ -10,9 +10,19 @@ const ref = reference('etag');
 const mine = inHouse('etag');
 const check = new Check('etag');
 
+/* The same file as dist/ has it, next to the addon (or src/bun.js under Bun): its tags of bodies come from
+ * uWS.etag there. Checked too when dist/ is built */
+const path = require('path');
+const DIST = path.join(__dirname, '../../../dist');
+const built = fs.existsSync(path.join(DIST, 'express/lib/etag.js')) ? require(path.join(DIST, 'express/lib/etag.js')) : null;
+if (built !== null) check.ok('uWS.etag is there for dist/express/lib/etag.js', typeof require(DIST).etag === 'function');
+
 const show = (entity) => (typeof entity === 'string' ? JSON.stringify(entity.length > 40 ? entity.slice(0, 40) + '...' : entity)
     : Buffer.isBuffer(entity) ? 'Buffer(' + entity.length + ')' : String(entity));
-const etag = (entity, options) => check.compare('etag(' + show(entity) + ', ' + JSON.stringify(options) + ')', () => ref(entity, options), () => mine(entity, options));
+const etag = (entity, options) => {
+    check.compare('etag(' + show(entity) + ', ' + JSON.stringify(options) + ')', () => ref(entity, options), () => mine(entity, options));
+    if (built !== null) check.compare('dist etag(' + show(entity) + ', ' + JSON.stringify(options) + ')', () => ref(entity, options), () => built(entity, options));
+};
 
 const next = random(0xE7A6);
 const randomBuffer = (length) => {

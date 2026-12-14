@@ -15,8 +15,43 @@ const { sign } = require('./lib/cookie-signature');
 const cookie = require('./lib/cookie');
 const send = require('./lib/send');
 const vary = require('./lib/vary');
-const { normalizeType, normalizeTypes, setCharset } = require('./utils');
+const etag = require('./lib/etag');
+const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { ServerResponse } = require('./http');
+
+/* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
+const plainEnd = ServerResponse.prototype.end;
+/* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 on a pool of
+ * its own, for the ETag and again for the body. A longer one is made a Buffer once, as Express does: the
+ * pool would not hold it, and two writes of it cost more than one */
+const STRING_BODY_MAX = 16384;
+const WEAK = { weak: true };
+const STRONG = { weak: false };
+
+/* Content-Type values as res.set() makes them, and as res.send() gives them its charset: an application
+ * sends the same few types, which then are neither looked up nor parsed again. Bounded, for one that
+ * makes them up */
+const TYPES_MAX = 64;
+const CONTENT_TYPES = new Map();
+const UTF8_TYPES = new Map();
+
+function contentTypeOf(value) {
+    let type = CONTENT_TYPES.get(value);
+    if (type === undefined) {
+        type = mime.contentType(value);
+        if (CONTENT_TYPES.size < TYPES_MAX) CONTENT_TYPES.set(value, type);
+    }
+    return type;
+}
+
+function utf8Type(type) {
+    let value = UTF8_TYPES.get(type);
+    if (value === undefined) {
+        value = setCharset(type, 'utf-8');
+        if (UTF8_TYPES.size < TYPES_MAX) UTF8_TYPES.set(type, value);
+    }
+    return value;
+}
 
 const res = Object.create(ServerResponse.prototype);
 
@@ -51,7 +86,7 @@ res.send = function send(body) {
         case 'string': {
             encoding = 'utf8';
             const type = this.get('Content-Type');
-            if (typeof type === 'string') this.set('Content-Type', setCharset(type, 'utf-8'));
+            if (typeof type === 'string') this.set('Content-Type', utf8Type(type));
             else this.type('html');
             break;
         }
@@ -70,12 +105,21 @@ res.send = function send(body) {
 
     const etagFn = app.get('etag fn');
     const generateETag = !this.get('ETag') && typeof etagFn === 'function';
+    /* the built-in ETag functions take a string as it is: no Buffer of it is made for them */
+    const builtInETag = generateETag && (etagFn === weakETag || etagFn === strongETag);
     let len;
     if (chunk !== undefined) {
         if (Buffer.isBuffer(chunk)) {
             len = chunk.length;
         } else if (!generateETag && chunk.length < 1000) {
             len = Buffer.byteLength(chunk, encoding);
+        } else if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
+            && this.end === plainEnd && chunk.isWellFormed()) {
+            /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
+             * the same bytes; 'utf-8' has its head written as Node writes the head of a Buffer, in Latin-1 (see
+             * _utf8Head in http.js) */
+            len = Buffer.byteLength(chunk, encoding);
+            encoding = 'utf-8';
         } else {
             chunk = Buffer.from(chunk, encoding);
             encoding = undefined;
@@ -86,8 +130,8 @@ res.send = function send(body) {
     }
 
     if (generateETag && len !== undefined) {
-        const etag = etagFn(chunk, encoding);
-        if (etag) this.set('ETag', etag);
+        const tag = builtInETag ? etag(chunk, etagFn === weakETag ? WEAK : STRONG) : etagFn(chunk, encoding);
+        if (tag) this.set('ETag', tag);
     }
 
     if (req.fresh) this.status(304);
@@ -296,9 +340,9 @@ res.append = function append(field, val) {
 res.set = res.header = function header(field, val) {
     if (arguments.length === 2) {
         let value = Array.isArray(val) ? val.map(String) : String(val);
-        if (field.toLowerCase() === 'content-type') {
+        if (field.length === 12 && field.toLowerCase() === 'content-type') {
             if (Array.isArray(value)) throw new TypeError('Content-Type cannot be set to an Array');
-            value = mime.contentType(value);
+            value = contentTypeOf(value);
         }
         this.setHeader(field, value);
     } else {

@@ -457,30 +457,74 @@ function statusLine(res) {
     return `${code} ${message}`;
 }
 
-/* The headers uWS writes itself: Date always, Content-Length or Transfer-Encoding as it sends the body */
-const OWN_HEADERS = new Set(['content-length', 'date', 'transfer-encoding']);
-
-/* Status and headers. closing: uWS is told to close the connection, and writes Connection: close itself */
-function writeHeaders(res, uws, closing) {
-    uws.writeStatus(statusLine(res));
+/* The fields of the application as the header lines of uws.respond() and uws.writeHead(), which write
+ * them as Latin-1, as Node does (UTF-8 where Node does, see _utf8Head). framed: uWS frames the body, with its Content-Length or in chunks, so
+ * the application's Content-Length and Transfer-Encoding stay out; with no body to frame they go as it
+ * set them, as Node writes them. An application's Date goes instead of uWS's, and none goes when
+ * sendDate is off. One string crosses to the addon faster than an array of names and values */
+function headerLines(res, uws, framed) {
     const headers = res._headers;
-    if (headers === null) return;
-    const names = res._headerNames;
-    for (const key in headers) {
-        if (OWN_HEADERS.has(key) || (closing && key === 'connection')) continue;
-        const value = headers[key];
-        const name = names[key];
-        if (Array.isArray(value)) {
-            for (let i = 0; i < value.length; i++) uws.writeHeader(name, String(value[i]));
-        } else {
-            uws.writeHeader(name, typeof value === 'string' ? value : String(value));
+    let lines = '';
+    if (headers !== null) {
+        const names = res._headerNames;
+        for (const key in headers) {
+            if (framed && (key === 'content-length' || key === 'transfer-encoding')) continue;
+            const value = headers[key];
+            const name = names[key];
+            if (Array.isArray(value)) {
+                for (let i = 0; i < value.length; i++) lines += name + ': ' + String(value[i]) + '\r\n';
+            } else {
+                lines += name + ': ' + (typeof value === 'string' ? value : String(value)) + '\r\n';
+            }
         }
+    }
+    if (!res.sendDate || (headers !== null && headers.date !== undefined)) uws.omitDate();
+    return lines;
+}
+
+/* The head of a body that follows in parts, or chunked. When the response closes the connection uWS
+ * closes it once the body is out, whatever ends it, and says Connection: close if the application did
+ * not set Connection */
+function writeHead(res, uws) {
+    if (res._utf8Head === true) {
+        uws.writeHead(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), closesConnection(res));
+    } else {
+        uws.writeHead(statusLine(res), headerLines(res, uws, true), closesConnection(res));
     }
 }
 
+/* Node writes a head in Latin-1, one byte per character, as uws.respond() and uws.writeHead() write a
+ * string; but in UTF-8 when the head goes in one write with the first part of the body and that part is
+ * a string in UTF-8 (OutgoingMessage _send()): end(string) or a first write(string) with a length,
+ * flushHeaders(). _utf8Head says so, decided where Node decides it. UTF-8 goes to uWS as bytes */
+const NOT_ASCII = /[^\x00-\x7f]/;
+const utf8 = (text) => (NOT_ASCII.test(text) ? Buffer.from(text, 'utf8') : text);
+
+/* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or no length
+ * known when the head was stored (when not stored by end()) and none of the application */
+function nodeChunked(res, lengthKnown) {
+    const headers = res._headers;
+    if (headers !== null) {
+        const te = headers['transfer-encoding'];
+        if (te !== undefined) return CHUNKED.test(te);
+        if (headers['content-length'] !== undefined) return false;
+    }
+    return !lengthKnown;
+}
+
+/* Node's tests of the values of Connection and Transfer-Encoding */
+const CONNECTION_CLOSE = /(?:^|\W)close(?:$|\W)/i;
+const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
+
+/* Whether the connection closes after the response, as Node decides it: the application said close in
+ * Connection or, saying nothing there, answered 204 or 304 with a chunked Transfer-Encoding */
 function closesConnection(res) {
-    const value = res._headers === null ? undefined : res._headers.connection;
-    return typeof value === 'string' && value.toLowerCase() === 'close';
+    const headers = res._headers;
+    if (headers === null) return false;
+    const connection = headers.connection;
+    if (connection !== undefined) return CONNECTION_CLOSE.test(connection);
+    const code = res.statusCode;
+    return (code === 204 || code === 304) && headers['transfer-encoding'] !== undefined && CHUNKED.test(headers['transfer-encoding']);
 }
 
 /* A body as uWS takes it: a string as it is in UTF-8, as bytes else */
@@ -516,36 +560,29 @@ function corked(res, fn, chunk, encoding) {
 function writeEnd(res, chunk, encoding) {
     const uws = res._uws;
     const code = res.statusCode;
-    if (code === 204 || code === 304 || code < 200) {
-        endWithoutBody(res, uws, -1);
-    } else if (res.req !== undefined && res.req.method === 'HEAD') {
-        /* the length the body would have, if the application gave it */
-        endWithoutBody(res, uws, streamLength(res));
+    if (code === 204 || code === 304 || code < 200 || (res.req !== undefined && res.req.method === 'HEAD')) {
+        respond(res, uws, undefined);
     } else if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) {
         /* chunked, even when empty; uWS writes the Transfer-Encoding */
-        writeHeaders(res, uws, false);
+        writeHead(res, uws);
         beginChunked(uws);
         if (chunk) uws.write(bodyOf(chunk, encoding));
         uws.end();
     } else {
-        const close = closesConnection(res);
-        writeHeaders(res, uws, close);
-        uws.end(chunk ? bodyOf(chunk, encoding) : undefined, close);
+        respond(res, uws, chunk ? bodyOf(chunk, encoding) : '');
     }
     /* only now: a response that failed half way is still closed by socket.destroy() */
     res._uwsDone = true;
 }
 
-/* endWithoutBody leaves Content-Length out only when given no arguments, and cannot be told to close
- * then: the Connection header goes as the application set it */
-function endWithoutBody(res, uws, length) {
-    if (length < 0) {
-        writeHeaders(res, uws, false);
-        uws.endWithoutBody();
+/* Status, headers and body in one call to uWS, which corks it. Without a body (undefined) uWS writes
+ * no Content-Length, and the fields of the application go as it set them; with one, uWS writes its
+ * length. The connection closes as for writeHead() */
+function respond(res, uws, body) {
+    if (res._utf8Head === true) {
+        uws.respond(utf8(statusLine(res)), utf8(headerLines(res, uws, body !== undefined)), body, closesConnection(res));
     } else {
-        const close = closesConnection(res);
-        writeHeaders(res, uws, close);
-        uws.endWithoutBody(length, close);
+        uws.respond(statusLine(res), headerLines(res, uws, body !== undefined), body, closesConnection(res));
     }
 }
 
@@ -571,7 +608,7 @@ function writePart(res, chunk, encoding) {
     const uws = res._uws;
     let stream = res._stream;
     if (stream === null) {
-        writeHeaders(res, uws, false);
+        writeHead(res, uws);
         stream = res._stream = newStream(streamLength(res));
     }
     if (stream.length < 0) {
@@ -676,6 +713,11 @@ function responseType(proto) {
         this._stream = null;
         this._socket = null;
         this._timeout = null;
+        /* the body of an end() that sent the head, or its length: _header has its Content-Length */
+        this._endChunk = undefined;
+        this._headerText = null;
+        /* the head in UTF-8, as Node writes it then; undefined until Node would have decided */
+        this._utf8Head = undefined;
     }
     Response.prototype = proto;
     return Response;
@@ -721,11 +763,29 @@ ServerResponse.prototype._hasBody = function _hasBody() {
     return !(this.req !== undefined && this.req.method === 'HEAD');
 };
 
+/* Header names known to be valid, and their keys: an application sets the same few names on every
+ * response, which then are neither checked nor lower-cased again. Bounded, for an application that
+ * makes up names */
+const HEADER_KEYS = new Map();
+const HEADER_KEYS_MAX = 256;
+
+function headerKey(name) {
+    let key = HEADER_KEYS.get(name);
+    if (key === undefined) {
+        validateHeaderName(name);
+        key = name.toLowerCase();
+        if (HEADER_KEYS.size < HEADER_KEYS_MAX) HEADER_KEYS.set(name, key);
+    }
+    return key;
+}
+
+/* The key of any name, for a lookup */
+const keyOf = (name) => HEADER_KEYS.get(name) ?? name.toLowerCase();
+
 ServerResponse.prototype.setHeader = function setHeader(name, value) {
     if (this._headerSent) throw headersSentError('set');
-    validateHeaderName(name);
+    const key = headerKey(name);
     validateHeaderValue(name, value);
-    const key = name.toLowerCase();
     if (this._headers === null) {
         this._headers = Object.create(null);
         this._headerNames = Object.create(null);
@@ -737,9 +797,8 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
 
 ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     if (this._headerSent) throw headersSentError('append');
-    validateHeaderName(name);
+    const key = headerKey(name);
     validateHeaderValue(name, value);
-    const key = name.toLowerCase();
     const previous = this._headers === null ? undefined : this._headers[key];
     if (previous === undefined) return this.setHeader(name, value);
     const list = Array.isArray(previous) ? previous : [previous];
@@ -751,14 +810,14 @@ ServerResponse.prototype.getHeader = function getHeader(name) {
     if (typeof name !== 'string') {
         throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
     }
-    return this._headers === null ? undefined : this._headers[name.toLowerCase()];
+    return this._headers === null ? undefined : this._headers[keyOf(name)];
 };
 
 ServerResponse.prototype.hasHeader = function hasHeader(name) {
     if (typeof name !== 'string') {
         throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
     }
-    return this._headers !== null && this._headers[name.toLowerCase()] !== undefined;
+    return this._headers !== null && this._headers[keyOf(name)] !== undefined;
 };
 
 ServerResponse.prototype.removeHeader = function removeHeader(name) {
@@ -767,7 +826,7 @@ ServerResponse.prototype.removeHeader = function removeHeader(name) {
     }
     if (this._headerSent) throw headersSentError('remove');
     if (this._headers === null) return;
-    const key = name.toLowerCase();
+    const key = keyOf(name);
     delete this._headers[key];
     delete this._headerNames[key];
 };
@@ -821,15 +880,99 @@ ServerResponse.prototype._implicitHeader = function _implicitHeader() {
 
 ServerResponse.prototype.flushHeaders = function flushHeaders() {
     if (!this._headerSent) this._implicitHeader();
+    if (this._utf8Head === undefined) this._utf8Head = true;
     if (this._stream === null && !this._uwsDone && streamLength(this) < 0 && this._hasBody()) {
         /* a chunked body begins: uWS sends the head now */
         corked(this, beginParts);
     }
 };
 
+/* ---- interim responses (1xx), as Node 24 writes them ---- */
+
+function writeInterim(res, status, lines) {
+    res._uws.writeInterim(status, lines);
+}
+
+function interimLine(name, value) {
+    validateHeaderName(name);
+    validateHeaderValue(name, value);
+    return `${name}: ${value}\r\n`;
+}
+
+ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
+    if (this._headerSent) throw headersSentError('write');
+    if (typeof statusCode !== 'number') {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "statusCode" argument must be of type number. Received ${describe(statusCode)}`);
+    }
+    if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 199) {
+        throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "statusCode" is out of range. It must be >= 100 && <= 199. Received ${statusCode}`);
+    }
+    if (statusCode === 101) throw nodeError(RangeError, 'ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${statusCode}`);
+    let lines = '';
+    if (headers !== undefined && headers !== null) {
+        if (Array.isArray(headers)) {
+            if (headers.length !== 0 && Array.isArray(headers[0])) {
+                for (let i = 0; i < headers.length; i++) lines += interimLine(headers[i][0], headers[i][1]);
+            } else {
+                if (headers.length % 2 !== 0) throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
+                for (let i = 0; i < headers.length; i += 2) lines += interimLine(headers[i], headers[i + 1]);
+            }
+        } else if (typeof headers === 'object') {
+            for (const key of Object.keys(headers)) lines += interimLine(key, headers[key]);
+        } else {
+            throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "headers" argument must be of type object. Received ${describe(headers)}`);
+        }
+    }
+    if (this._aborted || this._uwsDone) return false;
+    corked(this, writeInterim, `${statusCode} ${statuses.message[statusCode] || 'unknown'}`, lines);
+    if (typeof cb === 'function') process.nextTick(cb);
+    return true;
+};
+
+ServerResponse.prototype.writeContinue = function writeContinue(cb) {
+    this.writeInformation(100, null, cb);
+};
+
+ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
+    this.writeInformation(102, null, cb);
+};
+
+/* Node's format of a Link value */
+const LINK_VALUE = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+
+const invalidLink = (value) => nodeError(TypeError, 'ERR_INVALID_ARG_VALUE',
+    `The argument 'hints' must be an array or string of format "</styles.css>; rel=preload; as=style". Received ${describe(value)}`);
+
+function linkValue(link) {
+    if (typeof link === 'string') {
+        if (!LINK_VALUE.test(link)) throw invalidLink(link);
+        return link;
+    }
+    if (!Array.isArray(link)) throw invalidLink(link);
+    let value = '';
+    for (let i = 0; i < link.length; i++) {
+        if (link[i] === undefined || !LINK_VALUE.test(link[i])) throw invalidLink(link[i]);
+        value += i === 0 ? link[i] : `, ${link[i]}`;
+    }
+    return value;
+}
+
+ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
+    if (hints === null || typeof hints !== 'object' || Array.isArray(hints)) {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "hints" argument must be of type object. Received ${describe(hints)}`);
+    }
+    if (hints.link === null || hints.link === undefined) return;
+    const link = linkValue(hints.link);
+    if (link.length === 0) return;
+    if (INVALID_HEADER_CHAR.test(link)) throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in header content ["Link"]');
+    const headers = { __proto__: null, Link: link };
+    for (const key of Object.keys(hints)) if (key !== 'link') headers[key] = hints[key];
+    this.writeInformation(103, headers, cb);
+};
+
 function beginParts(res) {
     const uws = res._uws;
-    writeHeaders(res, uws, false);
+    writeHead(res, uws);
     res._stream = newStream(-1);
     beginChunked(uws);
 }
@@ -859,6 +1002,9 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
         return false;
     }
     if (!this._headerSent) this._implicitHeader();
+    if (this._utf8Head === undefined && this._hasBody()) {
+        this._utf8Head = typeof chunk === 'string' && (!encoding || encoding === 'utf8') && (chunk.length === 0 || !nodeChunked(this, false));
+    }
     if (!this._hasBody() || this._uwsDone || chunk.length === 0) {
         if (typeof callback === 'function') process.nextTick(callback);
         return !this._aborted;
@@ -900,7 +1046,15 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         }
         return this;
     }
-    if (!this._headerSent) this._implicitHeader();
+    if (this._utf8Head === undefined) {
+        /* the head stored now has the length of the body, one stored before has not */
+        this._utf8Head = typeof chunk === 'string' && chunk.length !== 0 && (!encoding || encoding === 'utf8')
+            && this._hasBody() && !nodeChunked(this, !this._headerSent);
+    }
+    if (!this._headerSent) {
+        this._endChunk = typeof chunk === 'string' && encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk || 0;
+        this._implicitHeader();
+    }
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
     if (this._aborted) return this;
@@ -987,8 +1141,10 @@ ServerResponse.prototype.setDefaultEncoding = function setDefaultEncoding() {
     return this;
 };
 
-/* The head as Node renders it, as far as the application set it: middleware reads _header to know
- * whether the head is out */
+/* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
+ * and some read what it says. Node's own fields follow those of the application: Date, Connection (and
+ * Keep-Alive, with Node's default timeout), and the framing of the body, its Content-Length when the head
+ * went with end(), chunked else */
 function renderHead(res) {
     let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
     const headers = res._headers;
@@ -996,11 +1152,23 @@ function renderHead(res) {
         const name = res._headerNames[key];
         for (const value of [].concat(headers[key])) head += `${name}: ${value}\r\n`;
     }
+    const has = (key) => headers !== null && headers[key] !== undefined;
+    if (res.sendDate && !has('date')) head += `Date: ${new Date().toUTCString()}\r\n`;
+    if (!has('connection')) {
+        const asked = res.req !== undefined ? res.req.headers.connection : undefined;
+        const close = closesConnection(res) || (typeof asked === 'string' && CONNECTION_CLOSE.test(asked));
+        head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n';
+    }
+    if (!has('content-length') && !has('transfer-encoding') && res._hasBody()) {
+        const chunk = res._endChunk;
+        if (chunk === undefined) head += 'Transfer-Encoding: chunked\r\n';
+        else head += `Content-Length: ${typeof chunk === 'number' ? chunk : typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length}\r\n`;
+    }
     return head + '\r\n';
 }
 
 Object.defineProperties(ServerResponse.prototype, {
-    _header: { configurable: true, get() { return this._headerSent ? renderHead(this) : null; } },
+    _header: { configurable: true, get() { return this._headerSent ? (this._headerText ??= renderHead(this)) : null; } },
     headersSent: { configurable: true, get() { return this._headerSent; } },
     finished: { configurable: true, get() { return this._ended; } },
     writableEnded: { configurable: true, get() { return this._ended; } },

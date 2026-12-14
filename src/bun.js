@@ -49,6 +49,37 @@ const bytes = (value) => {
     return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
 };
 
+const HEAD_INVALID = 'Status and header lines can only be passed by String, ArrayBuffer or ArrayBufferView.';
+const LINES_INVALID = 'Header lines must each end with \\r\\n.';
+
+const BEYOND_LATIN1_INVALID = 'A status or header lines passed as a String can only have characters up to U+00FF, one byte each: pass other text as bytes, by ArrayBuffer or ArrayBufferView.';
+
+/* the status or the header lines of writeHead(), respond() and writeInterim() as Bun writes the characters
+ * of a head, one byte each: a string is Latin-1 as the addon writes it, bytes are one character each */
+const BEYOND_LATIN1 = /[^\x00-\xff]/;
+const headText = (value) => {
+    if (typeof value === 'string') {
+        if (BEYOND_LATIN1.test(value)) throw new Error(BEYOND_LATIN1_INVALID);
+        return value;
+    }
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return Buffer.from(bytes(value)).toString('latin1');
+    throw new Error(HEAD_INVALID);
+};
+
+/* "Name: value\r\n" lines as [name, value] pairs */
+const headerLines = (value) => {
+    if (value === undefined) return [];
+    const lines = headText(value);
+    if (lines.length !== 0 && !lines.endsWith('\r\n')) throw new Error(LINES_INVALID);
+    const pairs = [];
+    for (const line of lines.split('\r\n')) {
+        if (line.length === 0) continue;
+        const colon = line.indexOf(':');
+        pairs.push(colon < 0 ? [line, ''] : [line.slice(0, colon), line.slice(colon + 1).trim()]);
+    }
+    return pairs;
+};
+
 const arrayBuffer = (chunk) => (chunk.byteLength === chunk.buffer.byteLength
     ? chunk.buffer : chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
 
@@ -625,6 +656,39 @@ class HttpResponse {
         const target = response.headers;
         for (let i = 0; i < headers.length; i++) target.append(headers[i][0], headers[i][1]);
         return response;
+    }
+
+    /* Status and header lines in one call, both read before any is taken */
+    writeHead(status, lines, closeConnection) {
+        this._open();
+        const code = status === undefined ? undefined : headText(status);
+        const list = headerLines(lines);
+        if (closeConnection && !list.some(([name]) => name.toLowerCase() === 'connection')) list.push(['connection', 'close']);
+        if (code !== undefined) this.writeStatus(code);
+        if (list.length) (this._headers ??= []).push(...list);
+        return this;
+    }
+
+    /* Bun.serve sends no interim response: the arguments are checked as the addon checks them, and
+     * nothing is sent */
+    writeInterim(status, lines) {
+        this._open();
+        if (status === undefined) throw new Error('An interim response needs a status, as "103 Early Hints".');
+        headText(status);
+        headerLines(lines);
+        return this;
+    }
+
+    /* Status, header lines and body in one call, which the addon corks */
+    respond(status, lines, body, closeConnection) {
+        this.writeHead(status, lines, closeConnection);
+        return body === undefined ? this.endWithoutBody() : this.end(body);
+    }
+
+    /* Bun writes a Date on every response */
+    omitDate() {
+        this._open();
+        return this;
     }
 
     endWithoutBody(reportedContentLength, closeConnection) {
@@ -1239,8 +1303,17 @@ for (const [name, method] of [['get', 'GET'], ['post', 'POST'], ['options', 'OPT
     };
 }
 
+/* The entity tag Express gives a body, as the addon makes it */
+const etag = (entity, weak) => {
+    const length = typeof entity === 'string' ? Buffer.byteLength(entity)
+        : ArrayBuffer.isView(entity) || entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? entity.byteLength : -1;
+    if (length < 0) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+    return `${weak ? 'W/' : ''}"${length.toString(16)}-${Bun.SHA1.hash(entity, 'base64').slice(0, 27)}"`;
+};
+
 module.exports = {
     App: () => new TemplatedApp(undefined),
+    etag,
     SSLApp: (options) => new TemplatedApp(options),
     us_listen_socket_close: (listenSocket) => listenSocket.stop(),
     us_socket_local_port: (socket) => socket.port,

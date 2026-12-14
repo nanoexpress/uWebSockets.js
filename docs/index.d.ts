@@ -183,10 +183,39 @@ export interface HttpResponse {
     beginWrite() : HttpResponse;
     /** Ends this response by copying the contents of body. */
     end(body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
-    /** Ends this response without a body. */
+    /** Ends this response without a body. An undefined reportedContentLength writes no Content-Length. */
     endWithoutBody(reportedContentLength?: number, closeConnection?: boolean) : HttpResponse;
     /** Ends this response, or tries to, by streaming appropriately sized chunks of body. Use in conjunction with onWritable. Returns tuple [ok, hasResponded].*/
     tryEnd(fullBodyOrChunk: RecognizedString, totalSize: number) : [boolean, boolean];
+
+    /** Writes the whole response in one call, corked: the status ("200 OK" when undefined), the header lines
+     * ("Name: value\r\n" each, in one string; none when undefined), the body and closeConnection,
+     * as writeStatus, writeHeader and end would. Without a body (undefined) the response has none and no
+     * Content-Length is written: give your own in the header lines, as for a response to HEAD. Status and lines
+     * are both read before anything is written: a value that is not text throws with nothing sent.
+     *
+     * Status and lines given as a string are written one byte per character (Latin-1, as Node.js writes a head),
+     * unlike writeStatus and writeHeader, which write UTF-8: a string with a character beyond U+00FF throws. Give
+     * any other text, such as UTF-8, as bytes (ArrayBuffer or ArrayBufferView), which are written as they are.
+     * The body is written as end writes it. Connection: close is written, unless the lines have a Connection field, when
+     * closeConnection is true or the request asked for the close (HTTP/1.0, Connection: close), and the connection
+     * is closed once the response is sent.
+    */
+    respond(status?: RecognizedString, headerLines?: RecognizedString, body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
+    /** Writes the status and the header lines of a response whose body follows by write, tryEnd or end, as respond
+     * writes them. With closeConnection, the connection is closed once that body is sent, whatever ends it.
+     * See writeStatus and corking.
+    */
+    writeHead(status?: RecognizedString, headerLines?: RecognizedString, closeConnection?: boolean) : HttpResponse;
+    /** Writes an interim (1xx) response ahead of the response: its status, such as "103 Early Hints", and header
+     * lines as respond takes them. Any number of them, before anything of the response itself is written; after
+     * that nothing is. Under Bun nothing is sent. See corking.
+    */
+    writeInterim(status: RecognizedString, headerLines?: RecognizedString) : HttpResponse;
+    /** Leaves the Date header out of this response, for one in the header lines or none.
+     * Call before anything of the response is written. Under Bun a Date is always sent.
+    */
+    omitDate() : HttpResponse;
 
     /** Immediately force closes the connection. Any onAborted callback will run. */
     close() : HttpResponse;
@@ -555,6 +584,10 @@ export interface Json {
     get(input: JsonInput, pointer: string): unknown;
     get(input: JsonInput, pointers: readonly string[]): unknown[];
 }
+
+/** Returns the entity tag Express (the etag package) gives a body: "<length in hex>-<SHA-1 in base64 without
+ * padding>" in quotes, with W/ before it when weak. A string is hashed as the UTF-8 that end() sends of it. */
+export function etag(entity: RecognizedString, weak?: boolean) : string;
 
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;

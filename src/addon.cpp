@@ -110,6 +110,45 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
     /* We'll return undefined on error */
 }
 
+#include <openssl/sha.h>
+#include <openssl/base64.h>
+
+/* Takes data and weak, returns the entity tag Express gives a body: "<length in hex>-<SHA-1 in base64
+ * without its padding>", quoted, W/ before it when weak. A string is hashed as the UTF-8 that end() sends */
+void uWS_etag(const FunctionCallbackInfo<Value> &args) {
+    Isolate *isolate = args.GetIsolate();
+    /* NativeString takes undefined for nothing, which is no body to tag */
+    NativeString<true> entity(isolate, args[0].As<Value>()->IsUndefined() ? Local<Value>(Null(isolate)) : args[0]);
+    if (entity.isInvalid(args)) {
+        return;
+    }
+    std::string_view data = entity.getString();
+    uint8_t digest[SHA_DIGEST_LENGTH];
+    SHA1(data.length() ? (const uint8_t *) data.data() : (const uint8_t *) "", data.length(), digest);
+
+    /* W/" 16 hex digits - and the 28 base64 characters with the zero EVP_EncodeBlock ends them with */
+    char tag[2 + 1 + 16 + 1 + 29];
+    size_t length = 0;
+    if (args[1]->BooleanValue(isolate)) {
+        tag[length++] = 'W';
+        tag[length++] = '/';
+    }
+    tag[length++] = '"';
+    int digits = 1;
+    while (digits < 16 && (data.length() >> (4 * digits))) {
+        digits++;
+    }
+    for (int i = digits - 1; i >= 0; i--) {
+        tag[length++] = "0123456789abcdef"[(data.length() >> (4 * i)) & 15];
+    }
+    tag[length++] = '-';
+    EVP_EncodeBlock((uint8_t *) tag + length, digest, SHA_DIGEST_LENGTH);
+    /* the closing quote goes where the padding was */
+    length += 27;
+    tag[length++] = '"';
+    args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
+}
+
 /* Faster setTimeout, clearTimeout */
 
 //#include "FastTimers.h"
@@ -458,6 +497,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "_cfg", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_cfg)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getParts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_getParts)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "json", NewStringType::kNormal).ToLocalChecked(), Json::init(isolate)).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "etag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_etag)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();

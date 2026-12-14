@@ -384,13 +384,13 @@ struct HttpResponseWrapper {
         }
     }
 
-    /* Takes number, bool */
+    /* Takes number, bool. An undefined length is none, so that a response without a body can still close */
     template <int SSL>
     static void res_endWithoutBody(const FunctionCallbackInfo<Value> &args) {
         auto *res = getHttpResponse<SSL>(args);
         if (res) {
             std::optional<size_t> reportedContentLength;
-            if (args.Length() >= 1) {
+            if (args.Length() >= 1 && !args[0]->IsUndefined()) {
                 reportedContentLength = (size_t) args[0]->NumberValue(args.GetIsolate()->GetCurrentContext()).ToChecked();
             }
 
@@ -426,6 +426,216 @@ struct HttpResponseWrapper {
             assumeCorked();
             res->end(data.getString(), closeConnection);
 
+            args.GetReturnValue().Set(args.This());
+        }
+    }
+
+    /* The status and the header lines of respond(), writeHead() and writeInterim(), copied one after the
+     * other into a buffer of the thread that grows to the largest head it was given: both are read before
+     * anything is written, so that a value that is not text throws with nothing sent, and no view into the
+     * V8 heap is held across a call into it */
+    struct Head {
+        std::vector<char> bytes = std::vector<char>(4096);
+        size_t statusLength = 0;
+        size_t linesLength = 0;
+        bool hasStatus = false;
+
+        static Head *ofThread() {
+            static thread_local Head *cached = nullptr;
+            if (!cached) {
+                static thread_local Head head;
+                cached = &head;
+            }
+            return cached;
+        }
+
+        /* Reads the status (args[0]) and the header lines (args[1]), "Name: value\r\n" each; either may be
+         * undefined. False when one is not text, or the lines do not end a line: an exception is thrown then */
+        bool read(const FunctionCallbackInfo<Value> &args) {
+            Isolate *isolate = args.GetIsolate();
+            hasStatus = !args[0]->IsUndefined();
+            statusLength = 0;
+            linesLength = 0;
+            const char *error = hasStatus ? append(isolate, args[0], 0, statusLength) : nullptr;
+            if (!error && !args[1]->IsUndefined()) {
+                error = append(isolate, args[1], statusLength, linesLength);
+            }
+            std::string_view lines = getLines();
+            if (!error && lines.length() && (lines.length() < 2 || lines.substr(lines.length() - 2) != "\r\n")) {
+                error = "Header lines must each end with \\r\\n.";
+            }
+            if (error) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, error, NewStringType::kNormal).ToLocalChecked())));
+                return false;
+            }
+            return true;
+        }
+
+        std::string_view getStatus() {
+            return {bytes.data(), statusLength};
+        }
+
+        std::string_view getLines() {
+            return {bytes.data() + statusLength, linesLength};
+        }
+
+        /* Writes what read() read. When the connection is to close after the response it says so with
+         * Connection: close, unless the lines have a Connection field already: uWS does not say it when the
+         * request asked for the close, which is said then too, as Node.js does (RFC 9112 9.6) */
+        template <class RES>
+        void write(RES *res, bool closeConnection) {
+            if (hasStatus) {
+                res->writeStatus(getStatus());
+            }
+            res->writeHeaderLines(getLines());
+            if (closeConnection || res->closesConnection()) {
+                if (!hasConnection(getLines())) {
+                    res->writeHeader("Connection", "close");
+                }
+                res->closeConnectionAfterResponse();
+            }
+        }
+
+        /* Whether a line begins with "connection:", in any case */
+        static bool hasConnection(std::string_view lines) {
+            for (size_t start = 0; start + 11 <= lines.length();) {
+                size_t i = 0;
+                while (i < 11 && (lines[start + i] | 0x20) == "connection:"[i]) {
+                    i++;
+                }
+                if (i == 11) {
+                    return true;
+                }
+                size_t end = lines.find("\r\n", start);
+                if (end == std::string_view::npos) {
+                    return false;
+                }
+                start = end + 2;
+            }
+            return false;
+        }
+
+    private:
+        /* A string goes one byte per character, Latin-1, as the head of an HTTP/1.1 message is text (Node.js
+         * writes it so); one with a character beyond Latin-1 is refused, never cut to the low bytes of its
+         * characters (which could make a CR or LF). Bytes, as UTF-8, go as they are. Returns the error, or
+         * nullptr */
+        const char *append(Isolate *isolate, Local<Value> value, size_t offset, size_t &length) {
+            const char *data = nullptr;
+            if (value->IsString()) {
+                Local<String> string = value.As<String>();
+                if (!string->IsOneByte() && !string->ContainsOnlyOneByte()) {
+                    return "A status or header lines passed as a String can only have characters up to U+00FF, one byte each: pass other text as bytes, by ArrayBuffer or ArrayBufferView.";
+                }
+                length = string->Length();
+            } else if (value->IsArrayBufferView()) {
+                Local<ArrayBufferView> view = value.As<ArrayBufferView>();
+                length = view->ByteLength();
+                data = (const char *) view->Buffer()->Data() + view->ByteOffset();
+            } else if (value->IsArrayBuffer()) {
+                length = value.As<ArrayBuffer>()->ByteLength();
+                data = (const char *) value.As<ArrayBuffer>()->Data();
+            } else {
+                return "Status and header lines can only be passed by String, ArrayBuffer or ArrayBufferView.";
+            }
+            if (offset + length > bytes.size()) {
+                bytes.resize(std::max(bytes.size() * 2, offset + length));
+            }
+            if (!data) {
+            #if (V8_MAJOR_VERSION >= 13)
+                value.As<String>()->WriteOneByteV2(isolate, 0, (uint32_t) length, (uint8_t *) bytes.data() + offset);
+            #else
+                value.As<String>()->WriteOneByte(isolate, (uint8_t *) bytes.data() + offset, 0, (int) length, String::NO_NULL_TERMINATION);
+            #endif
+            } else if (length) {
+                memcpy(bytes.data() + offset, data, length);
+            }
+            return nullptr;
+        }
+    };
+
+    /* Takes status, header lines, body and closeConnection; all but the status may be undefined, which
+     * then is "200 OK", and no body is no body at all (no Content-Length either). Writes the whole response
+     * corked, in one call. Returns this */
+    template <int SSL>
+    static void res_respond(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+
+        bool hasBody = !args[2]->IsUndefined();
+        NativeString<true> body(isolate, args[2]);
+        if (body.isInvalid(args)) {
+            return;
+        }
+        bool closeConnection = args.Length() > 3 && args[3]->BooleanValue(isolate);
+
+        invalidateResObject(args);
+        struct Response {
+            uWS::HttpResponse<SSL != 0> *res;
+            Head *head;
+            bool hasBody;
+            std::string_view body;
+            bool closeConnection;
+        } response = {res, head, hasBody, body.getString(), closeConnection};
+        res->cork([r = &response]() {
+            r->head->write(r->res, r->closeConnection);
+            if (r->hasBody) {
+                r->res->end(r->body, r->closeConnection);
+            } else {
+                r->res->endWithoutBody(std::nullopt, r->closeConnection);
+            }
+        });
+
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* Takes status, header lines and closeConnection; the status and the lines may be undefined. Writes
+     * the head of a response whose body follows: with closeConnection, what ends it then closes the
+     * connection. Returns this */
+    template <int SSL>
+    static void res_writeHead(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+        assumeCorked();
+        head->write(res, args.Length() > 2 && args[2]->BooleanValue(args.GetIsolate()));
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* Takes status and header lines (may be undefined). Writes an interim response (1xx) ahead of the
+     * response. Returns this */
+    template <int SSL>
+    static void res_writeInterim(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res) {
+            return;
+        }
+        if (args[0]->IsUndefined()) {
+            Isolate *isolate = args.GetIsolate();
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "An interim response needs a status, as \"103 Early Hints\".", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        if (!head->read(args)) {
+            return;
+        }
+        assumeCorked();
+        res->writeInterim(head->getStatus(), head->getLines());
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* Takes nothing, returns this */
+    template <int SSL>
+    static void res_omitDate(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL>(args);
+        if (res) {
+            res->omitDate();
             args.GetReturnValue().Set(args.This());
         }
     }
@@ -612,6 +822,10 @@ struct HttpResponseWrapper {
             
             /* QUIC has a lot of functions unimplemented */
             if constexpr (SSL != 2) {
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitDate", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitDate<SSL>));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onDataV2", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_onDataV2<SSL>));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collectBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_collectBody<SSL>));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getWriteOffset", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getWriteOffset<SSL>));
