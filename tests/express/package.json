@@ -1,6 +1,7 @@
 {
     "private": true,
     "devDependencies": {
+        "after": "0.8.2",
         "express": "5.3.0",
         "mocha": "^11.7.5",
         "supertest": "^6.3.4",
