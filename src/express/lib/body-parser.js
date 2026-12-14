@@ -296,9 +296,15 @@ function createInflater(contentEncoding) {
  * request has finished. The one place that takes bytes from the request. */
 function readBody(req, inflater, declaredLength, limit, failure, callback) {
     const scope = new AsyncResource('bodyParser');
+    const length = declaredLength != null && !isNaN(declaredLength) ? parseInt(declaredLength, 10) : null;
+    /* A request of the uWS layer hands over a body that came whole with its head without being a stream
+     * (_takeBody in ../http.js): what reading it would come to, in the same order of events */
+    if (inflater === null && failure === null && length !== null && length <= limit && !req._decoder &&
+        typeof req._takeBody === 'function' && req._takeBody(length, deliverTaken, scope, callback)) {
+        return;
+    }
     const stream = inflater === null ? req : inflater;
     if (inflater !== null) req.pipe(inflater);
-    const length = declaredLength != null && !isNaN(declaredLength) ? parseInt(declaredLength, 10) : null;
     let chunks = [];
     let received = 0;
     let complete = false;
@@ -405,6 +411,11 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     stream.on('data', onData);
     stream.on('end', onEnd);
     stream.on('error', onEnd);
+}
+
+/* As the "end" of a request read whole by readBody calls back */
+function deliverTaken(body, scope, callback) {
+    scope.runInAsyncScope(callback, null, null, body);
 }
 
 /* One parser: the options all four share, checked and defaulted as body-parser does, and the reading of a request */

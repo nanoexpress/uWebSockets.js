@@ -291,6 +291,23 @@ export interface HttpRequest {
     getQuery(key: string) : string | undefined;
     /** Loops over all headers. */
     forEach(cb: (key: string, value: string) => void) : void;
+    /** Returns all headers in one array, [key0, value0, key1, value1, ...], in the order they came and with
+     * repeated ones repeated, in one call: the keys (in lowercase) forEach gives, the values as Latin-1, one
+     * character per byte, as Node.js gives header values (forEach decodes them as UTF-8). On Bun, the values
+     * the runtime gives. */
+    getHeaders() : string[];
+    /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
+     * there is a query, in one call. */
+    getFullUrl() : string;
+    /** Returns the whole body of the request as a new ArrayBuffer when all of it came in together with the
+     * request head (an empty one for a request without a body), or undefined when it is chunked or some of
+     * it is still to come: read it with onData then. Whether getBody gave it or not, onData still gets the
+     * same body. */
+    getBody() : ArrayBuffer | undefined;
+    /** Copies the body into target, under the same conditions, and returns its length; returns undefined,
+     * with nothing copied, when it is not all here or does not fit into target. Cheaper than a new
+     * ArrayBuffer for a small body, e.g. into Buffer.allocUnsafe(contentLength) on Node.js. */
+    getBody(target: ArrayBufferView) : number | undefined;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
      * The next matching handler of this request (a WebSocket upgrade handler included) is called with the same res and req objects, so properties set on them are passed on.
      * Must be called before the handler returns: a handler cannot yield after an await. */

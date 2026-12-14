@@ -489,6 +489,27 @@ class HttpRequest {
         this._live().headers.forEach((value, key) => cb(key, value));
     }
 
+    /* what forEach gives, in one array: the values as the runtime gives them, not converted */
+    getHeaders() {
+        const headers = [];
+        this._live().headers.forEach((value, key) => headers.push(key, value));
+        return headers;
+    }
+
+    getFullUrl() {
+        const url = this.getUrl();
+        if (this._query === null) this._parse();
+        return this._query === undefined ? url : url + '?' + this._query;
+    }
+
+    /* what of the body is here is not known before it is read: onData reads it */
+    getBody(target) {
+        const empty = this._live().body === null;
+        if (target === undefined) return empty ? new ArrayBuffer(0) : undefined;
+        if (!ArrayBuffer.isView(target)) throw new TypeError('uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.');
+        return empty ? 0 : undefined;
+    }
+
     setYield(_yield) {
         this._live();
         this._yield = _yield;

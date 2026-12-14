@@ -183,10 +183,8 @@ class Server extends EventEmitter {
             this._responseProto = app.response;
             this._Response = responseType(app.response);
         }
-        const query = uwsReq.getQuery();
-        const url = query === undefined ? uwsReq.getUrl() : uwsReq.getUrl() + '?' + query;
         const res = new this._Response(uwsRes, this);
-        const req = new this._Request(uwsReq, res, url);
+        const req = new this._Request(uwsReq, res, uwsReq.getFullUrl());
         res.req = req;
         this._requests++;
         setCurrent(res);

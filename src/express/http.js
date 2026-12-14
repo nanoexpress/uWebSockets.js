@@ -197,10 +197,11 @@ const SINGLE_HEADERS = new Set(['age', 'authorization', 'content-length', 'conte
     'if-modified-since', 'if-unmodified-since', 'last-modified', 'location', 'max-forwards', 'proxy-authorization', 'referer',
     'retry-after', 'server', 'user-agent']);
 
-function headersOf(rawHeaders) {
+/* lowercase: false for names as uWS gives them, in lowercase already */
+function headersOf(rawHeaders, lowercase) {
     const headers = {};
     for (let i = 0; i < rawHeaders.length; i += 2) {
-        const key = rawHeaders[i].toLowerCase();
+        const key = lowercase ? rawHeaders[i].toLowerCase() : rawHeaders[i];
         const value = rawHeaders[i + 1];
         const previous = headers[key];
         if (previous === undefined) {
@@ -214,16 +215,9 @@ function headersOf(rawHeaders) {
     return headers;
 }
 
-let collected = null;
-function collectHeader(key, value) {
-    collected.push(key, value);
-}
-
+/* [key, value, ...] in the order they came, keys in lowercase */
 function readRawHeaders(uwsReq) {
-    const raw = collected = [];
-    uwsReq.forEach(collectHeader);
-    collected = null;
-    return raw;
+    return uwsReq.getHeaders();
 }
 
 function IncomingMessage() {}
@@ -256,7 +250,13 @@ Object.defineProperties(IncomingMessage.prototype, {
         configurable: true,
         enumerable: true,
         get() {
-            return this._headers ??= headersOf(this.rawHeaders);
+            if (this._headers == null) {
+                /* read from uWS here, the names are as uWS gave them; else rawHeaders was handed out */
+                this._headers = this._rawHeaders === null && this._uwsReq !== null
+                    ? headersOf(this._rawHeaders = readRawHeaders(this._uwsReq), false)
+                    : headersOf(this.rawHeaders, true);
+            }
+            return this._headers;
         },
         set(value) {
             this._headers = value;
@@ -300,8 +300,96 @@ IncomingMessage.prototype.rawTrailers = Object.freeze([]);
 function startReadable(req) {
     req._streaming = true;
     Readable.call(req);
-    /* the body ended before anyone read it */
-    if (req.complete && !req._bodyStarted) req.push(null);
+    if (req._taken !== NOT_TAKEN) {
+        endTaken(req);
+    } else if (req.complete && !req._bodyStarted) {
+        /* the body ended before anyone read it */
+        req.push(null);
+    }
+}
+
+/* A body is taken whole by _takeBody, else it is read as a stream */
+const NOT_TAKEN = 0;
+/* taken, and the reader is not done with it yet: as a stream that is emitting "end" */
+const TAKEN = 1;
+/* taken, and the reader is done with it: as a stream that ended and was destroyed and closed */
+const TAKEN_DONE = 2;
+
+/* The state of a stream that body-parser read to its end, for a request whose body it took whole */
+function endTaken(req) {
+    const state = req._readableState;
+    /* what its "data" listener left */
+    state.flowing = true;
+    req.resume();
+    state.dataEmitted = true;
+    /* the body came by onData, so the stream was read once before it ended */
+    state.sync = false;
+    state.ended = true;
+    state.endEmitted = true;
+    if (req._taken === TAKEN_DONE) {
+        state.destroyed = true;
+        state.closed = true;
+        state.closeEmitted = true;
+    }
+}
+
+/* The listeners of a stream that body-parser read: the ones Readable makes room for (close, error, data,
+ * end, readable) and its "aborted" after them, all removed. With them in place, listeners added later are
+ * listed in the order they would have been */
+const readableEvents = Reflect.ownKeys(new Readable()._events ?? {});
+const kShapeMode = Object.getOwnPropertySymbols(new Readable()).find((symbol) => symbol.description === 'shapeMode');
+const takenEvents = readableEvents.join() === 'close,error,data,end,readable'
+    ? () => ({ close: undefined, error: undefined, data: undefined, end: undefined, readable: undefined, aborted: undefined })
+    : () => {
+        const events = {};
+        for (const key of readableEvents) events[key] = undefined;
+        events.aborted = undefined;
+        return events;
+    };
+
+/* Takes the whole body for a reader that reads it to its end at once, as body-parser does, while the uWS
+ * handler runs: when all of it came with the head, it is `length` long, the response is open and nothing
+ * has read the request or ever listened to it, returns true and calls deliver(body, a, b) with it as a
+ * Buffer where "end" would have come; else returns false, and nothing changed. From then on the request
+ * counts as read: without a stream there are no events to emit, and one made later is made as that one
+ * ended */
+IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) {
+    const uwsReq = this._uwsReq;
+    const res = this._response;
+    /* (an empty one ends as a stream does, without onData) */
+    if (length === 0 || uwsReq === null || res._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
+    let body;
+    if (length < Buffer.poolSize >>> 1) {
+        /* from the pool, as raw-body's Buffer.concat() allocates the body: cheaper than an ArrayBuffer of
+         * its own. Of one that turns out not to be all here, a piece of the pool goes unused */
+        body = Buffer.allocUnsafe(length);
+        if (uwsReq.getBody(body) !== length) return false;
+    } else {
+        const whole = uwsReq.getBody();
+        if (whole === undefined || whole.byteLength !== length) return false;
+        body = Buffer.from(whole);
+    }
+    this.complete = true;
+    this._taken = TAKEN;
+    this._bodyStarted = true;
+    this._events = takenEvents();
+    if (kShapeMode !== undefined) this[kShapeMode] = true;
+    /* the body is here, onData only tells when: once the ticks and microtasks the handler left have run,
+     * and "end" came in a tick after that */
+    const req = this;
+    res._uws.onData((chunk, isLast) => {
+        if (isLast) process.nextTick(deliverTaken, req, body, deliver, a, b);
+    });
+    return true;
+};
+
+/* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body.
+ * Not when the response was sent before the handler returned: the body never came then (release) */
+function deliverTaken(req, body, deliver, a, b) {
+    if (req._taken !== TAKEN) return;
+    deliver(body, a, b);
+    req._taken = TAKEN_DONE;
+    if (req._streaming) req.destroy();
 }
 
 IncomingMessage.prototype._read = function _read() {
@@ -621,6 +709,7 @@ function requestType(proto) {
         this._streaming = false;
         this._bodyStarted = false;
         this._paused = false;
+        this._taken = NOT_TAKEN;
     }
     Request.prototype = proto;
     return Request;
@@ -959,6 +1048,8 @@ function attachLate(req, res, uwsReq) {
 function release(req) {
     req._uwsReq = null;
     req.complete = true;
+    /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */
+    if (req._taken === TAKEN) req._taken = NOT_TAKEN;
 }
 
 function setCurrent(res) {

@@ -147,6 +147,119 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* The strings of header names, made once and handed out again: getHeaders gives the names that
+     * request after request repeats as the same internalized strings, so neither the name nor, where
+     * it becomes a property key, the key is looked up in V8's string table again. Open addressing in
+     * a table per isolate that is never filled beyond half: a name that finds no place in it any
+     * more is made as before. One of them is the data of getHeaders */
+    struct HeaderNames {
+        static constexpr unsigned SIZE_LOG2 = 8;
+        static constexpr unsigned SIZE = 1 << SIZE_LOG2;
+        static constexpr size_t MAX_LENGTH = 39;
+        struct Entry {
+            Global<String> string;
+            uint8_t length = 0;
+            char bytes[MAX_LENGTH];
+        };
+        Entry entries[SIZE];
+        unsigned count = 0;
+
+        Local<String> get(Isolate *isolate, std::string_view name) {
+            size_t length = name.length();
+            /* An empty name counts as too long, so that a length of 0 marks a free entry */
+            if (length - 1 >= MAX_LENGTH) {
+                return newUtf8String(isolate, name, NewStringType::kInternalized);
+            }
+            /* From the first and the last 8 bytes and the length, which tell apart the names that
+             * begin alike (sec-fetch-dest, sec-fetch-mode) */
+            uint64_t head = 0, tail = 0;
+            if (length >= 8) {
+                memcpy(&head, name.data(), 8);
+                memcpy(&tail, name.data() + length - 8, 8);
+            } else {
+                memcpy(&head, name.data(), length);
+            }
+            uint64_t hash = (head ^ (tail * 0xC2B2AE3D27D4EB4Full) ^ length) * 0x9E3779B97F4A7C15ull;
+            for (unsigned i = (unsigned) (hash >> (64 - SIZE_LOG2)); ; i = (i + 1) & (SIZE - 1)) {
+                Entry &entry = entries[i];
+                if (entry.length == length && !memcmp(entry.bytes, name.data(), length)) {
+                    return entry.string.Get(isolate);
+                }
+                if (!entry.length) {
+                    Local<String> string = newUtf8String(isolate, name, NewStringType::kInternalized);
+                    if (count < SIZE / 2) {
+                        count++;
+                        entry.length = (uint8_t) length;
+                        memcpy(entry.bytes, name.data(), length);
+                        entry.string.Reset(isolate, string);
+                    }
+                    return string;
+                }
+            }
+        }
+    };
+
+    /* Takes nothing, returns all headers in one array: [key0, value0, key1, value1, ...] in the order
+     * they came, with the keys forEach gives. The values are Latin-1, one character per byte, as Node.js
+     * gives them in http: a copy, where forEach decodes UTF-8 */
+    template <int QUIC>
+    static void req_getHeaders(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            HeaderNames *names = (HeaderNames *) Local<External>::Cast(args.Data())->Value();
+            Local<Value> elements[2 * UWS_HTTP_MAX_HEADERS_COUNT];
+            size_t length = 0;
+            for (auto p : *req) {
+                elements[length++] = names->get(isolate, p.first);
+                elements[length++] = String::NewFromOneByte(isolate, (const uint8_t *) p.second.data(), NewStringType::kNormal, (int) p.second.length()).ToLocalChecked();
+            }
+            args.GetReturnValue().Set(Array::New(isolate, elements, length));
+        }
+    }
+
+    /* Takes nothing, returns the URL with its query as it came, getUrl() + '?' + getQuery() in one */
+    template <int QUIC>
+    static void req_getFullUrl(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            args.GetReturnValue().Set(newUtf8String(isolate, req->getFullUrl()));
+        }
+    }
+
+    /* Takes nothing, returns the whole body as a new ArrayBuffer when all of it came in with the head
+     * (an empty one for a request without a body), else undefined: when it is chunked or some of it
+     * is still to come, onData is the way to it. Takes a TypedArray or DataView to copy the body into
+     * instead, and returns its length then, or undefined, with nothing copied, when it is not all here
+     * or does not fit: a new ArrayBuffer costs more than the copy of a small body does */
+    template <int QUIC>
+    static void req_getBody(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            if (args.Length() > 0 && !args[0]->IsUndefined()) {
+                if (!args[0]->IsArrayBufferView()) {
+                    args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.", NewStringType::kNormal).ToLocalChecked())));
+                    return;
+                }
+                std::optional<std::string_view> body = req->getBody();
+                Local<ArrayBufferView> target = Local<ArrayBufferView>::Cast(args[0]);
+                if (body && body->length() <= target->ByteLength()) {
+                    if (body->length()) {
+                        memcpy((char *) target->Buffer()->Data() + target->ByteOffset(), body->data(), body->length());
+                    }
+                    args.GetReturnValue().Set((double) body->length());
+                }
+                return;
+            }
+            std::optional<std::string_view> body = req->getBody();
+            if (body) {
+                args.GetReturnValue().Set(ArrayBuffer_NewCopy(isolate, (void *) body->data(), body->length()));
+            }
+        }
+    }
+
     /* Takes int or string, returns string (must be in bounds) */
     template <int QUIC>
     static void req_getParameter(const FunctionCallbackInfo<Value> &args) {
@@ -295,6 +408,13 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>));
+            HeaderNames *names = new HeaderNames;
+            node::AddEnvironmentCleanupHook(isolate, [](void *names) {
+                delete (HeaderNames *) names;
+            }, names);
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC>, External::New(isolate, names)));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>));
         }
 
 
