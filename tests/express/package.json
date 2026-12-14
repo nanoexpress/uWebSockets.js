@@ -1,6 +1,9 @@
 {
-  "private": true,
-  "devDependencies": {
-    "express": "5.3.0"
-  }
+    "private": true,
+    "devDependencies": {
+        "express": "5.3.0",
+        "mocha": "^11.7.5",
+        "supertest": "^6.3.4",
+        "supertest-7": "npm:supertest@7.3.0"
+    }
 }
