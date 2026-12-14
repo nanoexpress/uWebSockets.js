@@ -37,7 +37,7 @@ jobs:
           cp dist/*.js .
           cp dist/*.mjs .
           # commit -a takes only files the branch already has
-          git add index.js index.mjs
+          git add index.js index.mjs bun.js
           git rev-parse nanoexpress > source_commit
           ls
           ${{ matrix.os != 'windows-latest' && 'git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .' || '' }}
