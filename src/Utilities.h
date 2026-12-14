@@ -20,26 +20,36 @@
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <bit>
 #include <map>
 #include <string>
 #include <v8.h>
 using namespace v8;
 
-/* Getting internal pointer is different in recent V8 versions */
+/* NativeString encodes strings itself where String::ValueView exists (V8 13+) and its vector code is
+ * written (x86-64); elsewhere V8 encodes them as before */
+#if (V8_MAJOR_VERSION >= 13) && (defined(__SSE2__) || defined(_M_X64))
+#define NATIVE_STRING_ENCODER
+#include <immintrin.h>
+#endif
+
+/* Getting internal pointer is different in recent V8 versions.
+ * Static inline: an external function of a shared object may be interposed, so it is called through
+ * the PLT and never inlined, while V8's own accessor is a few inline loads */
 #if (V8_MAJOR_VERSION == 14)
-    void *getInternalPointer(const Local<Object> &holder) {
+    static inline void *getInternalPointer(const Local<Object> &holder) {
         return holder->GetAlignedPointerFromInternalField(0, 0);
     }
 
-    void setInternalPointer(const Local<Object> &holder, void *value) {
+    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
         holder->SetAlignedPointerInInternalField(0, value, 0);
     }
 #else
-    void *getInternalPointer(const Local<Object> &holder) {
+    static inline void *getInternalPointer(const Local<Object> &holder) {
         return holder->GetAlignedPointerFromInternalField(0);
     }
 
-    void setInternalPointer(const Local<Object> &holder, void *value) {
+    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
         holder->SetAlignedPointerInInternalField(0, value);
     }
 #endif
@@ -69,9 +79,17 @@ Local<v8::ArrayBuffer> ArrayBuffer_New(Isolate *isolate, void *data, size_t leng
     return ArrayBuffer::New(isolate, std::shared_ptr<BackingStore>(backingStore.release()));
 }
 
+/* The copy overwrites all of it, so no zeroing first; and Data() of the buffer itself, not of a
+ * shared_ptr to its backing store made and dropped for it */
 Local<v8::ArrayBuffer> ArrayBuffer_NewCopy(Isolate *isolate, void *data, size_t length) {
+#if (V8_MAJOR_VERSION >= 13)
+    Local<ArrayBuffer> ab = ArrayBuffer::New(isolate, length, BackingStoreInitializationMode::kUninitialized);
+#else
     Local<ArrayBuffer> ab = ArrayBuffer::New(isolate, length);
-    memcpy(ab->GetBackingStore()->Data(), data, length);
+#endif
+    if (length) {
+        memcpy(ab->Data(), data, length);
+    }
     return ab;
 }
 
@@ -121,6 +139,16 @@ struct PerContextData {
     NoexceptPersistent<Object> reqTemplate[2]; // 0 = non-SSL/SSL, 1 = Http3
     NoexceptPersistent<Object> resTemplate[4]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> wsTemplate[2];
+    /* The internal pointer the template object above has now, which its clones start with.
+     * Only compared, never dereferenced */
+    void *reqTemplatePointer[2] = {};
+    void *resTemplatePointer[4] = {};
+
+    /* Looked up once and not per request: the global object every handler is called on, and where
+     * this thread counts the cork callbacks it is inside. That is a thread-local, and in an addon
+     * the address of one costs a call into the dynamic linker */
+    NoexceptPersistent<Object> global;
+    int *insideCork = nullptr;
 
     /* What a handler that yielded leaves for the next handler of the same request: its res and req
      * objects, so that what it put on them is still there. The three pointers only tell the request
@@ -231,7 +259,16 @@ class NativeString {
         size_t offset = 0;
         int refCount = 0;
     };
-    inline static thread_local Pool threadPool;
+    // Reached through a plain pointer: a thread-local with a constructor costs a call to its init
+    // function on every access, the trivial pointer only the TLS lookup
+    static Pool *threadPool() {
+        static thread_local Pool *cached = nullptr;
+        if (!cached) {
+            static thread_local Pool pool;
+            cached = &pool;
+        }
+        return cached;
+    }
     // Only a string uses the pool, binary data never reads it. Null also tells the destructor there
     // is nothing to free
     Pool *pool = nullptr;
@@ -260,13 +297,100 @@ class NativeString {
         }
     }
 
+#ifdef NATIVE_STRING_ENCODER
+    /* UTF-8 as V8 writes it without kReplaceInvalidUtf8: Latin-1 bytes from 0x80 take 2 bytes, a
+     * surrogate pair 4 and a lone surrogate the 3 bytes of its code unit. Runs of ASCII are copied
+     * a vector at a time (V8 goes through two-byte strings one character at a time); the rest is
+     * written per character, up to 2 bytes per Latin-1 unit and 3 per two-byte unit */
+
+    /* Copy the leading ASCII units and return how many, exactly: the caller goes on from the first
+     * other unit, so a lone non-ASCII character costs about one vector step, not a block of
+     * per-character work. Vectors are stored before they are tested: what follows the run is
+     * overwritten later, and the output bound of 2 or 3 bytes per unit leaves room for it.
+     * For one-byte strings the position comes from the vector's mask; for two-byte strings the scalar
+     * loop at the end finds it (measured faster than packing the two halves' masks) */
+    static size_t asciiRun(const uint8_t *src, size_t n, char *dst) {
+        size_t i = 0;
+    #if defined(__AVX2__)
+        for (; i + 32 <= n; i += 32) {
+            __m256i v = _mm256_loadu_si256((const __m256i *) (src + i));
+            _mm256_storeu_si256((__m256i *) (dst + i), v);
+            if (unsigned mask = (unsigned) _mm256_movemask_epi8(v)) {
+                return i + std::countr_zero(mask);
+            }
+        }
+    #endif
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *) (src + i));
+            _mm_storeu_si128((__m128i *) (dst + i), v);
+            if (unsigned mask = (unsigned) _mm_movemask_epi8(v)) {
+                return i + std::countr_zero(mask);
+            }
+        }
+        for (; i < n && src[i] < 0x80; i++) {
+            dst[i] = (char) src[i];
+        }
+        return i;
+    }
+
+    static size_t asciiRun(const uint16_t *src, size_t n, char *dst) {
+        size_t i = 0;
+        const __m128i high = _mm_set1_epi16((short) 0xFF80);
+        for (; i + 16 <= n; i += 16) {
+            __m128i a = _mm_loadu_si128((const __m128i *) (src + i)), b = _mm_loadu_si128((const __m128i *) (src + i + 8));
+            _mm_storeu_si128((__m128i *) (dst + i), _mm_packus_epi16(a, b));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(_mm_or_si128(a, b), high), _mm_setzero_si128())) != 0xFFFF) break;
+        }
+        for (; i < n && src[i] < 0x80; i++) {
+            dst[i] = (char) src[i];
+        }
+        return i;
+    }
+
+    template <class T>
+    static size_t toUtf8(const T *src, size_t n, char *dst) {
+        char *d = dst;
+        size_t i = 0;
+        while (i < n) {
+            size_t run = asciiRun(src + i, n - i, d);
+            d += run;
+            i += run;
+            if (i == n) {
+                break;
+            }
+            /* The characters from here up to the next ASCII one */
+            do {
+                uint32_t c = src[i++];
+                if (c < 0x800) {
+                    d[0] = (char) (0xC0 | (c >> 6));
+                    d[1] = (char) (0x80 | (c & 0x3F));
+                    d += 2;
+                } else if ((c & 0xFC00) == 0xD800 && i < n && (src[i] & 0xFC00) == 0xDC00) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (src[i++] - 0xDC00);
+                    d[0] = (char) (0xF0 | (c >> 18));
+                    d[1] = (char) (0x80 | ((c >> 12) & 0x3F));
+                    d[2] = (char) (0x80 | ((c >> 6) & 0x3F));
+                    d[3] = (char) (0x80 | (c & 0x3F));
+                    d += 4;
+                } else {
+                    d[0] = (char) (0xE0 | (c >> 12));
+                    d[1] = (char) (0x80 | ((c >> 6) & 0x3F));
+                    d[2] = (char) (0x80 | (c & 0x3F));
+                    d += 3;
+                }
+            } while (i < n && src[i] >= 0x80);
+        }
+        return d - dst;
+    }
+#endif
+
 public:
     NativeString(Isolate *isolate, const Local<Value> &value) {
         if (value->IsUndefined()) {
             data = nullptr;
             length = 0;
         } else if (value->IsString()) {
-            pool = &threadPool;
+            pool = threadPool();
             if (pool->refCount == 0) {
                 pool->offset = 0; // Reset the "stack" when entering the first scope
             }
@@ -274,6 +398,21 @@ public:
 
             Local<String> string = Local<String>::Cast(value);
 
+        #ifdef NATIVE_STRING_ENCODER
+            /* Up to 2 bytes per Latin-1 unit and 3 per two-byte unit: when that fits in the pool, write
+             * straight into it from the characters in place. The view lives only while we copy out of
+             * it, nothing in that time allocates on the V8 heap */
+            bool fits;
+            {
+                String::ValueView view(isolate, string);
+                size_t n = view.length();
+                fits = n * (view.is_one_byte() ? 2 : 3) < pool->buffer.size() - pool->offset;
+                if (fits) {
+                    length = view.is_one_byte() ? toUtf8(view.data8(), n, pool->buffer.data() + pool->offset)
+                                                : toUtf8(view.data16(), n, pool->buffer.data() + pool->offset);
+                }
+            }
+        #else
             /* One pass: write straight into what is left of the pool and keep the bytes written.
              * When not all characters fit, measure the string and write it again.
              * With more characters than free bytes it can never fit: skip the first write.
@@ -293,6 +432,7 @@ public:
                 fits = capacity && processed == string->Length();
             #endif
             }
+        #endif
 
             if (fits) {
                 data = pool->buffer.data() + pool->offset;

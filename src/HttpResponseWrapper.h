@@ -523,7 +523,8 @@ struct HttpResponseWrapper {
             res->cork([cb = Local<Function>::Cast(args[0]), isolate]() {
                 insideCorkCallback++;
                 /* This one is called from JS so we don't need CallJS */
-                cb->Call(isolate->GetCurrentContext(), isolate->GetCurrentContext()->Global(), 0, nullptr).IsEmpty();
+                Local<Context> context = isolate->GetCurrentContext();
+                cb->Call(context, context->Global(), 0, nullptr).IsEmpty();
                 insideCorkCallback--;
             });
 

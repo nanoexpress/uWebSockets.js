@@ -235,6 +235,64 @@ struct WebSocketWrapper {
         }
     }
 
+    /* Sends a short string of ASCII, or with no encoder in NativeString one of two-byte characters,
+     * from a buffer on the stack and returns true: for these V8 copies or encodes the string faster
+     * than NativeString does. Any other string returns false and is left to NativeString, which
+     * writes Latin-1 text faster than a widening of the bytes here (V8 13 and older itself, newer
+     * ones its encoder) */
+    template <bool SSL>
+    static bool sendShortString(uWS::WebSocket<SSL, true, PerSocketData> *ws, const FunctionCallbackInfo<Value> &args, bool isBinary, bool compress) {
+        unsigned char buffer[4096];
+        Local<String> string = Local<String>::Cast(args[0]);
+        size_t length = (size_t) string->Length();
+        if (!string->IsOneByte()) {
+        #ifdef NATIVE_STRING_ENCODER
+            return false;
+        #else
+            /* At most three bytes per code unit */
+            if (length > sizeof(buffer) / 3) {
+                return false;
+            }
+        #if (V8_MAJOR_VERSION == 14)
+            length = string->WriteUtf8V2(args.GetIsolate(), (char *) buffer, sizeof(buffer), String::WriteFlags::kNone);
+        #else
+            length = (size_t) string->WriteUtf8(args.GetIsolate(), (char *) buffer, (int) sizeof(buffer), nullptr, String::WriteOptions::NO_NULL_TERMINATION);
+        #endif
+            unsigned int sendStatus = ws->send(std::string_view((char *) buffer, length), isBinary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, compress);
+
+            args.GetReturnValue().Set(sendStatus);
+            return true;
+        #endif
+        }
+        if (length > sizeof(buffer)) {
+            return false;
+        }
+    #if (V8_MAJOR_VERSION == 14)
+        string->WriteOneByteV2(args.GetIsolate(), 0, (uint32_t) length, buffer, String::WriteFlags::kNone);
+    #else
+        string->WriteOneByte(args.GetIsolate(), buffer, 0, (int) length, String::WriteOptions::NO_NULL_TERMINATION);
+    #endif
+
+        uint64_t high = 0;
+        size_t i = 0;
+        for (; i + 8 <= length; i += 8) {
+            uint64_t word;
+            memcpy(&word, buffer + i, 8);
+            high |= word;
+        }
+        for (; i < length; i++) {
+            high |= buffer[i];
+        }
+        if (high & 0x8080808080808080) {
+            return false;
+        }
+
+        unsigned int sendStatus = ws->send(std::string_view((char *) buffer, length), isBinary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, compress);
+
+        args.GetReturnValue().Set(sendStatus);
+        return true;
+    }
+
     /* Takes message, isBinary, compressed. Returns true on success, false otherwise */
     template <bool SSL>
     static void uWS_WebSocket_send(const FunctionCallbackInfo<Value> &args) {
@@ -244,6 +302,10 @@ struct WebSocketWrapper {
 
             bool isBinary = args[1]->BooleanValue(isolate);
             bool compress = args[2]->BooleanValue(isolate);
+
+            if (args[0]->IsString() && sendShortString<SSL>(ws, args, isBinary, compress)) {
+                return;
+            }
 
             NativeString<true> message(args.GetIsolate(), args[0]);
             if (message.isInvalid(args)) {

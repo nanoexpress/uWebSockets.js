@@ -39,6 +39,20 @@ static inline void dropYielded(PerContextData *perContextData, Isolate *isolate)
     yielded.holds = false;
 }
 
+/* A clone of the template that has ptr as its internal pointer. A clone takes the internal
+ * fields of its original with it, so the pointer is set on the template, and only when it is not
+ * the one set last: req is the same for every request the parser is called for at the same stack
+ * depth, res for every request of a socket until another socket has one. That saves the call
+ * into V8 that setting it on every clone takes, which costs half as much as cloning does */
+static inline Local<Object> cloneWithPointer(Isolate *isolate, const NoexceptPersistent<Object> &templateObject, void *&templatePointer, void *ptr) {
+    Local<Object> original = templateObject.Get(isolate);
+    if (templatePointer != ptr) {
+        setInternalPointer(original, ptr);
+        templatePointer = ptr;
+    }
+    return original->Clone();
+}
+
 /* The res and req objects of a handler, and whether they were handed over: a handler that yielded
  * hands its own two objects to the next handler of the same request; any other gets new ones */
 template <typename APP, typename RES, typename REQ>
@@ -59,11 +73,8 @@ static inline std::tuple<Local<Object>, Local<Object>, bool> getResReqObjects(Pe
         }
     }
 
-    Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-    setInternalPointer(resObject, res);
-
-    Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
-    setInternalPointer(reqObject, req);
+    Local<Object> resObject = cloneWithPointer(isolate, perContextData->resTemplate[getAppTypeIndex<APP>()], perContextData->resTemplatePointer[getAppTypeIndex<APP>()], res);
+    Local<Object> reqObject = cloneWithPointer(isolate, perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value], perContextData->reqTemplatePointer[std::is_same<APP, uWS::H3App>::value], req);
 
     return {resObject, reqObject, false};
 }
@@ -91,16 +102,18 @@ static inline void keepYielded(PerContextData *perContextData, Isolate *isolate,
  * handlers that were called without MakeCallback, and is called so itself: the promise reactions
  * are run here as MakeCallback would, what process.nextTick queued by the loop post handler */
 static inline void callRouteHandler(PerContextData *perContextData, Isolate *isolate, Local<Function> f, int argc, Local<Value> *argv, bool handedOver) {
+    /* As CallJS does, with the receiver and the counter that PerContextData has at hand */
+    Local<Object> global = perContextData->global.Get(isolate);
+    int *insideCork = perContextData->insideCork;
+    ++*insideCork;
     if (handedOver) {
-        Local<Context> context = isolate->GetCurrentContext();
-        insideCorkCallback++;
-        f->Call(context, context->Global(), argc, argv).IsEmpty();
+        f->Call(isolate->GetCurrentContext(), global, argc, argv).IsEmpty();
         MicrotasksScope::PerformCheckpoint(isolate);
-        insideCorkCallback--;
         perContextData->ticksPending = true;
     } else {
-        CallJS(isolate, f, argc, argv);
+        node::MakeCallback(isolate, global, f, argc, argv, {0, 0});
     }
+    --*insideCork;
 }
 
 /* Called when the handler of a route returned */
@@ -149,19 +162,20 @@ static inline UseOutcome useHandlerOutcome(Local<Object> holder, Local<Object> r
     if (resObject->GetInternalField(1) != holder->GetInternalField(2)) {
         return USE_KEEPS;
     }
-    return returned->IsPromise() ? USE_FAILED : USE_GOES_ON;
+    /* Most handlers return nothing, which is told without a call into V8 */
+    return !returned->IsUndefined() && returned->IsPromise() ? USE_FAILED : USE_GOES_ON;
 }
 
 /* What the runner of a UseChain calls after every handler: res, req, what the handler returned */
 static void uWS_useHandlerOutcome(const FunctionCallbackInfo<Value> &args) {
-    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
-    args.GetReturnValue().Set((int) useHandlerOutcome(perContextData->yielded.holder.Get(args.GetIsolate()), Local<Object>::Cast(args[0]),
+    /* Its data is the holder itself, at hand without a call into V8 */
+    args.GetReturnValue().Set((int) useHandlerOutcome(Local<Object>::Cast(args.Data()), Local<Object>::Cast(args[0]),
         (uWS::HttpRequest *) getInternalPointer(Local<Object>::Cast(args[1])), args[2]));
 }
 
 /* The runner is JS so that the handlers of a pattern cost one entry into JS and not one each: a call
  * from JS to JS is close to free, a call from C++ is most of what a handler of a few lines costs */
-static inline Local<Function> createUseRunner(Isolate *isolate, Local<Value> externalPerContextData) {
+static inline Local<Function> createUseRunner(Isolate *isolate, Local<Object> holder) {
     Local<Context> context = isolate->GetCurrentContext();
     const char *source =
         "(function (outcome) {"
@@ -175,7 +189,7 @@ static inline Local<Function> createUseRunner(Isolate *isolate, Local<Value> ext
         "  };"
         "})";
     Local<Function> factory = Local<Function>::Cast(Script::Compile(context, String::NewFromUtf8(isolate, source, NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()->Run(context).ToLocalChecked());
-    Local<Value> argv[] = {FunctionTemplate::New(isolate, uWS_useHandlerOutcome, externalPerContextData)->GetFunction(context).ToLocalChecked()};
+    Local<Value> argv[] = {FunctionTemplate::New(isolate, uWS_useHandlerOutcome, holder)->GetFunction(context).ToLocalChecked()};
     return Local<Function>::Cast(factory->Call(context, context->Global(), 1, argv).ToLocalChecked());
 }
 
@@ -228,7 +242,7 @@ void uWS_App_use(const FunctionCallbackInfo<Value> &args) {
         PerContextData::UseChain *chain = &it->second;
         if (!chain->many) {
             if (perContextData->useRunner.IsEmpty()) {
-                perContextData->useRunner.Reset(isolate, createUseRunner(isolate, args.Data()));
+                perContextData->useRunner.Reset(isolate, createUseRunner(isolate, perContextData->yielded.holder.Get(isolate)));
             }
             Local<Value> handlers[] = {chain->handlers.Get(isolate), handler};
             chain->handlers.Reset(isolate, Array::New(isolate, handlers, 2));
@@ -265,17 +279,19 @@ void uWS_App_use(const FunctionCallbackInfo<Value> &args) {
         Local<Value> argv[] = {resObject, reqObject, handlers};
         Local<Value> returned;
         UseOutcome outcome = USE_FAILED;
-        insideCorkCallback++;
+        Local<Object> global = perContextData->global.Get(isolate);
+        int *insideCork = perContextData->insideCork;
+        ++*insideCork;
         perContextData->insideUseHandler = true;
         if (chain->many) {
-            if (perContextData->useRunner.Get(isolate)->Call(context, context->Global(), 3, argv).ToLocal(&returned)) {
+            if (perContextData->useRunner.Get(isolate)->Call(context, global, 3, argv).ToLocal(&returned)) {
                 outcome = (UseOutcome) returned.As<Int32>()->Value();
             }
-        } else if (Local<Function>::Cast(handlers)->Call(context, context->Global(), 2, argv).ToLocal(&returned)) {
+        } else if (Local<Function>::Cast(handlers)->Call(context, global, 2, argv).ToLocal(&returned)) {
             outcome = useHandlerOutcome(holder, resObject, req, returned);
         }
         perContextData->insideUseHandler = false;
-        insideCorkCallback--;
+        --*insideCork;
         perContextData->ticksPending = true;
 
         /* Properly invalidate req */

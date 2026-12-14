@@ -403,6 +403,9 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     perContextData->wsTemplate[0].Reset(isolate, WebSocketWrapper::init<0>(isolate));
     perContextData->wsTemplate[1].Reset(isolate, WebSocketWrapper::init<1>(isolate));
 
+    perContextData->global.Reset(isolate, isolate->GetCurrentContext()->Global());
+    perContextData->insideCork = &insideCorkCallback;
+
     /* The object whose internal fields hold the res and req a handler hands over when it yields */
     Local<ObjectTemplate> holderTemplate = ObjectTemplate::New(isolate);
     holderTemplate->SetInternalFieldCount(3);
