@@ -1,6 +1,7 @@
 # uWS.json: JSON where the bytes are
 
-`uWS.json` is a plain object with three functions for JSON that arrives as bytes (a request body) or as a string:
+`uWS.json` has three functions for JSON that arrives as bytes (a request body) or as a string. (`uWS.json` itself
+is the body parser `express.json()` of the Express layer; the three are properties of that function.)
 
 - `json.validate(input)`: whether `JSON.parse` would take the text, without making its value.
 - `json.compile(schema)`: a validator of JSON texts against a JSON Schema (a subset of draft 2020-12). It gives the
