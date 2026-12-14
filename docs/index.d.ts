@@ -12,6 +12,25 @@
  * limitations under the License.
  */
 
+/* The export of the package (require('uWebSockets.js'), and the default import) is express(), the function of
+ * Express 5, with the uWS API and the other exports of Express on it: export = express, a function and the
+ * namespace of the same name. The namespace has the uWS API, then Express (see "---- Express ----"); what they
+ * are made of follows it, not exported. Node's types are not a dependency: see "---- Node's types". */
+
+// @ts-ignore: an error where the program does not have Node's types (@types/node); then these are not used
+import type { IncomingMessage as NodeIncomingMessage, ServerResponse as NodeServerResponse, Server as NodeServer } from 'node:http';
+// @ts-ignore: as above
+import type { Socket as NodeSocket } from 'node:net';
+// @ts-ignore: as above
+import type { EventEmitter as NodeEventEmitter } from 'node:events';
+// @ts-ignore: as above
+import type { Buffer as NodeBuffer } from 'node:buffer';
+
+/** Makes an Express application, which app.listen() serves on uWS. The uWS API, App() and the others, is next to it. */
+declare function express(): express.core.Express;
+
+declare namespace express {
+
 /** Native type representing a raw uSockets struct us_listen_socket_t.
  * Careful with this one, it is entirely unchecked and native so invalid usage will blow up.
  */
@@ -574,106 +593,293 @@ export namespace EnvironmentVariables {
 }
 
 /* ---- Express ----
- * The package is Express 5 as well: its default export (the module itself, for require) is what express is,
- * express() makes an application, and the exports of Express are next to those of uWS. An application written
- * for Express runs unchanged when 'express' resolves to this package; it is served by uWS.
- * These declarations are the package's own: @types/express would add itself and @types/node to every install,
- * and types requests and responses as Node's http.IncomingMessage and ServerResponse in full, which the ones
- * here are only in part. Request and Response take the properties middleware adds (req.session, ...). */
+ * The package is Express 5 as well: express() makes an application, which app.listen() serves on uWS, and the
+ * exports of Express are next to those of uWS. The declarations are those of @types/express 5, by the same names
+ * (express.Request, express.RequestHandler, ...; the types handlers and express() have are in express.core, as
+ * @types/express has them in express-serve-static-core), so that code written for express and @types/express
+ * compiles unchanged. Where the runtime differs, they follow the runtime: what @types/express declares that
+ * Express 5 or this layer does not have is left out (req.accepted, res.charset, app._router, ...), and where the
+ * program has @types/node, requests, responses, their sockets and the server of app.listen() are Node's types
+ * with what the layer does not have of them typed never (see "Node's types" after the namespace).
+ * Middleware adds to requests and responses through the global namespace Express (declare global { namespace
+ * Express { interface Request { user?: User } } }), or to express.Request and the others through this module
+ * (declare module 'express' { interface Request { ... } }). */
 
-/** The parameters of a route ("/users/:id" gives { id }); a wildcard ("/files/*path") gives an array. */
-export interface ParamsDictionary {
-    [name: string]: any;
-}
-
-/** Calls the next handler. next(err) goes on to the error handlers, next('route') to the next route, next('router') out of the router. */
+/** Calls the next handler: next(err) goes on to the error handlers, next('route') to the next route,
+ * next('router') out of the router. */
 export interface NextFunction {
-    (err?: any) : void;
+    (err?: any): void;
+    (deferToNext: 'router'): void;
+    (deferToNext: 'route'): void;
 }
 
-/** A middleware or route handler. A promise it returns that rejects is passed on as next(err) does. */
-export type RequestHandler = (req: Request, res: Response, next: NextFunction) => unknown;
+/** The parameters of a route. A named parameter (":id") is a string, a wildcard ("*path") an array of strings. */
+export interface ParamsDictionary {
+    [key: string]: string | string[];
+    [key: number]: string;
+}
 
-/** An error handler: one with four parameters. */
-export type ErrorRequestHandler = (err: any, req: Request, res: Response, next: NextFunction) => unknown;
+/** The parameters of a route whose path is a RegExp: the groups, by index or name. */
+export interface ParamsFlatDictionary {
+    [key: string | number]: string;
+}
 
-/** Handlers, or arrays of them, nested in any way. */
-export type Handlers<H> = Array<H | Handlers<H>>;
+/** A query string, as the "query parser" setting parses it ("simple", the default, or "extended"). */
+export interface ParsedQs {
+    [key: string]: undefined | string | ParsedQs | (string | ParsedQs)[];
+}
+export type Query = ParsedQs;
+
+/** What res.locals and app.locals have in all applications: add to it in the global namespace Express. */
+export interface Locals extends GlobalLocals {}
+
+/** The parameters a path declares: "/users/:id" gives { id: string }, "/files/*path" { path: string[] },
+ * "/archive{/:year}" { year?: string }, a RegExp ParamsFlatDictionary. */
+export type RouteParameters<Route extends string | RegExp> = Route extends string
+    ? Route extends `${infer Required}{${infer Optional}}${infer Next}`
+        ? PathParameters<Required> & Partial<PathParameters<Optional>> & RouteParameters<Next>
+        : PathParameters<Route>
+    : ParamsFlatDictionary;
 
 /** A path in the syntax of Express 5 ("/users/:id", "/files/*path", "/archive{/:year}"), a RegExp, or an array of them. */
 export type PathParams = string | RegExp | Array<string | RegExp>;
 
-/** A router.param callback: called with the value of the parameter before the handlers of a route that has it. */
-export type ParamHandler = (req: Request, res: Response, next: NextFunction, value: any, name: string) => unknown;
-
-/** The methods Express routes by, as properties of applications, routers and routes. */
-export type RouteMethod = 'acl' | 'bind' | 'checkout' | 'connect' | 'copy' | 'delete' | 'get' | 'head' | 'link' | 'lock' | 'm-search' | 'merge'
-    | 'mkactivity' | 'mkcalendar' | 'mkcol' | 'move' | 'notify' | 'options' | 'patch' | 'post' | 'propfind' | 'proppatch' | 'purge' | 'put'
-    | 'query' | 'rebind' | 'report' | 'search' | 'source' | 'subscribe' | 'trace' | 'unbind' | 'unlink' | 'unlock' | 'unsubscribe';
-
-/** Adds the handlers of a method for a path. */
-export interface RouteMatcher<T> {
-    (path: PathParams, ...handlers: Handlers<RequestHandler>) : T;
-    (path: PathParams, ...handlers: Handlers<ErrorRequestHandler>) : T;
-    (path: PathParams, ...handlers: Handlers<RequestHandler | ErrorRequestHandler>) : T;
+/** A middleware or route handler. A promise it returns that rejects goes on as next(err). */
+export interface RequestHandler<
+    P = ParamsDictionary,
+    ResBody = any,
+    ReqBody = any,
+    ReqQuery = Query,
+    LocalsObj extends Record<string, any> = Record<string, any>
+> {
+    (req: core.Request<P, ResBody, ReqBody, ReqQuery, LocalsObj>, res: core.Response<ResBody, LocalsObj>, next: NextFunction): unknown;
 }
 
-/** The route methods of an application or router. */
-export type RouterMatchers<T> = Record<RouteMethod | 'all', RouteMatcher<T>>;
+/** An error handler: a handler of four parameters, called with what was passed to next(err) or thrown. */
+export interface ErrorRequestHandler<
+    P = ParamsDictionary,
+    ResBody = any,
+    ReqBody = any,
+    ReqQuery = Query,
+    LocalsObj extends Record<string, any> = Record<string, any>
+> {
+    (err: any, req: core.Request<P, ResBody, ReqBody, ReqQuery, LocalsObj>, res: core.Response<ResBody, LocalsObj>, next: NextFunction): unknown;
+}
 
-/** What applications and routers have in common. */
-export interface RouterBase<T> {
-    /** Adds middleware: for every path, or for the paths under one. An application given is mounted there. */
-    use(...handlers: Handlers<RequestHandler>) : T;
-    use(...handlers: Handlers<ErrorRequestHandler>) : T;
-    use(...handlers: Handlers<RequestHandler | ErrorRequestHandler>) : T;
-    use(path: PathParams, ...handlers: Handlers<RequestHandler>) : T;
-    use(path: PathParams, ...handlers: Handlers<ErrorRequestHandler>) : T;
-    use(path: PathParams, ...handlers: Handlers<RequestHandler | ErrorRequestHandler>) : T;
-    /** The route of a path, to add the handlers of its methods to. */
-    route(path: PathParams) : Route;
+export interface Handler extends RequestHandler {}
+
+/** A handler, an error handler, or an array of them. */
+export type RequestHandlerParams<
+    P = ParamsDictionary,
+    ResBody = any,
+    ReqBody = any,
+    ReqQuery = Query,
+    LocalsObj extends Record<string, any> = Record<string, any>
+> =
+    | RequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>
+    | ErrorRequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>
+    | Array<RequestHandler<P> | ErrorRequestHandler<P>>;
+
+/** A callback of app.param() and router.param(): called with the value of the parameter before the handlers of a
+ * route that has it. */
+export interface RequestParamHandler {
+    (req: core.Request, res: core.Response, next: NextFunction, value: any, name: string): any;
+}
+
+/** Adds handlers for a method and a path; the route parameters of the handlers come from the path. */
+export interface IRouterMatcher<
+    T,
+    Method extends 'all' | 'get' | 'post' | 'put' | 'delete' | 'patch' | 'options' | 'head' | 'query' | 'use' = any
+> {
+    <Route extends string>(path: Route, ...handlers: Array<RequestHandler<RouteParameters<Route>>>): T;
+    <
+        Route extends string | RegExp,
+        P = RouteParameters<Route>,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(path: Route, ...handlers: Array<RequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        Path extends string | RegExp,
+        P = RouteParameters<Path>,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(path: Path, ...handlers: Array<RequestHandlerParams<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        P = ParamsDictionary,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(path: PathParams, ...handlers: Array<RequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        P = ParamsDictionary,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(path: PathParams, ...handlers: Array<RequestHandlerParams<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    (path: PathParams, subApplication: core.Application): T;
+}
+
+/** Adds handlers to a route, or middleware for every path. */
+export interface IRouterHandler<T, Route extends string | RegExp = string> {
+    (...handlers: Array<RequestHandler<RouteParameters<Route>>>): T;
+    (...handlers: Array<RequestHandlerParams<RouteParameters<Route>>>): T;
+    <
+        P = RouteParameters<Route>,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(...handlers: Array<RequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        P = RouteParameters<Route>,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(...handlers: Array<RequestHandlerParams<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        P = ParamsDictionary,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(...handlers: Array<RequestHandler<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+    <
+        P = ParamsDictionary,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    >(...handlers: Array<RequestHandlerParams<P, ResBody, ReqBody, ReqQuery, LocalsObj>>): T;
+}
+
+/** What applications and routers have: middleware, routes by method and path, parameter callbacks. A router is
+ * itself a handler. All the methods of Node's http.METHODS route. */
+export interface IRouter extends RequestHandler {
     /** Adds a callback for a route parameter. */
-    param(name: string, handler: ParamHandler) : T;
+    param(name: string, handler: RequestParamHandler): this;
+    /** Adds handlers for all methods. */
+    all: IRouterMatcher<this, 'all'>;
+    get: IRouterMatcher<this, 'get'>;
+    post: IRouterMatcher<this, 'post'>;
+    put: IRouterMatcher<this, 'put'>;
+    delete: IRouterMatcher<this, 'delete'>;
+    patch: IRouterMatcher<this, 'patch'>;
+    options: IRouterMatcher<this, 'options'>;
+    head: IRouterMatcher<this, 'head'>;
+    query: IRouterMatcher<this, 'query'>;
+    acl: IRouterMatcher<this>;
+    bind: IRouterMatcher<this>;
+    checkout: IRouterMatcher<this>;
+    connect: IRouterMatcher<this>;
+    copy: IRouterMatcher<this>;
+    link: IRouterMatcher<this>;
+    lock: IRouterMatcher<this>;
+    'm-search': IRouterMatcher<this>;
+    merge: IRouterMatcher<this>;
+    mkactivity: IRouterMatcher<this>;
+    mkcalendar: IRouterMatcher<this>;
+    mkcol: IRouterMatcher<this>;
+    move: IRouterMatcher<this>;
+    notify: IRouterMatcher<this>;
+    propfind: IRouterMatcher<this>;
+    proppatch: IRouterMatcher<this>;
+    purge: IRouterMatcher<this>;
+    rebind: IRouterMatcher<this>;
+    report: IRouterMatcher<this>;
+    search: IRouterMatcher<this>;
+    source: IRouterMatcher<this>;
+    subscribe: IRouterMatcher<this>;
+    trace: IRouterMatcher<this>;
+    unbind: IRouterMatcher<this>;
+    unlink: IRouterMatcher<this>;
+    unlock: IRouterMatcher<this>;
+    unsubscribe: IRouterMatcher<this>;
+    /** Adds middleware: for every path, or for the paths under one. An application or router given is mounted there. */
+    use: IRouterHandler<this> & IRouterMatcher<this, 'use'>;
+    /** The route of a path, to add the handlers of its methods to. */
+    route<T extends string | RegExp>(prefix: T): IRoute<T>;
+    route(prefix: PathParams): IRoute;
+    /** The middleware and routes, in order. */
+    stack: ILayer[];
 }
 
-/** Adds the handlers of a method to a route. */
-export interface RouteHandlers {
-    (...handlers: Handlers<RequestHandler>) : Route;
-    (...handlers: Handlers<ErrorRequestHandler>) : Route;
-    (...handlers: Handlers<RequestHandler | ErrorRequestHandler>) : Route;
+/** A middleware or a route in the stack of a router. */
+export interface ILayer {
+    /** The route, for a layer of router.route(). */
+    route?: IRoute;
+    /** The name of the handler function, '<anonymous>' if it has none. */
+    name: string;
+    method: string;
+    handle: (req: core.Request, res: core.Response, next: NextFunction) => any;
 }
 
 /** A route: the handlers of one path, by method. */
-export interface Route extends Record<RouteMethod | 'all', RouteHandlers> {
-    path: PathParams;
+export interface IRoute<Route extends string | RegExp = string> {
+    path: string;
+    stack: ILayer[];
+    all: IRouterHandler<this, Route>;
+    get: IRouterHandler<this, Route>;
+    post: IRouterHandler<this, Route>;
+    put: IRouterHandler<this, Route>;
+    delete: IRouterHandler<this, Route>;
+    patch: IRouterHandler<this, Route>;
+    options: IRouterHandler<this, Route>;
+    head: IRouterHandler<this, Route>;
+    query: IRouterHandler<this, Route>;
+    acl: IRouterHandler<this, Route>;
+    bind: IRouterHandler<this, Route>;
+    checkout: IRouterHandler<this, Route>;
+    connect: IRouterHandler<this, Route>;
+    copy: IRouterHandler<this, Route>;
+    link: IRouterHandler<this, Route>;
+    lock: IRouterHandler<this, Route>;
+    'm-search': IRouterHandler<this, Route>;
+    merge: IRouterHandler<this, Route>;
+    mkactivity: IRouterHandler<this, Route>;
+    mkcalendar: IRouterHandler<this, Route>;
+    mkcol: IRouterHandler<this, Route>;
+    move: IRouterHandler<this, Route>;
+    notify: IRouterHandler<this, Route>;
+    propfind: IRouterHandler<this, Route>;
+    proppatch: IRouterHandler<this, Route>;
+    purge: IRouterHandler<this, Route>;
+    rebind: IRouterHandler<this, Route>;
+    report: IRouterHandler<this, Route>;
+    search: IRouterHandler<this, Route>;
+    source: IRouterHandler<this, Route>;
+    subscribe: IRouterHandler<this, Route>;
+    trace: IRouterHandler<this, Route>;
+    unbind: IRouterHandler<this, Route>;
+    unlink: IRouterHandler<this, Route>;
+    unlock: IRouterHandler<this, Route>;
+    unsubscribe: IRouterHandler<this, Route>;
 }
+
+/** A router: middleware that has middleware and routes of its own. express.Router() makes one. */
+export interface Router extends IRouter {}
 
 export interface RouterOptions {
     /** "/Foo" and "/foo" are different paths. Default false. */
-    caseSensitive?: boolean;
+    caseSensitive?: boolean | undefined;
     /** req.params has the parameters of the parent router too. Default false. */
-    mergeParams?: boolean;
+    mergeParams?: boolean | undefined;
     /** "/foo" and "/foo/" are different paths. Default false. */
-    strict?: boolean;
+    strict?: boolean | undefined;
 }
 
-/** A router: middleware that has middleware and routes of its own. */
-export interface Router extends RouterBase<Router>, RouterMatchers<Router> {
-    (req: Request, res: Response, next: NextFunction) : void;
-}
-
-/** The connection of a request: one per request, made when asked for. */
-export interface Socket {
-    remoteAddress: string | undefined;
-    remotePort: number | undefined;
-    remoteFamily: string | undefined;
-    localPort: number | undefined;
-    /** true on TLS connections only. */
-    encrypted?: boolean;
-    destroyed: boolean;
-    /** Closes the connection. */
-    destroy(err?: Error) : this;
-    on(event: string, listener: (...args: any[]) => void) : this;
+/** A media type of the Accept header. */
+export interface MediaType {
+    value: string;
+    quality: number;
+    type: string;
+    subtype: string;
 }
 
 /** A byte range of req.range(). */
@@ -682,293 +888,181 @@ export interface ByteRange {
     end: number;
 }
 
-/** A request: what Express adds to Node's http.IncomingMessage, and of the latter what Express and common
- * middleware use. The headers are read from uWS when first asked for; the names in rawHeaders are lower case.
- * The body is a Readable stream, which body parsers read. Middleware adds properties (req.cookies, req.session). */
-export interface Request {
-    [property: string]: any;
-    app: Application;
-    res: Response;
-    next: NextFunction;
-    method: string;
-    url: string;
-    originalUrl: string;
-    baseUrl: string;
-    /** The pathname of the url. */
-    path: string;
-    params: ParamsDictionary;
-    /** The query string, parsed by the "query parser" setting. */
-    query: any;
-    /** What a body parser read, undefined before. */
-    body: any;
-    route: Route;
-    headers: { [name: string]: string | string[] | undefined };
-    rawHeaders: string[];
-    httpVersion: string;
-    httpVersionMajor: number;
-    httpVersionMinor: number;
-    complete: boolean;
-    aborted: boolean;
-    socket: Socket;
-    connection: Socket;
-    /** "http" or "https", from X-Forwarded-Proto when "trust proxy" trusts the client. */
-    protocol: string;
-    secure: boolean;
-    ip: string | undefined;
-    ips: string[];
-    subdomains: string[];
-    host: string | undefined;
-    hostname: string | undefined;
-    fresh: boolean;
-    stale: boolean;
-    xhr: boolean;
-    /** A request header, any case. */
-    get(name: string) : string | string[] | undefined;
-    header(name: string) : string | string[] | undefined;
-    /** The best of the types given for the Accept header, false if none; all it accepts if none given. */
-    accepts(...types: Array<string | string[]>) : string | string[] | false;
-    acceptsEncodings(...encodings: Array<string | string[]>) : string | string[] | false;
-    acceptsCharsets(...charsets: Array<string | string[]>) : string | string[] | false;
-    acceptsLanguages(...languages: Array<string | string[]>) : string | string[] | false;
-    /** The type given that the Content-Type of the body matches, false if none, null without a body. */
-    is(...types: Array<string | string[]>) : string | false | null;
-    /** The ranges of the Range header for a resource of the size given; -1 unsatisfiable, -2 malformed. */
-    range(size: number, options?: { combine?: boolean }) : (ByteRange[] & { type: string }) | -1 | -2 | undefined;
-    on(event: string, listener: (...args: any[]) => void) : this;
-    once(event: string, listener: (...args: any[]) => void) : this;
-    pipe<T>(destination: T, options?: { end?: boolean }) : T;
-    unpipe(destination?: any) : this;
-    pause() : this;
-    resume() : this;
-    setTimeout(msecs: number, callback?: () => void) : this;
-    destroy(err?: Error) : this;
+/** The ranges of req.range(), and the unit of the Range header ("bytes"). */
+export interface RequestRanges extends Array<ByteRange> {
+    type: string;
 }
+
+export interface RangeOptions {
+    /** Merges overlapping and adjacent ranges. */
+    combine?: boolean | undefined;
+}
+
+export type Errback = (err?: Error) => void;
+
+/** res.send(), res.json() and res.jsonp(): the body, the response returned. */
+export type Send<ResBody = any, T = core.Response<ResBody>> = (body?: ResBody) => T;
+
+/** A request, as core.Request, with what declare module 'express' { interface Request { ... } } adds. */
+export interface Request<
+    P = ParamsDictionary,
+    ResBody = any,
+    ReqBody = any,
+    ReqQuery = Query,
+    LocalsObj extends Record<string, any> = Record<string, any>
+> extends core.Request<P, ResBody, ReqBody, ReqQuery, LocalsObj> {}
+
+/** A response, as core.Response, with what declare module 'express' { interface Response { ... } } adds. */
+export interface Response<ResBody = any, LocalsObj extends Record<string, any> = Record<string, any>> extends core.Response<ResBody, LocalsObj> {}
+
+/** The connection of a request, made when first asked for: Node's net.Socket where the program has @types/node,
+ * with what the layer does not have typed never (it cannot write to the connection, nor read from it). */
+export interface Socket extends SocketBase {}
+
+/** What app.listen() returns: a uWS app serving the application, as Node's http.Server where the program has
+ * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close'. */
+export interface Server extends ServerBase {}
+
+/** The address app.listen() takes as an object: a port and a host, or the path of a unix socket. */
+export interface ListenAddress {
+    port?: number | string | undefined;
+    host?: string | undefined;
+    path?: string | undefined;
+}
+
+/** An application, as core.Application, with what declare module 'express' { interface Application { ... } } adds. */
+export interface Application extends core.Application {}
+
+/** An application as express() returns it, as core.Express, with what declare module 'express' adds. */
+export interface Express extends core.Express {}
+
+/** For app.use() and router.use(): middleware, an error handler, a router, an application, for every path or the
+ * paths under one. */
+export type ApplicationRequestHandler<T> =
+    & IRouterHandler<T>
+    & IRouterMatcher<T, 'use'>
+    & ((...handlers: RequestHandlerParams[]) => T);
 
 export interface CookieOptions {
-    maxAge?: number;
+    /** Expires after this many milliseconds. */
+    maxAge?: number | undefined;
     /** Signs the value with req.secret, which cookie-parser sets. */
-    signed?: boolean;
-    expires?: Date;
-    httpOnly?: boolean;
-    path?: string;
-    domain?: string;
-    secure?: boolean;
-    encode?: (value: string) => string;
-    sameSite?: boolean | 'lax' | 'strict' | 'none';
+    signed?: boolean | undefined;
+    expires?: Date | undefined;
+    httpOnly?: boolean | undefined;
+    path?: string | undefined;
+    domain?: string | undefined;
+    secure?: boolean | undefined;
+    /** Encodes the value. Default encodeURIComponent. */
+    encode?: ((val: string) => string) | undefined;
+    sameSite?: boolean | 'lax' | 'strict' | 'none' | undefined;
     priority?: 'low' | 'medium' | 'high';
-    partitioned?: boolean;
+    partitioned?: boolean | undefined;
 }
 
-/** The options of res.sendFile() and res.download(), and of express.static(). */
-export interface SendFileOptions {
+/** The options of a file response (res.sendFile(), res.download()). */
+export interface SendOptions {
     /** Lets the client ask for byte ranges. Default true. */
-    acceptRanges?: boolean;
+    acceptRanges?: boolean | undefined;
     /** Sends Cache-Control. Default true. */
-    cacheControl?: boolean;
+    cacheControl?: boolean | undefined;
     /** Files and directories whose name starts with a dot: 'allow', 'deny' (403), 'ignore' (404, the default). */
-    dotfiles?: 'allow' | 'deny' | 'ignore';
-    /** Seconds of max-age, or a string as "1d". Default 0. */
-    maxAge?: number | string;
+    dotfiles?: 'allow' | 'deny' | 'ignore' | undefined;
+    /** The last byte to send. */
+    end?: number | undefined;
+    /** Sends ETag. res.sendFile() takes it from the "etag" setting. */
+    etag?: boolean | undefined;
+    /** Extensions to try for a path without one. */
+    extensions?: string[] | string | boolean | undefined;
     /** Adds immutable to Cache-Control. Default false. */
-    immutable?: boolean;
+    immutable?: boolean | undefined;
+    /** The file sent for a directory. */
+    index?: string[] | string | boolean | undefined;
     /** Sends Last-Modified. Default true. */
-    lastModified?: boolean;
+    lastModified?: boolean | undefined;
+    /** Milliseconds of max-age, or a string as "1d". Default 0. */
+    maxAge?: string | number | undefined;
     /** The directory a relative path is in. */
-    root?: string;
+    root?: string | undefined;
+    /** The first byte to send. */
+    start?: number | undefined;
+}
+
+export interface SendFileOptions extends SendOptions {
     /** Headers to send with the file. */
-    headers?: { [name: string]: string };
+    headers?: Record<string, unknown>;
 }
 
-/** A response: what Express adds to Node's http.ServerResponse, and of the latter what Express and common
- * middleware use. Status, headers and body go to uWS in one piece when the response ends; written in parts,
- * the body is chunked, or sent as it comes when a Content-Length is set. uWS writes the Date header itself. */
-export interface Response {
-    [property: string]: any;
-    app: Application;
-    req: Request;
-    /** Variables for the views of this response. */
-    locals: { [name: string]: any };
-    statusCode: number;
-    statusMessage: string;
-    readonly headersSent: boolean;
-    readonly writableEnded: boolean;
-    readonly writableFinished: boolean;
-    socket: Socket;
-    /** Sets the status code. */
-    status(code: number) : this;
-    /** Sends the status code with its message as the body. */
-    sendStatus(code: number) : this;
-    /** Sends a string (as HTML unless a Content-Type is set), bytes, or JSON of anything else, with ETag and Content-Length. */
-    send(body?: any) : this;
-    json(body?: any) : this;
-    /** JSON, or a JSONP call when the query names a callback (the "jsonp callback name" setting). */
-    jsonp(body?: any) : this;
-    /** Sends a file; callback(err) when done or failed, else failure goes to next(err). */
-    sendFile(path: string, callback?: (err?: any) => void) : void;
-    sendFile(path: string, options: SendFileOptions, callback?: (err?: any) => void) : void;
-    /** Sends a file as an attachment, named filename or as the file is. */
-    download(path: string, callback?: (err?: any) => void) : void;
-    download(path: string, filename: string, callback?: (err?: any) => void) : void;
-    download(path: string, filename: string | null, options: SendFileOptions, callback?: (err?: any) => void) : void;
-    /** Sets Content-Type, from a MIME type or an extension ("json", ".html"). */
-    type(type: string) : this;
-    contentType(type: string) : this;
-    /** Calls the handler for the type the client accepts best; default, or a 406 error, if none. */
-    format(handlers: { [type: string]: () => void }) : this;
-    /** Sets Content-Disposition to attachment, and Content-Type from the extension of filename. */
-    attachment(filename?: string) : this;
-    /** Adds a value to a header. */
-    append(field: string, value: string | string[]) : this;
-    set(field: string, value?: string | number | string[]) : this;
-    set(fields: { [field: string]: string | number | string[] }) : this;
-    header(field: string, value?: string | number | string[]) : this;
-    header(fields: { [field: string]: string | number | string[] }) : this;
-    get(field: string) : string | number | string[] | undefined;
-    cookie(name: string, value: any, options?: CookieOptions) : this;
-    clearCookie(name: string, options?: CookieOptions) : this;
-    /** Sets Location, percent-encoded. */
-    location(url: string) : this;
-    /** Redirects, 302 unless a status is given. */
-    redirect(url: string) : void;
-    redirect(status: number, url: string) : void;
-    vary(field: string) : this;
-    links(links: { [rel: string]: string | string[] }) : this;
-    /** Renders a view and sends it; callback(err, html) instead of sending, if given. */
-    render(view: string, options?: object, callback?: (err: Error | null, html: string) => void) : void;
-    render(view: string, callback?: (err: Error | null, html: string) => void) : void;
-    setHeader(name: string, value: string | number | readonly string[]) : this;
-    appendHeader(name: string, value: string | readonly string[]) : this;
-    getHeader(name: string) : string | number | string[] | undefined;
-    getHeaders() : { [name: string]: string | number | string[] | undefined };
-    getHeaderNames() : string[];
-    hasHeader(name: string) : boolean;
-    removeHeader(name: string) : void;
-    writeHead(statusCode: number, headers?: { [name: string]: string | number | string[] } | string[]) : this;
-    writeHead(statusCode: number, statusMessage: string, headers?: { [name: string]: string | number | string[] } | string[]) : this;
-    flushHeaders() : void;
-    /** Writes a part of the body; false when uWS holds more than it can send, until 'drain'. */
-    write(chunk: string | Uint8Array, callback?: (err?: Error) => void) : boolean;
-    write(chunk: string | Uint8Array, encoding: string, callback?: (err?: Error) => void) : boolean;
-    end(callback?: () => void) : this;
-    end(chunk: string | Uint8Array, callback?: () => void) : this;
-    end(chunk: string | Uint8Array, encoding: string, callback?: () => void) : this;
-    setTimeout(msecs: number, callback?: () => void) : this;
-    destroy(err?: Error) : this;
-    on(event: string, listener: (...args: any[]) => void) : this;
-    once(event: string, listener: (...args: any[]) => void) : this;
-}
-
-/** What app.listen() returns: a uWS app that serves the application, with what Node's http.Server has that
- * applications use. */
-export interface Server {
-    /** As net.Server.listen: (port, host, backlog, callback), (path, callback), (options, callback), (callback). */
-    listen(port?: number, hostname?: string, backlog?: number, callback?: () => void) : this;
-    listen(port?: number, hostname?: string, callback?: () => void) : this;
-    listen(port?: number, callback?: () => void) : this;
-    listen(path: string, callback?: () => void) : this;
-    listen(options: { port?: number; host?: string; path?: string }, callback?: () => void) : this;
-    readonly listening: boolean;
-    /** { address, family, port }, the path of a unix socket, or null when not listening. */
-    address() : { address: string; family: string; port: number } | string | null;
-    /** Stops listening; the connections close once the requests in flight are answered, then 'close'. */
-    close(callback?: (err?: Error) => void) : this;
-    closeAllConnections() : void;
-    closeIdleConnections() : void;
-    on(event: 'listening' | 'close', listener: () => void) : this;
-    on(event: 'error', listener: (err: Error) => void) : this;
-    once(event: 'listening' | 'close', listener: () => void) : this;
-    once(event: 'error', listener: (err: Error) => void) : this;
-    ref() : this;
-    unref() : this;
-}
-
-/** A view engine: renders the file at path with options, then callback(err, html). */
-export type Engine = (path: string, options: object, callback: (err: Error | null, html?: string) => void) => void;
-
-/** An application: express() makes one. It is a router and handler too, and can be mounted in another. */
-export interface Application extends RouterBase<Application>, Omit<RouterMatchers<Application>, 'get'> {
-    (req: Request, res: Response, next?: NextFunction) : void;
-    /** A setting ("env", "etag", "query parser", "trust proxy", "views", "view engine", "json spaces", ...). */
-    get(setting: string) : any;
-    get(path: PathParams, ...handlers: Handlers<RequestHandler>) : this;
-    get(path: PathParams, ...handlers: Handlers<ErrorRequestHandler>) : this;
-    get(path: PathParams, ...handlers: Handlers<RequestHandler | ErrorRequestHandler>) : this;
-    set(setting: string, value: any) : this;
-    enable(setting: string) : this;
-    disable(setting: string) : this;
-    enabled(setting: string) : boolean;
-    disabled(setting: string) : boolean;
-    /** The view engine of a file extension. */
-    engine(ext: string, fn: Engine) : this;
-    /** Renders a view: callback(err, html). */
-    render(name: string, options?: object, callback?: (err: Error | null, html: string) => void) : void;
-    render(name: string, callback: (err: Error | null, html: string) => void) : void;
-    /** Serves the application on uWS, with the arguments of Node's server.listen. */
-    listen(port?: number, hostname?: string, backlog?: number, callback?: (err?: Error) => void) : Server;
-    listen(port?: number, hostname?: string, callback?: (err?: Error) => void) : Server;
-    listen(port?: number, callback?: (err?: Error) => void) : Server;
-    listen(path: string, callback?: (err?: Error) => void) : Server;
-    listen(options: { port?: number; host?: string; path?: string }, callback?: (err?: Error) => void) : Server;
-    /** The path the application is mounted at, through its parents. */
-    path() : string;
-    locals: { [name: string]: any };
-    settings: { [name: string]: any };
-    mountpath: PathParams;
-    parent?: Application;
-    router: Router;
-    /** The prototypes of this application's requests and responses. */
-    request: Request;
-    response: Response;
-    on(event: 'mount', listener: (parent: Application) => void) : this;
-    on(event: string, listener: (...args: any[]) => void) : this;
-    emit(event: string, ...args: any[]) : boolean;
+export interface DownloadOptions extends SendOptions {
+    /** Headers to send with the file. */
+    headers?: Record<string, unknown>;
 }
 
 /** The options the body parsers have in common. */
 export interface BodyParserOptions {
     /** Reads gzip, deflate and br bodies. Default true. */
-    inflate?: boolean;
+    inflate?: boolean | undefined;
     /** The largest body, in bytes or as "100kb" (the default). */
-    limit?: number | string;
+    limit?: number | string | undefined;
     /** The Content-Type the parser reads: a type, types, or a function of the request. */
-    type?: string | string[] | ((req: Request) => any);
-    /** Called with the raw body before it is parsed; throw to reject it. */
-    verify?: (req: Request, res: Response, body: Uint8Array, encoding: string) => void;
+    type?: string | string[] | ((req: core.Request) => any) | undefined;
+    /** Called with the body as read before it is parsed; throw to refuse it (403). */
+    verify?(req: core.Request, res: core.Response, buf: BodyBuffer, encoding: string): void;
 }
 
 export interface JsonOptions extends BodyParserOptions {
-    reviver?: (key: string, value: any) => any;
+    /** The reviver of JSON.parse. */
+    reviver?(key: string, value: any): any;
     /** Only objects and arrays. Default true. */
-    strict?: boolean;
-}
-
-export interface UrlencodedOptions extends BodyParserOptions {
-    /** Nested objects and arrays (qs), or flat (querystring, the default). */
-    extended?: boolean;
-    parameterLimit?: number;
-    depth?: number;
-    defaultCharset?: string;
-    charsetSentinel?: boolean;
-    interpretNumericEntities?: boolean;
+    strict?: boolean | undefined;
+    /** The charset of a body whose Content-Type has none. Default "utf-8". */
+    defaultCharset?: string | undefined;
 }
 
 export interface TextOptions extends BodyParserOptions {
-    defaultCharset?: string;
+    /** The charset of a body whose Content-Type has none. Default "utf-8". */
+    defaultCharset?: string | undefined;
 }
 
-export interface StaticOptions extends SendFileOptions {
-    /** Extensions to try for a path without one, as ['html']. */
-    extensions?: string[] | false;
-    /** Lets a request that matches no file go on to the next handler. Default true. */
-    fallthrough?: boolean;
-    /** The file served for a directory. Default "index.html". */
-    index?: string | string[] | false;
-    /** Redirects a directory to its path with a trailing slash. Default true. */
-    redirect?: boolean;
-    /** Called to set headers on a file response. */
-    setHeaders?: (res: Response, path: string, stat: any) => void;
+export interface UrlencodedOptions extends BodyParserOptions {
+    /** Nested objects and arrays (qs), or flat (node:querystring, the default). */
+    extended?: boolean | undefined;
+    /** The most parameters. Default 1000. */
+    parameterLimit?: number | undefined;
+    /** How deep the objects of extended may nest. Default 32. */
+    depth?: number | undefined;
+    /** The charset of a body whose Content-Type has none. Default "utf-8". */
+    defaultCharset?: string | undefined;
+    charsetSentinel?: boolean | undefined;
+    interpretNumericEntities?: boolean | undefined;
+}
+
+/** The options of express.static(). */
+export interface ServeStaticOptions<R = core.Response> {
+    /** Lets the client ask for byte ranges. Default true. */
+    acceptRanges?: boolean | undefined;
+    /** Sends Cache-Control. Default true. */
+    cacheControl?: boolean | undefined;
+    /** Files and directories whose name starts with a dot: 'allow', 'deny' (403), 'ignore' (404, the default). */
+    dotfiles?: string | undefined;
     /** Sends ETag. Default true. */
-    etag?: boolean;
+    etag?: boolean | undefined;
+    /** Extensions to try for a path without one, as ['html']. */
+    extensions?: string[] | false | undefined;
+    /** Lets a request that matches no file go on to the next handler. Default true. */
+    fallthrough?: boolean | undefined;
+    /** Adds immutable to Cache-Control. Default false. */
+    immutable?: boolean | undefined;
+    /** The file served for a directory. Default "index.html". */
+    index?: boolean | string | string[] | undefined;
+    /** Sends Last-Modified. Default true. */
+    lastModified?: boolean | undefined;
+    /** Milliseconds of max-age, or a string as "1d". Default 0. */
+    maxAge?: number | string | undefined;
+    /** Redirects a directory to its path with a trailing slash. Default true. */
+    redirect?: boolean | undefined;
+    /** Called to set headers on a file response: the response, the path of the file and its fs.Stats. */
+    setHeaders?: ((res: R, path: string, stat: any) => any) | undefined;
 }
 
 /** The prototype of applications. */
@@ -977,12 +1071,15 @@ export var application: Application;
 export var request: Request;
 /** The prototype of responses. */
 export var response: Response;
-/** The constructor of routes. */
-export var Route: new (path: PathParams) => Route;
+/** The constructor of routes, as router.route() makes them. */
+export var Route: {
+    new <Path extends string | RegExp>(path: Path): IRoute<Path>;
+    new (path: PathParams): IRoute;
+};
 /** Makes a router. */
-export function Router(options?: RouterOptions) : Router;
+export function Router(options?: RouterOptions): Router;
 /** Parses JSON bodies into req.body. */
-export function json(options?: JsonOptions) : RequestHandler;
+export function json(options?: JsonOptions): RequestHandler;
 /** On the same function: JSON validation, validation by a compiled JSON Schema, and values read by JSON Pointer,
  * where the bytes are. */
 export namespace json {
@@ -990,39 +1087,521 @@ export namespace json {
     const compile: Json['compile'];
     const get: Json['get'];
 }
-/** Reads bodies as bytes into req.body. */
-export function raw(options?: BodyParserOptions) : RequestHandler;
+/** Reads bodies as bytes (a Buffer) into req.body. */
+export function raw(options?: BodyParserOptions): RequestHandler;
 /** Reads bodies as a string into req.body. */
-export function text(options?: TextOptions) : RequestHandler;
+export function text(options?: TextOptions): RequestHandler;
 /** Parses URL-encoded form bodies into req.body. */
-export function urlencoded(options?: UrlencodedOptions) : RequestHandler;
+export function urlencoded(options?: UrlencodedOptions): RequestHandler;
 /** Serves the files under root. */
-declare function serveStatic(root: string, options?: StaticOptions) : RequestHandler;
-export { serveStatic as static };
+export var static: (root: string, options?: ServeStaticOptions) => RequestHandler;
 
-/** The default export, and the module for require: express() makes an application. It has the exports of
- * Express and those of uWS as properties. */
-export interface Express {
-    () : Application;
-    application: typeof application;
-    request: typeof request;
-    response: typeof response;
-    Route: typeof Route;
-    Router: typeof Router;
-    json: typeof json;
-    raw: typeof raw;
-    static: typeof serveStatic;
-    text: typeof text;
-    urlencoded: typeof urlencoded;
-    App: typeof App;
-    SSLApp: typeof SSLApp;
-    us_listen_socket_close: typeof us_listen_socket_close;
-    us_socket_local_port: typeof us_socket_local_port;
-    getParts: typeof getParts;
+/** The types requests, responses and applications have in handlers and from express(), as @types/express has
+ * them in express-serve-static-core. What the global namespace Express declares is part of them; what
+ * declare module 'express' adds to express.Request, express.Response, express.Application or express.Express
+ * is not, as with @types/express. */
+export namespace core {
+    /** A request: Node's http.IncomingMessage (where the program has @types/node, else the part the layer has) and
+     * what Express adds. Its headers are read from uWS when first asked for; the names in rawHeaders are lower case.
+     * The body is a readable stream, that body parsers read into req.body. */
+    export interface Request<
+        P = ParamsDictionary,
+        ResBody = any,
+        ReqBody = any,
+        ReqQuery = Query,
+        LocalsObj extends Record<string, any> = Record<string, any>
+    > extends RequestBase, GlobalRequest {
+        /** A request header, in any case; set-cookie is an array. */
+        get(name: 'set-cookie'): string[] | undefined;
+        get(name: string): string | undefined;
+        header(name: 'set-cookie'): string[] | undefined;
+        header(name: string): string | undefined;
+        /** The best of the types given for the Accept header, false if none; without types, those accepted, best first. */
+        accepts(): string[];
+        accepts(type: string): string | false;
+        accepts(type: string[]): string | false;
+        accepts(...type: string[]): string | false;
+        acceptsCharsets(): string[];
+        acceptsCharsets(charset: string): string | false;
+        acceptsCharsets(charset: string[]): string | false;
+        acceptsCharsets(...charset: string[]): string | false;
+        acceptsEncodings(): string[];
+        acceptsEncodings(encoding: string): string | false;
+        acceptsEncodings(encoding: string[]): string | false;
+        acceptsEncodings(...encoding: string[]): string | false;
+        acceptsLanguages(): string[];
+        acceptsLanguages(lang: string): string | false;
+        acceptsLanguages(lang: string[]): string | false;
+        acceptsLanguages(...lang: string[]): string | false;
+        /** The ranges of the Range header for a resource of the size given: -1 unsatisfiable, -2 malformed, undefined
+         * without the header. */
+        range(size: number, options?: RangeOptions): RequestRanges | -1 | -2 | undefined;
+        /** The type given that the Content-Type of the body matches, false if none, null without a body. */
+        is(type: string | string[]): string | false | null;
+        is(...types: string[]): string | false | null;
+        /** "http" or "https"; from X-Forwarded-Proto when "trust proxy" trusts the client. */
+        readonly protocol: string;
+        readonly secure: boolean;
+        /** The address of the client, or of the first proxy "trust proxy" does not trust. */
+        readonly ip: string | undefined;
+        readonly ips: string[];
+        readonly subdomains: string[];
+        /** The pathname of the url. */
+        readonly path: string;
+        /** The host name of the Host header (X-Forwarded-Host when trusted), without the port. */
+        readonly hostname: string;
+        /** The Host header (X-Forwarded-Host when trusted), with the port. */
+        readonly host: string;
+        readonly fresh: boolean;
+        readonly stale: boolean;
+        /** X-Requested-With is XMLHttpRequest. */
+        readonly xhr: boolean;
+        /** What a body parser read; undefined before. */
+        body: ReqBody;
+        /** The cookies cookie-parser parsed. */
+        cookies: any;
+        method: string;
+        params: P;
+        /** The query string, parsed by the "query parser" setting. */
+        query: ReqQuery;
+        /** The route matched. */
+        route: any;
+        /** The signed cookies cookie-parser verified. */
+        signedCookies: any;
+        /** The url as received, before routers took off their path. */
+        originalUrl: string;
+        url: string;
+        /** The path the router handling the request is mounted at. */
+        baseUrl: string;
+        app: Application;
+        res?: Response<ResBody, LocalsObj> | undefined;
+        next?: NextFunction | undefined;
+    }
+
+    /** A response: Node's http.ServerResponse (where the program has @types/node, else the part the layer has) and
+     * what Express adds. The status, the headers and a body given whole go to uWS in one piece; a body written in
+     * parts is sent chunked, or as it comes when a Content-Length is set. uWS writes the Date header. */
+    export interface Response<
+        ResBody = any,
+        LocalsObj extends Record<string, any> = Record<string, any>,
+        StatusCode extends number = number
+    > extends ResponseBase, GlobalResponse {
+        /** Sets the status code. */
+        status(code: StatusCode): this;
+        /** Sends the status code with its message as the body. */
+        sendStatus(code: StatusCode): this;
+        /** Sets the Link header: { next: url, last: url }. */
+        links(links: any): this;
+        /** Sends a string (as HTML unless a Content-Type is set), bytes, or JSON of anything else, with ETag and
+         * Content-Length. */
+        send: Send<ResBody, this>;
+        json: Send<ResBody, this>;
+        /** JSON, or a JSONP call when the query names a callback (the "jsonp callback name" setting). */
+        jsonp: Send<ResBody, this>;
+        /** Sends a file: callback(err) when sent or failed, else a failure goes to next(err). */
+        sendFile(path: string, fn?: Errback): void;
+        sendFile(path: string, options: SendFileOptions, fn?: Errback): void;
+        /** Sends a file as an attachment, named filename or as the file is. */
+        download(path: string, fn?: Errback): void;
+        download(path: string, filename: string, fn?: Errback): void;
+        download(path: string, filename: string, options: DownloadOptions, fn?: Errback): void;
+        /** Sets Content-Type, from a MIME type or an extension ("json", ".html"). */
+        contentType(type: string): this;
+        type(type: string): this;
+        /** Calls the handler of the type the client accepts best; default, or a 406 error, if none. */
+        format(obj: any): this;
+        /** Sets Content-Disposition to attachment, and Content-Type from the extension of filename. */
+        attachment(filename?: string): this;
+        /** Sets a header, or the headers of an object. */
+        set(field: any): this;
+        set(field: string, value?: string | string[]): this;
+        header(field: any): this;
+        header(field: string, value?: string | string[]): this;
+        headersSent: boolean;
+        /** A response header. */
+        get(field: string): string | undefined;
+        clearCookie(name: string, options?: CookieOptions): this;
+        cookie(name: string, val: string, options: CookieOptions): this;
+        cookie(name: string, val: any, options: CookieOptions): this;
+        cookie(name: string, val: any): this;
+        /** Sets Location, percent-encoded. */
+        location(url: string): this;
+        /** Redirects, 302 unless a status is given. */
+        redirect(url: string): void;
+        redirect(status: number, url: string): void;
+        /** Renders a view and sends it; callback(err, html) instead of sending, if given. */
+        render(view: string, options?: object, callback?: (err: Error, html: string) => void): void;
+        render(view: string, callback?: (err: Error, html: string) => void): void;
+        /** Variables for the views of this response, and for middleware to pass on. */
+        locals: LocalsObj & Locals;
+        vary(field: string): this;
+        app: Application;
+        /** Adds a value to a header. */
+        append(field: string, value?: string[] | string): this;
+        req: Request;
+    }
+
+    /** An application: a router, and a handler to mount in another application or to serve with app.listen(). */
+    export interface Application<LocalsObj extends Record<string, any> = Record<string, any>> extends EmitterBase, IRouter, GlobalApplication {
+        /** Handles a request of this layer (what app.listen() and a parent application do). */
+        (req: Request, res: Response, next?: NextFunction): void;
+        init(): void;
+        defaultConfiguration(): void;
+        /** The view engine of a file extension. */
+        engine(ext: string, fn: (path: string, options: object, callback: (e: any, rendered?: string) => void) => void): this;
+        /** Sets a setting ("env", "etag", "query parser", "trust proxy", "views", "view engine", "json spaces", ...). */
+        set(setting: string, val: any): this;
+        /** A setting, or the handlers of GET for a path. */
+        get: ((name: string) => any) & IRouterMatcher<this>;
+        param(name: string | string[], handler: RequestParamHandler): this;
+        /** The path the application is mounted at, through its parents. */
+        path(): string;
+        enabled(setting: string): boolean;
+        disabled(setting: string): boolean;
+        enable(setting: string): this;
+        disable(setting: string): this;
+        /** Renders a view: callback(err, html). */
+        render(name: string, options?: object, callback?: (err: Error, html: string) => void): void;
+        render(name: string, callback: (err: Error, html: string) => void): void;
+        /** Serves the application on uWS, with the arguments of Node's server.listen(); callback(err) once listening
+         * or failed. A port as a string of digits is a port, another string the path of a unix socket; the backlog
+         * is not used. */
+        listen(port: number | string, hostname: string, backlog: number, callback?: (error?: Error) => void): Server;
+        listen(port: number | string, hostname: string, callback?: (error?: Error) => void): Server;
+        listen(port: number | string, callback?: (error?: Error) => void): Server;
+        listen(callback?: (error?: Error) => void): Server;
+        listen(path: string, callback?: (error?: Error) => void): Server;
+        listen(options: ListenAddress, callback?: (error?: Error) => void): Server;
+        /** The router of the application, made when first used. */
+        router: Router;
+        settings: any;
+        /** Variables for all views of the application; res.locals has them too. */
+        locals: LocalsObj & Locals;
+        use: ApplicationRequestHandler<this>;
+        /** 'mount': mounted in a parent application. */
+        on: (event: 'mount', callback: (parent: Application) => void) => this;
+        /** The path, or paths, the application is mounted at. */
+        mountpath: string | string[];
+    }
+
+    /** What express() returns. */
+    export interface Express extends Application {
+        /** The prototype of this application's requests. */
+        request: Request;
+        /** The prototype of this application's responses. */
+        response: Response;
+    }
 }
-declare const express: Express & { [compression in 'DISABLED' | 'SHARED_COMPRESSOR' | 'SHARED_DECOMPRESSOR' | 'DEDICATED_COMPRESSOR' | 'DEDICATED_DECOMPRESSOR'
-    | 'DEDICATED_COMPRESSOR_3KB' | 'DEDICATED_COMPRESSOR_4KB' | 'DEDICATED_COMPRESSOR_8KB' | 'DEDICATED_COMPRESSOR_16KB' | 'DEDICATED_COMPRESSOR_32KB'
-    | 'DEDICATED_COMPRESSOR_64KB' | 'DEDICATED_COMPRESSOR_128KB' | 'DEDICATED_COMPRESSOR_256KB' | 'DEDICATED_DECOMPRESSOR_32KB'
-    | 'DEDICATED_DECOMPRESSOR_16KB' | 'DEDICATED_DECOMPRESSOR_8KB' | 'DEDICATED_DECOMPRESSOR_4KB' | 'DEDICATED_DECOMPRESSOR_2KB'
-    | 'DEDICATED_DECOMPRESSOR_1KB' | 'DEDICATED_DECOMPRESSOR_512B']: CompressOptions };
-export default express;
+}
+
+/* ---- What the declarations above are made of (not exported) ---- */
+
+declare global {
+    /** Where applications and middleware typings add to requests, responses, res.locals and applications, as with
+     * @types/express: declare global { namespace Express { interface Request { user?: User } } } */
+    namespace Express {
+        interface Request {}
+        interface Response {}
+        interface Locals {}
+        interface Application {}
+    }
+}
+
+interface GlobalRequest extends Express.Request {}
+interface GlobalResponse extends Express.Response {}
+interface GlobalLocals extends Express.Locals {}
+interface GlobalApplication extends Express.Application {}
+
+/* The name of a route parameter: up to a "/", "-" or "." */
+type Before<S extends string, Tail extends string> = S extends `${infer Head}${Tail}` ? Head : S;
+type ParameterName<S extends string> = Before<Before<Before<S, `/${string}`>, `-${string}`>, `.${string}`>;
+/* The parameters of a path without optional parts: the one after the first ":" (a string) or "*" (an array),
+ * and those of the rest of the path */
+type PathParameters<Path extends string> = string extends Path ? express.ParamsDictionary
+    : Path extends `${string}:${infer Rest}`
+        ? (ParameterName<Rest> extends never ? express.ParamsDictionary : { [P in ParameterName<Rest>]: string })
+            & (Rest extends `${ParameterName<Rest>}${infer Next}` ? express.RouteParameters<Next> : unknown)
+    : Path extends `${string}*${infer Rest}`
+        ? (ParameterName<Rest> extends never ? express.ParamsDictionary : { [P in ParameterName<Rest>]: string[] })
+            & (Rest extends `${ParameterName<Rest>}${infer Next}` ? express.RouteParameters<Next> : unknown)
+    : {};
+
+/* ---- Node's types, where the program has them ----
+ * Node's types are not a dependency of this package. In a program that has them (@types/node), requests,
+ * responses, sockets and the server of app.listen() are Node's types, as with @types/express, so that what
+ * takes Node's types (the typings of middleware, supertest, stream.pipeline) takes them: what the layer does not
+ * have of them is typed never, which makes using it an error. In a program without them, the imports at the top
+ * of the file fail (and are ignored), and these are the interfaces further below, the part the layer has. */
+
+/* An interface that extends what did not resolve has no members */
+interface NodeProbe extends NodeIncomingMessage {}
+type HasNode = keyof NodeProbe extends never ? false : true;
+
+type RequestBase = HasNode extends true ? NodeRequest : OwnRequest;
+type ResponseBase = HasNode extends true ? NodeResponse : OwnResponse;
+type SocketBase = HasNode extends true ? Partly<NodeSocket, SocketKeys | EmitterKeys> : OwnSocket;
+type ServerBase = HasNode extends true ? Partly<NodeServer, ServerKeys | EmitterKeys> : OwnServer;
+type EmitterBase = HasNode extends true ? NodeEventEmitter : OwnEmitter;
+/* What express.raw() reads, and the verify option of the parsers is given: a Buffer */
+type BodyBuffer = HasNode extends true ? NodeBuffer : Uint8Array;
+
+/* The members of T in K, the others typed never */
+type Partly<T, K> = { [P in keyof T]: P extends K ? T[P] : never };
+type EmitterKeys = 'addListener' | 'on' | 'once' | 'off' | 'removeListener' | 'removeAllListeners' | 'setMaxListeners' | 'getMaxListeners'
+    | 'listeners' | 'rawListeners' | 'emit' | 'listenerCount' | 'prependListener' | 'prependOnceListener' | 'eventNames';
+type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localPort' | 'readable' | 'writable' | 'destroyed' | 'address' | 'destroy'
+    | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref' | 'unref';
+type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'ref' | 'unref';
+
+interface NodeRequest extends NodeIncomingMessage {
+    socket: express.Socket;
+    connection: express.Socket;
+    /* not in the layer */
+    headersDistinct: never;
+    trailersDistinct: never;
+    signal: never;
+}
+
+interface NodeResponse extends NodeServerResponse {
+    /* made when first asked for, also after the response */
+    socket: express.Socket;
+    connection: express.Socket;
+    /* not in the layer: uWS writes the head */
+    strictContentLength: never;
+    chunkedEncoding: never;
+    shouldKeepAlive: never;
+    useChunkedEncodingByDefault: never;
+    writableAborted: never;
+    assignSocket: never;
+    detachSocket: never;
+    writeContinue: never;
+    writeEarlyHints: never;
+    writeInformation: never;
+    writeProcessing: never;
+    setHeaders: never;
+    addTrailers: never;
+}
+
+/* ---- Without Node's types: the part of them the layer has ---- */
+
+interface OwnEmitter {
+    addListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    on(event: string | symbol, listener: (...args: any[]) => void): this;
+    once(event: string | symbol, listener: (...args: any[]) => void): this;
+    off(event: string | symbol, listener: (...args: any[]) => void): this;
+    removeListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    removeAllListeners(event?: string | symbol): this;
+    prependListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    prependOnceListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    setMaxListeners(n: number): this;
+    getMaxListeners(): number;
+    listeners(event: string | symbol): Function[];
+    rawListeners(event: string | symbol): Function[];
+    emit(event: string | symbol, ...args: any[]): boolean;
+    listenerCount(event: string | symbol): number;
+    eventNames(): Array<string | symbol>;
+}
+
+/* The headers of a request as Node has them: names in lower case, set-cookie an array, others one string */
+interface OwnIncomingHeaders {
+    accept?: string | undefined;
+    'accept-encoding'?: string | undefined;
+    'accept-language'?: string | undefined;
+    'accept-patch'?: string | undefined;
+    'accept-ranges'?: string | undefined;
+    'access-control-allow-credentials'?: string | undefined;
+    'access-control-allow-headers'?: string | undefined;
+    'access-control-allow-methods'?: string | undefined;
+    'access-control-allow-origin'?: string | undefined;
+    'access-control-expose-headers'?: string | undefined;
+    'access-control-max-age'?: string | undefined;
+    'access-control-request-headers'?: string | undefined;
+    'access-control-request-method'?: string | undefined;
+    age?: string | undefined;
+    allow?: string | undefined;
+    'alt-svc'?: string | undefined;
+    authorization?: string | undefined;
+    'cache-control'?: string | undefined;
+    connection?: string | undefined;
+    'content-disposition'?: string | undefined;
+    'content-encoding'?: string | undefined;
+    'content-language'?: string | undefined;
+    'content-length'?: string | undefined;
+    'content-location'?: string | undefined;
+    'content-range'?: string | undefined;
+    'content-type'?: string | undefined;
+    cookie?: string | undefined;
+    date?: string | undefined;
+    etag?: string | undefined;
+    expect?: string | undefined;
+    expires?: string | undefined;
+    forwarded?: string | undefined;
+    from?: string | undefined;
+    host?: string | undefined;
+    'if-match'?: string | undefined;
+    'if-modified-since'?: string | undefined;
+    'if-none-match'?: string | undefined;
+    'if-unmodified-since'?: string | undefined;
+    'last-modified'?: string | undefined;
+    location?: string | undefined;
+    origin?: string | undefined;
+    pragma?: string | undefined;
+    'proxy-authenticate'?: string | undefined;
+    'proxy-authorization'?: string | undefined;
+    'public-key-pins'?: string | undefined;
+    range?: string | undefined;
+    referer?: string | undefined;
+    'retry-after'?: string | undefined;
+    'sec-fetch-dest'?: string | undefined;
+    'sec-fetch-mode'?: string | undefined;
+    'sec-fetch-site'?: string | undefined;
+    'sec-fetch-user'?: string | undefined;
+    'sec-websocket-accept'?: string | undefined;
+    'sec-websocket-extensions'?: string | undefined;
+    'sec-websocket-key'?: string | undefined;
+    'sec-websocket-protocol'?: string | undefined;
+    'sec-websocket-version'?: string | undefined;
+    'set-cookie'?: string[] | undefined;
+    'strict-transport-security'?: string | undefined;
+    tk?: string | undefined;
+    trailer?: string | undefined;
+    'transfer-encoding'?: string | undefined;
+    upgrade?: string | undefined;
+    'user-agent'?: string | undefined;
+    vary?: string | undefined;
+    via?: string | undefined;
+    warning?: string | undefined;
+    'www-authenticate'?: string | undefined;
+    [header: string]: string | string[] | undefined;
+}
+
+interface OwnOutgoingHeaders {
+    [header: string]: number | string | string[] | undefined;
+}
+
+/* A readable stream of the body */
+interface OwnRequest extends OwnEmitter {
+    aborted: boolean;
+    httpVersion: string;
+    httpVersionMajor: number;
+    httpVersionMinor: number;
+    /** The body has been received. */
+    complete: boolean;
+    socket: express.Socket;
+    connection: express.Socket;
+    headers: OwnIncomingHeaders;
+    /** Names and values, one after the other; the names in lower case. */
+    rawHeaders: string[];
+    trailers: { [key: string]: string | undefined };
+    rawTrailers: string[];
+    method?: string | undefined;
+    url?: string | undefined;
+    setTimeout(msecs: number, callback?: () => void): this;
+    readable: boolean;
+    readonly readableEnded: boolean;
+    destroyed: boolean;
+    read(size?: number): any;
+    setEncoding(encoding: string): this;
+    pause(): this;
+    resume(): this;
+    isPaused(): boolean;
+    pipe<T>(destination: T, options?: { end?: boolean | undefined }): T;
+    unpipe(destination?: any): this;
+    destroy(error?: Error): this;
+}
+
+/* A writable stream of the body */
+interface OwnResponse extends OwnEmitter {
+    statusCode: number;
+    statusMessage: string;
+    /** uWS writes the Date header in any case. */
+    sendDate: boolean;
+    readonly headersSent: boolean;
+    readonly finished: boolean;
+    readonly writable: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableNeedDrain: boolean;
+    readonly writableLength: number;
+    readonly writableHighWaterMark: number;
+    readonly writableObjectMode: boolean;
+    readonly writableCorked: number;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: Error | null;
+    socket: express.Socket;
+    connection: express.Socket;
+    setHeader(name: string, value: number | string | readonly string[]): this;
+    appendHeader(name: string, value: string | readonly string[]): this;
+    getHeader(name: string): number | string | string[] | undefined;
+    getHeaders(): OwnOutgoingHeaders;
+    getHeaderNames(): string[];
+    hasHeader(name: string): boolean;
+    removeHeader(name: string): void;
+    writeHead(statusCode: number, statusMessage?: string, headers?: OwnOutgoingHeaders | Array<string | string[]>): this;
+    writeHead(statusCode: number, headers?: OwnOutgoingHeaders | Array<string | string[]>): this;
+    flushHeaders(): void;
+    /** Writes a part of the body; false when uWS holds more than it can send, until 'drain'. */
+    write(chunk: any, callback?: (error: Error | null | undefined) => void): boolean;
+    write(chunk: any, encoding: string, callback?: (error: Error | null | undefined) => void): boolean;
+    end(callback?: () => void): this;
+    end(chunk: any, callback?: () => void): this;
+    end(chunk: any, encoding: string, callback?: () => void): this;
+    cork(): void;
+    uncork(): void;
+    setDefaultEncoding(encoding: string): this;
+    setTimeout(msecs: number, callback?: () => void): this;
+    destroy(error?: Error): this;
+}
+
+interface OwnSocket extends OwnEmitter {
+    readonly remoteAddress: string | undefined;
+    readonly remotePort: number | undefined;
+    /** "IPv4" or "IPv6". */
+    readonly remoteFamily: string | undefined;
+    readonly localPort: number | undefined;
+    readable: boolean;
+    writable: boolean;
+    destroyed: boolean;
+    /** The address the server listens at. */
+    address(): OwnAddressInfo | {};
+    /** Closes the connection. */
+    destroy(error?: Error): this;
+    setTimeout(msecs: number, callback?: () => void): this;
+    setNoDelay(noDelay?: boolean): this;
+    setKeepAlive(enable?: boolean, initialDelay?: number): this;
+    ref(): this;
+    unref(): this;
+}
+
+interface OwnAddressInfo {
+    address: string;
+    family: string;
+    port: number;
+}
+
+interface OwnServer extends OwnEmitter {
+    listen(port?: number, hostname?: string, backlog?: number, listeningListener?: () => void): this;
+    listen(port?: number, hostname?: string, listeningListener?: () => void): this;
+    listen(port?: number, backlog?: number, listeningListener?: () => void): this;
+    listen(port?: number, listeningListener?: () => void): this;
+    listen(path: string, listeningListener?: () => void): this;
+    listen(options: express.ListenAddress, listeningListener?: () => void): this;
+    readonly listening: boolean;
+    /** { address, family, port }, the path of a unix socket, or null when not listening. */
+    address(): OwnAddressInfo | string | null;
+    /** Stops listening; the connections are closed once the requests in flight are answered, then 'close'. */
+    close(callback?: (err?: Error) => void): this;
+    closeAllConnections(): void;
+    closeIdleConnections(): void;
+    ref(): this;
+    unref(): this;
+    on(event: 'listening' | 'close', listener: () => void): this;
+    on(event: 'error', listener: (err: Error) => void): this;
+    on(event: string | symbol, listener: (...args: any[]) => void): this;
+    once(event: 'listening' | 'close', listener: () => void): this;
+    once(event: 'error', listener: (err: Error) => void): this;
+    once(event: string | symbol, listener: (...args: any[]) => void): this;
+}
+
+export = express;
