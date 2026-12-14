@@ -150,6 +150,33 @@ const app = uWS.App().use('/r/*', (res, req) => {
     },
 });
 
+/* Parity: what the addon does where Bun on its own would do otherwise */
+app.get('/parity/:first/:second', (res, req) => {
+    res.end(JSON.stringify([req.getHeader('X-One'), req.getHeader('x one'), req.getParameter(1.5), req.getParameter(NaN)]));
+}).get('/parity-walked/:a/:a', (res, req) => {
+    res.end(JSON.stringify([req.getParameter(1.5), req.getParameter(0)]));
+}).get('/parity-head/:id', (res) => res.end('get')).head('/parity-head/me', (res) => res.end());
+
+/* the status line only: the addon sends a body with an answer to HEAD, which http.request() takes for an error */
+function statusLine(method, path) {
+    return new Promise((resolve, reject) => {
+        let answer = '';
+        const socket = require('net').connect(port, '127.0.0.1', () => socket.write(`${method} ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+        socket.on('data', (chunk) => { answer += chunk.toString('latin1'); });
+        socket.on('close', () => resolve(answer.slice(0, answer.indexOf('\r\n')))).on('error', reject);
+    });
+}
+
+async function parity() {
+    /* no HEAD route for the url: Bun would answer with the GET one */
+    check('parity: HEAD where only GET has a route', (await statusLine('HEAD', '/parity-head/x')).split(' ')[1], '404');
+    check('parity: HEAD where it has a route', (await statusLine('HEAD', '/parity-head/me')).split(' ')[1], '200');
+    const read = async (path) => (await request('GET', path, undefined, { 'X-One': '1' })).body.toString();
+    check('parity: getHeader() with a key not in lower case, or no header name; getParameter() of a fraction, of NaN',
+        await read('/parity/one/two'), '["","","two","one"]');
+    check('parity: getParameter() of a fraction, on a pattern Bun does not match', await read('/parity-walked/one/two'), '["two","one"]');
+}
+
 async function routing() {
     const at = async (path, method = 'GET') => {
         const response = await request(method, path);
@@ -263,6 +290,8 @@ async function run() {
     check('ws: messages', messages.join(' | '),
         'text:{"subscribed":true,"topics":["room"],"userData":true} | text:echo | binary:bytes | text:published | closed:4000 bye');
     check('ws: close handler', wsClosed, '4000 bye Invalid access of closed uWS.WebSocket/SSLWebSocket.');
+
+    await parity();
 }
 
 app.listen(port, async (token) => {

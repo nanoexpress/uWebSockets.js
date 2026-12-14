@@ -21,6 +21,8 @@ const STREAM_HIGH_WATER_MARK = 256 * 1024;
 const NATIVE_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
 const NOT_FOUND = '<html><body><h1>File Not Found</h1><hr><i>uWebSockets/20 Server</i></body></html>';
+/* cloned for each request no route takes: cheaper than a Response made from a string and an init */
+const NOT_FOUND_RESPONSE = new Response(NOT_FOUND, { status: 404 });
 const REQ_INVALID = 'uWS.HttpRequest must not be accessed after await or route handler return. See documentation for uWS.HttpRequest and consult the user manual.';
 const RES_INVALID = 'uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback, or after a successful response. See documentation for uWS.HttpResponse and consult the user manual.';
 const WS_INVALID = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
@@ -28,26 +30,171 @@ const NO_RESPONSE = 'Returning from a request handler without responding or atta
 const ROUTES_LOCKED = 'Routes cannot be changed from inside a uWS.App.use handler.';
 const ASYNC_USE = 'Error: An async uWS.App.use handler must attach uWS.HttpResponse.onAborted before its first await, and respond. The request was closed.';
 
+/* a string as an ArrayBuffer: encoded into a reused buffer and sliced out, which is cheaper than
+ * the .buffer of what encode() returns. A string of up to 5461 code units needs at most 16384 bytes */
+const scratch = new Uint8Array(16384);
+const arrayBufferOf = (string) => {
+    if (string.length > 5461) return encoder.encode(string).buffer;
+    return scratch.buffer.slice(0, encoder.encodeInto(string, scratch).written);
+};
+
 const text = (value) => (typeof value === 'string' ? value : decoder.decode(value));
 
 /* a copy: the caller may reuse its buffer once the call returns */
 const bytes = (value) => {
     if (typeof value === 'string') return encoder.encode(value);
-    if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+    /* new Uint8Array(bytes) copies too, and costs less than ArrayBuffer.prototype.slice on Bun */
+    if (value instanceof Uint8Array) return new Uint8Array(value);
+    if (value instanceof ArrayBuffer) return new Uint8Array(new Uint8Array(value));
     return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
 };
 
 const arrayBuffer = (chunk) => (chunk.byteLength === chunk.buffer.byteLength
     ? chunk.buffer : chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
 
+/* the end of the digits of base 10 (16 when hex) from at, -1 past 4 digits or a value over 255 */
+const digitsEnd = (address, at, hex) => {
+    let end = at;
+    for (let code = address.charCodeAt(end); end - at < 5; code = address.charCodeAt(++end)) {
+        if (!((code >= 48 && code <= 57) || (hex && ((code >= 97 && code <= 102) || (code >= 65 && code <= 70))))) break;
+    }
+    return end - at === 5 || (!hex && end - at > 3) || (!hex && Number(address.slice(at, end)) > 255) ? -1 : end;
+};
+
+/* addressText of a well formed address in one pass over it, null for any other */
+const addressTextFast = (address) => {
+    const length = address.length;
+    /* the groups before "::", and after it once there is one */
+    let head = '';
+    let tail = null;
+    let count = 0;
+    let at = 0;
+    if (address.startsWith('::')) {
+        tail = '';
+        at = 2;
+    }
+    while (at < length) {
+        const end = digitsEnd(address, at, true);
+        if (end === -1 || end === at) return null;
+        let group;
+        if (address.charCodeAt(end) === 46) {
+            /* the last 32 bits as a dotted quad */
+            let quad = 0;
+            for (let i = 0, from = at; i < 4; i++) {
+                const to = digitsEnd(address, from, false);
+                if (to === -1 || to === from || (i < 3 ? address.charCodeAt(to) !== 46 : to !== length)) return null;
+                quad = quad * 256 + Number(address.slice(from, to));
+                from = to + 1;
+            }
+            const high = (quad >>> 16).toString(16);
+            const low = (quad & 0xffff).toString(16);
+            group = `${'0000'.slice(high.length)}${high}:${'0000'.slice(low.length)}${low}`;
+            count += 2;
+            at = length;
+        } else {
+            group = '0000'.slice(end - at) + address.slice(at, end);
+            count++;
+            at = end;
+            if (at < length) {
+                if (address.charCodeAt(at) !== 58) return null;
+                at++;
+                if (address.charCodeAt(at) === 58) {
+                    if (tail !== null) return null;
+                    head += (head === '' ? '' : ':') + group;
+                    tail = '';
+                    at++;
+                    continue;
+                }
+                if (at === length) return null;
+            }
+        }
+        if (tail === null) head += (head === '' ? '' : ':') + group;
+        else tail += (tail === '' ? '' : ':') + group;
+    }
+    if (tail === null) return head;
+    const zeros = 8 - count;
+    if (zeros < 0) return null;
+    let text = head;
+    for (let i = 0; i < zeros; i++) text += text === '' ? '0000' : ':0000';
+    return tail === '' ? text : text === '' ? tail : `${text}:${tail}`;
+};
+
 /* "::ffff:127.0.0.1" the way the addon writes it: all eight groups, four digits each */
 const addressText = (address) => {
     if (!address.includes(':')) return address;
+    const fast = addressTextFast(address);
+    if (fast !== null) return fast;
     const v4 = address.includes('.') ? address.slice(address.lastIndexOf(':') + 1).split('.').map(Number) : null;
     const groups = v4 ? `${address.slice(0, address.lastIndexOf(':') + 1)}${(v4[0] << 8 | v4[1]).toString(16)}:${(v4[2] << 8 | v4[3]).toString(16)}` : address;
     const [head, tail] = groups.split('::').map((part) => (part ? part.split(':') : []));
     const all = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
     return all.map((group) => group.padStart(4, '0')).join(':');
+};
+
+/* addressText encoded, by address: a client asks from the same address again and again. Bounded */
+const addressBuffers = new Map();
+const addressBuffer = (address) => {
+    let buffer = addressBuffers.get(address);
+    if (buffer === undefined) {
+        if (addressBuffers.size === 1024) addressBuffers.clear();
+        addressBuffers.set(address, buffer = arrayBufferOf(addressText(address)));
+    }
+    /* a copy: the caller may write to it */
+    return buffer.slice(0);
+};
+
+/* a name or value of a query as URLSearchParams decodes it, null when only URLSearchParams can */
+const queryDecoded = (part) => {
+    if (part.includes('+')) part = part.replaceAll('+', ' ');
+    if (!part.includes('%')) return part;
+    try {
+        return decodeURIComponent(part);
+    } catch {
+        return null;
+    }
+};
+
+/* new URLSearchParams(query).get(key) ?? undefined, without building the list: the pairs are walked
+ * in place and only a name that can decode to the key is decoded */
+const queryValue = (query, key) => {
+    /* lone surrogates become U+FFFD there */
+    if (typeof key !== 'string' || !key.isWellFormed() || !query.isWellFormed()) return new URLSearchParams(query).get(key) ?? undefined;
+    const length = query.length;
+    const keyLength = key.length;
+    const encoded = query.includes('%') || query.includes('+');
+    /* a name that is the key as it is decodes to it only when neither has any of "%+" */
+    const plainKey = !encoded || !(key.includes('%') || key.includes('+'));
+    /* one leading "?" is dropped */
+    let start = query.charCodeAt(0) === 63 ? 1 : 0;
+    let equals = -1;
+    while (start < length) {
+        let end = query.indexOf('&', start);
+        if (end === -1) end = length;
+        if (end !== start) {
+            if (equals < start) {
+                equals = query.indexOf('=', start);
+                if (equals === -1) equals = length;
+            }
+            const nameEnd = equals < end ? equals : end;
+            const nameLength = nameEnd - start;
+            let match = plainKey && nameLength === keyLength && query.startsWith(key, start);
+            /* decoding never makes a name longer */
+            if (!match && encoded && nameLength >= keyLength) {
+                const name = queryDecoded(query.slice(start, nameEnd));
+                if (name === null) return new URLSearchParams(query).get(key) ?? undefined;
+                match = name === key;
+            }
+            if (match) {
+                if (nameEnd === end) return '';
+                const value = query.slice(nameEnd + 1, end);
+                if (!encoded) return value;
+                const decoded = queryDecoded(value);
+                return decoded === null ? new URLSearchParams(query).get(key) ?? undefined : decoded;
+            }
+        }
+        start = end + 1;
+    }
+    return undefined;
 };
 
 /* a response that resets the connection */
@@ -56,13 +203,41 @@ const closedResponse = () => new Response(new ReadableStream({ start(controller)
 /* The matching tree of HttpRouter.h. One handler per node; a handler returns true when the request is
  * taken and false when the next one is to be tried */
 class Node {
-    constructor(name, high) {
+    constructor(name, high, wildcardsFirst) {
         this.name = name;
+        /* 0 static, 1 parameter, 2 wildcard: a number is compared, not the name */
+        this.kind = name === '*' ? 2 : name === ':' ? 1 : 0;
         this.high = high;
+        /* where it stands among the children of its parent, see addHandler() */
+        this.rank = (high ? 0 : 3) + (wildcardsFirst ? 2 - this.kind : this.kind);
         this.children = [];
+        /* the children again, for a pattern: the static ones by name, and the others */
+        this.statics = new Map();
+        this.others = [];
         this.handler = null;
     }
 }
+
+const NONE = [];
+/* a node with more static children than this finds the one of a segment by its name */
+const WIDE = 16;
+
+const insert = (children, child) => {
+    let at = children.length;
+    while (at > 0 && children[at - 1].rank > child.rank) at--;
+    children.splice(at, 0, child);
+};
+
+/* the children a static segment of a pattern can meet, in their order: a pattern does not look
+ * through every static child of a node, of which there may be thousands */
+const childrenFor = (node, name) => {
+    const named = node.statics.get(name);
+    const others = node.others;
+    if (named === undefined) return others;
+    if (others.length === 0) return named;
+    const children = named.concat(others);
+    return children.sort((a, b) => a.rank - b.rank);
+};
 
 /* "/user/:id" is ["user", ":"], the names are kept by the handler */
 const segmentsOf = (pattern) => pattern.split('/').slice(1).map((segment) => (segment[0] === ':' ? ':' : segment));
@@ -91,69 +266,136 @@ const isNative = (pattern) => {
 
 /* Upgrade routes first. Then static, parameter, wildcard; the tree of use() the other way around */
 function addHandler(tree, pattern, handler, high, wildcardsFirst) {
-    const rank = (node) => {
-        const kind = node.name === '*' ? 2 : node.name === ':' ? 1 : 0;
-        return (node.high ? 0 : 3) + (wildcardsFirst ? 2 - kind : kind);
-    };
     let node = tree;
     for (const name of segmentsOf(pattern)) {
-        let child = node.children.find((c) => c.name === name && c.high === high);
+        const named = name === '*' || name === ':' ? node.others : node.statics.get(name);
+        let child = named === undefined ? undefined : named.find((c) => c.name === name && c.high === high);
         if (!child) {
-            child = new Node(name, high);
-            let at = 0;
-            while (at < node.children.length && rank(node.children[at]) <= rank(child)) at++;
-            node.children.splice(at, 0, child);
+            child = new Node(name, high, wildcardsFirst);
+            insert(node.children, child);
+            if (named !== undefined) insert(named, child);
+            else node.statics.set(name, [child]);
         }
         node = child;
     }
     node.handler = handler;
 }
 
-function runHandlers(node, segments, at, res, req) {
-    if (at === segments.length) {
+/* where each parameter segment starts and ends in the path that runHandlers walks, in the order of
+ * the parameters of the handler it calls: getParameter() then only slices */
+const bounds = [];
+
+/* at is where a segment starts in the path, past its end when there is none left. The path is
+ * not split: a request that reads no parameter needs no array of its segments */
+function runHandlers(node, path, at, res, req) {
+    if (at > path.length) {
         return node.handler !== null && node.handler(res, req);
     }
-    const segment = segments[at];
+    let end = path.indexOf('/', at);
+    if (end === -1) end = path.length;
+    if (node.statics.size > WIDE) {
+        /* not through every static child: those of the name of the segment, and the others, in their order */
+        const named = node.statics.get(path.slice(at, end)) ?? NONE;
+        const others = node.others;
+        let i = 0;
+        let j = 0;
+        while (i < named.length || j < others.length) {
+            const child = j === others.length || (i < named.length && named[i].rank < others[j].rank) ? named[i++] : others[j++];
+            const kind = child.kind;
+            if (kind === 2) {
+                if (child.handler !== null && child.handler(res, req)) return true;
+            } else if (kind === 0) {
+                if (runHandlers(child, path, end + 1, res, req)) return true;
+            } else if (end !== at) {
+                bounds.push(at, end);
+                if (runHandlers(child, path, end + 1, res, req)) return true;
+                bounds.length -= 2;
+            }
+        }
+        return false;
+    }
     const children = node.children;
     for (let i = 0; i < children.length; i++) {
         const child = children[i];
-        const name = child.name;
-        if (name === '*') {
+        const kind = child.kind;
+        if (kind === 2) {
             if (child.handler !== null && child.handler(res, req)) return true;
-        } else if (name === ':' ? segment.length !== 0 : name === segment) {
-            if (runHandlers(child, segments, at + 1, res, req)) return true;
+        } else if (kind === 1) {
+            if (end !== at) {
+                bounds.push(at, end);
+                if (runHandlers(child, path, end + 1, res, req)) return true;
+                bounds.length -= 2;
+            }
+        } else if (child.name.length === end - at && path.startsWith(child.name, at)) {
+            if (runHandlers(child, path, end + 1, res, req)) return true;
+        }
+    }
+    return false;
+}
+
+/* a segment that request.url leaves as it is, and that a decoded parameter can be compared with */
+const PLAIN = /^(?!\.\.?$)[\w.~-]*$/;
+
+/* whether a handler below the node may be called for a url that matches the segments of a pattern */
+function reaches(node, segments, at) {
+    if (at === segments.length) return node.handler !== null;
+    const segment = segments[at];
+    const wildcard = segment === '*';
+    /* of the static children, a static segment has those of its name */
+    const children = wildcard || segment === ':' ? node.children : childrenFor(node, segment);
+    for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (child.kind === 2) {
+            if (child.handler !== null) return true;
+        } else if (wildcard || reaches(child, segments, at + 1)) {
+            return true;
         }
     }
     return false;
 }
 
 /* The handlers runHandlers would call for every url that matches the segments of a pattern, in its
- * order, were none to take the request. False when that depends on the url: a parameter or a
- * wildcard of the pattern where the tree has a segment that only some urls have */
-function collectHandlers(node, segments, at, handlers) {
+ * order, were none to take the request. False when that depends on the url: a wildcard of the
+ * pattern where the tree has a segment that only some urls have. A parameter of the pattern where
+ * the tree has such a segment is left to guards, when given: by index of the segment, the values
+ * of the parameter for which the handlers are others */
+function collectHandlers(node, segments, at, handlers, guards) {
     if (at === segments.length) {
         if (node.handler !== null) handlers.push(node.handler);
         return true;
     }
     const segment = segments[at];
-    for (const child of node.children) {
-        if (child.name === '*') {
+    const wildcard = segment === '*';
+    const parameter = segment === ':';
+    /* of the static children, a static segment has those of its name */
+    const children = wildcard || parameter ? node.children : childrenFor(node, segment);
+    for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const kind = child.kind;
+        if (kind === 2) {
             if (child.handler !== null) handlers.push(child.handler);
-        } else if (segment === '*' || (segment === ':' && child.name !== ':')) {
+        } else if (wildcard) {
             return false;
-        } else if (segment === ':' || (child.name === ':' ? segment.length !== 0 : child.name === segment)) {
-            if (!collectHandlers(child, segments, at + 1, handlers)) return false;
+        } else if (parameter && kind === 0) {
+            if (guards === null || !PLAIN.test(child.name)) return false;
+            let names = guards.get(at);
+            if (names === undefined) guards.set(at, names = new Set());
+            if (reaches(child, segments, at + 1)) names.add(child.name);
+        } else if (parameter || kind === 0 || segment.length !== 0) {
+            if (!collectHandlers(child, segments, at + 1, handlers, guards)) return false;
         }
     }
     return true;
 }
 
 class HttpRequest {
-    /* url and segments are known ahead for a static route that Bun matched, see _routes() */
-    constructor(request, url, segments) {
+    /* url and segments are known ahead for a static route that Bun matched, see _routes(). Walked
+     * when runHandlers matches it, which keeps the bounds of its parameters */
+    constructor(request, url, segments, walked) {
         this._request = request;
         this._url = url;
         this._segments = segments;
+        this._walked = walked;
         /* null until the url is read, undefined when it has none */
         this._query = null;
         /* parametersOf() the pattern of the handler that is running */
@@ -179,15 +421,37 @@ class HttpRequest {
     }
 
     getHeader(lowerCaseKey) {
-        return this._live().headers.get(text(lowerCaseKey)) ?? '';
+        const headers = this._live().headers;
+        const key = text(lowerCaseKey);
+        /* as the addon, which compares the key as it is with lower case names: a key with an upper case
+         * letter, or one that is no header name, matches none (Bun's get() matches the first, throws on the second) */
+        if (key !== key.toLowerCase()) return '';
+        try {
+            return headers.get(key) ?? '';
+        } catch {
+            return '';
+        }
     }
 
     getParameter(index) {
         this._live();
         const pattern = this._pattern;
+        /* a name, or a number made an unsigned integer as the addon does (1.5 is 1) */
         if (typeof index !== 'number') index = pattern.names?.[text(index)];
+        else index >>>= 0;
         const at = pattern.at[index];
-        return at === undefined ? '' : (this._segments ??= this.getUrl().split('/'))[at];
+        if (at === undefined) return '';
+        if (this._segments !== null) return this._segments[at];
+        const url = this.getUrl();
+        if (this._walked) return url.slice(bounds[2 * index], bounds[2 * index + 1]);
+        /* a route that Bun matched: cut out the one segment rather than split the url */
+        let start = 0;
+        for (let i = 0; i < at; i++) {
+            start = url.indexOf('/', start) + 1;
+            if (start === 0) return undefined;
+        }
+        const end = url.indexOf('/', start);
+        return end === -1 ? url.slice(start) : url.slice(start, end);
     }
 
     getUrl() {
@@ -196,7 +460,18 @@ class HttpRequest {
     }
 
     getMethod() {
-        return this._live().method.toLowerCase();
+        const method = this._live().method;
+        /* toLowerCase() makes a new string each time, the usual methods need none */
+        switch (method) {
+            case 'GET': return 'get';
+            case 'POST': return 'post';
+            case 'PUT': return 'put';
+            case 'DELETE': return 'delete';
+            case 'PATCH': return 'patch';
+            case 'HEAD': return 'head';
+            case 'OPTIONS': return 'options';
+        }
+        return method.toLowerCase();
     }
 
     getCaseSensitiveMethod() {
@@ -207,7 +482,7 @@ class HttpRequest {
         this._live();
         if (this._query === null) this._parse();
         if (key === undefined || this._query === undefined) return this._query;
-        return new URLSearchParams(this._query).get(key) ?? undefined;
+        return queryValue(this._query, key);
     }
 
     forEach(cb) {
@@ -233,11 +508,6 @@ class HttpResponse {
         /* the answer, while the handlers run. Once fetch has returned a promise, _resolve takes it */
         this._response = undefined;
         this._resolve = null;
-        /* of the body stream that write() and tryEnd() start */
-        this._controller = null;
-        this._offset = 0;
-        this._onWritable = null;
-        this._blocked = false;
     }
 
     _open() {
@@ -311,9 +581,29 @@ class HttpResponse {
             if (body !== undefined) this._enqueue(this._controller, body);
             this._controller.close();
         } else {
-            this._respond(new Response(body, this._init()));
+            this._respond(this._whole(body));
         }
         return this;
+    }
+
+    /* Appending to the headers of the Response is cheaper on Bun than a headers array in its init,
+     * and gives the same headers. Not for a body that brings a content-type of its own (Blob,
+     * FormData, URLSearchParams): an appended one would join it instead of replacing it */
+    _whole(body) {
+        const headers = this._headers;
+        if (headers === undefined || !(body === undefined || typeof body === 'string' || body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+            return new Response(body, this._init());
+        }
+        let response;
+        try {
+            response = this._status === 200 ? new Response(body) : new Response(body, { status: this._status });
+        } catch (e) {
+            /* the error of the init with the headers, which reports a bad header before a bad status */
+            return new Response(body, this._init());
+        }
+        const target = response.headers;
+        for (let i = 0; i < headers.length; i++) target.append(headers[i][0], headers[i][1]);
+        return response;
     }
 
     endWithoutBody(reportedContentLength, closeConnection) {
@@ -374,11 +664,12 @@ class HttpResponse {
         this._open();
         const request = this._request;
         const length = request.headers.get('content-length');
-        if (request.body === null) {
+        if (length !== null && Number(length) <= WHOLE_BODY_LIMIT) {
+            /* not request.body first: making that stream costs more than the read. A request without
+             * a body reads as empty. One that fails is reported by onAborted() */
+            request.arrayBuffer().then((body) => handler(body.byteLength === 0 ? EMPTY : body, true), () => {});
+        } else if (request.body === null) {
             queueMicrotask(() => handler(EMPTY, true));
-        } else if (length !== null && Number(length) <= WHOLE_BODY_LIMIT) {
-            /* a request that fails is reported by onAborted() */
-            request.arrayBuffer().then((body) => handler(body, true), () => {});
         } else {
             (async () => {
                 /* one behind, to know which is the last */
@@ -406,7 +697,7 @@ class HttpResponse {
     getRemoteAddressAsText() {
         this._open();
         const address = this._server.requestIP(this._request);
-        return encoder.encode(address === null ? '' : addressText(address.address)).buffer;
+        return address === null ? encoder.encode('').buffer : addressBuffer(address.address);
     }
 
     getRemotePort() {
@@ -435,6 +726,16 @@ class HttpResponse {
         return this;
     }
 }
+
+/* of the body stream that write() and tryEnd() start: most responses have none, so these are
+ * defaults the constructor does not set */
+HttpResponse.prototype._controller = null;
+HttpResponse.prototype._offset = 0;
+HttpResponse.prototype._onWritable = null;
+HttpResponse.prototype._blocked = false;
+
+/* the socket whose message handler runs: Bun has corked it for the handler already */
+let corked = null;
 
 /* What a behavior of ws() is called with: the user data of upgrade() is copied onto it, as it is by the addon */
 class WebSocket {
@@ -486,11 +787,12 @@ class WebSocket {
         return true;
     }
 
+    /* Bun's unsubscribe tells whether the socket was subscribed; isSubscribed throws for an empty
+     * topic with its own message */
     unsubscribe(topic) {
         const socket = this.#live();
-        const subscribed = socket.isSubscribed(text(topic));
-        socket.unsubscribe(text(topic));
-        return subscribed;
+        const name = text(topic);
+        return name === '' ? socket.isSubscribed(name) : socket.unsubscribe(name);
     }
 
     isSubscribed(topic) {
@@ -505,13 +807,23 @@ class WebSocket {
         return this.#live().publish(text(topic), frame(message, isBinary), compress) > 0;
     }
 
+    /* Bun calls the message handler with its socket corked already (uWS's cork() of the socket that
+     * holds the cork returns at once): cork() of that socket in there only runs cb, without the round
+     * trip through Bun's cork */
     cork(cb) {
-        this.#live().cork(cb);
+        const socket = this.#live();
+        if (socket === corked) {
+            cb();
+        } else {
+            /* corking another socket uncorks the one of the handler */
+            corked = null;
+            socket.cork(cb);
+        }
         return this;
     }
 
     getRemoteAddressAsText() {
-        return encoder.encode(addressText(this.#live().remoteAddress)).buffer;
+        return addressBuffer(this.#live().remoteAddress);
     }
 
     getUserData() {
@@ -539,8 +851,13 @@ const websocketHandlers = (behavior = {}) => ({
     message(socket, message) {
         const handler = socket.data.behavior.message;
         if (handler === undefined) return;
-        if (typeof message === 'string') handler(socket.data.ws, encoder.encode(message).buffer, false);
-        else handler(socket.data.ws, message, true);
+        corked = socket;
+        try {
+            if (typeof message === 'string') handler(socket.data.ws, arrayBufferOf(message), false);
+            else handler(socket.data.ws, message, true);
+        } finally {
+            corked = null;
+        }
     },
     drain(socket) {
         socket.data.behavior.drain?.(socket.data.ws);
@@ -554,7 +871,7 @@ const websocketHandlers = (behavior = {}) => ({
     close(socket, code, reason) {
         const { ws, behavior } = socket.data;
         ws._set(null);
-        behavior.close?.(ws, code, encoder.encode(reason ?? '').buffer);
+        behavior.close?.(ws, code, arrayBufferOf(reason ?? ''));
     },
 });
 
@@ -568,8 +885,11 @@ class TemplatedApp {
         this._any = null;
         /* the handlers of use() by pattern */
         this._uses = new Map();
-        /* the patterns Bun matches itself, see _routes() */
-        this._native = new Set();
+        /* the patterns Bun matches itself and what _routes() keeps of each */
+        this._native = new Map();
+        /* the routes Bun is given, and those to compile anew by pattern: null is all of them */
+        this._table = {};
+        this._stale = null;
         this._locked = false;
         this._behavior = undefined;
         this._servers = [];
@@ -577,14 +897,21 @@ class TemplatedApp {
     }
 
     _handle(request, server) {
+        const tree = this._methods.get(request.method);
+        const early = this._early.children.length !== 0;
+        /* no handler for the method anywhere: not found, whatever the url, which is not read */
+        if (tree === undefined && this._any === null && !early) return NOT_FOUND_RESPONSE.clone();
         const res = new HttpResponse(request, server);
-        const req = new HttpRequest(request, null, null);
+        const req = new HttpRequest(request, null, null, true);
+        bounds.length = 0;
         let handled;
         try {
-            const segments = req._segments = (req._url = req._parse()).split('/');
-            handled = (this._early.children.length !== 0 && runHandlers(this._early, segments, 1, res, req))
-                || this._route(this._methods.get(request.method), segments, res, req)
-                || this._route(this._any, segments, res, req);
+            const path = req._url = req._parse();
+            /* past the first slash, as the segments are those of path.split('/') from the second on */
+            const at = (path.indexOf('/') + 1) || path.length + 1;
+            handled = (early && runHandlers(this._early, path, at, res, req))
+                || this._route(tree, path, at, res, req)
+                || this._route(this._any, path, at, res, req);
         } catch (e) {
             handled = this._threw(res, e);
         }
@@ -594,31 +921,110 @@ class TemplatedApp {
     /* A pattern is a route of Bun.serve where the handlers the router would call are the same for
      * every url that Bun matches to it: then request.url is not read and the tree is not walked.
      * Which pattern Bun picks among those that match does not matter, only that the url matches it.
-     * Everything else comes through fetch */
+     * Where the handlers are others for some values of a parameter, as with "/user/:id" next to
+     * "/user/me", the route is for the rest: Bun has the parameters, decoded, at no cost. Those
+     * values come through fetch, and so does a value that request.url would not leave in its
+     * segment: Bun matches the path as it was sent. Everything else comes through fetch too */
     _routes() {
-        const routes = {};
-        for (const pattern of this._native) {
-            const segments = segmentsOf(pattern);
-            segments.unshift('');
-            const fixed = !segments.includes(':') && !segments.includes('*');
-            for (const method of NATIVE_METHODS) {
-                const handlers = [];
-                const trees = [this._early, this._methods.get(method), this._any];
-                if (!trees.every((tree) => tree == null || collectHandlers(tree, segments, 1, handlers))) continue;
-                (routes[pattern] ??= {})[method] = (request, server) => {
-                    const res = new HttpResponse(request, server);
-                    const req = fixed ? new HttpRequest(request, pattern, segments) : new HttpRequest(request, null, null);
-                    let handled = false;
-                    try {
-                        for (let i = 0; i < handlers.length && !handled; i++) handled = handlers[i](res, req);
-                    } catch (e) {
-                        handled = this._threw(res, e);
-                    }
-                    return this._answer(res, req, handled);
-                };
-            }
+        const stale = this._stale;
+        if (stale === null) {
+            this._table = {};
+            for (const pattern of this._native.keys()) this._compile(pattern, NATIVE_METHODS);
+        } else {
+            for (const [pattern, methods] of stale) this._compile(pattern, methods);
         }
-        return routes;
+        /* while it listens, only what a change may reach is compiled anew: see _touched() */
+        this._stale = this._servers.length !== 0 ? new Map() : null;
+        return this._table;
+    }
+
+    /* the route of a pattern for the methods given: the others are kept */
+    _compile(pattern, methods) {
+        const { segments, names, fixed, plain } = this._native.get(pattern);
+        const guards = plain && !fixed ? new Map() : null;
+        /* nothing is registered that a request could come to, whatever its method */
+        const bare = this._any === null && this._early.children.length === 0;
+        /* a new object: the one Bun was given is not changed */
+        const entry = methods === NATIVE_METHODS ? {} : { ...this._table[pattern] };
+        if (entry.HEAD === this._fetch) delete entry.HEAD;
+        for (const method of methods) {
+            const handlers = [];
+            if (guards !== null) guards.clear();
+            const trees = [this._early, this._methods.get(method), this._any];
+            /* Not a route either where fetch answers the same and Bun would only have more to
+             * register: a method without any handler in the app, as every url is then not
+             * found, and no handler for a static pattern that request.url leaves as it is */
+            if ((bare && trees[1] === undefined) || !trees.every((tree) => tree == null || collectHandlers(tree, segments, 1, handlers, guards))
+                || (handlers.length === 0 && fixed && plain)) {
+                delete entry[method];
+                continue;
+            }
+            const run = (request, server) => {
+                const res = new HttpResponse(request, server);
+                const req = fixed ? new HttpRequest(request, pattern, segments, false) : new HttpRequest(request, null, null, false);
+                let handled = false;
+                try {
+                    for (let i = 0; i < handlers.length && !handled; i++) handled = handlers[i](res, req);
+                } catch (e) {
+                    handled = this._threw(res, e);
+                }
+                return this._answer(res, req, handled);
+            };
+            if (guards === null || guards.size === 0) {
+                entry[method] = run;
+                continue;
+            }
+            /* the name of every parameter, and the values that are not for this route */
+            const checks = [];
+            segments.forEach((segment, at) => {
+                if (segment === ':') checks.push(names[at].slice(1), (guards.get(at) ?? new Set()).add('.').add('..'));
+            });
+            entry[method] = (request, server) => {
+                const params = request.params;
+                for (let i = 0; i < checks.length; i += 2) {
+                    const value = params[checks[i]];
+                    if (typeof value !== 'string' || checks[i + 1].has(value) || value.includes('\\')) return this._handle(request, server);
+                }
+                return run(request, server);
+            };
+        }
+        /* Bun gives a HEAD request to the handler of GET where there is none of HEAD */
+        if (entry.GET !== undefined) entry.HEAD ??= this._fetch;
+        let any = false;
+        for (const method in entry) any = true;
+        if (any) this._table[pattern] = entry;
+        else if (this._table[pattern] !== undefined) delete this._table[pattern];
+    }
+
+    /* A handler was set, or taken away, where the pattern leads in the tree of a method, or in a
+     * tree of all methods (null). The routes that collectHandlers() may now compile to something
+     * else are stale: those of a pattern that goes the same way down the tree, as far as both have
+     * segments, or that has a parameter or a wildcard where the way parts, as it then looks at
+     * every child. Two static segments that differ part the ways for good */
+    _touched(pattern, method) {
+        if (this._servers.length === 0) {
+            this._stale = null;
+            return;
+        }
+        const stale = this._stale;
+        if (stale === null || (method !== null && !NATIVE_METHODS.includes(method))) return;
+        const changed = segmentsOf(pattern);
+        for (const [other, route] of this._native) {
+            const segments = route.segments;
+            const length = Math.min(changed.length, segments.length - 1);
+            let at = 0;
+            for (; at < length; at++) {
+                const name = changed[at];
+                const segment = segments[at + 1];
+                if (name === '*' || segment === '*' || (segment === ':' && name !== ':')) at = length;
+                else if (name !== ':' && name !== segment) break;
+            }
+            if (at < length) continue;
+            let methods = stale.get(other);
+            if (methods === undefined) stale.set(other, methods = new Set());
+            if (method === null) NATIVE_METHODS.forEach((name) => methods.add(name));
+            else methods.add(method);
+        }
     }
 
     /* routes may change while it listens */
@@ -639,7 +1045,7 @@ class TemplatedApp {
 
         if (!handled) {
             res._done = true;
-            return new Response(NOT_FOUND, { status: 404 });
+            return NOT_FOUND_RESPONSE.clone();
         }
         const response = res._response;
         if (response !== undefined) {
@@ -652,8 +1058,8 @@ class TemplatedApp {
         });
     }
 
-    _route(tree, segments, res, req) {
-        return tree != null && runHandlers(tree, segments, 1, res, req);
+    _route(tree, path, at, res, req) {
+        return tree != null && runHandlers(tree, path, at, res, req);
     }
 
     _add(method, pattern, handler, high = false) {
@@ -664,8 +1070,17 @@ class TemplatedApp {
             tree = new Node('', false);
             if (method === '*') this._any = tree;
             else this._methods.set(method, tree);
+            /* the method has handlers from now on: what _compile() left out for it is due */
+            this._stale = null;
         }
-        if (isNative(pattern)) this._native.add(pattern);
+        const added = isNative(pattern) && !this._native.has(pattern);
+        if (added) {
+            const names = pattern.split('/');
+            const segments = names.map((name) => (name[0] === ':' ? ':' : name));
+            const fixed = !segments.includes(':') && !segments.includes('*');
+            const plain = segments.every((segment) => segment === ':' || PLAIN.test(segment));
+            this._native.set(pattern, { segments, names, fixed, plain });
+        }
         const parameters = parametersOf(pattern);
         addHandler(tree, pattern, (res, req) => {
             req._pattern = parameters;
@@ -677,6 +1092,7 @@ class TemplatedApp {
             if (!res._done && res._onAborted === null) throw new Error(NO_RESPONSE);
             return true;
         }, high, false);
+        this._touched(pattern, added || method === '*' ? null : method);
         return this._changed();
     }
 
@@ -711,9 +1127,12 @@ class TemplatedApp {
         if (this._locked) throw new Error(ROUTES_LOCKED);
         pattern = text(pattern);
         const key = segmentsOf(pattern).join('/');
+        /* every method has handlers from now on: what _compile() left out is due */
+        if (this._early.children.length === 0) this._stale = null;
         if (handler === null) {
             this._uses.delete(key);
             addHandler(this._early, pattern, null, false, true);
+            this._touched(pattern, null);
             return this._changed();
         }
         let handlers = this._uses.get(key);
@@ -723,6 +1142,7 @@ class TemplatedApp {
             addHandler(this._early, pattern, (res, req) => this._use(handlers, res, req), false, true);
         }
         handlers.push({ handler, parameters: parametersOf(pattern) });
+        this._touched(pattern, null);
         return this._changed();
     }
 
