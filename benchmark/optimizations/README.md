@@ -1,0 +1,63 @@
+# Optimization write-ups
+
+One file per area. Each says what was changed, why that is faster, how it was measured, what was tried and
+dropped, and how it was checked that behaviour stayed the same.
+
+The `combined-*` files and `json.md` describe the code as it is in the tree, measured together: start there.
+The area files are the separate explorations the combined code was made from. Each ends with an "As combined"
+section that says where the tree differs from its text.
+
+## As it is in the tree
+
+| Write-up | Covers | In short |
+| --- | --- | --- |
+| [combined-cpp.md](combined-cpp.md) | The C++ core in `uWebSockets/src`: request parser, router, query lookup, response writer, WebSocket frames | Server CPU per request with clang, the release compiler: −13 % to −19 % for pipelined GETs, −21 % for hits and −38 % for near misses among 500 routes, −37 % for a WebSocket echo of Cyrillic text. A request without pipelining is dominated by the kernel and stays within noise. |
+| [combined-addon.md](combined-addon.md) | The V8 bindings of the Node addon (`src/*.h`) on Node 22, 24 and 26 | Server CPU per request: −4 % to −11 % for hello world, −27 % to −30 % when all headers are read into an object, −26 % for a non-ASCII JSON response on Node 26. Lists the three cases that got slower. |
+| [combined-bun.md](combined-bun.md) | The Bun adapter (`src/bun.js`) | Server CPU per request on Bun 1.4.5: −9 % for a realistic application, −19 % for a matched parameter route, −17 % for `getQuery(key)`, −30 % for the remote address. Also lists every difference between the adapter and the addon. |
+| [json.md](json.md) | `json.validate`, `json.compile`, `json.get` (`src/Json.h` on stage 1 of simdjson, `src/json.js` for Bun) | `validate` is 1.5 to 10.8 times as fast as `JSON.parse` of the same bytes. Says when each function pays and when `JSON.parse` stays faster, and why no serializer ships. |
+
+## The areas
+
+| Write-up | Area |
+| --- | --- |
+| [cpp-http-parser.md](cpp-http-parser.md) | 11: HTTP/1.1 request parser (`HttpParser.h`, `BloomFilter.h`) |
+| [cpp-router.md](cpp-router.md) | 12: router (`HttpRouter.h`) |
+| [cpp-query-params.md](cpp-query-params.md) | 13: query-string lookup and parameters (`QueryParser.h`) |
+| [cpp-response-writer.md](cpp-response-writer.md) | 14: response writer (`HttpResponse.h`, `AsyncSocket.h`, `AsyncSocketData.h`) |
+| [native-websocket.md](native-websocket.md) | 15: WebSocket frames, unmasking, UTF-8 validation, `ws.send` |
+| [addon-request-accessors.md](addon-request-accessors.md) | 08: `getHeader`, `getUrl`, `getQuery`, `getParameter`, `getMethod`, `forEach` |
+| [addon-response-marshalling.md](addon-response-marshalling.md) | 09: how strings and buffers given to the response reach uWS |
+| [addon-dispatch.md](addon-dispatch.md) | 10: from a matched route into the JavaScript handler |
+| [bun-url-path.md](bun-url-path.md) | 01: URL, path and method |
+| [bun-route-compiler.md](bun-route-compiler.md) | 02: which routes Bun matches itself, and the fallback router |
+| [bun-lifecycle-middleware.md](bun-lifecycle-middleware.md) | 03: request and response objects, the `use()` chain |
+| [bun-query-headers.md](bun-query-headers.md) | 04: query, headers, remote address |
+| [bun-response-writer.md](bun-response-writer.md) | 05: status, headers and body into a `Response` |
+| [bun-body-streaming.md](bun-body-streaming.md) | 06: request bodies, responses written in parts |
+| [bun-websocket.md](bun-websocket.md) | 07: WebSockets |
+
+## Reading them
+
+The write-ups were written while the work was done, and name the tools that were used for it. Those tools are
+not in the repository; this is what the names stand for.
+
+- **base, A and B.** The base is the tree before the change; the commit is named at the top of each write-up.
+  A is the base and B the changed code, unless a table says otherwise.
+- **Interleaved rounds.** The machine (Xeon E5-2696 v3, 18 cores, shared and loaded) drifts by more than most
+  of the differences measured. So base and changed code always ran in the same run, alternating (ABBA…), for at
+  least 7 rounds, and a table gives the median with the lowest and highest round. A difference inside that
+  spread is called noise. Where wall-clock time was too noisy, the tables give server CPU time per request,
+  or CPU cycles and instructions from the performance counters.
+- **`benchslot <command>`.** A wrapper that waited for two physical cores nobody else was using and exported
+  them as `BENCH_SERVER_CPU` and `BENCH_CLIENT_CPU`. The server was pinned to one and the load generator to the
+  other with `taskset -c`. Any two idle physical cores do the same.
+- **`runtests node|node22|node24|bun|cpp|all`.** A wrapper that ran the suites of the repository as CI runs
+  them: `tests/smoke.js`, `strings.js`, `yield.js`, `engines.js`, `esm.mjs` and `json.js` on that Node.js
+  version, `yield.js`, `engines.js` and `json.js` on Bun, and `make -C uWebSockets/tests` for `cpp`. It printed
+  one line per suite, which is what the write-ups quote.
+- **`.tools/…`.** A scratch folder, ignored by git, where each harness lived while it was used. The sources a
+  result depends on are quoted in the write-up, most of them in an appendix.
+- **Area numbers** (01 to 15) are those of the table above. "Pass" and "kept" count the attempts inside one
+  area: a pass that showed no measured gain was dropped, and is described with its numbers.
+- **"The earlier run", "the inputs".** The area explorations, and a first attempt at combining them, that the
+  combined code was made from.
