@@ -65,6 +65,7 @@ function prepare() {
     }
     fs.copyFileSync(path.join(ROOT, 'src', 'index.js'), path.join(DIST, 'index.js'));
     fs.copyFileSync(path.join(ROOT, 'src', 'bun.js'), path.join(DIST, 'bun.js'));
+    fs.copyFileSync(path.join(ROOT, 'src', 'json.js'), path.join(DIST, 'json.js'));
     fs.rmSync(LAYER, { recursive: true, force: true });
     fs.cpSync(path.join(ROOT, 'src', 'express'), LAYER, { recursive: true });
 }
