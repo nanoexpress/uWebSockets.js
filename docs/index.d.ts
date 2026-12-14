@@ -427,6 +427,99 @@ export interface MultipartField {
 /** Takes a POSTed body and contentType, and returns an array of parts if the request is a multipart request */
 export function getParts(body: RecognizedString, contentType: RecognizedString) : MultipartField[] | undefined;
 
+/**
+ * A JSON text: a string, or its bytes in UTF-8 (a request body as collected, a Buffer, any view). Bytes are read where
+ * they are, without a copy, except those of a SharedArrayBuffer, which are copied first. Bytes that are not UTF-8 are
+ * no JSON. A string is read as it is, a lone surrogate as U+FFFD. Anything else throws a TypeError.
+ */
+export type JsonInput = string | ArrayBuffer | SharedArrayBuffer | ArrayBufferView;
+
+/** Why a validator of json.compile returned false: the first failure found, in the format of Ajv. */
+export interface JsonValidationError {
+    /** JSON Pointer to the value that failed, "" for the whole text. */
+    instancePath: string;
+    /** JSON Pointer to the keyword in the schema, as "#/properties/age/minimum". */
+    schemaPath: string;
+    /** The keyword that failed. Besides those of JSON Schema: "json" when the text is not JSON (and the paths are ""),
+     * "maxDepth" past 1024 values validated inside one another, "maxSteps" when the validation would take more steps
+     * than 1,000,000 plus 64 per byte of the text (as anyOf in a recursive schema can take exponential time). */
+    keyword: string;
+    /** As in Ajv: { type }, { missingProperty }, { additionalProperty }, { propertyName }, { comparison, limit },
+     * { multipleOf }, { limit }, { failingKeyword }, or {}. */
+    params: Record<string, unknown>;
+    /** The message of Ajv for the same failure, as "must be integer". */
+    message: string;
+}
+
+/** A validator made by json.compile. */
+export interface JsonValidator {
+    /** Whether the input is JSON (as JSON.parse takes it) and its value is valid against the schema. */
+    (input: JsonInput): boolean;
+    /** null after a call that returned true. After one that returned false, the first failure found: one error, where
+     * Ajv with allErrors: false also reports one; with a key that repeats, the last of the same name counts, as in
+     * JSON.parse. */
+    errors: [JsonValidationError] | null;
+}
+
+/**
+ * JSON where the bytes are, before any of it is a JavaScript value: stage 1 of simdjson (SIMD, its kernel chosen for
+ * the processor at run time) and the rules of JSON.parse. Under Bun, which does not load the addon, the same functions
+ * are in JavaScript, built on JSON.parse, with the same results.
+ *
+ * Where it pays and where not, with the numbers: benchmark/optimizations/json.md.
+ */
+export interface Json {
+    /**
+     * Whether JSON.parse takes the text, without making its value. Under Node.js (22 to 26), 1.5 to 10.8 times as fast
+     * as JSON.parse(buf.toString()), least on texts that are mostly numbers.
+     *
+     *     if (!uWS.json.validate(body)) return res.writeStatus('400 Bad Request').end();
+     */
+    validate(input: JsonInput): boolean;
+
+    /**
+     * Compiles a JSON Schema (draft 2020-12) to a validator of JSON texts: it validates the value of the text where its
+     * bytes are, with the verdict and the first error of Ajv with ownProperties. Under Node.js (22 to 26) it is 1.2 to
+     * 6.3 times as fast as JSON.parse and an Ajv validator. It pays where the verdict is all you need of the text (a
+     * request that fails costs no JSON.parse), or where most texts are refused; when you need the value anyway,
+     * JSON.parse and a compiled JavaScript validator (Ajv) are faster than this validator and JSON.parse after it,
+     * but on objects of many members. Under Bun it is JavaScript on JSON.parse and mostly slower than Ajv: it is there
+     * for the same results on both engines.
+     *
+     * The keywords: type, enum, const, the numbers (minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf),
+     * the strings (minLength, maxLength, in code points), the arrays (items, prefixItems, minItems, maxItems), the
+     * objects (properties, required, additionalProperties, propertyNames, minProperties, maxProperties), allOf, anyOf,
+     * oneOf, not, if/then/else, $ref to "#..." in the same schema ($defs, definitions), $schema of 2020-12 and $id at
+     * the root, and the annotations. Any other keyword (pattern, format, patternProperties, uniqueItems, contains,
+     * dependentRequired, unevaluatedProperties, ...), a $ref that loops without a value in between, and a property
+     * named "__proto__" throw an Error here, never a wrong verdict later. A schema that is not an object or a boolean
+     * throws a TypeError.
+     *
+     *     const isUser = uWS.json.compile({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } });
+     *     if (!isUser(body)) res.writeStatus('400 Bad Request').end(isUser.errors[0].message);
+     */
+    compile(schema: object | boolean): JsonValidator;
+
+    /**
+     * The value a JSON Pointer (RFC 6901) points to, as JSON.parse makes it, or undefined where there is none: the
+     * rest of the text is validated, but only that value is made. With an array of pointers, an array of values, the
+     * text read once. A key that repeats counts by its last value, as in JSON.parse; a member is an own member (no
+     * "/toString" of Object.prototype).
+     *
+     * Under Node.js (22 to 26), from 1 kB (1024 bytes) of text, it is 1.2 to 6.5 times as fast as JSON.parse and
+     * reading the values. Below 1 kB, and under Bun, it is JSON.parse and the pointers followed in JavaScript (the call
+     * into the addon costs more than it saves there): under Node.js 0.1 to 0.5 µs slower than reading the values by
+     * hand, up to 1.5 times as long on the smallest texts.
+     *
+     * Throws a SyntaxError when the text is not JSON, a TypeError when a pointer is not a string of tokens that each
+     * start with "/", with "~" only as "~0" and "~1".
+     *
+     *     const [id, city] = uWS.json.get(body, ['/id', '/address/city']);
+     */
+    get(input: JsonInput, pointer: string): unknown;
+    get(input: JsonInput, pointers: readonly string[]): unknown[];
+}
+
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;
 /** No compression (always a good idea if you operate using an efficient binary protocol) */
@@ -890,6 +983,13 @@ export var Route: new (path: PathParams) => Route;
 export function Router(options?: RouterOptions) : Router;
 /** Parses JSON bodies into req.body. */
 export function json(options?: JsonOptions) : RequestHandler;
+/** On the same function: JSON validation, validation by a compiled JSON Schema, and values read by JSON Pointer,
+ * where the bytes are. */
+export namespace json {
+    const validate: Json['validate'];
+    const compile: Json['compile'];
+    const get: Json['get'];
+}
 /** Reads bodies as bytes into req.body. */
 export function raw(options?: BodyParserOptions) : RequestHandler;
 /** Reads bodies as a string into req.body. */

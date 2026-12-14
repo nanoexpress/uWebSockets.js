@@ -43,7 +43,8 @@ for (const name of ['application', 'request', 'response', 'Route', 'Router', 'js
     configurable: true,
     enumerable: true,
     get() {
-      const value = loadLayer()[name];
+      /* json is express.json() and has the JSON functions of ./json.js on it: json.validate(), json.compile(), json.get() */
+      const value = name === 'json' ? Object.assign(loadLayer().json, require('./json.js')) : loadLayer()[name];
       define(value);
       return value;
     },

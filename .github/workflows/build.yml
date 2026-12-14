@@ -29,7 +29,7 @@ jobs:
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && cd ..
           ls dist
           git fetch origin binaries:binaries
           git checkout binaries
@@ -40,7 +40,7 @@ jobs:
           git rm -r -q --ignore-unmatch express
           cp -r dist/express .
           # commit -a takes only files the branch already has
-          git add index.js index.mjs bun.js express
+          git add index.js index.mjs bun.js json.js express
           git rev-parse nanoexpress > source_commit
           ls
           ${{ matrix.os != 'windows-latest' && 'git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .' || '' }}

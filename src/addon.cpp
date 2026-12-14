@@ -38,6 +38,7 @@ using namespace v8;
 /* Todo: Apps should be freed once the GC says so BUT ALWAYS before freeing the loop */
 
 #include "Multipart.h"
+#include "Json.h"
 
 /* This function is somewhat of a simplifying wrapper that does not follow the C++ library.
  * It takes a POST:ed body and contentType, and returns an array of parts if
@@ -456,6 +457,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "_cfg", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_cfg)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getParts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_getParts)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "json", NewStringType::kNormal).ToLocalChecked(), Json::init(isolate)).ToChecked();
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();

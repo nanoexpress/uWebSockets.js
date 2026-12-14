@@ -58,6 +58,14 @@ struct node_version {
     {"v26.0.0", "147"}
 };
 
+/* simdjson, pinned by commit (v5.4.1): its single header and source, fetched to targets like the headers of Node.js */
+#define SIMDJSON_COMMIT "e1aec421bdbb6c0c177ba2c7c8ebb353faa11f5b"
+
+/* For simdjson.cpp and the addon that includes simdjson.h. On x64 two kernels: the one for AVX2, chosen at run time as
+ * it needs PCLMUL, which x86-64-v3 does not include, and the portable one. Icelake (AVX-512) and Westmere (SSE4.2) are
+ * left out. On arm64 the NEON kernel only */
+#define SIMDJSON_FLAGS " -I targets -DSIMDJSON_IMPLEMENTATION_ICELAKE=0 -DSIMDJSON_IMPLEMENTATION_WESTMERE=0"
+
 /* Downloads headers, creates folders */
 void prepare() {
     if (run("mkdir dist") || run("mkdir targets")) {
@@ -72,6 +80,17 @@ void prepare() {
         /* v8-fast-api-calls.h is missing from the Node.js header distribution; fetch the correct major version from the Node.js source tree */
         run("curl -fL https://raw.githubusercontent.com/nodejs/node/%s/deps/v8/include/v8-fast-api-calls.h > targets/node-%s/include/node/v8-fast-api-calls.h", versions[i].name, versions[i].name);
     }
+}
+
+/* Downloads simdjson unless it is there */
+void prepare_simdjson() {
+    FILE *f = fopen("targets/simdjson.cpp", "r");
+    if (f) {
+        fclose(f);
+        return;
+    }
+    run("curl -fL https://raw.githubusercontent.com/simdjson/simdjson/" SIMDJSON_COMMIT "/singleheader/simdjson.h -o targets/simdjson.h");
+    run("curl -fL https://raw.githubusercontent.com/simdjson/simdjson/" SIMDJSON_COMMIT "/singleheader/simdjson.cpp -o targets/simdjson.cpp");
 }
 
 void build_lsquic(const char *arch) {
@@ -131,11 +150,14 @@ void build_boringssl(const char *arch) {
 void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
 
     char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/lsquic/include -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -I uWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
-    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp";
+    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
 
     /* x64 is built for AVX2, BMI2 and FMA: any Intel since Haswell (2013), any AMD since Excavator
      * (2015). An older processor does not load the addon. On arm64 NEON is always there */
     const char *march = arch == X64 ? " -march=x86-64-v3" : "";
+
+    /* simdjson once for the architecture. Hidden: Node.js exports the symbols of a simdjson of its own */
+    run("%s" OPT_FLAGS " -c -fPIC -std=c++20 -fvisibility=hidden -fvisibility-inlines-hidden" SIMDJSON_FLAGS "%s targets/simdjson.cpp -o simdjson.o", cpp_compiler, march);
 
     for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
         run("%s %s%s -I targets/node-%s/include/node", compiler, c_shared, march, versions[i].name);
@@ -149,10 +171,11 @@ void copy_files() {
 #ifdef IS_WINDOWS
     run("copy \"src\\index.js\" dist /Y");
     run("copy \"src\\bun.js\" dist /Y");
+    run("copy \"src\\json.js\" dist /Y");
     run("if exist \"dist\\express\" rmdir /S /Q \"dist\\express\"");
     run("xcopy \"src\\express\" \"dist\\express\" /E /I /Y /Q");
 #else
-    run("cp src/index.js src/bun.js dist");
+    run("cp src/index.js src/bun.js src/json.js dist");
     run("rm -rf dist/express && cp -R src/express dist");
 #endif
     /* The ESM entry is written from what dist/index.js exports, so it cannot go out of date */
@@ -163,7 +186,10 @@ void copy_files() {
 void build_windows(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
 
     char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -IuWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
-    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -std=c++20 -IuWebSockets/uSockets/src -IuWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp";
+    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -std=c++20 -IuWebSockets/uSockets/src -IuWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
+
+    /* simdjson once */
+    run("%s -O3 -c -std=c++20" SIMDJSON_FLAGS " targets/simdjson.cpp -o simdjson.o", cpp_compiler);
 
     for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
         run("%s %s -Itargets/node-%s/include/node", compiler, c_shared, versions[i].name);
@@ -175,6 +201,7 @@ void build_windows(char *compiler, char *cpp_compiler, char *cpp_linker, char *o
 int main() {
     printf("[Preparing]\n");
     prepare();
+    prepare_simdjson();
     printf("\n[Building]\n");
     
     const char *arch = X64;
