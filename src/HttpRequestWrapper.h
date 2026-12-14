@@ -156,6 +156,20 @@ struct HttpRequestWrapper {
         static constexpr unsigned SIZE_LOG2 = 8;
         static constexpr unsigned SIZE = 1 << SIZE_LOG2;
         static constexpr size_t MAX_LENGTH = 39;
+        /* The names that browsers, proxies and API clients send, put in when the table is made, so that
+         * names a client makes up cannot fill it before them. The rest is left to an application's own */
+        static constexpr std::string_view common[] = {
+            "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cookie", "referer",
+            "origin", "cache-control", "pragma", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
+            "sec-fetch-site", "sec-fetch-user", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "priority",
+            "dnt", "sec-gpc", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "range",
+            "if-range", "content-type", "content-length", "authorization", "x-requested-with", "expect",
+            "transfer-encoding", "te", "upgrade", "sec-websocket-key", "sec-websocket-version",
+            "sec-websocket-extensions", "sec-websocket-protocol", "access-control-request-method",
+            "access-control-request-headers", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+            "x-forwarded-port", "x-real-ip", "forwarded", "via", "x-request-id", "traceparent", "tracestate", "baggage"
+        };
+        static_assert(sizeof(common) / sizeof(common[0]) <= SIZE / 4, "half of what the table takes is left to an application");
         struct Entry {
             Global<String> string;
             uint8_t length = 0;
@@ -409,6 +423,9 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>));
             HeaderNames *names = new HeaderNames;
+            for (std::string_view name : HeaderNames::common) {
+                names->get(isolate, name);
+            }
             node::AddEnvironmentCleanupHook(isolate, [](void *names) {
                 delete (HeaderNames *) names;
             }, names);

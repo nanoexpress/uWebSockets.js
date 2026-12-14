@@ -113,6 +113,35 @@ async function send(parts, pause) {
 const binary = Buffer.alloc(1000);
 for (let i = 0; i < binary.length; i++) binary[i] = (i * 7) % 256;
 
+/* 200 names a client made up, in the first requests of the process, fill the table of names getHeaders keeps:
+ * the names that browsers, proxies and API clients send still come back right after them */
+async function commonNamesAfterMadeUpOnes() {
+    for (let request = 0; request < 4; request++) {
+        const madeUp = [];
+        for (let i = 0; i < 50; i++) madeUp.push([`x-made-up-${request}-${i}`, `${i}`]);
+        madeUp.push(['Connection', 'close']);
+        const [m] = await send([head('GET', '/made-up', madeUp)]);
+        check(`getHeaders of 50 made-up names, request ${request}`, JSON.stringify(m.headers), JSON.stringify(m.each));
+    }
+    const common = [['User-Agent', 'Mozilla/5.0 (X11; Linux x86_64)'], ['Accept', 'text/html,*/*;q=0.8'], ['Accept-Encoding', 'gzip, br'],
+        ['Accept-Language', 'en-US,en;q=0.9'], ['Cookie', 'session=1'], ['Referer', 'https://example.com/'], ['Origin', 'https://example.com'],
+        ['Cache-Control', 'no-cache'], ['Pragma', 'no-cache'], ['Upgrade-Insecure-Requests', '1'], ['Sec-Fetch-Dest', 'document'],
+        ['Sec-Fetch-Mode', 'navigate'], ['Sec-Fetch-Site', 'same-origin'], ['Sec-Fetch-User', '?1'], ['Sec-CH-UA', '"Chromium";v="131"'],
+        ['Sec-CH-UA-Mobile', '?0'], ['Sec-CH-UA-Platform', '"Linux"'], ['Priority', 'u=0, i'], ['DNT', '1'], ['Sec-GPC', '1'],
+        ['If-None-Match', '"abc"'], ['If-Modified-Since', 'Tue, 15 Dec 2026 00:00:00 GMT'], ['If-Match', '"abc"'],
+        ['If-Unmodified-Since', 'Tue, 15 Dec 2026 00:00:00 GMT'], ['Range', 'bytes=0-1'], ['If-Range', '"abc"'], ['Content-Type', 'text/plain'],
+        ['Content-Length', '0'], ['Authorization', 'Bearer abc'], ['X-Requested-With', 'XMLHttpRequest'], ['TE', 'trailers'],
+        ['Sec-WebSocket-Key', 'dGhlIHNhbXBsZSBub25jZQ=='], ['Sec-WebSocket-Version', '13'], ['Sec-WebSocket-Extensions', 'permessage-deflate'],
+        ['Sec-WebSocket-Protocol', 'chat'], ['Access-Control-Request-Method', 'PUT'], ['Access-Control-Request-Headers', 'content-type'],
+        ['X-Forwarded-For', '203.0.113.7'], ['X-Forwarded-Proto', 'https'], ['X-Forwarded-Host', 'example.com'], ['X-Forwarded-Port', '443'],
+        ['X-Real-IP', '203.0.113.7'], ['Forwarded', 'for=203.0.113.7'], ['Via', '1.1 proxy'], ['X-Request-ID', 'f3a1'],
+        ['traceparent', '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'], ['tracestate', 'a=1'], ['baggage', 'b=2'], ['Connection', 'close']];
+    const [c] = await send([head('GET', '/common', common)]);
+    const sent = ['host', 'localhost', ...common.flatMap(([name, value]) => [name.toLowerCase(), value])];
+    check('getHeaders of the common names after 200 made-up ones', JSON.stringify(c.headers), JSON.stringify(isBun ? c.each : sent));
+    check('getHeaders of the common names after 200 made-up ones is what forEach gives', JSON.stringify(c.headers), JSON.stringify(c.each));
+}
+
 async function headersAndUrl() {
     const headers = [['X-Custom', 'one'], ['Accept', 'text/html'], ['x-custom', 'two'], ['Cookie', 'a=1'], ['cookie', 'b=2'],
         ['Sec-Fetch-Dest', 'document'], ['Sec-Fetch-Mode', 'navigate'], ['Sec-Fetch-Site', 'none'], ['Empty', ''],
@@ -274,6 +303,7 @@ app.listen(port, async (token) => {
         process.exit(1);
     }
     try {
+        await commonNamesAfterMadeUpOnes();
         await headersAndUrl();
         await highBytes();
         await bodies();
