@@ -33,37 +33,37 @@ const esmMain = main !== REFERENCE && fs.existsSync(mjs) ? mjs : main;
 const targetDir = path.dirname(main) + path.sep;
 
 function overrideExpress() {
-  if (process.versions.bun === undefined) {
-    Module.registerHooks({
-      resolve(specifier, context, nextResolve) {
-        if (specifier !== 'express' || (context.parentURL && context.parentURL.startsWith(pathToFileURL(targetDir).href))) {
-          return nextResolve(specifier, context);
-        }
-        const file = context.conditions.includes('require') ? main : esmMain;
-        return { url: pathToFileURL(file).href, shortCircuit: true };
-      },
-    });
-    return;
-  }
-  /* Bun: require goes through _resolveFilename; an import of express lands on the installed one,
-   * whose source then becomes the target's ESM entry */
-  const resolve = Module._resolveFilename;
-  Module._resolveFilename = function (request, parent, ...rest) {
-    const inTarget = parent && parent.filename && parent.filename.startsWith(targetDir);
-    return request === 'express' && !inTarget ? main : resolve.call(this, request, parent, ...rest);
-  };
-  if (main !== REFERENCE) {
-    const escaped = REFERENCE.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-    Bun.plugin({
-      name: 'express override',
-      setup(build) {
-        build.onLoad({ filter: new RegExp(`^${escaped}$`) }, () => ({
-          contents: `export * from ${JSON.stringify(esmMain)}; export { default } from ${JSON.stringify(esmMain)};`,
-          loader: 'js',
-        }));
-      },
-    });
-  }
+    if (process.versions.bun === undefined) {
+        Module.registerHooks({
+            resolve(specifier, context, nextResolve) {
+                if (specifier !== 'express' || (context.parentURL && context.parentURL.startsWith(pathToFileURL(targetDir).href))) {
+                    return nextResolve(specifier, context);
+                }
+                const file = context.conditions.includes('require') ? main : esmMain;
+                return { url: pathToFileURL(file).href, shortCircuit: true };
+            },
+        });
+        return;
+    }
+    /* Bun: require goes through _resolveFilename; an import of express lands on the installed one,
+     * whose source then becomes the target's ESM entry */
+    const resolve = Module._resolveFilename;
+    Module._resolveFilename = function (request, parent, ...rest) {
+        const inTarget = parent && parent.filename && parent.filename.startsWith(targetDir);
+        return request === 'express' && !inTarget ? main : resolve.call(this, request, parent, ...rest);
+    };
+    if (main !== REFERENCE) {
+        const escaped = REFERENCE.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+        Bun.plugin({
+            name: 'express override',
+            setup(build) {
+                build.onLoad({ filter: new RegExp(`^${escaped}$`) }, () => ({
+                    contents: `export * from ${JSON.stringify(esmMain)}; export { default } from ${JSON.stringify(esmMain)};`,
+                    loader: 'js',
+                }));
+            },
+        });
+    }
 }
 
 const dir = process.env.COMPAT_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'compat-'));
@@ -74,7 +74,7 @@ const t = new Toolkit(dir);
 let finished = false;
 
 function errorValue(err) {
-  return serialize(err instanceof Error ? err : new Error(String(err)));
+    return serialize(err instanceof Error ? err : new Error(String(err)));
 }
 
 process.on('uncaughtException', (err) => t.record('uncaught exception', errorValue(err)));
@@ -82,27 +82,27 @@ process.on('unhandledRejection', (err) => t.record('unhandled rejection', errorV
 
 /* Events already due (nextTick, immediates, short timers) are let in before the transcript is taken */
 async function finish(error) {
-  if (finished) return;
-  finished = true;
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  const transcript = {
-    scenario: scenarioArg,
-    express: expressArg,
-    engine: process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`,
-    ports: t.ports,
-    exchanges: t.exchanges.map((entry) => entry ?? { kind: 'unfinished' }),
-    records: t.records,
-  };
-  if (error !== undefined) transcript.error = errorValue(error);
-  const json = JSON.stringify(transcript, null, 1);
-  if (transcriptFile) fs.writeFileSync(transcriptFile, json);
-  else process.stdout.write(json + '\n');
-  t.close();
-  if (!process.env.COMPAT_SCRATCH) fs.rmSync(dir, { recursive: true, force: true });
-  process.exit(0);
+    if (finished) return;
+    finished = true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const transcript = {
+        scenario: scenarioArg,
+        express: expressArg,
+        engine: process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`,
+        ports: t.ports,
+        exchanges: t.exchanges.map((entry) => entry ?? { kind: 'unfinished' }),
+        records: t.records,
+    };
+    if (error !== undefined) transcript.error = errorValue(error);
+    const json = JSON.stringify(transcript, null, 1);
+    if (transcriptFile) fs.writeFileSync(transcriptFile, json);
+    else process.stdout.write(json + '\n');
+    t.close();
+    if (!process.env.COMPAT_SCRATCH) fs.rmSync(dir, { recursive: true, force: true });
+    process.exit(0);
 }
 
 setTimeout(() => finish(new Error(`the scenario did not finish within ${SCENARIO_TIMEOUT_MS} ms`)), SCENARIO_TIMEOUT_MS);
 Promise.resolve()
-  .then(() => require(scenarioFile)(t))
-  .then(() => finish(), (err) => finish(err));
+    .then(() => require(scenarioFile)(t))
+    .then(() => finish(), (err) => finish(err));

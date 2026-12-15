@@ -9,7 +9,8 @@
  *              (default failures-<engine>.txt next to the checkout), for comparing runs
  *
  * The first run fetches Express at tag v5.3.0 (its tests, their support files and the examples the
- * acceptance tests use) into the temporary directory and installs what package.json lists. Not under
+ * acceptance tests use) into the temporary directory and installs what package-lock.json pins (npm ci),
+ * so that the references Express resolves are the same versions on every run. Not under
  * tests/express: send, behind res.sendFile() and express.static(), answers 404 for a path with a part
  * that starts with a dot, and a checkout may well be under one. src/index.js, src/bun.js and src/express
  * are copied to dist first, next to the addon built for this Node.
@@ -58,16 +59,29 @@ function prepare() {
         console.log(`fetching express v${VERSION}`);
         execFileSync('git', ['clone', '--quiet', '--depth', '1', '--branch', `v${VERSION}`, 'https://github.com/expressjs/express', EXPRESS], { stdio: 'inherit' });
     }
-    const modules = Object.keys(require('./package.json').devDependencies);
-    if (modules.some((name) => !fs.existsSync(path.join(HERE, 'node_modules', name)))) {
-        console.log('installing the modules of the suite');
-        execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--cache', path.join(SCRATCH, 'npm-cache')], { cwd: HERE, stdio: 'inherit' });
+    if (!installedAsLocked()) {
+        console.log('installing the modules of the suite, as package-lock.json pins them');
+        execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', path.join(SCRATCH, 'npm-cache')], { cwd: HERE, stdio: 'inherit' });
     }
     fs.copyFileSync(path.join(ROOT, 'src', 'index.js'), path.join(DIST, 'index.js'));
     fs.copyFileSync(path.join(ROOT, 'src', 'bun.js'), path.join(DIST, 'bun.js'));
     fs.copyFileSync(path.join(ROOT, 'src', 'json.js'), path.join(DIST, 'json.js'));
     fs.rmSync(LAYER, { recursive: true, force: true });
     fs.cpSync(path.join(ROOT, 'src', 'express'), LAYER, { recursive: true });
+}
+
+/* Whether node_modules has every package at the version package-lock.json pins (npm keeps what it installed in
+ * node_modules/.package-lock.json); an optional one npm could not install is not installed again on every run */
+function installedAsLocked() {
+    let installed;
+    try {
+        installed = JSON.parse(fs.readFileSync(path.join(HERE, 'node_modules', '.package-lock.json'), 'utf8')).packages;
+    } catch (e) {
+        return false;
+    }
+    const locked = require('./package-lock.json').packages;
+    return Object.keys(locked).every((key) => key === '' || installed[key]?.version === locked[key].version
+        || (locked[key].optional === true && installed[key] === undefined));
 }
 
 function testFiles(filter) {
