@@ -382,6 +382,11 @@ export interface HttpRequest {
      * character per byte, as Node.js gives header values (forEach decodes them as UTF-8). On Bun, the values
      * the runtime gives. */
     getHeaders() : string[];
+    /** Returns what getHeaders() returns as one string, its items joined with NUL ("\0") between them:
+     * "key0\0value0\0key1\0value1...", "" when there is no header. One string where getHeaders() makes one per key and
+     * one per value, for headers kept in case they are read after the handler has returned: no key or value has a NUL
+     * in it, so split("\0") gives the items back. Not on Bun. */
+    getJoinedHeaders() : string;
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
      * there is a query, in one call. A request may name an absolute URL (GET http://host/path, as clients send it to
      * a proxy): this is all of it then, as req.url in Node.js, and getUrl() its path. The host in it is not looked

@@ -1,7 +1,8 @@
 /* req.getHeaders(), req.getFullUrl() and req.getBody(): what forEach (with values as Node.js gives them),
  * getUrl with getQuery, and onData give, in one call each; header values with bytes from 0x80 up, raw and
  * through the Express layer. Requests are written byte for byte, so that their headers, and where a body
- * ends up in the packets that carry it, are known. Run with both: node request.js, bun request.js */
+ * ends up in the packets that carry it, are known. And req.getJoinedHeaders(), getHeaders() in one string.
+ * Run with both: node request.js, bun request.js */
 const uWS = require('../dist/index.js');
 const net = require('net');
 
@@ -57,6 +58,7 @@ app.any('/*', (res, req) => {
     const record = {
         headers,
         each,
+        joined: typeof req.getJoinedHeaders === 'function' ? req.getJoinedHeaders() : null,
         fullUrl: req.getFullUrl(),
         url: query === undefined ? req.getUrl() : req.getUrl() + '?' + query,
         body: req.getBody(),
@@ -237,6 +239,22 @@ async function highBytes() {
     check('req.get() of the layer, X-End', answer.get, isBun ? answer.headers['x-end'] : 'JosÃ©');
 }
 
+/* getJoinedHeaders() of every request so far, of one with no header at all (HTTP/1.0 needs no Host) and of one with
+ * more than 4 kB of them. Bun has no getJoinedHeaders */
+async function joinedHeaders() {
+    const [none] = await send(['GET /none HTTP/1.0\r\n\r\n']);
+    check('getHeaders of a request with no header', JSON.stringify(none.headers), '[]');
+    if (isBun) return;
+    check('getJoinedHeaders of a request with no header', none.joined, '');
+    /* more than 4 kB of them, which it joins on the heap */
+    const [large] = await send([head('GET', '/large', [['X-Large', 'l'.repeat(6000)], ['X-After', 'after'], ['Connection', 'close']])]);
+    check('getJoinedHeaders of more than 4 kB of headers', large.joined, ['host', 'localhost', 'x-large', 'l'.repeat(6000), 'x-after', 'after', 'connection', 'close'].join('\0'));
+    const differing = seen.filter((r) => r.joined !== r.headers.join('\0'));
+    check(`getJoinedHeaders of ${seen.length} requests is getHeaders joined with NUL`, differing.length, 0);
+    const back = seen.filter((r) => r.headers.length !== 0 && JSON.stringify(r.joined.split('\0')) !== JSON.stringify(r.headers));
+    check(`getJoinedHeaders of ${seen.length} requests, split at NUL, is getHeaders`, back.length, 0);
+}
+
 async function bodies() {
     /* without a body: empty, on Bun too */
     const [get] = await send([head('GET', '/', [['Connection', 'close']])]);
@@ -307,6 +325,7 @@ app.listen(port, async (token) => {
         await headersAndUrl();
         await highBytes();
         await bodies();
+        await joinedHeaders();
     } catch (e) {
         failures++;
         console.error('Test failed:', e);
