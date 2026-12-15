@@ -51,6 +51,77 @@ struct HttpResponseWrapper {
         }
     }
 
+    /* RFC 9110 5.1: a field name is a token */
+    struct TokenTable {
+        bool token[256];
+        constexpr TokenTable() : token() {
+            for (int c = 0; c < 256; c++) {
+                token[c] = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            }
+            for (unsigned char c : std::string_view("!#$%&'*+-.^_`|~")) {
+                token[c] = true;
+            }
+        }
+    };
+
+    /* RFC 9112 4: what follows "HTTP/1.1 " in a status line begins with a code of three digits from 100 up,
+     * alone or before a space and the reason */
+    static inline bool isStatus(std::string_view status) {
+        return status.length() >= 3 && status[0] >= '1' && status[0] <= '9' && status[1] >= '0' && status[1] <= '9'
+            && status[2] >= '0' && status[2] <= '9' && (status.length() == 3 || status[3] == ' ');
+    }
+
+    static inline bool isToken(std::string_view name) {
+        static constexpr TokenTable table;
+        const unsigned char *p = (const unsigned char *) name.data(), *end = p + name.length();
+        bool token = name.length();
+        for (; end - p >= 4; p += 4) {
+            token &= table.token[p[0]] & table.token[p[1]] & table.token[p[2]] & table.token[p[3]];
+        }
+        for (; p < end; p++) {
+            token &= table.token[*p];
+        }
+        return token;
+    }
+
+    /* Whether CR, LF or NUL is in text written in a head: there they would end the line and begin another
+     * (response splitting), or end the text. A word at a time, the last one overlapping, finds that none is
+     * below 14; else it is looked for byte by byte */
+    static inline bool hasLineBreak(std::string_view text) {
+        if (text.length() >= 8) {
+            uint64_t word;
+            size_t i = 0;
+            for (; i + 8 < text.length(); i += 8) {
+                memcpy(&word, text.data() + i, 8);
+                if ((word - 0x0e0e0e0e0e0e0e0eull) & ~word & 0x8080808080808080ull) {
+                    break;
+                }
+            }
+            memcpy(&word, text.data() + text.length() - 8, 8);
+            if (i + 8 >= text.length() && !((word - 0x0e0e0e0e0e0e0e0eull) & ~word & 0x8080808080808080ull)) {
+                return false;
+            }
+        }
+        for (char c : text) {
+            if (c == '\r' || c == '\n' || !c) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Text for a head with CR, LF and NUL written as spaces, as Node.js refuses them and the Bun adapter
+     * sends them. Only called when hasLineBreak found one */
+    static std::string withSpaces(std::string_view text) {
+        std::string spaced(text);
+        for (char &c : spaced) {
+            if (c == '\r' || c == '\n' || !c) {
+                c = ' ';
+            }
+        }
+        return spaced;
+    }
+
     /* Marks this JS object invalid */
     static inline void invalidateResObject(const FunctionCallbackInfo<Value> &args) {
         //args.This()->SetAlignedPointerInInternalField(0, nullptr);
@@ -385,9 +456,18 @@ struct HttpResponseWrapper {
             if (data.isInvalid(args)) {
                 return;
             }
+            /* Anything else would be no status line */
+            if (!isStatus(data.getString())) [[unlikely]] {
+                args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(args.GetIsolate(), "uWS.HttpResponse.writeStatus: the status must begin with a code from 100 to 999, as \"200 OK\".", NewStringType::kNormal).ToLocalChecked())));
+                return;
+            }
 
             assumeCorked();
-            res->writeStatus(data.getString());
+            if (hasLineBreak(data.getString())) [[unlikely]] {
+                res->writeStatus(withSpaces(data.getString()));
+            } else {
+                res->writeStatus(data.getString());
+            }
 
             args.GetReturnValue().Set(args.This());
         }
@@ -480,6 +560,19 @@ struct HttpResponseWrapper {
             if (error) {
                 args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, error, NewStringType::kNormal).ToLocalChecked())));
                 return false;
+            }
+            /* The lines are the caller's to format; the status is checked, as writeStatus checks it: what is not
+             * one would be no status line. CR, LF and NUL in its reason are written as spaces */
+            if (hasStatus && !isStatus(getStatus())) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, "The status must begin with a code from 100 to 999, as \"200 OK\".", NewStringType::kNormal).ToLocalChecked())));
+                return false;
+            }
+            if (hasStatus && hasLineBreak(getStatus())) [[unlikely]] {
+                for (size_t i = 0; i < statusLength; i++) {
+                    if (bytes[i] == '\r' || bytes[i] == '\n' || bytes[i] == '\0') {
+                        bytes[i] = ' ';
+                    }
+                }
             }
             return true;
         }
@@ -638,6 +731,12 @@ struct HttpResponseWrapper {
         if (!head->read(args)) {
             return;
         }
+        /* 101 ends HTTP on the connection: it is upgrade()'s */
+        if (head->getStatus()[0] != '1' || head->getStatus().substr(0, 3) == "101") {
+            Isolate *isolate = args.GetIsolate();
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, "An interim response needs a status from 100 to 199 other than 101, as \"103 Early Hints\".", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
         assumeCorked();
         res->writeInterim(head->getStatus(), head->getLines());
         args.GetReturnValue().Set(args.This());
@@ -731,7 +830,17 @@ struct HttpResponseWrapper {
                 return;
             }
             assumeCorked();
-            res->writeHeader(header.getString(), value.getString());
+            if (!isToken(header.getString())) [[unlikely]] {
+                static thread_local bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    std::cerr << "Warning: uWS.HttpResponse.writeHeader leaves out a header whose name is not a token (RFC 9110 5.1)." << std::endl;
+                }
+            } else if (hasLineBreak(value.getString())) [[unlikely]] {
+                res->writeHeader(header.getString(), withSpaces(value.getString()));
+            } else {
+                res->writeHeader(header.getString(), value.getString());
+            }
 
             args.GetReturnValue().Set(args.This());
         }
@@ -790,11 +899,19 @@ struct HttpResponseWrapper {
             NoexceptPersistent<Object> userData;
             userData.Reset(isolate, Local<Object>::Cast(args[0]));
 
+            /* The protocol is written in the head, as writeHeader writes a value */
+            std::string spacedProtocol;
+            std::string_view protocol = secWebSocketProtocol.getString();
+            if (hasLineBreak(protocol)) [[unlikely]] {
+                spacedProtocol = withSpaces(protocol);
+                protocol = spacedProtocol;
+            }
+
             /* Immediately calls open handler */
             assumeCorked();
             res->template upgrade<PerSocketData>({
                 std::move(userData)
-            }, secWebSocketKey.getString(), secWebSocketProtocol.getString(),
+            }, secWebSocketKey.getString(), protocol,
                 secWebSocketExtensions.getString(), context);
 
             /* Nothing is returned */

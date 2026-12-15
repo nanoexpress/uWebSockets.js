@@ -178,6 +178,9 @@ export interface HttpResponse {
      * As you can imagine, we format outgoing responses in a linear
      * buffer, not in a hash table. You can read about this in
      * the user manual under "corking".
+     *
+     * The status is a code from 100 to 999, alone or followed by a space and the reason, as "200 OK": anything else
+     * throws a RangeError. CR, LF and NUL in it are sent as spaces.
     */
     writeStatus(status: RecognizedString) : HttpResponse;
     /** Writes key and value to HTTP response.
@@ -190,6 +193,9 @@ export interface HttpResponse {
      * A response to HEAD, or with status 1xx, 204 or 304, has no body: what is given for it is not sent. end and tryEnd
      * write the length of what they are given for HEAD, as the same response to GET would have it, unless write
      * came first; for a status without a body they write none.
+     *
+     * CR, LF and NUL in a value are sent as spaces. A key that is no token (RFC 9110 5.1) leaves the header out, with
+     * a warning the first time, and says nothing of the framing.
     */
     writeHeader(key: RecognizedString, value: RecognizedString) : HttpResponse;
     /** Enters or continues chunked encoding mode. Writes part of the response. End with zero length write. Returns true if no backpressure was added. */
@@ -218,6 +224,9 @@ export interface HttpResponse {
      * The body is written as end writes it. Connection: close is written, unless the lines have a Connection field, when
      * closeConnection is true or the request asked for the close (HTTP/1.0, Connection: close), and the connection
      * is closed once the response is sent.
+     *
+     * The header lines are written as they are given: their caller formats and checks them (names that are tokens, no
+     * CR or LF in a value). The status is checked as writeStatus checks it.
     */
     respond(status?: RecognizedString, headerLines?: RecognizedString, body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
     /** Writes the status and the header lines of a response whose body follows by write, tryEnd or end, as respond
@@ -227,7 +236,7 @@ export interface HttpResponse {
     writeHead(status?: RecognizedString, headerLines?: RecognizedString, closeConnection?: boolean) : HttpResponse;
     /** Writes an interim (1xx) response ahead of the response: its status, such as "103 Early Hints", and header
      * lines as respond takes them. Any number of them, before anything of the response itself is written; after
-     * that nothing is. Under Bun nothing is sent. See corking.
+     * that nothing is. Under Bun nothing is sent. See corking. A status other than 1xx, or 101, throws a RangeError.
     */
     writeInterim(status: RecognizedString, headerLines?: RecognizedString) : HttpResponse;
     /** Leaves the Date header out of this response, for one in the header lines or none.
@@ -321,7 +330,8 @@ export interface HttpResponse {
      */
     cork(cb: () => void) : HttpResponse;
 
-    /** Upgrades a HttpResponse to a WebSocket. See UpgradeAsync, UpgradeSync example files. */
+    /** Upgrades a HttpResponse to a WebSocket. See UpgradeAsync, UpgradeSync example files.
+     * CR, LF and NUL in secWebSocketProtocol are sent as spaces. */
     upgrade<UserData>(userData : UserData, secWebSocketKey: RecognizedString, secWebSocketProtocol: RecognizedString, secWebSocketExtensions: RecognizedString, context: us_socket_context_t) : void;
 
     /** Arbitrary user data may be attached to this object */
