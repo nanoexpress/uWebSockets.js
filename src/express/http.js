@@ -1640,9 +1640,13 @@ function attachLate(req, res, uwsReq) {
     }
 }
 
-/* Called when the uWS handler returns with the response sent, which it is if it ended there */
+/* Called when the uWS handler returns with the response sent, which it is if it ended there. uWS has the
+ * request until then only: headers nobody read yet are read now, for a listener of 'finish' (a logger) or a
+ * timer that asks later */
 function release(req) {
-    req._ancient = req._uwsReq.isAncient();
+    const uwsReq = req._uwsReq;
+    req._ancient = uwsReq.isAncient();
+    if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
     req._uwsReq = null;
     req.complete = true;
     /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */
