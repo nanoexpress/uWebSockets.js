@@ -195,7 +195,7 @@ test('a method in other case does not pass where its name is checked', async () 
         const { status } = await request(port, '/admin', { method, body: '' });
         assert.ok(status === 400 || status === 401, `${method} gives ${status}`);
     }
-});
+}, { bun: 'Bun.serve takes only the methods it knows, in upper case, and closes the connection on any other without an answer' });
 
 test('a header named as a property of every object has its own value', async () => {
     const { port } = await listen((app) => app.get('/', (req, res) => res.json([req.headers.constructor, req.get('toString'), req.headers.polluted === undefined])));
@@ -217,7 +217,7 @@ const pathsTo = async (targets, host) => {
 
 test('a Host header does not change the path', async () => {
     for (const host of ['?', 'a b', 'localhost/', '/admin?', 'localhost/admin?', 'a@b', '']) await pathsTo(['/public', '/public/xx/admin', '/admins/admin'], host);
-}, { bun: 'src/bun.js, _parse(): with such a header Bun gives the path alone, and its first 8 letters are skipped' });
+});
 
 test('a path is served as it was sent', () => pathsTo(['/public/../admin', '/%2e%2e/admin', '/public/%2E%2e/admin', '/public\\..\\admin', '/./admin', '/admin/x/..'], 'localhost'), { bun: 'Bun gives the URL with ".." and "\\" resolved' });
 
@@ -424,7 +424,7 @@ test('a handler that reads slowly holds back a fast client', async () => {
     await Promise.race([new Promise((resolve) => client.once('exit', resolve)), sleep(4000)]);
     await client.terminate();
     assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
-}, { node: 'uSockets/src/loop.c reads on after pause() while more comes in', bun: 'src/bun.js: pause() does nothing' });
+}, { node: 'uSockets/src/loop.c reads on after pause() while more comes in' });
 
 /* ---- the life of a request ---- */
 

@@ -119,7 +119,7 @@ const tagged = async () => {
         }
         if (missing) break;
     }
-    check.ok('respondWithETag is there', !missing || process.versions.bun !== undefined);
+    check.ok('respondWithETag is there', !missing);
     app.close();
 };
 

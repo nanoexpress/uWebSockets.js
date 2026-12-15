@@ -749,12 +749,19 @@ const KEEP_ALIVE = /(?:^|\W)keep-alive(?:$|\W)/i;
 const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
 
 /* Whether the connection closes after the response, as Node decides it: the application said close in
- * Connection or, saying nothing there, answered 204 or 304 with a chunked Transfer-Encoding */
+ * Connection or, saying nothing there, the request said close or the answer is 204 or 304 with a chunked
+ * Transfer-Encoding. uWS closes a connection whose request said close, and says so, untold. Bun closes it
+ * too but says so only when told: the layer tells it where it has read the request's headers already, as
+ * reading them costs where nothing else does (res.write()) */
 function closesConnection(res) {
     const headers = res._headers;
-    if (headers === null) return false;
-    const connection = headers.connection;
+    const connection = headers === null ? undefined : headers.connection;
     if (connection !== undefined) return CONNECTION_CLOSE.test(connection);
+    if (isBun && res.req !== undefined && res.req._headers != null) {
+        const asked = res.req._headers.connection;
+        if (asked !== undefined && CONNECTION_CLOSE.test(asked)) return true;
+    }
+    if (headers === null) return false;
     const code = res.statusCode;
     return (code === 204 || code === 304) && headers['transfer-encoding'] !== undefined && CHUNKED.test(headers['transfer-encoding']);
 }
@@ -797,7 +804,7 @@ function writeEnd(res, chunk, encoding) {
     } else if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) {
         /* chunked, even when empty; uWS writes the Transfer-Encoding */
         writeHead(res, uws);
-        beginChunked(uws);
+        uws.beginWrite();
         if (chunk) uws.write(bodyOf(chunk, encoding));
         uws.end();
     } else {
@@ -829,7 +836,7 @@ function respond(res, uws, body) {
 /* res.send() can leave the ETag of Express to uWS, which makes it of the body as it writes it, in the call that
  * sends the response: the body is written once, whatever its length. Only for a response of uWS that goes out
  * whole, in one respond() with a body, and that nothing sees go: end() and writeHead() as they are, and no
- * conditional request, whose freshness needs the tag before the status is chosen. Bun has no respondWithETag */
+ * conditional request, whose freshness needs the tag before the status is chosen */
 const NOT_TAGGING = 0;
 const WEAK_TAG = 1;
 const STRONG_TAG = 2;
@@ -839,7 +846,7 @@ function sendsTagged(res) {
     const uws = res._uws;
     const req = res.req;
     const code = res.statusCode;
-    if (uws === undefined || typeof uws.respondWithETag !== 'function' || res._aborted || res._uwsDone) return false;
+    if (uws === undefined || res._aborted || res._uwsDone) return false;
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
     if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) return false;
@@ -1361,13 +1368,7 @@ function beginParts(res) {
     const uws = res._uws;
     writeHead(res, uws);
     res._stream = newStream(-1);
-    beginChunked(uws);
-}
-
-/* Sends the head and begins a chunked body. src/bun.js has no beginWrite: a write, even empty, does there */
-function beginChunked(uws) {
-    if (isBun) uws.write('');
-    else uws.beginWrite();
+    uws.beginWrite();
 }
 
 function writeAfterEnd(res, callback) {

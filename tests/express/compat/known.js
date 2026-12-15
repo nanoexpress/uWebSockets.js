@@ -55,8 +55,8 @@ module.exports = [
     {
         difference: 'CONNECT gets 400 Bad Request',
         reason: "node:http hands CONNECT to the server's 'connect' event and, with no listener, closes the connection without an "
-            + `answer; uWS answers 400. ${PARSER}`,
-        engines: ['node'],
+            + `answer; uWS answers 400, and so does src/bun.js under Bun, where Bun.serve would hand it over. ${PARSER}`,
+        engines: ['node', 'bun'],
         scenarios: ['patterns/methods-invalid'],
         lines: ['exchange 3 (CONNECT compat.test:443 HTTP/1.1) error: reference "closed without a response" | target (none)', exchange(3, 'CONNECT ')],
     },
@@ -209,23 +209,17 @@ module.exports = [
         ],
     },
     {
-        difference: 'An answer to HEAD has no Date',
-        reason: `node:http writes a Date in every answer, Bun.serve not in one to HEAD. ${BUN}`,
-        engines: ['bun'],
-        scenarios: ['api/settings-etag', 'middleware/compression-conditional', 'middleware/compression-encodings', 'middleware/response-time',
-            'middleware/serve-favicon', 'patterns/head-method-changed', 'patterns/head-requests', 'patterns/redirects', 'patterns/static-files'],
-        lines: [/^exchange \d+ \(HEAD \S+ HTTP\/1\.1\) header date: reference "<date>" \| target \(absent\)$/],
-    },
-    {
-        difference: 'An answer to HEAD without a length gets Content-Length: 0',
-        reason: `node:http writes no length the application did not set in an answer to HEAD, Bun.serve writes 0. ${BUN}`,
+        difference: 'An answer to HEAD without a length says Transfer-Encoding: chunked',
+        reason: 'node:http writes no length the application did not set in an answer to HEAD, and no Transfer-Encoding; Bun.serve '
+            + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '
+            + `promises no length. ${BUN}`,
         engines: ['bun'],
         scenarios: ['patterns/head-method-changed', 'patterns/head-requests'],
         lines: [
-            'exchange 3 (HEAD /stream HTTP/1.1) header content-length: reference (absent) | target "0"',
-            'exchange 5 (HEAD /explicit HTTP/1.1) header content-length: reference (absent) | target "0"',
-            'exchange 5 (HEAD /stream HTTP/1.1) header content-length: reference (absent) | target "0"',
-            'exchange 9 (HEAD /end HTTP/1.1) header content-length: reference (absent) | target "0"',
+            'exchange 3 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            'exchange 5 (HEAD /explicit HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            'exchange 5 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            'exchange 9 (HEAD /end HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
         ],
     },
     {
@@ -251,40 +245,12 @@ module.exports = [
         lines: [/^exchange \d+ \(.*\) header content-type: reference \(absent\) \| target "(text\/plain;charset=utf-8|application\/octet-stream)"$/],
     },
     {
-        difference: "A body written in parts goes chunked, without the application's Content-Length",
-        reason: 'express-session writes the body but its last byte, saves the session, then ends with that byte, under the '
-            + 'Content-Length the application set: node:http sends the field, under Bun a body written in parts is streamed and '
-            + `sent chunked. ${BUN}`,
-        engines: ['bun'],
-        scenarios: ['middleware/connect-flash', 'middleware/express-session-file-cookie-parser', 'middleware/lusca', 'middleware/passport-local',
-            'middleware/session-basic', 'middleware/session-cookie-options', 'middleware/session-expiry', 'middleware/session-regenerate-destroy',
-            'middleware/session-rolling-resave', 'middleware/session-touch-store'],
-        lines: [
-            /^exchange \d+ \(.*\) header content-length: reference "\d+" \| target \(absent\)$/,
-            /^exchange \d+ \(.*\) header transfer-encoding: reference \(absent\) \| target "chunked"$/,
-        ],
-    },
-    {
         difference: "The status line has Bun's reason phrase, not the application's",
         reason: 'node:http sends the statusMessage set, or its own phrase ("unknown" for a code it has none for); Bun.serve its '
             + `own phrase, "HM" for a code it has none for. ${BUN}`,
         engines: ['bun'],
         scenarios: ['api/response-helpers', 'api/statuses-forms', 'middleware/cors-dynamic', 'middleware/on-headers', 'patterns/writehead-forms'],
         lines: [/^exchange \d+ \(.*\) status: reference "HTTP\/1\.1 (\d{3}) [^"]*" \| target "HTTP\/1\.1 \1 [^"]*"$/],
-    },
-    {
-        difference: 'A status above 599 gets no answer, and an uncaught exception',
-        reason: 'node:http sends 600 and 999 as set; Bun.serve takes no such status, and src/bun.js then throws "uWS.HttpResponse must '
-            + `not be accessed after ..." outside the application. ${BUN}`,
-        engines: ['bun'],
-        scenarios: ['api/statuses-forms'],
-        lines: [
-            /^exchange (52|53|59) \(GET \/(send|status)\/(600|999) HTTP\/1\.1\) error: reference \(none\) \| target "no response within 3000 ms"$/,
-            exchange(52, 'GET /send/600 '),
-            exchange(53, 'GET /send/999 '),
-            exchange(59, 'GET /status/600 '),
-            /^record \d+ of the target: reference \(none\) \| target "uncaught exception" \{"#":"Error","name":"Error","message":"uWS\.HttpResponse must not be accessed after/,
-        ],
     },
     {
         difference: 'The values of a response field set more than once are joined into one',
@@ -368,24 +334,17 @@ module.exports = [
         ],
     },
     {
-        difference: 'Unknown methods reach the application as GET',
-        reason: `node:http answers FOOBAR and the lower-case get with 400; Bun.serve hands them over as GET. ${BUN}`,
+        difference: 'Unknown methods get no answer: the connection is closed',
+        reason: 'node:http answers FOOBAR and the lower-case get with 400; Bun.serve takes the methods it knows only, and closes the '
+            + `connection without an answer on any other token of letters. ${BUN}`,
         engines: ['bun'],
         scenarios: ['patterns/methods-invalid'],
         lines: [
-            status(1, 'FOOBAR ', 'HTTP/1.1 400 Bad Request', 'HTTP/1.1 200 OK'),
+            'exchange 1 (FOOBAR / HTTP/1.1) error: reference (none) | target "closed without a response"',
             exchange(1, 'FOOBAR '),
-            status(2, 'get ', 'HTTP/1.1 400 Bad Request', 'HTTP/1.1 200 OK'),
+            'exchange 2 (get / HTTP/1.1) error: reference (none) | target "closed without a response"',
             exchange(2, 'get '),
         ],
-    },
-    {
-        difference: 'CONNECT gets the 404 page of src/bun.js',
-        reason: "node:http hands CONNECT to the server's 'connect' event and, with no listener, closes the connection; under Bun "
-            + `the request falls through to a 404 page. ${BUN}`,
-        engines: ['bun'],
-        scenarios: ['patterns/methods-invalid'],
-        lines: ['exchange 3 (CONNECT compat.test:443 HTTP/1.1) error: reference "closed without a response" | target (none)', exchange(3, 'CONNECT ')],
     },
     {
         difference: 'The body of a GET is dropped: the body parser answers 400',
@@ -419,16 +378,13 @@ module.exports = [
         lines: [/^exchange [678] \(GET \/(continue|processing|hints) HTTP\/1\.1\) interim: reference \[\{"status":"HTTP\/1\.1 10[023] [^"]+",.+\] \| target \(none\)$/],
     },
     {
-        difference: 'Connection: close asked for by the request is not answered',
-        reason: `node:http answers it with Connection: close; Bun.serve closes the connection after the answer without the field. ${BUN}`,
+        difference: 'Connection: close asked for by the request is not answered where the application has not read its headers',
+        reason: 'node:http answers it with Connection: close; Bun.serve closes the connection after the answer without the field, '
+            + 'and the layer has it said only where the request\'s headers were read already (res.send() reads them), as reading them '
+            + `for it would cost every answer. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/connection-close', 'patterns/head-method-changed'],
-        lines: [
-            'exchange 1 (GET / HTTP/1.1) header connection: reference "close" | target (absent)',
-            'exchange 2 (GET / HTTP/1.1) header connection: reference "close" | target (absent)',
-            'exchange 9 (GET / HTTP/1.1) header connection: reference "close" | target (absent)',
-            /^exchange 1[3-6] \(GET \/head\/\w+ HTTP\/1\.1\) header connection: reference "close" \| target \(absent\)$/,
-        ],
+        scenarios: ['patterns/head-method-changed'],
+        lines: ['exchange 16 (GET /head/end HTTP/1.1) header connection: reference "close" | target (absent)'],
     },
     {
         difference: 'An upload that is aborted hands over none of its body',
@@ -448,17 +404,5 @@ module.exports = [
         engines: ['bun'],
         scenarios: ['patterns/events-order'],
         lines: [/^record 1 "order": reference \["req resume","req data","req data","req end",.+ \| target \["req resume","req data","req end",/],
-    },
-    {
-        difference: "A throw in a request's 'data' listener is an unhandled rejection",
-        reason: `node:http emits 'data' from the socket, where a throw is an uncaught exception; src/bun.js from an async function. ${BUN}`,
-        engines: ['bun'],
-        scenarios: ['patterns/errors-uncaught'],
-        lines: [
-            'record 2: reference "uncaught exception" {"#":"Error","name":"Error","message":"thrown in a data listener"} | target (none)',
-            'record 2 of the target: reference (none) | target "unhandled rejection" {"#":"Error","name":"Error","message":"thrown in a data listener"}',
-            'record 3 of the target: reference (none) | target "waitFor timed out" "uncaught exception"',
-            'record 5 of the target: reference (none) | target "waitFor timed out" "uncaught exception"',
-        ],
     },
 ];
