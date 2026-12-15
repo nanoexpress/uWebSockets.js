@@ -29,7 +29,7 @@ jobs:
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && cd ..
           ls dist
           git fetch origin binaries:binaries
           git checkout binaries

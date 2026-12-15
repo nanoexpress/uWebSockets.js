@@ -1,0 +1,332 @@
+/* uWS.readFile(path, maxSize, callback): the stat of a file and, when it is a regular file of at most maxSize bytes,
+ * its bytes, from one trip to the thread pool. Its errors are those the engine's fs gives for the same step (stat,
+ * open), its stat the numbers of fs.Stats. Run with both engines: node readfile.js, bun readfile.js. On Linux it
+ * also counts the descriptors of the process around 100,000 calls, errors among them, and its memory */
+const uWS = require('../dist/index.js');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { AsyncLocalStorage } = require('async_hooks');
+const { spawnSync } = require('child_process');
+
+const bun = process.versions.bun !== undefined;
+const linux = process.platform === 'linux';
+const root = typeof process.getuid === 'function' && process.getuid() === 0;
+let failures = 0;
+
+function check(what, actual, expected) {
+    if (actual !== expected) {
+        failures++;
+        console.error(`Test failed: ${what}\n  expected ${JSON.stringify(expected)}\n  actual   ${JSON.stringify(actual)}`);
+    } else {
+        console.log(`Test passed: ${what}`);
+    }
+}
+
+const read = (file, maxSize) => new Promise((resolve) => {
+    let sync = true;
+    uWS.readFile(file, maxSize, (error, data, stat) => resolve({ error, data, stat, sync }));
+    sync = false;
+});
+const fsError = (fn, ...args) => new Promise((resolve) => fn(...args, (error, fd) => {
+    if (typeof fd === 'number') fs.closeSync(fd);
+    resolve(error);
+}));
+
+const FIELDS = ['dev', 'mode', 'nlink', 'uid', 'gid', 'rdev', 'blksize', 'ino', 'size', 'blocks', 'atimeMs', 'mtimeMs', 'ctimeMs', 'birthtimeMs'];
+const TIMES = ['atime', 'mtime', 'ctime', 'birthtime'];
+
+/* The numbers against fs.statSync of the file: the 14 of fs.Stats, then the nanoseconds of each time within its
+ * second, which Bun only has to the microsecond. The access time is between those before and after the call where
+ * reading moves it (and the stat is taken before the read) */
+function checkStat(what, values, file, before) {
+    check(`${what}: the stat is an Array of 18 numbers`, Array.isArray(values) && values.length === 18 && values.every((v) => typeof v === 'number'), true);
+    if (!Array.isArray(values)) return;
+    const stat = fs.statSync(file);
+    check(`${what}: the stat has the numbers of fs.Stats`, FIELDS.filter((name, i) => name !== 'atimeMs' && !Object.is(values[i], stat[name])).join(), '');
+    check(`${what}: the access time between those before and after`, before.atimeMs <= values[10] && values[10] <= stat.atimeMs, true);
+    const big = fs.statSync(file, { bigint: true });
+    const off = TIMES.filter((time, i) => {
+        if (time === 'atime') return false;
+        const ns = Number(big[time + 'Ns'] % 1000000000n);
+        return bun ? Math.abs(values[14 + i] - ns) > 1000 : values[14 + i] !== ns;
+    });
+    check(`${what}: the stat has the nanoseconds of the times`, off.join(), '');
+}
+
+/* The error of uWS.readFile against the one the engine's fs gives for the step */
+function checkError(what, error, expected) {
+    check(`${what}: an Error`, error instanceof Error, true);
+    if (!(error instanceof Error) || !(expected instanceof Error)) {
+        check(`${what}: fs fails too`, expected instanceof Error, true);
+        return;
+    }
+    for (const name of ['message', 'code', 'errno', 'syscall', 'path']) {
+        check(`${what}: ${name} as fs has it`, error[name], expected[name]);
+    }
+    check(`${what}: its own properties as fs has them`, Object.keys(error).join(), Object.keys(expected).join());
+    check(`${what}: its stack as fs has it`, String(error.stack).split('\n')[0], String(expected.stack).split('\n')[0]);
+}
+
+const text = (data) => Buffer.from(data).toString('latin1');
+
+async function main() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uws-readfile-'));
+    const at = (name) => path.join(dir, name);
+    const write = (name, content) => fs.writeFileSync(at(name), content);
+    try {
+        write('hello.txt', 'Hello, World!');
+        write('empty', '');
+        const big = Buffer.alloc(1024 * 1024 + 7);
+        for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) & 0xff;
+        write('big.bin', big);
+        write('ünïcödé €.txt', 'unicode name');
+        fs.mkdirSync(at('dir'));
+        fs.symlinkSync(at('hello.txt'), at('link'));
+        fs.symlinkSync(at('nowhere'), at('dangling'));
+        fs.symlinkSync(at('loop-b'), at('loop-a'));
+        fs.symlinkSync(at('loop-a'), at('loop-b'));
+
+        let before = fs.statSync(at('hello.txt'));
+        let r = await read(at('hello.txt'), 1024);
+        check('a file: called back later, not within the call', r.sync, false);
+        check('a file: no error', r.error, null);
+        check('a file: its bytes, as an ArrayBuffer', r.data instanceof ArrayBuffer && text(r.data), 'Hello, World!');
+        checkStat('a file', r.stat, at('hello.txt'), before);
+
+        r = await read(at('hello.txt'), 13);
+        check('a file of exactly maxSize: read', r.data && text(r.data), 'Hello, World!');
+        before = fs.statSync(at('hello.txt'));
+        r = await read(at('hello.txt'), 12);
+        check('a file over maxSize: not read', r.data, undefined);
+        check('a file over maxSize: no error', r.error, null);
+        checkStat('a file over maxSize', r.stat, at('hello.txt'), before);
+        r = await read(at('hello.txt'), 0);
+        check('maxSize 0: a file not read', r.data, undefined);
+
+        before = fs.statSync(at('empty'));
+        r = await read(at('empty'), 0);
+        check('an empty file, maxSize 0: an empty ArrayBuffer', r.data instanceof ArrayBuffer && r.data.byteLength, 0);
+        checkStat('an empty file', r.stat, at('empty'), before);
+
+        before = fs.statSync(at('big.bin'));
+        r = await read(at('big.bin'), Infinity);
+        check('1 MB and 7 bytes, maxSize Infinity: every byte', r.data !== undefined && Buffer.from(r.data).equals(big), true);
+        checkStat('1 MB and 7 bytes', r.stat, at('big.bin'), before);
+
+        r = await read(at('ünïcödé €.txt'), 1024);
+        check('a name beyond ASCII: read', r.data && text(r.data), 'unicode name');
+
+        before = fs.statSync(at('hello.txt'));
+        r = await read(at('link'), 1024);
+        check('a symbolic link: the file it points to', r.data && text(r.data), 'Hello, World!');
+        checkStat('a symbolic link', r.stat, at('hello.txt'), before);
+
+        before = fs.statSync(at('dir'));
+        r = await read(at('dir'), 1024);
+        check('a directory: no error', r.error, null);
+        check('a directory: not read', r.data, undefined);
+        checkStat('a directory', r.stat, at('dir'), before);
+
+        if (process.platform !== 'win32') {
+            r = await read('/dev/null', 1024);
+            check('a character device: not opened, not read', r.data, undefined);
+            check('a character device: its stat', r.stat && (r.stat[1] & fs.constants.S_IFMT), fs.constants.S_IFCHR);
+            if (spawnSync('mkfifo', [at('fifo')]).status === 0) {
+                /* opened, it would block a thread of the pool until a writer comes */
+                r = await read(at('fifo'), 1024);
+                check('a FIFO: not opened, not read', r.data, undefined);
+                check('a FIFO: its stat', r.stat && (r.stat[1] & fs.constants.S_IFMT), fs.constants.S_IFIFO);
+            }
+        }
+
+        const errors = [
+            ['a missing file', at('missing')],
+            ['a dangling symbolic link', at('dangling')],
+            ['a path through a file', path.join(at('hello.txt'), 'x')],
+            ['a name too long', at('x'.repeat(300))],
+            ['a loop of symbolic links', at('loop-a')],
+        ];
+        for (const [what, file] of errors) {
+            r = await read(file, 1024);
+            checkError(what, r.error, await fsError(fs.stat, file));
+            check(`${what}: no bytes, no stat`, r.data === undefined && r.stat === undefined, true);
+        }
+
+        if (!root && process.platform !== 'win32') {
+            write('secret', 'no one may read this');
+            fs.chmodSync(at('secret'), 0o000);
+            before = fs.statSync(at('secret'));
+            r = await read(at('secret'), 1024);
+            checkError('a file that may not be read', r.error, await fsError(fs.open, at('secret'), 'r'));
+            check('a file that may not be read: no bytes', r.data, undefined);
+            checkStat('a file that may not be read: its stat all the same', r.stat, at('secret'), before);
+            fs.mkdirSync(at('closed'));
+            write('closed/inside', 'x');
+            fs.chmodSync(at('closed'), 0o600);
+            r = await read(at('closed/inside'), 1024);
+            checkError('a file in a directory that may not be searched', r.error, await fsError(fs.stat, at('closed/inside')));
+            fs.chmodSync(at('closed'), 0o700);
+        }
+
+        const throws = (what, args, message) => {
+            let thrown;
+            try {
+                uWS.readFile(...args);
+            } catch (e) {
+                thrown = e;
+            }
+            check(`${what}: throws a TypeError`, thrown instanceof TypeError && thrown.message, message);
+        };
+        throws('a path that is not a string', [Buffer.from('x'), 1, () => {}], 'readFile: path must be a string');
+        throws('a path with a null byte', [at('hello.txt') + '\0', 1, () => {}], 'readFile: path must not contain null bytes');
+        throws('maxSize below 0', [at('hello.txt'), -1, () => {}], 'readFile: maxSize must be a number, 0 or more');
+        throws('maxSize NaN', [at('hello.txt'), NaN, () => {}], 'readFile: maxSize must be a number, 0 or more');
+        throws('maxSize as a string', [at('hello.txt'), '10', () => {}], 'readFile: maxSize must be a number, 0 or more');
+        throws('no callback', [at('hello.txt'), 10], 'readFile: callback must be a function');
+
+        const als = new AsyncLocalStorage();
+        const stores = await Promise.all(['a', 'b', 'c'].map((store) => als.run(store, () => new Promise((resolve) => {
+            uWS.readFile(at('hello.txt'), 1024, () => resolve(als.getStore()));
+        }))));
+        check('the callback runs in the async context of the call (AsyncLocalStorage)', stores.join(), 'a,b,c');
+
+        const many = await Promise.all(Array.from({ length: 1000 }, (_, i) => read(at(i % 2 ? 'hello.txt' : 'big.bin'), Infinity)));
+        check('1000 at once: each its own file', many.every((r, i) => (i % 2 ? text(r.data) === 'Hello, World!' : r.data.byteLength === big.length)), true);
+
+        await leaks(at);
+        await exits(dir);
+        await contexts(dir);
+        await races(dir);
+    } finally {
+        if (fs.existsSync(at('closed'))) fs.chmodSync(at('closed'), 0o700);
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    if (failures) {
+        console.error(`\n${failures} readFile tests failed`);
+        process.exit(1);
+    }
+    console.log('\nAll readFile tests passed');
+}
+
+const gc = (() => {
+    if (bun) return () => Bun.gc(true);
+    require('v8').setFlagsFromString('--expose-gc');
+    return require('vm').runInNewContext('gc');
+})();
+
+/* The descriptors of the process and its memory around 100,000 calls: reads, files too big, directories, missing
+ * files, files that may not be opened */
+async function leaks(at) {
+    if (!linux) return;
+    const descriptors = () => fs.readdirSync('/proc/self/fd').length;
+    const paths = [at('hello.txt'), at('big.bin'), at('dir'), at('missing'), at('secret'), at('hello.txt/x')];
+    const batch = async (count) => {
+        let left = count;
+        await Promise.all(Array.from({ length: 64 }, async (_, lane) => {
+            while (left-- > 0) await read(paths[(left + lane) % paths.length], 64 * 1024);
+        }));
+    };
+    await batch(20000);
+    gc();
+    const before = descriptors();
+    const memory = process.memoryUsage().rss;
+    await batch(100000);
+    gc();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    gc();
+    check('100,000 calls, errors among them: no descriptor left open', descriptors(), before);
+    const grown = (process.memoryUsage().rss - memory) / 1048576;
+    console.log(`  memory after 100,000 calls: ${grown.toFixed(1)} MB more than before them`);
+    check('100,000 calls: memory does not grow with them (under 32 MB)', grown < 32, true);
+}
+
+/* The process or a worker ending while reads are in flight: no crash, no callback after its end */
+async function exits(dir) {
+    const reads = (callback) => `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+        for (let i = 0; i < 200; i++) uWS.readFile(${JSON.stringify(path.join(dir, 'big.bin'))}, Infinity, ${callback});`;
+    const late = "() => process.stderr.write('called back after the end\\n')";
+    const run = (code) => spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', timeout: 30000 });
+    let r = run(`${reads(late)} process.exit(0);`);
+    check('process.exit() with 200 reads in flight: exits with 0, no output', `${r.status} ${(r.stderr || '').trim()}`, '0 ');
+    r = run(`const { Worker } = require('worker_threads');
+        let ended = 0;
+        const end = () => { if (++ended === 2) console.log('workers ended'); };
+        const terminated = new Worker(${JSON.stringify(`${reads('() => {}')} require('worker_threads').parentPort.postMessage('reading');`)}, { eval: true });
+        terminated.on('message', () => terminated.terminate().then(end));
+        const exiting = new Worker(${JSON.stringify(`${reads(late)} process.exit(0);`)}, { eval: true });
+        exiting.on('exit', end);`);
+    check('workers ended (terminated, exited) with reads in flight: the process carries on', (r.stdout || '').trim(), 'workers ended');
+    check('workers ended with reads in flight: exits with 0, no output', `${r.status} ${(r.stderr || '').trim()}`, '0 ');
+}
+
+/* The async context of the callback: AsyncLocalStorage both ways Node keeps it (async hooks, and the async context
+ * frame that is the default from Node 24), the async hooks of the call, and an exception of the callback, which is
+ * uncaught as in a callback of fs and leaves later reads alone */
+async function contexts(dir) {
+    const file = JSON.stringify(path.join(dir, 'hello.txt'));
+    const stores = `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+        const als = new (require('async_hooks').AsyncLocalStorage)();
+        Promise.all(['a', 'b', 'c'].map((s) => als.run(s, () => new Promise((resolve) => uWS.readFile(${file}, 1024, () => resolve(als.getStore()))))))
+            .then((r) => console.log(r.join()));`;
+    if (!bun) {
+        const major = Number(process.versions.node.split('.')[0]);
+        const flags = major >= 24 ? ['--async-context-frame', '--no-async-context-frame'] : ['--no-experimental-async-context-frame', '--experimental-async-context-frame'];
+        for (const flag of flags) {
+            const r = spawnSync(process.execPath, [flag, '-e', stores], { encoding: 'utf8', timeout: 30000 });
+            check(`AsyncLocalStorage with ${flag}: the callback runs in the store of the call`, `${(r.stdout || '').trim()} ${(r.stderr || '').trim()}`, 'a,b,c ');
+        }
+        const hooks = spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+            const asyncHooks = require('async_hooks');
+            const seen = [];
+            asyncHooks.createHook({
+                init(id, type, trigger) { if (type === 'uWS.readFile') seen.push('init ' + (trigger === asyncHooks.executionAsyncId())); },
+                before(id) { if (seen.length) seen.push('before'); },
+                after(id) { if (seen.length) seen.push('after'); },
+            }).enable();
+            uWS.readFile(${file}, 1024, () => { seen.push('callback ' + (asyncHooks.executionAsyncId() !== 0)); });
+            setTimeout(() => console.log(seen.slice(0, 4).join()), 200);`], { encoding: 'utf8', timeout: 30000 });
+        check('async hooks: init in the context of the call, before and after around the callback', (hooks.stdout || '').trim(), 'init true,before,callback true,after');
+    }
+    const thrown = spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+        process.on('uncaughtException', (error) => {
+            console.log('uncaught ' + error.message);
+            uWS.readFile(${file}, 1024, (error, data) => console.log('read again ' + Buffer.from(data).toString()));
+        });
+        uWS.readFile(${file}, 1024, () => { throw new Error('from the callback'); });`], { encoding: 'utf8', timeout: 30000 });
+    check('an exception of the callback: uncaught, and the next read works', `${(thrown.stdout || '').trim()} ${thrown.status}`, 'uncaught from the callback\nread again Hello, World! 0');
+}
+
+/* A FIFO put at the path between the stat and the open: the open does not wait for a writer (a thread of the pool
+ * held there would hold up the reads after it, and the end of the process) and what was opened is told by its own
+ * stat. 4000 reads while a regular file and a FIFO take turns at the path 200 times, in a child process, as a read
+ * held in open() would never end */
+async function races(dir) {
+    if (process.platform === 'win32' || spawnSync('mkfifo', [path.join(dir, 'probe-fifo')]).status !== 0) return;
+    const r = spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+        const fs = require('fs');
+        const target = ${JSON.stringify(path.join(dir, 'swapped'))};
+        const fifos = Array.from({ length: 200 }, (_, i) => target + '-fifo-' + i);
+        if (require('child_process').spawnSync('mkfifo', fifos).status !== 0) throw new Error('mkfifo');
+        fs.writeFileSync(target, 'hello');
+        let done = 0, wrong = 0;
+        const called = (error, data, stat) => {
+            const fifo = stat !== undefined && (stat[1] & 0o170000) === 0o010000;
+            if (error || stat === undefined || (fifo ? data !== undefined : Buffer.from(data).toString() !== 'hello')) wrong++;
+            if (++done === 4000) console.log('all 4000 called back, ' + wrong + ' wrong');
+        };
+        for (const fifo of fifos) {
+            for (let i = 0; i < 20; i++) uWS.readFile(target, 1024, called);
+            fs.writeFileSync(target + '-next', 'hello');
+            fs.renameSync(target + '-next', target);
+            fs.renameSync(fifo, target);
+        }`], { encoding: 'utf8', timeout: 30000 });
+    check('a FIFO put at the path after the stat: no read waits in open(), each told by what it opened',
+        `${(r.stdout || '').trim()} ${r.status} ${(r.stderr || '').trim()}`, 'all 4000 called back, 0 wrong 0 ');
+}
+
+main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+});

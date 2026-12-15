@@ -1317,9 +1317,55 @@ const etag = (entity, weak) => {
     return `${weak ? 'W/' : ''}"${length.toString(16)}-${Bun.SHA1.hash(entity, 'base64').slice(0, 27)}"`;
 };
 
+/* uWS.readFile of the addon, on the fs of Bun: the stat of a file and, when it is a regular file of at most maxSize
+ * bytes, its bytes, told with the stat of what was opened. The same steps (stat; then open, fstat, read, close), each
+ * a trip to Bun's thread pool, with Bun's errors. The stat is the same 18 numbers; Bun gives the times in
+ * milliseconds only (a double, to about a microsecond), and the nanoseconds within the second are taken from them */
+const statValues = (stat) => {
+    const times = [stat.atimeMs, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs];
+    const nanoseconds = times.map((ms) => Math.min(999999999, Math.round((ms - Math.floor(ms / 1000) * 1000) * 1e6)));
+    return [stat.dev, stat.mode, stat.nlink, stat.uid, stat.gid, stat.rdev, stat.blksize, stat.ino, stat.size, stat.blocks,
+        ...times, ...nanoseconds].map(Number);
+};
+
+const readFile = (path, maxSize, callback) => {
+    if (typeof path !== 'string') throw new TypeError('readFile: path must be a string');
+    if (typeof maxSize !== 'number' || !(maxSize >= 0)) throw new TypeError('readFile: maxSize must be a number, 0 or more');
+    if (typeof callback !== 'function') throw new TypeError('readFile: callback must be a function');
+    if (path.includes('\0')) throw new TypeError('readFile: path must not contain null bytes');
+    const fs = require('fs');
+    fs.stat(path, (err, stat) => {
+        if (err) return callback(err, undefined, undefined);
+        if (!stat.isFile() || stat.size > maxSize) return callback(null, undefined, statValues(stat));
+        /* not blocking, as the addon: a FIFO put at the path since the stat would hold a thread in open() */
+        const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
+        fs.open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY, (err, fd) => {
+            if (err) return callback(err, undefined, statValues(stat));
+            /* the descriptor is closed before the callback, whatever happened */
+            const finish = (err, data, values) => fs.close(fd, () => callback(err, data, values));
+            fs.fstat(fd, (err, opened) => {
+                if (err) return finish(null, undefined, statValues(stat));
+                if (!opened.isFile() || opened.size > maxSize) return finish(null, undefined, statValues(opened));
+                const data = new Uint8Array(opened.size);
+                const readFrom = (length) => {
+                    if (length === data.length) return finish(null, data.buffer, statValues(opened));
+                    fs.read(fd, data, length, data.length - length, length, (err, n) => {
+                        if (err) return finish(err, undefined, statValues(opened));
+                        /* cut short meanwhile: what there is */
+                        if (n === 0) return finish(null, data.buffer.slice(0, length), statValues(opened));
+                        readFrom(length + n);
+                    });
+                };
+                readFrom(0);
+            });
+        });
+    });
+};
+
 module.exports = {
     App: () => new TemplatedApp(undefined),
     etag,
+    readFile,
     SSLApp: (options) => new TemplatedApp(options),
     us_listen_socket_close: (listenSocket) => listenSocket.stop(),
     us_socket_local_port: (socket) => socket.port,

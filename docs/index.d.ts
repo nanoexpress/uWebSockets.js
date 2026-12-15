@@ -617,6 +617,39 @@ export interface Json {
  * padding>" in quotes, with W/ before it when weak. A string is hashed as the UTF-8 that end() sends of it. */
 export function etag(entity: RecognizedString, weak?: boolean) : string;
 
+/** The error readFile() calls back with: the one the engine's fs gives for the step that failed ("stat", "open" or
+ * "read"), message, errno, code, syscall and path as fs has them. */
+export interface ReadFileError extends Error {
+    errno: number;
+    code: string;
+    syscall: string;
+    path: string;
+}
+
+/** Stats a file and, when it is a regular file of at most maxSize bytes, reads it: one trip to libuv's thread pool,
+ * which stats, opens, stats what it opened, reads and closes, and one callback on the loop, in the async context of
+ * the call (AsyncLocalStorage). fs.stat() and fs.readFile() take a trip for each of these steps. The callback gets:
+ *  - error: null, or the error of the step that failed. A stat that fails gives neither data nor stat; a file that
+ *    cannot be opened or read gives its stat all the same.
+ *  - data: the bytes, when the file was read: as many as its stat says, fewer when it was cut short meanwhile. Else
+ *    undefined: larger than maxSize, or not a regular file (a directory, a FIFO or a device is never read: one the stat
+ *    finds is not opened, and the open does not block, so one put at the path after the stat is closed at once).
+ *  - stat: when the stat succeeded, an Array of the numbers of fs.Stats in this order: dev, mode, nlink, uid, gid, rdev,
+ *    blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within
+ *    their second. Of a file that was opened, the stat of what was opened (another file may have replaced it at the path
+ *    meanwhile), taken before the read.
+ * maxSize is a number of bytes, 0 or more; Infinity reads a file of any size, all of it in memory. No descriptor is
+ * left open, whatever happens; reads in flight when the process or worker ends call back no more. Throws a TypeError
+ * when the path is not a string or has a null byte, maxSize is not such a number, or the callback not a function.
+ * Under Bun the same steps are those of its fs, a trip each, and the nanoseconds are taken from the milliseconds.
+ *
+ *     uWS.readFile(file, 64 * 1024, (error, data, stat) => {
+ *         if (aborted) return;
+ *         res.cork(() => data ? res.writeHeader('Last-Modified', new Date(stat[11]).toUTCString()).end(data) : ...);
+ *     });
+ */
+export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined) => void) : void;
+
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;
 /** No compression (always a good idea if you operate using an efficient binary protocol) */
