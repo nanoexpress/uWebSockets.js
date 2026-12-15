@@ -2,7 +2,8 @@
 
 /* What a scenario is given, t:
  *   await t.listen(app, ...args)   app.listen(...args, callback) (args default to port 0), over TLS with --tls
- *                                  (see child.js); the server, t.port
+ *                                  (see child.js); the server, t.port.
+ *                                  With COMPAT_NODE_HTTP set, a server of node:http instead, as Express's listen makes it
  *   await t.request(spec)          a request on a new connection, its response (see Connection.send);
  *                                  spec.port, spec.address, spec.timeout (ms, default 3000)
  *   t.connect(port, address)       a connection (to 127.0.0.1 unless address is given; over TLS to a server
@@ -18,6 +19,7 @@
  * Everything the client observes goes to the transcript by itself, in the order the scenario asked */
 
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const util = require('util');
 const { serialize } = require('./serialize');
@@ -89,7 +91,9 @@ class Toolkit {
                 resolve(server);
             };
             const listenArgs = [...(args.length ? args : [0]), done];
-            server = this.listenOverTls ? this.listenOverTls(app, listenArgs) : app.listen(...listenArgs);
+            if (this.listenOverTls) server = this.listenOverTls(app, listenArgs);
+            else if (process.env.COMPAT_NODE_HTTP === undefined) server = app.listen(...listenArgs);
+            else server = http.createServer(app).once('error', done).listen(...listenArgs);
         });
     }
 

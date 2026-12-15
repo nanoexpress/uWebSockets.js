@@ -2,11 +2,13 @@
  * which is the Express of dist/express next to uWS), served by uWS. Run it with the engine to test:
  * node tests/express/run.js, or bun tests/express/run.js.
  *
- *   run.js [filter] [--grep <pattern>] [--out <file>] [--jobs <n>]
- *     filter   only the test files whose path (as test/app.use.js, test/acceptance/auth.js) contains it
- *     --grep   only the tests whose full title matches the pattern (mocha --grep)
- *     --out    where the failing tests go, one per line with the first line of their error
- *              (default failures-<engine>.txt next to the checkout), for comparing runs
+ *   run.js [filter] [--grep <pattern>] [--out <file>] [--jobs <n>] [--node-http]
+ *     filter       only the test files whose path (as test/app.use.js, test/acceptance/auth.js) contains it
+ *     --grep       only the tests whose full title matches the pattern (mocha --grep)
+ *     --out        where the failing tests go, one per line with the first line of their error
+ *                  (default failures-<engine>.txt next to the checkout), for comparing runs
+ *     --node-http  supertest as it is: it wraps the application in http.createServer, as with Express,
+ *                  and the layer serves the requests of node:http (src/express/node-http.js)
  *
  * The first run fetches Express at tag v5.3.0 (its tests, their support files and the examples the
  * acceptance tests use) into the temporary directory and installs what package-lock.json pins (npm ci),
@@ -18,7 +20,7 @@
  * Only module resolution is adapted: express as the tests and the examples require it (the package and
  * lib/express.js) resolves to this package, as when a package manager overrides express with it, and
  * lib/utils.js (for its list of methods, and its helpers) to that of the layer. supertest is given the
- * layer's server instead of wrapping the application in http.createServer.
+ * layer's server instead of wrapping the application in http.createServer, unless --node-http.
  * Each test file runs in a process of its own */
 const fs = require('fs');
 const os = require('os');
@@ -38,13 +40,14 @@ const FILE_TIMEOUT_MS = 120000;
 const engine = process.versions.bun ? `bun${process.versions.bun.split('.')[0]}` : `node${process.versions.node.split('.')[0]}`;
 
 function options(argv) {
-    const result = { filter: '', grep: undefined, out: path.join(SCRATCH, `failures-${engine}.txt`), jobs: 4, child: undefined };
+    const result = { filter: '', grep: undefined, out: path.join(SCRATCH, `failures-${engine}.txt`), jobs: 4, child: undefined, nodeHttp: false };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--grep') result.grep = argv[++i];
         else if (arg === '--out') result.out = path.resolve(argv[++i]);
         else if (arg === '--jobs') result.jobs = Number(argv[++i]);
         else if (arg === '--child') result.child = argv[++i];
+        else if (arg === '--node-http') result.nodeHttp = true;
         else result.filter = arg;
     }
     return result;
@@ -94,6 +97,7 @@ function runFile(file, opts) {
         const resultFile = path.join(SCRATCH, `result-${process.pid}-${file.replace(/\W/g, '_')}.json`);
         const args = [__filename, '--child', file, '--out', resultFile];
         if (opts.grep !== undefined) args.push('--grep', opts.grep);
+        if (opts.nodeHttp) args.push('--node-http');
         /* what the tests, the examples and the layer require by name (view engines) is found where the suite's modules are */
         const env = { ...process.env, NODE_PATH: [path.join(HERE, 'node_modules'), process.env.NODE_PATH].filter(Boolean).join(path.delimiter) };
         const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
@@ -152,7 +156,7 @@ async function main(opts) {
 
 /* ---- a child: one file under mocha, with the module resolution of the layer ---- */
 
-function adaptResolution() {
+function adaptResolution(opts) {
     const layerOf = new Map([
         [path.join(EXPRESS, 'index.js'), path.join(DIST, 'index.js')],
         [path.join(EXPRESS, 'lib', 'express.js'), path.join(DIST, 'index.js')],
@@ -162,14 +166,14 @@ function adaptResolution() {
     process.env.EXPRESS_LAYER_SERVER = path.join(LAYER, 'server.js');
     const resolve = Module._resolveFilename;
     Module._resolveFilename = function (request, parent, ...rest) {
-        if (request === 'supertest' && parent && parent.filename && parent.filename.startsWith(EXPRESS)) return supertest;
+        if (request === 'supertest' && !opts.nodeHttp && parent && parent.filename && parent.filename.startsWith(EXPRESS)) return supertest;
         const file = resolve.call(this, request, parent, ...rest);
         return layerOf.get(file) ?? file;
     };
 }
 
 function child(opts) {
-    adaptResolution();
+    adaptResolution(opts);
     process.chdir(EXPRESS);
     require(path.join(EXPRESS, 'test', 'support', 'env.js'));
     const Mocha = require(require.resolve('mocha', { paths: [HERE] }));
