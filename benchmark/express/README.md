@@ -100,7 +100,10 @@ too.
 | write | GET /write | four `res.write()` and `res.end()`: chunked | four `write`, `end` |
 | json-100k | GET /catalog | `res.json()` of 100 kB | `JSON.stringify` |
 
-The static files are written to `<tmpdir>/uws-express-bench-public/` with a fixed mtime.
+The static files are written to `<tmpdir>/uws-express-bench-public/` with a fixed mtime. The object of `json-100k`
+goes through `JSON.parse` once, so its strings are flat as those of a parsed record are: made of template literals
+alone, `JSON.stringify` of V8 took its slow path in some subjects and not in others, by when the collector ran while
+each started ([express-comparison.md](../optimizations/express-comparison.md)).
 
 ## Reading the tables
 

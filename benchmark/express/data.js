@@ -10,8 +10,12 @@ const path = require('path');
 
 const user = { id: 42, name: 'Ada Lovelace', email: 'ada@example.com', active: true, roles: ['admin', 'editor'] };
 
-// 483 records, 100 kB of JSON
-const catalog = Array.from({ length: 483 }, (_, i) => ({
+// 483 records, 100 kB of JSON. Through the parser, as records come from a database or an API: their strings are flat.
+// Strings put together here are ropes, and JSON.stringify of V8 (Node 26) is off its fast path for good for ropes
+// that reached the old generation as ropes. Whether they had was a matter of how the collector ran while a subject
+// started: the same call took 277 µs in one subject and 151 µs in another
+// (benchmark/optimizations/express-comparison.md)
+const catalog = JSON.parse(JSON.stringify(Array.from({ length: 483 }, (_, i) => ({
   id: i,
   sku: `SKU-${String(i * 7919 % 100000).padStart(5, '0')}`,
   name: `Product ${i}`,
@@ -19,7 +23,7 @@ const catalog = Array.from({ length: 483 }, (_, i) => ({
   stock: i * 13 % 250,
   tags: ['alpha', 'beta', 'gamma'].slice(0, 1 + i % 3),
   description: `Item ${i} of the catalog, with a short description of what it is and why one would want it.`,
-}));
+}))));
 
 // a JSON document of exactly 200 bytes, the body of the POST
 const postBody = (() => {
