@@ -248,6 +248,19 @@ module.exports = [
         ],
     },
     {
+        difference: 'An upload of more than 1 MB, or in chunks, that is answered before it has come does not come',
+        reason: 'node:http gives a reader all of a body, also after the response; Bun.serve gives nothing more of one once its response is '
+            + 'complete. The layer has the end of the response wait for a body with a Content-Length of up to 1 MB, which src/bun.js reads '
+            + 'whole (waitsForBody of src/express/http.js); a longer one may not be read on by the application, and one in chunks need not '
+            + "end. What is left of those is lost: the request gets no 'end', as from a client that left after the response",
+        engines: ['bun'],
+        scenarios: ['patterns/early-answer'],
+        lines: [
+            /^record \d+: reference "\/(pipe|data|late|async)\/(100\/chunked|8000000|8000000\/chunked)" \d+ \| target \(none\)$/,
+            /^record \d+ of the target: reference \(none\) \| target "waitFor timed out" "\/(pipe|data|late|async)\/(100\/chunked|8000000|8000000\/chunked)"$/,
+        ],
+    },
+    {
         difference: 'An answer to HEAD without a length says Transfer-Encoding: chunked',
         reason: 'node:http writes no length the application did not set in an answer to HEAD, and no Transfer-Encoding; Bun.serve '
             + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '

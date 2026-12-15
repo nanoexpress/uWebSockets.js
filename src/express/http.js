@@ -232,10 +232,11 @@ class Socket extends EventEmitter {
 
     destroy(err) {
         if (this.destroyed) return this;
+        const res = this._response;
+        if (res._heldEnd) endHeld(res);
         this.destroyed = true;
         this.readable = false;
         this.writable = false;
-        const res = this._response;
         if (!res._uwsDone) {
             res._uwsDone = true;
             res._uws.close();
@@ -538,6 +539,9 @@ IncomingMessage.prototype.statusMessage = null;
 IncomingMessage.prototype.aborted = false;
 /* the bytes of the body received, for socket.bytesRead */
 IncomingMessage.prototype._received = 0;
+/* pauses and resumes the body: what uWS's req.onData() gave, which the end of the response leaves valid, or
+ * under Bun uWS's res, which it does not */
+IncomingMessage.prototype._bodyFlow = null;
 
 function startReadable(req) {
     req._streaming = true;
@@ -640,10 +644,8 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) 
     return true;
 };
 
-/* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body.
- * Not when the response was sent before the handler returned: the body never came then (release) */
+/* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body */
 function deliverTaken(req, body, deliver, a, b) {
-    if (req._taken !== TAKEN) return;
     deliver(body, a, b);
     req._taken = TAKEN_DONE;
     if (req._streaming) req.destroy();
@@ -655,12 +657,12 @@ IncomingMessage.prototype._read = function _read() {
     readOn(this);
 };
 
-/* uWS reads the body on, which onBody paused, unless the socket is paused */
+/* uWS reads the body on, which onBody paused, unless the socket is paused: until the response is out */
 function readOn(req) {
     if (req._paused) {
         req._paused = false;
         const res = req._response;
-        if (!res._uwsDone && (res._socket === null || !res._socket._paused)) res._uws.resume();
+        if (res._uwsDone ? !isBun : res._socket === null || !res._socket._paused) req._bodyFlow.resume();
     }
 }
 
@@ -696,9 +698,15 @@ function requestSignal() {
     return controller.signal;
 }
 
-/* How much of a body may wait to be read where uWS cannot be told to hold it back: once the response is out.
- * A body read too slowly then ends as if the client had gone */
+/* How much of a body may wait to be read where it cannot be held back: under Bun, once the response is out. A body
+ * read too slowly then ends as if the client had gone */
 const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
+
+/* uWS gives the body to onBody, from when its handler returns. Also when the response is out: its req takes the
+ * handler then, where its res is of no use any more */
+function receive(req, uwsReq) {
+    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast) => onBody(req, chunk, isLast));
+}
 
 /* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
 function onBody(req, chunk, isLast) {
@@ -711,11 +719,11 @@ function onBody(req, chunk, isLast) {
         req._bodyStarted = true;
         /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
         if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast) {
-            if (res._uwsDone) {
+            if (isBun && res._uwsDone) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
             } else if (!req._paused) {
                 req._paused = true;
-                res._uws.pause();
+                req._bodyFlow.pause();
             }
         }
     }
@@ -723,7 +731,8 @@ function onBody(req, chunk, isLast) {
         req.complete = true;
         /* as in Node, the connection is read once the body is whole: else no one would see the client leave */
         readOn(req);
-        if (req._streaming || req._bodyStarted) req.push(null);
+        if ((req._streaming || req._bodyStarted) && !req.destroyed) req.push(null);
+        if (res._heldEnd) endHeld(res);
     }
 }
 
@@ -1547,7 +1556,11 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
     if (this._aborted) return this;
-    /* the rest of a paused body is taken off the connection, see onBody */
+    if (isBun && this._heldEnd === null && waitsForBody(this)) {
+        this._heldEnd = [chunk, encoding, tagging];
+        return this;
+    }
+    /* uWS reads on with the end of the response: onBody pauses the rest of the body again */
     if (this.req !== undefined) readOn(this.req);
     const stream = this._stream;
     if (stream === null) {
@@ -1565,6 +1578,30 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     finished(this);
     return this;
 };
+
+/* Under Bun nothing more comes of a body once the response is complete. One with a Content-Length of up to 1 MB comes
+ * whole, read or not (src/bun.js): the end of the response waits for it, when the stream of the request is there, or
+ * may be when its handler returns */
+function waitsForBody(res) {
+    const req = res.req;
+    if (req === undefined || req.complete || req.method === 'GET' || !(req._streaming || current === res)) return false;
+    const length = req._uwsReq !== null ? req._uwsReq.getHeader('content-length') : req.headers['content-length'];
+    return length > 0 && length <= 1024 * 1024;
+}
+
+/* What end() held back, with what endTagged() had told it: null before, false after */
+ServerResponse.prototype._heldEnd = null;
+
+function endHeld(res) {
+    const [chunk, encoding, tag] = res._heldEnd;
+    res._heldEnd = res._ended = false;
+    tagging = tag;
+    try {
+        ServerResponse.prototype.end.call(res, chunk, encoding);
+    } finally {
+        tagging = NOT_TAGGING;
+    }
+}
 
 /* Has uWS send the body from a file: length bytes of it from offset on. Returns false, with the response as it was,
  * where it cannot (on Windows; under Bun where Bun would not send the head as it is, see src/bun.js, with a timeout,
@@ -1664,8 +1701,11 @@ function emitClose(res) {
 /* The rest of the body is read and dropped, and the request ends. One that was never read has nothing
  * to drop and no one to tell, one whose body was taken was read */
 function dump(req) {
-    if (req !== undefined && req._streaming && !req._consuming && req._taken === NOT_TAKEN && !req._readableState.resumeScheduled) req._dump();
+    if (req !== undefined && req._streaming && req._taken === NOT_TAKEN && !isRead(req)) req._dump();
 }
+
+/* Whether someone reads the stream of the request, or is about to, as Node's server decides it */
+const isRead = (req) => req._consuming || req._readableState.resumeScheduled;
 
 /* The request no longer counts as in flight for Server.close() */
 function settle(res) {
@@ -1825,6 +1865,11 @@ Object.defineProperties(ServerResponse.prototype, {
 /* Called when the uWS handler returns and the response is still open: what is still needed of the
  * uWS req is copied, and uWS is told to keep the response and the body */
 function attachLate(req, res, uwsReq) {
+    if (res._heldEnd && !req._streaming) {
+        endHeld(res);
+        release(req);
+        return;
+    }
     req._ancient = uwsReq.isAncient();
     req._uwsReq = null;
     if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
@@ -1833,7 +1878,7 @@ function attachLate(req, res, uwsReq) {
     uws.onAborted(() => aborted(res));
     if (!req.complete) {
         if (hasBody(req._rawHeaders)) {
-            uws.onData((chunk, isLast) => onBody(req, chunk, isLast));
+            receive(req, uwsReq);
         } else {
             req.complete = true;
             if (req._streaming) req.push(null);
@@ -1853,23 +1898,37 @@ function release(req) {
         else if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
     }
     req._uwsReq = null;
-    req.complete = true;
-    /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */
-    if (req._taken === TAKEN) req._taken = NOT_TAKEN;
     const res = deferred;
     deferred = null;
     /* _serve inlines this: what most responses need is here, the rest is not called */
     if (req._streaming || (res !== null && res._events !== undefined)) {
-        releaseRest(req, res);
-    } else if (res !== null) {
-        res._finished = true;
-        res._closed = true;
+        releaseRest(req, res, uwsReq);
+    } else {
+        /* nobody looked at the body: uWS drops it */
+        req.complete = true;
+        if (res !== null) {
+            res._finished = true;
+            res._closed = true;
+        }
     }
 }
 
-/* The stream of the request ends with what came, and the response that ended in the handler finishes */
-function releaseRest(req, res) {
-    if (req._streaming) req.push(null);
+const NO_BYTES = new Uint8Array(0);
+
+/* A stream of the request gets its body when the response is out, too, as Node's does: whoever reads it gets all
+ * of it, else dump() drops it. And the response that ended in the handler finishes */
+function releaseRest(req, res, uwsReq) {
+    if (!req._streaming) {
+        req.complete = true;
+    } else if (!req.complete) {
+        if (uwsReq.getBody(NO_BYTES) === 0 || (isBun && !isRead(req) && !req._readableState.readableListening)) {
+            req.complete = true;
+            req.push(null);
+        } else if (!isBun) {
+            receive(req, uwsReq);
+        }
+        /* else its reader gets none of it (see waitsForBody), and no 'end' that says it got all */
+    }
     if (res !== null) finish(res);
 }
 

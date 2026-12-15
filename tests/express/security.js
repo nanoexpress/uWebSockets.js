@@ -379,6 +379,57 @@ test('a body that goes on after the response is not kept', async () => {
     assert.ok(req.readableLength < 8 * MB, `${req.readableLength} bytes are kept`);
 });
 
+/* Uploads of size bytes to a handler that answers at once, and reads the body from before that on, or from after it */
+async function accepted(size) {
+    for (const when of ['before', 'after']) {
+        let got = 0, ended = false;
+        const { port } = await listen((app) => app.post('/', (req, res) => {
+            const read = () => req.on('data', (chunk) => { got += chunk.length; }).on('end', () => { ended = true; });
+            if (when === 'before') read();
+            res.status(202).end();
+            if (when === 'after') read();
+        }));
+        const client = await upload(port, '/', size);
+        await until(`the end of an upload read from ${when} its answer on`, () => ended);
+        client.socket.destroy();
+        assert.strictEqual(got, size);
+    }
+}
+
+test('an upload that is answered at once comes whole', async () => {
+    for (const size of [1, 5000, MB]) await accepted(size);
+});
+
+test('a long upload that is answered at once comes whole', () => accepted(32 * MB), { bun: 'Bun.serve gives no more of a body once its response is complete' });
+
+test('a body that is read slowly after its answer comes whole, and does not pile up', async () => {
+    let most = 0, got = 0;
+    const { port } = await listen((app) => app.post('/', async (req, res) => {
+        res.status(202).end();
+        for await (const chunk of req) {
+            got += chunk.length;
+            most = Math.max(most, req.readableLength);
+            if (chunk.length > 1000) await sleep(2);
+        }
+    }));
+    const client = await upload(port, '/', 64 * MB);
+    await until('the end of the body', () => got === 64 * MB);
+    client.socket.destroy();
+    assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
+}, { bun: 'Bun.serve gives no more of a body once its response is complete' });
+
+test('a request that is destroyed while it is read has no end', async () => {
+    const events = [];
+    const { port } = await listen((app) => app.post('/', (req) => {
+        for (const name of ['aborted', 'end', 'close']) req.on(name, () => events.push(name));
+        req.on('data', () => req.destroy());
+    }));
+    const client = await upload(port, '/', 1000);
+    await until('the close of the request', () => events.includes('close'));
+    client.socket.destroy();
+    assert.deepStrictEqual(events, ['aborted', 'close']);
+});
+
 test('a body in pieces of one byte is held in little more than its size', async () => {
     const { port } = await listen((app) => app.post('/', express.text({ limit: MB })));
     const PIECES = 100000;
