@@ -20,7 +20,7 @@ function run(file, part) {
     }
 }
 
-/* `parts`: { suite, 'suite-reference', express, differential }, each a function resolving to a result */
+/* `parts`: { suite, 'suite-reference', express, differential, kernel }, each a function resolving to a result */
 function check(name, file, parts) {
     const part = process.argv[2];
     if (part) {
@@ -39,7 +39,7 @@ function check(name, file, parts) {
         results[key] = run(file, key);
         if (results[key].crashed) problems.push(results[key].crashed);
     }
-    const { suite, 'suite-reference': reference, express, differential } = results;
+    const { suite, 'suite-reference': reference, express, differential, kernel } = results;
     const line = [];
     if (suite.failures) {
         const alsoReference = suite.failures.filter((title) => reference.failures && reference.failures.includes(title));
@@ -52,6 +52,10 @@ function check(name, file, parts) {
     if (express.failures) {
         line.push(`express ${express.passes} passed, ${express.failures.length} failed`);
         for (const title of express.failures) problems.push(`express: ${title}`);
+    }
+    if (kernel.failures) {
+        line.push(`kernel ${kernel.passes} passed, ${kernel.failures.length} failed`);
+        for (const failure of kernel.failures) problems.push(`kernel: ${failure}`);
     }
     if (differential.requests) {
         const statuses = Object.entries(differential.statuses).map(([status, n]) => `${status}:${n}`).join(' ');

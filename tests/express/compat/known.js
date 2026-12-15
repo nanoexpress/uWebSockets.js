@@ -325,7 +325,7 @@ module.exports = [
         reason: 'node:http gives req.httpVersion 1.0, closes the connection unless asked to keep it and frames a body of unknown '
             + `length by closing; under Bun the request is 1.1 and is answered so. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/http10'],
+        scenarios: ['patterns/http10', 'patterns/large-files'],
         lines: ['exchange 1 (GET / HTTP/1.0) header connection: reference "close" | target (absent)', /^exchange \d+ \(\w+ \S+ HTTP\/1\.0\) /],
     },
     {

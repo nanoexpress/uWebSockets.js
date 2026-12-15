@@ -7,6 +7,7 @@
  *                           Date, body bytes; then clients that leave mid-download, which must leave no
  *                           descriptor open. The same again over the layer (src/express), mounted in
  *                           applications of the layer
+ *   kernel                  which files above 64 kB the kernel sends over the layer, and which are streamed
  * FILES_DIFF_REQUESTS (default 2000, for each server) and FILES_DIFF_SEED (default 1) set the differential.
  * send.js reads a file of up to 64 kB with its stat in one call of uWS.readFile, which it takes from the package's
  * index.js: under Node the addon built in dist/ (src/ has none), under Bun src/bun.js. It does so for a response of
@@ -22,6 +23,7 @@ const path = require('path');
 const { check } = require('./files/check');
 const { TESTS, fetchSuite, resolveAround, runMocha } = require('./files/suite');
 const diff = require('./files/differential');
+const { KERNEL, makeFiles, serve, collect } = require('./files/kernel');
 
 const LIB = path.join(__dirname, '../../../src/express/lib');
 
@@ -194,9 +196,46 @@ function listen(host, serveStatic, cases) {
     });
 }
 
+async function kernel() {
+    const { is, result } = collect();
+    const serveStatic = require(path.join(LIB, 'serve-static.js'));
+    const layer = require(path.join(LIB, '../index.js'));
+    const uWS = require(path.join(LIB, '../../index.js'));
+    const { dir, contents } = makeFiles({ 'file.bin': 300000, 'index.html': 70000, 'small.txt': 1000 });
+    const content = contents['file.bin'];
+    const middleware = serveStatic(dir, { setHeaders: (res, file, stat) => res.setHeader('X-Size', stat.size) });
+    const server = await serve(layer, uWS, middleware);
+    const { headers } = await server.get({ path: '/file.bin' });
+    const other = (await server.get({ path: '/small.txt' })).headers;
+    const cases = [
+        ['a file', { path: '/file.bin' }, true, 200, content],
+        ['an index', { path: '/' }, true, 200, contents['index.html']],
+        ['what is read whole', { path: '/small.txt' }, false, 200, contents['small.txt']],
+        ['a range', { path: '/file.bin', headers: { range: 'bytes=-200000' } }, true, 206, content.subarray(100000)],
+        ['a range of another file', { path: '/file.bin', headers: { range: 'bytes=0-9', 'if-range': other.etag } }, true, 200, content],
+        ['several ranges', { path: '/file.bin', headers: { range: 'bytes=0-9,20-29' } }, true, 200, content],
+        ['a file that changed', { path: '/file.bin', headers: { 'if-none-match': other.etag } }, true, 200, content],
+        ['a file that did not', { path: '/file.bin', headers: { 'if-none-match': headers.etag } }, false, 304, Buffer.alloc(0)],
+        ['HEAD', { method: 'HEAD', path: '/file.bin' }, false, 200, Buffer.alloc(0)],
+    ];
+    for (const [what, options, byKernel, status, bytes] of cases) {
+        const response = await server.get(options);
+        is(what, [response.kernel, response.status, response.body.equals(bytes)], [KERNEL && byKernel, status, true]);
+    }
+    is('what setHeaders sets', headers['x-size'], '300000');
+    server.close();
+    const secure = await serve(layer, uWS, middleware, true);
+    const response = await secure.get({ path: '/file.bin' });
+    is('over TLS', [response.kernel, response.status, response.body.equals(content)], [KERNEL, 200, true]);
+    secure.close();
+    fs.rmSync(dir, { recursive: true });
+    return result;
+}
+
 check('serve-static', __filename, {
     suite: suite(path.join(LIB, 'serve-static.js')),
     'suite-reference': suite(REFERENCE),
     express,
     differential,
+    kernel,
 });

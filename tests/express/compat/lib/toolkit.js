@@ -12,6 +12,7 @@
  *   t.record(label, value)         a value worth comparing, from anywhere (handlers, events, the scenario)
  *   await t.waitFor(label, { count, timeout })   until label was recorded count times (default 1, 2000 ms)
  *   t.sleep(ms), t.clock.advance(ms), t.dir (the scratch folder, also the working directory)
+ *   t.tls                          whether t.listen() serves over TLS (--tls), for a scenario with a client of its own
  *   t.file(name, content)          a file under t.dir, it and its folders with a fixed modification time; its path
  *   t.multipart(parts)             { contentType, body } for multipart/form-data
  *   await t.upstream(handler)      a plain HTTP server for proxies (see upstream.js); its port
@@ -35,6 +36,7 @@ class Toolkit {
     constructor(dir, listenOverTls) {
         this.dir = dir;
         this.listenOverTls = listenOverTls;
+        this.tls = listenOverTls !== undefined;
         this.tlsPorts = new Set();
         this.port = undefined;
         this.exchanges = [];

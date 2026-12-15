@@ -51,7 +51,8 @@ const readFile = (() => {
     }
 })();
 
-/* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is streamed */
+/* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is sent from the
+ * file by uWS, or streamed */
 const WHOLE_MAX = 64 * 1024;
 
 /* fs.Stats as this engine makes them, from the numbers of uWS.readFile (dev, mode, nlink, uid, gid, rdev, blksize,
@@ -229,7 +230,8 @@ class SendStream extends Stream {
         this.statValues = undefined;
         this.content = undefined;
         this.contentError = null;
-        /* true from where the reference emits 'stream': res.sendFile() tells an aborted request by it */
+        /* true from where the reference emits 'stream', also when uWS sends the file: res.sendFile() tells an aborted
+         * request by it */
         this.streaming = false;
     }
 
@@ -367,9 +369,15 @@ class SendStream extends Stream {
                 this.onStatError(this.contentError);
                 return;
             }
-            if (this.statValues !== undefined && fitsWhole(this.statValues)) {
-                this.readAndSend(path, offset, len);
-                return;
+            if (isRegularFile(this.statValues)) {
+                if (this.statValues[8] <= WHOLE_MAX) {
+                    this.readAndSend(path, offset, len);
+                    return;
+                }
+                if (res._sendFile(path, offset, len, () => this.emit('end'))) {
+                    this.streaming = true;
+                    return;
+                }
             }
         }
         this.stream(path, this.readOptions(offset, len));
@@ -630,9 +638,9 @@ class SendStream extends Stream {
     }
 }
 
-/* A regular file of at most WHOLE_MAX bytes, by the numbers of its stat */
-function fitsWhole(values) {
-    return (values[1] & fs.constants.S_IFMT) === fs.constants.S_IFREG && values[8] <= WHOLE_MAX;
+/* By the numbers of its stat */
+function isRegularFile(values) {
+    return (values[1] & fs.constants.S_IFMT) === fs.constants.S_IFREG;
 }
 
 /* The same file, unchanged, as far as two stats tell: device, inode, size, and modification and change times */

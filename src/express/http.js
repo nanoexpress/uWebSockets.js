@@ -15,6 +15,7 @@
  * not overridden here work on them (tests/express/node-prototypes.js says which is which). The state
  * of a Readable is only made when the body is read; a response does not use Node's writing at all */
 
+const fs = require('fs');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
@@ -322,6 +323,16 @@ function setIdleTimeout(res, msecs) {
 /* What Node's server does with a connection that timed out: the request (while it is received), the
  * response and the server are told, and when none of them listens, the connection is closed */
 function timedOut(res) {
+    /* no write() refreshes the timer while uWS sends a file: how far it is tells whether something was sent */
+    const stream = res._stream;
+    if (stream !== null && stream.pending === FILE) {
+        const before = stream.offset;
+        stream.offset = res._uws.getWriteOffset();
+        if (stream.offset !== before) {
+            res._timeout.refresh();
+            return;
+        }
+    }
     res._timeout = null;
     const socket = socketOf(res);
     const req = res.req;
@@ -944,7 +955,10 @@ function streamLength(res) {
 }
 
 /* A body written in parts: raw parts with tryEnd up to a declared length, else chunked. queue holds
- * what was written while uWS could not take more; pending the part of a raw write it did not take */
+ * what was written while uWS could not take more; pending the part of a raw write it did not take, or
+ * FILE while uWS sends the body from one: a write() then waits behind it, and so does end() */
+const FILE = Buffer.alloc(0);
+
 function newStream(length) {
     return { length, offset: 0, pending: null, queue: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined };
 }
@@ -1537,6 +1551,55 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     finished(this);
     return this;
 };
+
+/* Has uWS send the body from a file: length bytes of it from offset on. Returns false, with the response as it was,
+ * where it cannot (under Bun, on Windows), where somebody would miss the stream (a middleware that patched write() or
+ * end(), a listener of 'pipe'), when the body is not those bytes, and when the file does not open. sent() is called
+ * when it is out; when the connection closes before, the response is aborted */
+ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, sent) {
+    const uws = this._uws;
+    if (uws.respondWithFile === undefined || process.platform === 'win32'
+        || this.write !== ServerResponse.prototype.write || this.end !== ServerResponse.prototype.end || this.listenerCount('pipe') !== 0
+        || this._uwsDone || !this._hasBody() || streamLength(this) !== length) return false;
+    if (this.writeHead !== ServerResponse.prototype.writeHead) {
+        /* on-headers calls its listeners once: for the head of the error, when the file cannot be read */
+        try {
+            fs.accessSync(path, fs.constants.R_OK);
+        } catch {
+            return false;
+        }
+    }
+    const message = this.statusMessage;
+    this._implicitHeader();
+    /* the file may go at once, and uWS could not be told to read on then: as in end() */
+    if (this.req !== undefined) readOn(this.req);
+    try {
+        /* asked again: a listener of on-headers may have changed it */
+        if (this._hasBody() && streamLength(this) === length && uws.respondWithFile(statusLine(this), headerLines(this, uws, true), path, offset, length, closesConnection(this), (ok) => {
+            if (!ok) return;
+            this._uwsDone = true;
+            process.nextTick(fileSent, this, sent);
+        })) {
+            const stream = this._stream = newStream(length);
+            stream.pending = FILE;
+            stream.waiting = true;
+            return true;
+        }
+    } catch {
+        /* the file does not open: the stream that is tried then says why */
+    }
+    /* nothing is written yet, and an error has a head of its own */
+    this._headerSent = false;
+    this._headerText = null;
+    this.statusMessage = message;
+    return false;
+};
+
+function fileSent(res, sent) {
+    res._ended = true;
+    finished(res);
+    sent();
+}
 
 /* The response that ended in the uWS handler that is running, when no one listened to it yet */
 let deferred = null;

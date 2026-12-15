@@ -6,6 +6,8 @@
  *                           reference: status, headers but Date, body bytes and the events; then
  *                           clients that leave mid-download, which must leave no descriptor open. The same
  *                           again over the layer (src/express): both piped into its response
+ *   kernel                  which files above 64 kB the kernel sends over the layer, and which are streamed; and
+ *                           what the application does with the response meanwhile
  * FILES_DIFF_REQUESTS (default 2000, for each server) and FILES_DIFF_SEED (default 1) set the differential.
  * send.js reads a file of up to 64 kB with its stat in one call of uWS.readFile, which it takes from the package's
  * index.js: under Node the addon built in dist/ (src/ has none), under Bun src/bun.js. It does so for a response of
@@ -21,6 +23,7 @@ const path = require('path');
 const { check } = require('./files/check');
 const { TESTS, fetchSuite, resolveAround, runMocha } = require('./files/suite');
 const diff = require('./files/differential');
+const { KERNEL, makeFiles, serve, collect } = require('./files/kernel');
 
 const LIB = path.join(__dirname, '../../../src/express/lib');
 
@@ -219,9 +222,142 @@ async function differential() {
     return total;
 }
 
+async function kernel() {
+    const { is, result } = collect();
+    const send = require(path.join(LIB, 'send.js'));
+    const layer = require(path.join(LIB, '../index.js'));
+    const uWS = require(path.join(LIB, '../../index.js'));
+    const SIZE = 300000;
+    const { dir, contents } = makeFiles({ 'file.bin': SIZE, 'limit.bin': 65536, 'limit+1.bin': 65537, 'unreadable.bin': SIZE, 'huge.bin': 30e6 });
+    const content = contents['file.bin'];
+    const at = (name) => path.join(dir, name);
+    const pipe = (options, name = 'file.bin') => (req, res) => send(req, at(name), options).pipe(res);
+    const before = (f, options) => (req, res) => {
+        f(res, req);
+        send(req, at('file.bin'), options).pipe(res);
+    };
+    /* A middleware that has a method of the response go through f first */
+    const patch = (res, name, f) => {
+        const method = res[name];
+        res[name] = function (...args) {
+            f(...args);
+            return method.apply(this, args);
+        };
+    };
+
+    /* who sends what: the handler, whether it is the kernel, what is asked, the status and the bytes that come */
+    let streams = 0;
+    const seen = { write: 0, end: 0, pipe: 0, writeHead: 0 };
+    const countHead = (res) => patch(res, 'writeHead', () => seen.writeHead++);
+    const cases = [
+        ['a file', pipe(), true, {}, 200, content],
+        ['a range', pipe(), true, { headers: { range: 'bytes=100-200099' } }, 206, content.subarray(100, 200100)],
+        ['a byte more than is read whole', pipe({}, 'limit+1.bin'), true, {}, 200, contents['limit+1.bin']],
+        ['what is read whole', pipe({}, 'limit.bin'), false, {}, 200, contents['limit.bin']],
+        ['HEAD', pipe(), false, { method: 'HEAD' }, 200, content.subarray(0, 0)],
+        ['a HEAD that middleware made a GET', before((res, req) => {
+            countHead(res);
+            req.method = 'GET';
+        }), false, { method: 'HEAD' }, 200, content.subarray(0, 0)],
+        ["a listener of 'stream'", (req, res) => send(req, at('file.bin')).on('stream', () => streams++).pipe(res), false, {}, 200, content],
+        ['an option of the stream', pipe({ highWaterMark: 1000 }), false, {}, 200, content],
+        ['start and end, which are options of the stream too', pipe({ start: 10, end: 99999 }), false, {}, 200, content.subarray(10, 100000)],
+        ["a listener of 'pipe'", before((res) => res.on('pipe', () => seen.pipe++)), false, {}, 200, content],
+        ['a write() of a middleware', before((res) => patch(res, 'write', (chunk) => { seen.write += chunk.length; })), false, {}, 200, content],
+        ['an end() of a middleware', before((res) => patch(res, 'end', () => seen.end++)), false, {}, 200, content],
+        ['a writeHead() of a middleware', before(countHead), true, {}, 200, content],
+        ['a Transfer-Encoding of the application', before((res) => {
+            countHead(res);
+            res.setHeader('Transfer-Encoding', 'chunked');
+        }), false, {}, 200, content],
+        ['a length that goes when the head is written', before((res) => patch(res, 'writeHead', () => res.removeHeader('Content-Length'))), false, {}, 200, content],
+    ];
+    const server = await serve(layer, uWS, (req, res) => cases[Number(req.headers['x-case'])][1](req, res));
+    for (const [i, [what, , byKernel, options, status, bytes]] of cases.entries()) {
+        const response = await server.get({ ...options, headers: { ...options.headers, 'x-case': i } });
+        is(what, [response.kernel, response.status, response.body.equals(bytes)], [KERNEL && byKernel, status, true]);
+    }
+    is('who waits for the stream has it', [streams, seen], [1, { write: SIZE, end: 1, pipe: 1, writeHead: 3 }]);
+    server.close();
+
+    const secure = await serve(layer, uWS, before(countHead), true);
+    const response = await secure.get();
+    is('over TLS', [response.kernel, response.status, response.body.equals(content), seen.writeHead], [KERNEL, 200, true, 4]);
+    secure.close();
+
+    /* A file that does not open: the error it has as a stream, and no head but the one of the error, which is the only
+     * one that somebody who waits for the head (on-headers) is told of */
+    if (process.platform !== 'win32' && process.getuid() !== 0) {
+        fs.chmodSync(at('unreadable.bin'), 0);
+        for (const heads of [[], undefined]) {
+            const unreadable = await serve(layer, uWS, (req, res) => {
+                if (heads) patch(res, 'writeHead', (status) => heads.push(status));
+                send(req, at('unreadable.bin')).on('error', (err) => {
+                    res.statusCode = err.status;
+                    res.end(`${err.code} ${res.headersSent}`);
+                }).pipe(res);
+            });
+            const refused = await unreadable.get({ headers: { range: 'bytes=0-99999' } });
+            is('a file that may not be read', [refused.kernel, refused.status, refused.message, String(refused.body), heads], [false, 500, 'Internal Server Error', 'EACCES false', heads && [500]]);
+            unreadable.close();
+        }
+    }
+
+    /* While a file is sent, by default one larger than what the system holds of a connection: whether all of it came,
+     * and what the application saw, until `last`. The client reads nothing for `wait` ms, and waits 50 ms after every 2 MB */
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const meanwhile = async (f, wait, { name = 'huge.bin', after = 0, last = 'close', ...options } = {}) => {
+        const events = [];
+        const server = await serve(layer, uWS, async (req, res) => {
+            for (const event of ['finish', 'close']) res.on(event, () => events.push(event));
+            f(res, req, events);
+            if (after) await sleep(after);
+            send(req, at(name)).on('end', () => events.push('end')).pipe(res);
+        });
+        const response = await server.ask(options);
+        await sleep(wait);
+        let read = 0;
+        response.on('data', (chunk) => {
+            if (Math.floor(read / 2e6) === Math.floor((read += chunk.length) / 2e6)) return;
+            response.pause();
+            setTimeout(() => response.resume(), 50);
+        });
+        const { body, complete } = await server.read(response);
+        for (let waited = 0; waited < 5000 && !events.includes(last); waited += 5) await sleep(5);
+        server.close();
+        return [complete && body.equals(contents[name]), events.join()];
+    };
+    if (KERNEL) {
+        /* The file is the body: what is written into it is left out, and the end waits for it. A stream is cut short */
+        const prefinish = (res, events) => res.on('prefinish', () => events.push('prefinish'));
+        is('end() meanwhile', await meanwhile((res, req, events) => prefinish(res, events) && setTimeout(() => res.end('more'), 50), 100), [true, 'prefinish,end,finish,close']);
+        is('write() meanwhile', await meanwhile((res, req, events) => prefinish(res, events) && setTimeout(() => res.write('more'), 50), 100), [true, 'prefinish,end,finish,close']);
+    }
+    /* 300 ms with nothing sent pass only when the client stops reading, not in the 750 that the whole file takes it */
+    is('a timeout, and a client that reads on', await meanwhile((res) => res.setTimeout(300), 0), [true, 'end,finish,close']);
+    is('a timeout, and a client that stops', await meanwhile((res) => res.setTimeout(300), 1000), [false, 'close']);
+    /* A request body that the application lets wait does not hold up the file, nor does the file, which may go at
+     * once, leave the body where it is. Not so under Bun, whose server gives no more of the body of a request once
+     * its response is complete, and tells nobody: the request does not end there */
+    const read = process.versions.bun ? [] : ['read 8000000'];
+    for (const [name, after] of [['huge.bin', 0], ['huge.bin', 100], ['limit+1.bin', 100]]) {
+        is(`a body that is read after ${name}, sent after ${after} ms`, await meanwhile((res, req, events) => {
+            let received = 0;
+            req.on('data', (chunk) => { received += chunk.length; }).on('end', () => events.push(`read ${received}`));
+            req.pause();
+            res.on('finish', () => req.resume());
+        }, 0, { name, after, last: read[0], method: 'POST', headers: { connection: 'keep-alive' }, body: Buffer.alloc(8e6) }),
+        [true, ['end', 'finish', 'close', ...read].join()]);
+    }
+
+    fs.rmSync(dir, { recursive: true });
+    return result;
+}
+
 check('send', __filename, {
     suite: suite(path.join(LIB, 'send.js')),
     'suite-reference': suite(REFERENCE),
     express,
     differential,
+    kernel,
 });
