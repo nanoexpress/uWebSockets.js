@@ -269,8 +269,8 @@ export interface HttpResponse {
      * An error that callback throws is thrown by this method, or by close(), when it is called there, else it is uncaught.
      *
      * Until then res stays valid, and the file is all that is sent: write, tryEnd, end, respond and whatever else writes
-     * do nothing to it, a handler of onWritable is not called and is gone with the end. close() ends it, pause() may
-     * hold it until resume(), getWriteOffset() is how much of it has gone out.
+     * do nothing to it, a handler of onWritable is not called and is gone with the end. close() ends it, pause() and
+     * resume() hold back the body of the request alone, getWriteOffset() is how much of it has gone out.
      *
      * The file is opened in the call, and is that one to the end, whatever is put at its path meanwhile or deletes it;
      * what is written into it meanwhile is sent, from where the kernel is. What is not in the page cache is read
@@ -310,9 +310,8 @@ export interface HttpResponse {
     /** Returns the global byte write offset for this response. Use with onWritable. */
     getWriteOffset() : number;
 
-    /** Registers a handler for writable events. Continue failed write attempts in here.
-     * You MUST return true for success, false for failure.
-     * Writing nothing is always success, so by default you must return true.
+    /** Registers a handler for writable events, called when all that was written has gone out. Continue failed write
+     * attempts in here. After one that fails again it is called again, whatever it returns.
      */
     onWritable(handler: (offset: number) => boolean) : HttpResponse;
 
@@ -334,11 +333,21 @@ export interface HttpResponse {
      * and onAborted is called. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpResponse;
     
-    /** Pause HTTP request body streaming (throttle).
-     * Some buffered data may still be sent to onData. */
+    /** Holds the body of the request back: the connection is not read until resume, so that TCP makes the client wait.
+     * For a body that comes faster than it is taken. Up to 512 kB that were on their way may still come to onData.
+     *
+     * Nothing else stops: the response goes out meanwhile, with onWritable. The end of the response ends the pause too,
+     * as nothing more can be called then: what is left of the body is read, and then the next request.
+     *
+     * A paused request has no timeout, as it waits for the program: resume it, end its response or close it, whatever
+     * happens. Only a client that does not take what was written for 10 seconds is disconnected, as ever. One
+     * that leaves is noticed when something is written, or after resume: onAborted is called then.
+     *
+     * Pausing again does nothing. Under Bun neither pause nor resume does anything. */
     pause() : void;
     
-    /** Resume HTTP request body streaming (unthrottle). */
+    /** Reads the connection again after pause, and does nothing without one. A client that still has some of the body
+     * to send then has its 10 seconds again to go on with it. */
     resume() : void;
 
     /** collectBody is a helper function making optimal use of the new onDataV2.
@@ -1822,7 +1831,7 @@ interface OwnSocket extends OwnEmitter {
     address(): OwnAddressInfo | {};
     /** Closes the connection. */
     destroy(error?: Error): this;
-    /** The request body stops coming until resume(); uWS stops sending meanwhile too. */
+    /** The request body stops coming until resume(). The response goes on. */
     pause(): this;
     resume(): this;
     /** After msecs with nothing sent or received: 'timeout' on the request (while its body comes), the response and the

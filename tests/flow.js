@@ -1,0 +1,570 @@
+/* Flow control on the raw API. res.pause() holds the body of the request back, so that TCP holds the client back, and
+ * nothing else: what the response waits to send is sent, tryEnd() and onWritable() go on. It holds through whatever is
+ * written, until res.resume() or the end of the response; the requests behind it wait. Also here: what the client has
+ * a timeout for meanwhile, and that what write() could not send at once is sent.
+ * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
+ * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 17 s.
+ * Run with both: node flow.js, bun flow.js. Under Bun pause() and resume() of src/bun.js do nothing, and Bun.serve
+ * sends responses and takes pipelined requests its own way: there only that a body comes whole is checked */
+const { Worker, isMainThread, parentPort } = require('worker_threads');
+const net = require('net');
+const tls = require('tls');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+const MB = 1024 * 1024;
+const isBun = process.versions.bun !== undefined;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* Every body, of requests and of responses, is the start of these random bytes */
+const BODY = crypto.createCipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16)).update(Buffer.alloc(32 * MB));
+const isBody = (bytes, offset) => bytes.equals(BODY.subarray(offset, offset + bytes.length));
+
+/* ---- the client, in the worker ---- */
+
+/* One connection. Writes before, the parts of the body (their lengths) with 30 ms between them, and after. Reads from
+ * readsAfter ms on, or never (-1). Resolves once it has that many answers, the connection is closed or limit ms are
+ * over, with what it got in one line and how long it took */
+function talk({ port, secure, before, body = [], after = '', answers = 1, readsAfter = 0, limit = 15000 }) {
+    return new Promise((resolve) => {
+        const started = Date.now();
+        const got = [];
+        let head = '', answer = null, over = false;
+        const done = (end) => {
+            if (over) return;
+            over = true;
+            socket.destroy();
+            if (answer) got.push(`${answer.length} bytes of ${answer.total}`);
+            resolve({ said: [...got, end].join(', '), ms: Date.now() - started });
+        };
+        const read = (data) => {
+            while (data.length && !over) {
+                if (answer === null) {
+                    const text = head + data.toString('latin1');
+                    const end = text.indexOf('\r\n\r\n');
+                    if (end === -1) return void (head = text);
+                    data = data.subarray(end + 4 - head.length);
+                    head = '';
+                    answer = { status: text.slice(9, 12), total: Number(/content-length: (\d+)/i.exec(text)?.[1] ?? 0), length: 0, text: '', isBody: true };
+                }
+                const bytes = data.subarray(0, answer.total - answer.length);
+                data = data.subarray(bytes.length);
+                if (answer.total < 100) answer.text += bytes.toString('latin1');
+                else answer.isBody = answer.isBody && isBody(bytes, answer.length);
+                answer.length += bytes.length;
+                if (answer.length === answer.total) {
+                    got.push(`${answer.status} ${answer.text || (answer.isBody ? `${answer.total} bytes` : 'broken')}`);
+                    answer = null;
+                    if (got.length === answers) done('answered');
+                }
+            }
+        };
+        const write = async () => {
+            socket.write(before);
+            let sent = 0;
+            for (let i = 0; i < body.length; i++) {
+                if (i > 0) await sleep(30);
+                for (const end = sent + body[i]; sent < end && !over;) {
+                    const bytes = BODY.subarray(sent, Math.min(sent + MB, end));
+                    sent += bytes.length;
+                    if (!socket.write(bytes)) await new Promise((drained) => socket.once('drain', drained));
+                }
+            }
+            if (after) socket.write(after);
+        };
+        const socket = secure ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, write) : net.connect(port, '127.0.0.1', write);
+        socket.on('error', () => {});
+        socket.on('close', () => done('closed'));
+        if (readsAfter >= 0) setTimeout(() => socket.on('data', read), readsAfter);
+        setTimeout(() => done('open'), limit);
+    });
+}
+
+/* ---- handlers ---- */
+
+const post = (url, length) => `POST ${url} HTTP/1.1\r\nHost: x\r\nContent-Length: ${length}\r\n\r\n`;
+const get = (url, more = '') => `GET ${url} HTTP/1.1\r\nHost: x\r\n${more}\r\n`;
+
+/* Reads the body and calls each(isLast, length) with every part; says in the end whether it was whole */
+function read(res, each) {
+    const body = { length: 0, isBody: true, text: () => (body.isBody ? `got ${body.length}` : 'got a broken body') };
+    res.onData((chunk, isLast) => {
+        const bytes = Buffer.from(chunk);
+        body.isBody = body.isBody && isBody(bytes, body.length);
+        body.length += bytes.length;
+        each(isLast, bytes.length);
+    });
+    return body;
+}
+
+/* Sends a body of that length with tryEnd(), calling each() in onWritable() before it goes on */
+function stream(res, length, each = () => {}) {
+    const send = () => res.tryEnd(BODY.subarray(res.getWriteOffset(), length), length)[0];
+    res.onWritable(() => {
+        each();
+        return send();
+    });
+    res.cork(send);
+}
+
+const end = (res, text) => res.cork(() => res.end(text));
+
+/* ---- the checks ---- */
+
+let failures = 0;
+let passes = 0;
+
+function check(what, actual, expected) {
+    if (actual === expected) {
+        passes++;
+    } else {
+        failures++;
+        console.error(`Test failed: ${what}\n  expected ${JSON.stringify(expected)}\n  actual   ${JSON.stringify(actual)}`);
+    }
+}
+
+const within = (value, low, high) => (value >= low && value <= high ? `${low} to ${high}` : String(value));
+
+/* How much comes in from a client that sends as fast as it can */
+async function held({ over, on, client }) {
+    /* one read of uSockets is up to 512 KiB */
+    const length = 32 * MB;
+    let before = 0, after = 0;
+    on('/hold', (res) => {
+        res.onAborted(() => {});
+        const body = read(res, (isLast) => {
+            if (before === 0 && body.length > length / 4) {
+                before = body.length;
+                res.pause();
+                setTimeout(() => {
+                    after = body.length;
+                    res.resume();
+                }, 300);
+            }
+            if (isLast) end(res, body.text());
+        });
+    });
+    let got = await client({ before: post('/hold', length), body: [length] });
+    check(`a body that was paused once, ${over}`, got.said, `200 got ${length}, answered`);
+    if (!isBun) check(`what comes in of it after pause(), ${over}`, within(after - before, 0, MB), within(0, 0, MB));
+
+    let waiting = 0, most = 0;
+    on('/slow', (res) => {
+        res.onAborted(() => {});
+        const body = read(res, (isLast, size) => {
+            waiting += size;
+            most = Math.max(most, waiting);
+            res.pause();
+            setTimeout(() => {
+                waiting -= size;
+                if (isLast) end(res, body.text());
+                else if (waiting === 0) res.resume();
+            }, 5);
+        });
+    });
+    got = await client({ before: post('/slow', length), body: [length] });
+    check(`a body that is read slowly, ${over}`, got.said, `200 got ${length}, answered`);
+    if (!isBun) check(`what waits of it, ${over}`, within(most, 0, MB), within(0, 0, MB));
+}
+
+/* What is sent while the body is held back */
+async function sent({ over, on, client }) {
+    const length = 8 * MB;
+    const ways = {
+        'paused before the response': (res) => {
+            res.pause();
+            stream(res, length);
+        },
+        'paused while the response waits': (res) => {
+            stream(res, length);
+            res.pause();
+        },
+        'paused and resumed in onWritable()': (res) => {
+            let calls = 0;
+            stream(res, length, () => (calls++ % 2 ? res.resume() : res.pause()));
+        },
+        'paused in every onWritable()': (res) => stream(res, length, () => res.pause().pause()),
+    };
+    /* the end of the response ends the pause: what is left of the body is read, and then the next request */
+    const all = Object.entries(ways).flatMap(([what, respond], i) => {
+        on(`/stream/${i}`, (res) => {
+            res.onAborted(() => {});
+            let first = true;
+            res.onData(() => {
+                if (first) respond(res);
+                first = false;
+            });
+        });
+        return [0, 100].map(async (readsAfter) => {
+            const got = await client({ before: post(`/stream/${i}`, 4 * MB), body: [4 * MB], after: get('/'), answers: 2, readsAfter });
+            check(`tryEnd() of 8 MB, ${what}, to a client that reads after ${readsAfter} ms, ${over}`, got.said, `200 ${length} bytes, 200 next, answered`);
+        });
+    });
+
+    /* an echo, held back by its own response */
+    on('/echo', (res, req) => {
+        res.onAborted(() => {});
+        res.onWritable(() => {
+            res.resume();
+            return true;
+        });
+        res.writeHeader('Content-Length', req.getHeader('content-length'));
+        res.onData((chunk, isLast) => {
+            if (isLast) res.end(chunk);
+            else if (!res.write(chunk)) res.pause();
+        });
+    });
+    for (const readsAfter of [0, 100]) {
+        all.push(client({ before: post('/echo', 4 * length), body: [4 * length], after: get('/'), answers: 2, readsAfter }).then((got) => {
+            check(`an echo of 32 MB to a client that reads after ${readsAfter} ms, ${over}`, got.said, `200 ${4 * length} bytes, 200 next, answered`);
+        }));
+    }
+
+    /* a file that the kernel sends, where it can (not on Windows) */
+    const file = path.join(os.tmpdir(), `uws-flow-${process.pid}`);
+    fs.writeFileSync(file, BODY);
+    on('/file', (res) => {
+        let taken = 0;
+        res.onAborted(() => {});
+        res.onData((chunk) => { taken += chunk.byteLength; });
+        res.pause();
+        if (!res.respondWithFile?.('200 OK', undefined, file, 0, 4 * length, false, () => {})) stream(res, 4 * length);
+        setTimeout(() => check(`what comes in of a body that was paused before a file is sent, ${over}`, within(taken, 0, MB), within(0, 0, MB)), 250);
+    });
+    all.push(client({ before: post('/file', 4 * length), body: [4 * length], after: get('/'), answers: 2, readsAfter: 300 }).then((got) => {
+        fs.rmSync(file);
+        check(`a file of 32 MB, with the body paused, ${over}`, got.said, `200 ${4 * length} bytes, 200 next, answered`);
+    }));
+
+    /* what write() could not send goes out also if onWritable() has nothing to add */
+    on('/write', (res) => {
+        res.onAborted(() => {});
+        res.onWritable(() => true);
+        res.writeHeader('Content-Length', String(length));
+        res.write(BODY.subarray(0, length));
+    });
+    all.push(client({ before: get('/write') }).then((got) => {
+        check(`8 MB in one write(), with an onWritable() that writes nothing, ${over}`, got.said, `200 ${length} bytes, answered`);
+    }));
+
+    /* the request behind a response goes on whatever onWritable() returns at its end */
+    on('/returns-nothing', (res) => {
+        res.onAborted(() => {});
+        res.onWritable((offset) => { res.tryEnd(BODY.subarray(offset, length), length); });
+        res.tryEnd(BODY.subarray(0, length), length);
+    });
+    all.push(client({ before: get('/returns-nothing') + get('/'), answers: 2 }).then((got) => {
+        check(`a request behind a response whose onWritable() returns nothing, ${over}`, got.said, `200 ${length} bytes, 200 next, answered`);
+    }));
+    await Promise.all(all);
+}
+
+/* pause() and resume() at any time, in any order, any number of times: the body comes whole once the last of them is a
+ * resume(), or with the end of the response, and the connection goes on */
+async function states({ over, on, client }) {
+    const length = 300000;
+    const orders = ['pause', 'resume', 'pause pause', 'resume resume', 'pause resume', 'resume pause', 'pause pause resume', 'pause resume pause', 'resume pause resume'];
+    const times = ['in the handler, before onData()', 'in the handler', 'in cork()', 'at the first chunk', 'between two chunks', 'at the last chunk', 'after the body'];
+    const all = [];
+    for (const [i, time] of times.entries()) {
+        for (const [j, order] of orders.entries()) {
+            on(`/state/${i}/${j}`, (res) => {
+                let returned = true, isOver = false;
+                const call = (at) => {
+                    if (time !== at) return;
+                    for (const name of order.split(' ')) returned = returned && res[name]() === res;
+                    /* (when all of the body came with the head, the response is over by then) */
+                    if (order.endsWith('pause') && at !== 'at the last chunk' && at !== 'after the body') setTimeout(() => isOver || res.resume(), 60);
+                };
+                call('in the handler, before onData()');
+                res.onAborted(() => {});
+                let first = true;
+                const body = read(res, (isLast) => {
+                    if (first && !isLast) {
+                        call('at the first chunk');
+                        setTimeout(call, 10, 'between two chunks');
+                    }
+                    first = false;
+                    if (!isLast) return;
+                    call('at the last chunk');
+                    setTimeout(() => {
+                        call('after the body');
+                        setTimeout(() => {
+                            isOver = true;
+                            end(res, returned ? body.text() : 'not itself returned');
+                        }, 10);
+                    }, 10);
+                });
+                call('in the handler');
+                res.cork(() => call('in cork()'));
+            });
+            all.push(client({ before: post(`/state/${i}/${j}`, length), body: [length / 3, length * 2 / 3], after: get('/'), answers: 2 }).then((got) => {
+                check(`${order} ${time}, ${over}`, got.said, `200 got ${length}, 200 next, answered`);
+            }));
+        }
+    }
+    await Promise.all(all);
+
+    /* once the response has ended there is nothing to pause */
+    const thrown = [];
+    on('/ended', (res) => {
+        res.end('ended');
+        for (const name of ['pause', 'resume']) {
+            try {
+                res[name]();
+            } catch (e) {
+                thrown.push(e.constructor.name);
+            }
+        }
+    });
+    await client({ before: get('/ended') });
+    check(`pause() and resume() after end(), ${over}`, thrown.join(), 'Error,Error');
+}
+
+/* The requests behind one whose body is held back */
+async function pipelined({ over, on, client }) {
+    const length = 4 * MB;
+    on('/first', (res) => {
+        res.onAborted(() => {});
+        let paused = false;
+        const body = read(res, (isLast) => {
+            if (!paused) {
+                paused = true;
+                res.pause();
+                setTimeout(() => res.resume(), 50);
+            }
+            if (isLast) {
+                res.pause();
+                setTimeout(() => end(res, body.text()), 50);
+            }
+        });
+    });
+    let order = 0;
+    on('/count', (res) => res.end(String(order++)));
+    let got = await client({ before: post('/first', length), body: [length], after: get('/count').repeat(5), answers: 6 });
+    check(`five requests behind a body that is paused, ${over}`, got.said, `200 got ${length}, 200 0, 200 1, 200 2, 200 3, 200 4, answered`);
+
+    /* more of them than are kept (8 MB): the socket is not read on until the one in front is done, and resume() of that
+     * one's body does not change it */
+    const many = 2000;
+    on('/pending', (res) => {
+        res.onAborted(() => {});
+        setTimeout(() => res.pause().resume(), 50);
+        setTimeout(() => end(res, 'first'), 300);
+    });
+    order = 0;
+    got = await client({ before: get('/pending') + get('/count', `x: ${'x'.repeat(8000)}\r\n`).repeat(many), answers: many + 1, limit: 10000 });
+    check(`16 MB of requests behind one that is not done, ${over}`, got.said.split(', ').slice(-2).join(', '), `200 ${many - 1}, answered`);
+}
+
+/* An upgrade behind a pause(), and pause() and resume() of a connection that has no request: in filter() */
+async function connections(uWS) {
+    const app = uWS.App();
+    let opened = 0, closed = 0;
+    app.filter((res, count) => {
+        if (count > 0) {
+            opened++;
+            res.pause();
+            setTimeout(() => res.resume(), 50);
+        } else {
+            closed++;
+            res.pause().resume();
+        }
+    });
+    app.ws('/*', {
+        upgrade: (res, req, context) => {
+            res.pause();
+            res.upgrade({}, req.getHeader('sec-websocket-key'), req.getHeader('sec-websocket-protocol'), req.getHeader('sec-websocket-extensions'), context);
+        },
+        message: (ws, message) => ws.send(message),
+    });
+    app.get('/*', (res) => res.end('next'));
+    const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+
+    const echoed = await new Promise((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        ws.onopen = () => ws.send('hello');
+        ws.onmessage = ({ data }) => {
+            ws.close();
+            resolve(data);
+        };
+        setTimeout(resolve, 3000, 'nothing');
+    });
+    check('a message over a WebSocket whose upgrade was paused', echoed, 'hello');
+
+    const started = Date.now();
+    const got = await talk({ port, before: get('/') });
+    check('a request on a connection that was paused when it opened', `${got.said} ${Date.now() - started >= 45 ? 'then' : 'before'}`, '200 next, answered then');
+    await sleep(100);
+    check('pause() and resume() of connections that closed', closed >= 1 && closed <= opened, true);
+    app.close();
+}
+
+/* A client that goes away while its body is held back */
+async function goneAway({ over, on, client }) {
+    for (const [what, respond] of [['a response that waits', (res) => stream(res, 32 * MB)], ['nothing to send, after resume()', (res) => setTimeout(() => res.resume(), 400)]]) {
+        const aborted = new Promise((resolve) => {
+            setTimeout(resolve, 3000, 'not aborted');
+            on('/gone', (res) => {
+                res.onAborted(() => resolve('aborted'));
+                let first = true;
+                res.onData(() => {
+                    if (!first) return;
+                    first = false;
+                    res.pause();
+                    respond(res);
+                });
+            });
+        });
+        client({ before: post('/gone', 8 * MB), body: [8 * MB], readsAfter: -1, limit: 200 });
+        check(`a client that leaves during a pause with ${what}, ${over}`, await aborted, 'aborted');
+    }
+}
+
+/* The timeout of 10 s, which comes after 8 to 12: the client has it to take what the response waits to send, and to
+ * send more of a body that is not held back. Nothing else has one while a request is not answered */
+async function timeouts({ over, on, client }) {
+    /* resolves with the seconds until the request is aborted, or with 'answered' */
+    const until = (url, handler) => new Promise((resolve) => on(url, (res) => {
+        const started = Date.now();
+        const state = { gone: false };
+        res.onAborted(() => {
+            state.gone = true;
+            resolve((Date.now() - started) / 1000);
+        });
+        handler(res, () => {
+            if (state.gone) return;
+            end(res, 'late');
+            resolve('answered');
+        });
+    }));
+    const timed = within(8, 8, 16.5);
+    const upload = { before: post('/', 200000), body: [100000, 100000], limit: 17000 };
+    const on_ = (url) => ({ ...upload, before: post(url, 200000) });
+
+    await Promise.all([
+        (async () => {
+            const ended = until('/paused', (res, answer) => {
+                let isWhole = false;
+                res.onData((chunk, isLast) => {
+                    isWhole = isLast;
+                    if (isLast) answer();
+                });
+                res.pause();
+                setTimeout(() => isWhole || res.resume(), 13500);
+            });
+            const got = await client(on_('/paused'));
+            check(`a body held back for 13.5 s, ${over}`, `${await ended}: ${got.said}`, 'answered: 200 late, answered');
+        })(),
+        (async () => {
+            const ended = until('/not-taken', (res) => {
+                let isFirst = true;
+                res.onData(() => {
+                    if (isFirst) {
+                        res.pause();
+                        stream(res, 32 * MB, () => res.pause());
+                    }
+                    isFirst = false;
+                });
+            });
+            client({ ...on_('/not-taken'), readsAfter: -1 });
+            check(`a body held back, and a client that does not take the response, ${over}`, within(await ended, 8, 16.5), timed);
+        })(),
+        (async () => {
+            const ended = until('/not-sent', (res) => {
+                res.onData(() => {});
+                res.pause();
+                setTimeout(() => res.resume(), 100);
+            });
+            client({ ...on_('/not-sent'), body: [100000] });
+            check(`a client that sends no more after resume(), ${over}`, within(await ended, 8, 16.5), timed);
+        })(),
+        (async () => {
+            const ended = until('/whole', (res, answer) => {
+                res.onData((chunk, isLast) => {
+                    if (!isLast) return;
+                    res.pause();
+                    res.resume();
+                    setTimeout(answer, 13500);
+                });
+            });
+            const got = await client(on_('/whole'));
+            check(`an answer 13.5 s after the body was whole and resume(), ${over}`, `${await ended}: ${got.said}`, 'answered: 200 late, answered');
+        })(),
+        (async () => {
+            const ended = until('/whole-not-taken', (res) => {
+                let isFirst = true;
+                res.onData(() => {
+                    if (isFirst) stream(res, 32 * MB);
+                    isFirst = false;
+                });
+            });
+            client({ ...on_('/whole-not-taken'), readsAfter: -1 });
+            check(`a whole body, and a client that does not take the response, ${over}`, within(await ended, 8, 16.5), timed);
+        })(),
+        (async () => {
+            on('/ended-early', (res) => {
+                res.onAborted(() => {});
+                let isFirst = true;
+                res.onData(() => {
+                    if (isFirst) end(res.pause(), 'early');
+                    isFirst = false;
+                });
+            });
+            const got = await client({ ...on_('/ended-early'), answers: 2 });
+            check(`a connection with nothing on it after a response that ended before its body, ${over}`, `${got.said} after ${within(got.ms / 1000, 8, 16.5)}`, `200 early, closed after ${timed}`);
+        })(),
+    ]);
+}
+
+async function main() {
+    const uWS = require('../dist/index.js');
+    /* a handler that throws is a failure, and the others still run */
+    process.on('uncaughtException', (e) => check(`a handler threw ${e && e.message}`, true, false));
+    setTimeout(() => {
+        console.error('Test failed: not done after 150 s');
+        process.exit(1);
+    }, 150000);
+
+    const worker = new Worker(__filename);
+    const jobs = [];
+    worker.on('message', ({ id, result }) => jobs[id](result));
+
+    const servers = [];
+    for (const secure of [false, true]) {
+        const app = secure ? uWS.SSLApp({ key_file_name: path.join(__dirname, 'tls/a.test-key.pem'), cert_file_name: path.join(__dirname, 'tls/a.test.pem') }) : uWS.App();
+        const handlers = { '/': (res) => res.end('next') };
+        app.any('/*', (res, req) => handlers[req.getUrl()](res, req));
+        const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+        servers.push({
+            over: secure ? 'over TLS' : 'over TCP',
+            on: (url, handler) => { handlers[url] = handler; },
+            client: (job) => new Promise((resolve) => worker.postMessage({ id: jobs.push(resolve) - 1, job: { port, secure, ...job } })),
+        });
+    }
+
+    for (const server of servers) {
+        await held(server);
+        if (isBun) continue;
+        await sent(server);
+        await states(server);
+        await pipelined(server);
+        await goneAway(server);
+    }
+    if (!isBun) {
+        await connections(uWS);
+        await Promise.all(servers.map(timeouts));
+    }
+
+    if (failures) {
+        console.error(`${failures} of ${failures + passes} flow control tests failed`);
+        process.exit(1);
+    }
+    console.log(`All ${passes} flow control tests passed${isBun ? '. Skipped: what pause() holds back and all that goes on meanwhile, as pause() and resume() of src/bun.js do nothing' : ''}`);
+    process.exit(0);
+}
+
+if (isMainThread) main();
+else parentPort.on('message', async ({ id, job }) => parentPort.postMessage({ id, result: await talk(job) }));

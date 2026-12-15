@@ -157,6 +157,20 @@ async function upload(port, target, size, { readsAfter = 0, patience = 300 } = {
     return state;
 }
 
+/* The same from a thread of its own, where the client is as fast as a proxy on the same machine: resolves once the
+ * server has closed the connection, or after 4 s */
+async function uploadFast(port, target, size) {
+    const client = new Worker(`const socket = require('net').connect(${port}, '127.0.0.1');
+        socket.on('error', () => {}).on('data', () => {});
+        const block = Buffer.alloc(1048576, 'x');
+        socket.write(${JSON.stringify(head('POST', target, { 'Content-Length': size, Connection: 'close' }))});
+        let left = ${size / MB};
+        const send = () => { while (left-- > 0) if (!socket.write(block)) return socket.once('drain', send); };
+        send();`, { eval: true });
+    await Promise.race([new Promise((resolve) => client.once('exit', resolve)), sleep(4000)]);
+    await client.terminate();
+}
+
 async function until(what, condition, limit = 5000) {
     for (const end = Date.now() + limit; !condition(); await sleep(5)) {
         if (Date.now() > end) assert.fail(`${what}: not after ${limit} ms`);
@@ -401,8 +415,17 @@ test('a client that uploads and never reads does not have all of it kept', async
     }));
     const client = await upload(port, '/', 64 * MB, { readsAfter: Infinity });
     client.socket.destroy();
-    assert.ok(most < 24 * MB, `${(most / MB).toFixed(0)} MB are kept`);
+    /* pause() of src/bun.js does nothing: there the body piles up until the request is given up */
+    assert.ok(most < (isBun ? 24 : 4) * MB, `${(most / MB).toFixed(0)} MB are kept`);
 });
+
+test('a long upload that is echoed to a client that begins to read late arrives whole', async () => {
+    const { port } = await listen((app) => app.post('/', (req, res) => req.pipe(res)));
+    const client = await upload(port, '/', 64 * MB, { readsAfter: 100 });
+    await until('the end of the echo', () => client.tail.endsWith('0\r\n\r\n'));
+    client.socket.destroy();
+    assert.ok(client.received > 64 * MB);
+}, { bun: 'src/bun.js: pause() does nothing' });
 
 test('a handler that reads slowly holds back a fast client', async () => {
     let most = 0;
@@ -413,18 +436,58 @@ test('a handler that reads slowly holds back a fast client', async () => {
         }
         res.end();
     }));
-    /* on a thread of its own the client is as fast as a proxy on the same machine */
-    const client = new Worker(`const socket = require('net').connect(${port}, '127.0.0.1');
-        socket.on('error', () => {}).on('data', () => {});
-        const block = Buffer.alloc(1048576, 'x');
-        socket.write(${JSON.stringify(head('POST', '/', { 'Content-Length': 64 * MB, Connection: 'close' }))});
-        let left = 64;
-        const send = () => { while (left-- > 0) if (!socket.write(block)) return socket.once('drain', send); };
-        send();`, { eval: true });
-    await Promise.race([new Promise((resolve) => client.once('exit', resolve)), sleep(4000)]);
-    await client.terminate();
+    await uploadFast(port, '/', 64 * MB);
     assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
-}, { node: 'uSockets/src/loop.c reads on after pause() while more comes in' });
+}, { bun: 'src/bun.js: pause() does nothing' });
+
+test('a body that is read slowly does not pile up once the response is out', async () => {
+    let most = 0;
+    const { port } = await listen((app) => app.post('/', async (req, res) => {
+        setTimeout(() => res.end('early'), 5);
+        try {
+            for await (const chunk of req) {
+                most = Math.max(most, req.readableLength);
+                if (chunk.length > 1000) await sleep(2);
+            }
+        } catch (error) {
+            /* the request may be given up, see MAX_UNPAUSED_BODY in src/express/http.js */
+            assert.strictEqual(error.code, 'ECONNRESET');
+        }
+    }));
+    await uploadFast(port, '/', 64 * MB);
+    assert.ok(most < 24 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
+});
+
+test('a body that the handler paused waits while a file is sent', async () => {
+    const file = path.join(files, 'long.bin');
+    fs.writeFileSync(file, Buffer.alloc(32 * MB));
+    let most = 0;
+    const { port } = await listen((app) => app.post('/', (req, res) => {
+        req.pause();
+        const look = setInterval(() => { most = Math.max(most, req.readableLength); }, 5);
+        res.sendFile(file, () => clearInterval(look));
+    }));
+    const client = await upload(port, '/', 64 * MB, { readsAfter: 500 });
+    await until('the end of the file', () => client.received > 32 * MB);
+    client.socket.destroy();
+    assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
+}, { bun: 'src/bun.js: pause() does nothing' });
+
+test('a client that leaves while its whole body waits to be read is noticed', async () => {
+    let left = false;
+    const { port } = await listen((app) => app.post('/', (req, res) => {
+        req.once('readable', () => {});
+        res.on('close', () => { left = true; });
+    }));
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    /* in one read of the server, more than a request holds before its reader is waited for, and then the end */
+    socket.write(`${head('POST', '/', { 'Transfer-Encoding': 'chunked' })}${(70000).toString(16)}\r\n${'x'.repeat(70000)}\r\n1\r\nx\r\n0\r\n\r\n`);
+    await sleep(50);
+    assert.strictEqual(left, false);
+    socket.destroy();
+    await until('the close of the response', () => left);
+});
 
 /* ---- the life of a request ---- */
 

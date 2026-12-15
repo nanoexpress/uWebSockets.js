@@ -217,6 +217,14 @@ module.exports = [
         ],
     },
     {
+        difference: 'An upload sent back to a client that does not read yet is cut',
+        reason: 'node:http reads no more of a request whose response waits to be sent. pause() of src/bun.js does nothing, so what the '
+            + 'client sends piles up, and past 16 MB (MAX_UNPAUSED_BODY of src/express/http.js) the connection is closed',
+        engines: ['bun'],
+        scenarios: ['patterns/body-echo-read-late'],
+        lines: ['record 1 "the whole body came back": reference true | target false'],
+    },
+    {
         difference: 'An answer to HEAD without a length says Transfer-Encoding: chunked',
         reason: 'node:http writes no length the application did not set in an answer to HEAD, and no Transfer-Encoding; Bun.serve '
             + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '

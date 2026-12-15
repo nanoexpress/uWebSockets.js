@@ -350,4 +350,4 @@ function closeExpected(spec, response) {
     return spec.version === '1.0' && !/keep-alive/i.test(findHeader(headerList(spec.headers), 'connection') ?? '');
 }
 
-module.exports = { Connection, Response, closeExpected, headerList, CLOSE_TIMEOUT_MS };
+module.exports = { Connection, Response, closeExpected, headerList, parseResponse, CLOSE_TIMEOUT_MS };

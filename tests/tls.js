@@ -40,7 +40,6 @@ const random = (n) => {
 /* Defects of uSockets (not of this repository, see benchmark/optimizations/tls.md) that these cases show: counted, not
  * failed. One that no longer shows is said, so that its case can become a check */
 const KNOWN = {
-    U1: 'a write while uSockets hands over a full read buffer of TLS drops the rest of the read: the connection breaks',
     U2: 'at a close_notify uSockets closes without handing over what came in front of it in the same read',
 };
 const shownDefects = new Set();
@@ -665,7 +664,7 @@ async function until(condition, ms = 2000) {
 async function webSocket(port, { before = '', mode = 'records' } = {}) {
     const { tlsSocket, wire } = await connect(port, { mode });
     const key = crypto.randomBytes(16).toString('base64');
-    const client = { tlsSocket, answers: '', messages: [], closeFrame: null, closed: false, waiters: [], upgraded: false };
+    const client = { tlsSocket, wire, answers: '', messages: [], closeFrame: null, closed: false, waiters: [], upgraded: false };
     let input = Buffer.alloc(0);
     let fragments = [];
     const wake = () => client.waiters.splice(0).forEach((resolve) => resolve());
@@ -908,12 +907,14 @@ async function main() {
         known('U2', outcome(u) === 'closed', `a request and close_notify in one read: ${outcome(u)} (Node.js answers it)`);
     }
 
-    /* a pipelined flood larger than a read of uSockets (512 KiB), answered as it comes */
-    {
+    /* a pipelined flood larger than a read of uSockets (512 KiB), answered as it comes: uSockets drops what is left of
+     * a read it has decrypted in part when something is written, unless it never has to stop there. Bun.serve still
+     * closes such a connection. Client and server share a thread: a second may pass between two answers */
+    if (!isBun) {
         const count = 100000;
-        const u = await send(ports.uws, get('/echo').repeat(count), { mode: 'direct', idle: 1000 });
+        const u = await send(ports.uws, get('/echo').repeat(count), { mode: 'direct', idle: 5000 });
         const answered = outcome(u).split(' ').length - 1;
-        known('U1', answered < count && u.closed, `${count} pipelined requests (3 MB): ${answered} answered, ${u.closed ? 'closed' : 'open'}`);
+        report('a pipelined flood larger than a read', answered === count && !u.closed, `  ${count} pipelined requests (3 MB): ${answered} answered, ${u.closed ? 'closed' : 'open'}`);
     }
 
     /* WebSockets over TLS */
@@ -926,6 +927,17 @@ async function main() {
         await ws.until(() => ws.messages.length >= messages.length, 60000);
         report('echo of 5 B, 70 kB, 1 MB and 16 MB', messages.every((message, i) => ws.messages[i] && ws.messages[i].equals(message)),
             `  ${ws.messages.length} messages: ${ws.messages.map((m) => m.length).join(' ')}`);
+
+        /* as the pipelined flood */
+        if (!isBun) {
+            const burst = await webSocket(ports.uws, { mode: 'direct' });
+            const sent = Array.from({ length: 30000 }, (_, i) => Buffer.from(String(i).padEnd(100)));
+            burst.tlsSocket.write(Buffer.concat(sent.map((message) => burst.frame(2, message))));
+            await burst.until(() => burst.messages.length >= sent.length, 10000);
+            report('echo of 30000 messages sent at once (3 MB)', sent.every((message, i) => burst.messages[i] && burst.messages[i].equals(message)),
+                `  ${burst.messages.length} messages, closed ${burst.closed}`);
+            burst.tlsSocket.destroy();
+        }
 
         /* backpressure: the client stops reading, the server sends 16 MB, then the client reads */
         ws.messages.length = 0;
@@ -966,6 +978,7 @@ async function main() {
 
     /* the adapter has no server names, no getX509Certificate(), and asks for no client certificate */
     if (!isBun) {
+        await partsOfReads();
         await serverNames();
         await clientCertificates();
     }
@@ -979,6 +992,76 @@ async function main() {
         : `tls: ${checked} checked, ${same} byte for byte as node:https, ${differences} cases different on purpose (×${modes.length} ways to send), ` +
           `known defects of uSockets shown: ${[...shownDefects].join(' ') || 'none'}, seed ${seed}, ${failures} failed`);
     process.exit(failures ? 1 : 0);
+}
+
+/* uWS hands a long read to uSockets in two parts (AsyncSocket::splitTlsReads), and the first may close the connection,
+ * shut it down or make it a WebSocket. Where a read ends is up to the system: each case comes behind bodies of different
+ * lengths, in one TCP write, and what is checked holds wherever that is */
+async function partsOfReads() {
+    let over = false;
+    let behind = 0;
+    const app = uWS.SSLApp({ key_file_name: KEY, cert_file_name: CERT });
+    app.post('/body', (res) => {
+        res.onAborted(() => {});
+        res.onData((chunk, isLast) => isLast && res.end());
+    }).get('/close', (res) => {
+        over = true;
+        res.close();
+    }).get('/*', (res) => {
+        if (over) behind++;
+        res.end();
+    }).ws('/ws', {
+        message: (ws, message) => {
+            if (over) behind++;
+            const text = Buffer.from(message).toString();
+            if (text === 'last') ws.send('last');
+            if (text !== 'end') return;
+            over = true;
+            ws.end(4001, 'bye');
+        },
+    });
+    const port = await listen(app);
+    const inRecords = (data, size = 16380) => Array.from({ length: Math.ceil(data.length / size) }, (_, i) => data.subarray(i * size, i * size + size));
+    /* messages without content, of a mask that makes each two bytes the start of one: they can be read from any record on */
+    const empty = inRecords(Buffer.alloc(16380 * 64, Buffer.from([0x82, 0x80])));
+    const upgrade = `GET /ws HTTP/1.1\r\n${H}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`;
+    const last = Buffer.from([0x81, 0x84, 0, 0, 0, 0, ...Buffer.from('last')]);
+    const end = Buffer.from([0x81, 0x83, 0, 0, 0, 0, ...Buffer.from('end')]);
+    const run = async (length, pieces, answer) => {
+        over = false;
+        behind = 0;
+        const { tlsSocket, wire } = await connect(port, { mode: 'one' });
+        let data = '';
+        let closed = false;
+        tlsSocket.on('error', () => {});
+        tlsSocket.on('data', (chunk) => { data += chunk.toString('latin1'); });
+        tlsSocket.on('close', () => { closed = true; });
+        await writeRecords(tlsSocket, [`POST /body HTTP/1.1\r\n${H}Content-Length: ${length}\r\n\r\n`, ...inRecords(LARGE.subarray(0, length)), ...pieces]);
+        wire.release();
+        await until(() => closed || (answer && data.endsWith(answer)), 10000);
+        await sleep(20);
+        tlsSocket.destroy();
+        return { data, closed };
+    };
+    for (let length = 2000000; length < 3000000; length += 130000) {
+        const close = await run(length, [get('/close'), ...inRecords(Buffer.from(get('/more').repeat(20000)))]);
+        report(`requests behind one that closes, after ${length} bytes`, close.closed && over && !behind, `  closed ${close.closed}, ${behind} handled`);
+        const frames = await run(length, [upgrade, ...empty, last], 'last');
+        report(`messages behind an upgrade, after ${length} bytes`, /^HTTP\/1\.1 200 OK[^]*HTTP\/1\.1 101 [^]*last$/.test(frames.data) && !frames.closed,
+            `  ${JSON.stringify(frames.data.slice(0, 200))}… closed ${frames.closed}`);
+    }
+    for (let length = 2000000; length < 3000000; length += 130000) {
+        over = false;
+        behind = 0;
+        const ws = await webSocket(port, { mode: 'one' });
+        ws.wire.held = true;
+        await writeRecords(ws.tlsSocket, [...inRecords(Buffer.alloc(length - length % 6, Buffer.from([0x82, 0x80]))), end, ...empty]);
+        ws.wire.release();
+        await ws.until(() => ws.closed, 10000);
+        report(`messages behind end(), after ${length} bytes`, ws.closed && ws.closeFrame && ws.closeFrame.code === 4001 && !behind,
+            `  closed ${ws.closed}, close frame ${JSON.stringify(ws.closeFrame)}, ${behind} handled`);
+    }
+    app.close();
 }
 
 /* The certificate the server showed, and what it answered */

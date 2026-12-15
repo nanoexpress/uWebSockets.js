@@ -201,7 +201,7 @@ class Socket extends EventEmitter {
         return this.destroy();
     }
 
-    /* The body of the request stops coming, until resume(). uWS stops sending too meanwhile */
+    /* The body of the request stops coming, until resume(). The response goes on */
     pause() {
         const res = this._response;
         if (!this._paused && !res._uwsDone) {
@@ -216,7 +216,7 @@ class Socket extends EventEmitter {
         if (this._paused) {
             this._paused = false;
             /* unless the request holds it back until its reader asks for more */
-            if (!res._uwsDone && (res.req === undefined || !res.req._paused)) resumeUws(res);
+            if (!res._uwsDone && (res.req === undefined || !res.req._paused)) res._uws.resume();
         }
         return this;
     }
@@ -300,13 +300,6 @@ function socketClosed(socket, err) {
 
 function socketOf(res) {
     return res._socket ??= res._server !== null && res._server._ssl ? new TLSSocket(res) : new Socket(res);
-}
-
-/* uWS reads on. Its resume() gives the socket the events the last pause() of any socket found, and a write
- * that failed may have changed them since: the pause() right before finds this one's */
-function resumeUws(res) {
-    res._uws.pause();
-    res._uws.resume();
 }
 
 /* As net.Socket.setTimeout: after msecs with nothing sent or received, timedOut. One timer per
@@ -643,7 +636,7 @@ function readOn(req) {
     if (req._paused) {
         req._paused = false;
         const res = req._response;
-        if (!res._uwsDone && (res._socket === null || !res._socket._paused)) resumeUws(res);
+        if (!res._uwsDone && (res._socket === null || !res._socket._paused)) res._uws.resume();
     }
 }
 
@@ -679,8 +672,9 @@ function requestSignal() {
     return controller.signal;
 }
 
-/* How much of a body may wait to be read where uWS cannot be paused: well over what the system
- * holds of a connection, as uWS takes all of that at once */
+/* How much of a body may wait to be read where uWS cannot be told to hold it back: once the response is out,
+ * and under Bun, where pause() does nothing, in an echo whose client does not take the answer. A body read too
+ * slowly then ends as if the client had gone */
 const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
 
 /* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
@@ -693,12 +687,10 @@ function onBody(req, chunk, isLast) {
         req._received += chunk.byteLength;
         req._bodyStarted = true;
         /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
-        if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast && !req._paused) {
-            /* no pause() once the response has ended, and none while uWS waits to send more of it, as
-             * that would end the wait. A body read too slowly then ends as if the client had gone */
-            if (late || (res._stream !== null && res._stream.waiting)) {
+        if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast) {
+            if (res._uwsDone || (isBun && !req._paused && res._stream !== null && res._stream.waiting)) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
-            } else {
+            } else if (!req._paused) {
                 req._paused = true;
                 res._uws.pause();
             }
@@ -706,6 +698,8 @@ function onBody(req, chunk, isLast) {
     }
     if (isLast) {
         req.complete = true;
+        /* as in Node, the connection is read once the body is whole: else no one would see the client leave */
+        readOn(req);
         if (req._streaming || req._bodyStarted) req.push(null);
     }
 }
@@ -984,8 +978,6 @@ function sendRaw(res, data) {
     const stream = res._stream;
     if (stream.offset + data.byteLength > stream.length) data = data.subarray(0, stream.length - stream.offset);
     const start = stream.offset;
-    /* this may end the response, and uWS could not be told to read on then: as in end() */
-    if (start + data.byteLength === stream.length && res.req !== undefined) readOn(res.req);
     const [ok, done] = uws.tryEnd(data, stream.length);
     if (done) {
         stream.offset = stream.length;
@@ -1571,7 +1563,7 @@ ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, se
     }
     const message = this.statusMessage;
     this._implicitHeader();
-    /* the file may go at once, and uWS could not be told to read on then: as in end() */
+    /* what onBody held back of the body is read on, as in end() */
     if (this.req !== undefined) readOn(this.req);
     try {
         /* asked again: a listener of on-headers may have changed it */

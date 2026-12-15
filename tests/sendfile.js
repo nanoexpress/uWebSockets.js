@@ -587,9 +587,7 @@ async function main(secure, dir) {
         await until(() => calls.length);
         held.pause();
         client.socket.resume();
-        await sleep(400);
-        held.resume();
-        check('pause(), and resume() later: the whole file', (await client.response()).body.equals(content), true);
+        check('pause() holds back the body of the request alone: the whole file', (await client.response()).body.equals(content), true);
         client.socket.destroy();
     }
     await meanwhile('collectBody()', (res) => res.collectBody(10, () => {}));
