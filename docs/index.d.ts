@@ -311,7 +311,7 @@ export interface HttpRequest {
     getHeader(lowerCaseKey: RecognizedString) : string;
     /** Returns the parsed parameter at index. Corresponds to route. Can also take the name of the parameter. */
     getParameter(index: number | RecognizedString) : string | undefined;
-    /** Returns the URL including initial /slash */
+    /** Returns the URL including initial /slash: the path, which is what routes match. */
     getUrl() : string;
     /** Returns the lowercased HTTP method, useful for "any" routes. */
     getMethod() : string;
@@ -329,7 +329,9 @@ export interface HttpRequest {
      * the runtime gives. */
     getHeaders() : string[];
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
-     * there is a query, in one call. */
+     * there is a query, in one call. A request may name an absolute URL (GET http://host/path, as clients send it to
+     * a proxy): this is all of it then, as req.url in Node.js, and getUrl() its path. The host in it is not looked
+     * at, the header Host stays what it came as. */
     getFullUrl() : string;
     /** Whether this is an HTTP/1.0 request, as proxies (nginx, unless proxy_http_version says otherwise), health
      * checkers and ab send them. It may have no Host. There is nothing to do for its response: the body given to

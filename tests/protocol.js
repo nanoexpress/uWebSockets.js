@@ -45,7 +45,9 @@ function answer(res, path, info, body) {
 function nodeServer() {
     return http.createServer((req, res) => {
         const url = req.url;
-        const path = url.split('?')[0];
+        /* the path of an absolute URL is behind its host, and / when empty */
+        const target = url.split('?')[0];
+        const path = target[0] === '/' || target === '*' ? target : target.slice(target.indexOf('/', target.indexOf('://') + 3) >>> 0) || '/';
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
         req.on('end', () => {
@@ -143,6 +145,31 @@ cases.push(
     ['head over the limit in pieces', [`GET /echo HTTP/1.1\r\n${H}X: `, 'v'.repeat(9000), 'v'.repeat(9000), '\r\n\r\n'], '431 closed'],
 );
 for (const name of ['1000 headers', 'Host behind 900 headers']) notOnBun.set(name, 'answers 431');
+
+/* the request target */
+cases.push(
+    ['absolute URL', get('http://example.com/path?x=1'), '200 open'],
+    ['absolute URL without a path', get('http://example.com'), '200 open'],
+    ['absolute URL with a query only', get('http://example.com?x=1'), '200 open'],
+    ['absolute URL, https, upper case', get('HTTPS://example.com/p'), '200 open'],
+    ['absolute URL with userinfo and port', get('http://u:p@example.com:8080/p'), '200 open'],
+    ['absolute URL in pieces', ['GET http:', '//example.com/p HTTP/1.1\r\nHost: x\r\n\r\n'], '200 open'],
+    ['absolute URL, empty Host', 'GET http://example.com/p HTTP/1.1\r\nHost:\r\n\r\n', '200 open'],
+    ['absolute URL without Host', 'GET http://example.com/p HTTP/1.1\r\n\r\n', '400 closed', 'Node.js answers with a response of its own, chunked'],
+    ['OPTIONS *', 'OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n', '200 open'],
+    ['OPTIONS * in pieces', ['OPTIONS *', ' HTTP/1.1\r\nHost: x\r\n\r\n'], '200 open'],
+    ['GET *', get('*'), '400 closed', '* is the target of OPTIONS alone (RFC 9112 3.2.4); Node.js takes it'],
+    ['scheme with a hyphen', get('ht-tp://example.com/p'), '400 closed'],
+    ['one slash', get('http:/example.com/p'), '400 closed'],
+    ['absolute URL with < in its host', get('http://exa<mple.com/p'), '400 closed'],
+    ['no slash', get('noslash'), '400 closed'],
+    ['empty Host', 'GET /echo HTTP/1.1\r\nHost:\r\n\r\n', '200 open'],
+    ['no Host', 'GET /echo HTTP/1.1\r\n\r\n', '400 closed', 'Node.js answers with a response of its own, chunked'],
+    ['two Host', 'GET /echo HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n', '400 closed', 'a repeated Host is refused, as before (RFC 9112 3.2); Node.js takes the first'],
+);
+for (const name of ['OPTIONS *', 'OPTIONS * in pieces']) notOnBun.set(name, 'answers 400');
+notOnBun.set('absolute URL with < in its host', 'takes it');
+notOnBun.set('two Host', 'takes the first');
 
 /* what stays refused */
 cases.push(
