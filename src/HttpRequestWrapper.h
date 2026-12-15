@@ -402,11 +402,23 @@ struct HttpRequestWrapper {
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
             std::string_view query;
+            /* HttpRequest::getQuery(key) decodes the value in place, which changes what getQuery(),
+             * getFullUrl() and the next getQuery(key) read: the value is decoded in a copy of the query */
+            char shortCopy[1024];
+            std::string longCopy;
 
             /* Do we have a key argument? */
             if (args.Length() == 1) {
                 if (!withKey(args, [&](std::string_view key) {
-                    query = req->getQuery(key);
+                    std::string_view rawQuery = req->getFullUrl().substr(req->getUrl().length());
+                    char *copy = shortCopy;
+                    if (rawQuery.length() > sizeof(shortCopy)) {
+                        longCopy.assign(rawQuery);
+                        copy = longCopy.data();
+                    } else {
+                        memcpy(copy, rawQuery.data(), rawQuery.length());
+                    }
+                    query = uWS::getDecodedQueryValue(key, {copy, rawQuery.length()});
                 })) {
                     return;
                 }
