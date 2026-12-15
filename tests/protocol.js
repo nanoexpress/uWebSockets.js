@@ -16,9 +16,10 @@ let failures = 0;
 /* method, the target as it came, the path, the version, Host and the body, as JSON */
 const echo = (m, u, p, v, h, b) => JSON.stringify({ m, u, p, v, h: h || null, b });
 
-function uwsApp() {
+function uwsApp(served) {
     const app = uWS.App();
     app.any('/*', (res, req) => {
+        served.count++;
         const path = req.getUrl();
         const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.isAncient() ? '1.0' : '1.1', req.getHeader('host')];
         const chunks = [];
@@ -45,6 +46,7 @@ function answer(res, path, info, body) {
         case '/304': res.writeStatus('304 Not Modified'); return res.end('ignored');
         case '/304-length': res.writeStatus('304 Not Modified'); return res.endWithoutBody(1234);
         case '/head-write': res.write('he'); return res.end('llo');
+        case '/big': return res.end('x'.repeat(5000));
     }
     res.end(echo(...info, body));
 }
@@ -91,7 +93,8 @@ const sized = (total) => { const start = `GET /echo HTTP/1.1\r\n${H}X: `; return
 const cases = [];
 /* What Bun.serve answers otherwise, for the cases that do not hold there */
 const notOnBun = new Map();
-/* Checks of what is not a request: [name, a function of the uWS app that gives what failed] */
+/* Checks of what is not a request: [name, a function of the uWS app, its port and its count of requests served that
+ * gives what failed] */
 const checks = [];
 
 /* the end of a request */
@@ -234,6 +237,19 @@ checks.push(['a listen socket closed after its app', () => {
 checks.push(['an HTTP/3 app without the options it does not need', () => (typeof uWS.H3App() === 'object' ? '' : '  no app')]);
 notOnBun.set('an HTTP/3 app without the options it does not need', 'src/bun.js has no H3App');
 
+/* answers that a client does not read: a request waits for the answer in front of it to be sent */
+checks.push(['answers that are not read are not kept', async ({ uwsPort, served }) => {
+    const requests = 40000;
+    const socket = net.connect(uwsPort, '127.0.0.1').on('error', () => {});
+    socket.pause();
+    await new Promise((resolve) => socket.on('connect', resolve));
+    served.count = 0;
+    socket.write(get('/big').repeat(requests));
+    for (let last = -1; last !== served.count; await new Promise((resolve) => setTimeout(resolve, 200))) last = served.count;
+    socket.destroy();
+    return served.count < requests / 4 ? '' : `  ${served.count} of ${requests} served`;
+}]);
+
 /* what stays refused */
 cases.push(
     ['Transfer-Encoding not ending with chunked', post('/echo', 'Transfer-Encoding: chunked, gzip\r\n', 'abc'), '400 closed'],
@@ -293,7 +309,8 @@ function report(name, ok, message) {
 }
 
 async function main() {
-    const app = uwsApp();
+    const served = { count: 0 };
+    const app = uwsApp(served);
     const uwsPort = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
     const server = isBun ? null : nodeServer();
     const nodePort = server && await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -317,7 +334,7 @@ async function main() {
 
     for (const [name, check] of checks) {
         if (isBun && notOnBun.has(name)) continue;
-        const failed = await check({ app });
+        const failed = await check({ app, uwsPort, served });
         checked++;
         report(name, !failed, failed);
     }
