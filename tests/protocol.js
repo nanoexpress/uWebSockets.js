@@ -298,14 +298,22 @@ cases.push(
 );
 notOnBun.set('bare LF', 'answers 505');
 
-/* empty lines in front of a request line */
+/* empty lines in front of a request line, the method, DEL in a field value */
 cases.push(
     ['empty lines before the request line', '\r\n\r\n' + get('/echo'), '200 open'],
     ['an empty line in a packet of its own before the request line', ['\r\n', get('/echo')], '200 open'],
+    ['a method that is no token', 'G(T /echo HTTP/1.1\r\nHost: x\r\n\r\n', '400 closed'],
+    ['no method', ' /echo HTTP/1.1\r\nHost: x\r\n\r\n', '400 closed'],
+    ['a method that is a token Node.js does not know', 'FOO /echo HTTP/1.1\r\nHost: x\r\n\r\n', '200 open',
+        'any token is a method (RFC 9110 9.1); Node.js takes only the methods it knows'],
+    ['DEL in a header value', 'GET /echo HTTP/1.1\r\nHost: x\r\nX: a\x7fb\r\n\r\n', '400 closed'],
+    ['DEL in a long header value', `GET /echo HTTP/1.1\r\nHost: x\r\nX: ${'a'.repeat(40)}\x7f\r\n\r\n`, '400 closed'],
 );
 
 notOnBun.set('empty lines before the request line', 'answers 400');
 notOnBun.set('an empty line in a packet of its own before the request line', 'answers 400');
+notOnBun.set('DEL in a header value', 'takes it');
+notOnBun.set('DEL in a long header value', 'takes it');
 
 /* ---- sending ---- */
 
