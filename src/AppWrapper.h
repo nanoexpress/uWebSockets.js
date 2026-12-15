@@ -1210,10 +1210,7 @@ void uWS_App_removeServerName(const FunctionCallbackInfo<Value> &args) {
         hostnamePattern = hostnamePatternValue.getString();
     }
 
-    /* The handlers use() keeps for its router go with it */
-    PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
-    perContextData->useChains.erase(app->getRouter(hostnamePattern));
-
+    /* The router stays for the connections made under the name, and so do the handlers use() keeps for it */
     app->removeServerName(hostnamePattern.c_str());
 
     args.GetReturnValue().Set(args.This());
