@@ -73,6 +73,7 @@ export type RecognizedString = string | ArrayBuffer | SharedArrayBuffer | ArrayB
 
 /** A WebSocket connection that is valid from open to close event.
  * Read more about this in the user manual.
+ * Its methods called on any other object throw a TypeError.
  */
 export interface WebSocket<UserData> {
     /** Sends a message. Returns 1 for success, 2 for dropped due to backpressure limit, and 0 for built up backpressure that will drain over time. You can check backpressure before or after sending by calling getBufferedAmount().
@@ -161,6 +162,7 @@ export interface WebSocket<UserData> {
 }
 
 /** An HttpResponse is valid until either onAborted callback or any of the .end/.tryEnd calls succeed. You may attach user data to this object.
+ * Its methods called on any other object throw a TypeError; a handler given to one that is no function throws a TypeError too.
  *
  * Requests that a client sends one behind the other on a connection (pipelining) are handled one at a time and
  * answered in order, as Node.js does: the handler of the next one is called once this response has ended and all of
@@ -333,7 +335,9 @@ export interface HttpResponse {
     cork(cb: () => void) : HttpResponse;
 
     /** Upgrades a HttpResponse to a WebSocket. See UpgradeAsync, UpgradeSync example files.
-     * CR, LF and NUL in secWebSocketProtocol are sent as spaces. */
+     * secWebSocketKey is the Sec-WebSocket-Key of the request, 24 characters, and context the one the upgrade handler
+     * was given: anything else throws a TypeError. userData is copied, its own enumerable properties, before anything
+     * is written. CR, LF and NUL in secWebSocketProtocol are sent as spaces. */
     upgrade<UserData>(userData : UserData, secWebSocketKey: RecognizedString, secWebSocketProtocol: RecognizedString, secWebSocketExtensions: RecognizedString, context: us_socket_context_t) : void;
 
     /** Arbitrary user data may be attached to this object */
@@ -341,7 +345,8 @@ export interface HttpResponse {
 }
 
 /** An HttpRequest is stack allocated and only accessible during the callback invocation. */
-/** Its accessors leave the request as it came: each gives the same whatever was called before it, and called twice. */
+/** Its accessors leave the request as it came: each gives the same whatever was called before it, and called twice.
+ * Its methods called on any other object throw a TypeError. */
 export interface HttpRequest {
     /** Returns the lowercased header value or empty string. */
     getHeader(lowerCaseKey: RecognizedString) : string;
@@ -391,6 +396,7 @@ export interface HttpRequest {
 }
 
 /** A structure holding settings and handlers for a WebSocket URL route handler. */
+/** A handler that is no function throws a TypeError, null and undefined are none. */
 export interface WebSocketBehavior<UserData> {
     /** Maximum length of received message. If a client tries to send you a message larger than this, the connection is immediately closed. Defaults to 16 * 1024. */
     maxPayloadLength?: number;
@@ -449,7 +455,8 @@ export enum ListenOptions {
   LIBUS_LISTEN_EXCLUSIVE_PORT = 1
 }
 
-/** TemplatedApp is either an SSL or non-SSL app. See App for more info, read user manual. */
+/** TemplatedApp is either an SSL or non-SSL app. See App for more info, read user manual.
+ * Its methods called on any other object throw a TypeError, and so does listen without a callback. */
 export interface TemplatedApp {
     /** Listens to hostname & port. Callback hands either false or a listen socket. */
     listen(host: RecognizedString, port: number, cb: (listenSocket: us_listen_socket | false) => void | Promise<void>) : TemplatedApp;
@@ -510,7 +517,8 @@ export interface TemplatedApp {
     close() : TemplatedApp;
     /** Returns the app descriptor for worker thread distribution. */
     getDescriptor(): AppDescriptor;
-    /** Add a child app descriptor for worker thread distribution. */
+    /** Add a child app descriptor for worker thread distribution. One that getDescriptor did not give for an app of the same
+     * kind (App or SSLApp) throws a TypeError, as for removeChildAppDescriptor. */
     addChildAppDescriptor(descriptor: AppDescriptor): void;
     /** Remove a child app descriptor. */
     removeChildAppDescriptor(descriptor: AppDescriptor): void;

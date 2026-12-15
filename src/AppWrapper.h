@@ -17,7 +17,12 @@
 
 #include "App.h"
 #include <tuple>
+#include <mutex>
+#include <unordered_set>
 #include <unordered_map>
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 #include <v8.h>
 #include "Utilities.h"
 using namespace v8;
@@ -339,6 +344,24 @@ static inline bool readBehaviorNumber(Isolate *isolate, MaybeLocal<Value> maybeV
     return true;
 }
 
+/* Reads a handler of the behavior of ws(): a function, or undefined (null too) for none, kept as undefined.
+ * False when its getter threw, or it is something else, which throws a TypeError */
+static inline bool readBehaviorHandler(const FunctionCallbackInfo<Value> &args, MaybeLocal<Value> maybeValue, NoexceptPersistent<Function> &handler) {
+    Local<Value> value;
+    if (!maybeValue.ToLocal(&value)) {
+        return false;
+    }
+    if (value->IsNull()) {
+        value = Undefined(args.GetIsolate());
+    }
+    if (!value->IsUndefined() && !value->IsFunction()) {
+        args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(args.GetIsolate(), "uWS.App.ws: the handlers of the behavior must be functions.", NewStringType::kNormal).ToLocalChecked())));
+        return false;
+    }
+    handler.Reset(args.GetIsolate(), Local<Function>::Cast(value));
+    return true;
+}
+
 /* uWS.App.ws('/pattern', behavior) */
 template <typename APP>
 void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
@@ -360,6 +383,8 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     if (pattern.isInvalid(args)) {
         return;
     }
+    /* A copy: the getters of the behavior run before it is used, and may change the buffer it is a view of */
+    std::string patternCopy(pattern.getString());
 
     NoexceptPersistent<Function> upgradePf;
     NoexceptPersistent<Function> openPf;
@@ -372,8 +397,13 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     NoexceptPersistent<Function> subscriptionPf;
 
     /* Get the behavior object */
-    if (args.Length() == 2) {
-        Local<Object> behaviorObject = Local<Object>::Cast(args[1]);
+    if (args.Length() >= 2) {
+        /* Undefined is the defaults: what else is not an object has no behavior to read */
+        if (!args[1]->IsObject() && !args[1]->IsUndefined()) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.App.ws: the behavior must be an object.", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        Local<Object> behaviorObject = args[1]->IsObject() ? Local<Object>::Cast(args[1]) : Object::New(isolate);
         std::optional<int32_t> number;
 
         /* maxPayloadLength or default */
@@ -453,23 +483,41 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
         }
 
         /* Upgrade */
-        upgradePf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "upgrade", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "upgrade", NewStringType::kNormal).ToLocalChecked()), upgradePf)) {
+            return;
+        }
         /* Open */
-        openPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "open", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "open", NewStringType::kNormal).ToLocalChecked()), openPf)) {
+            return;
+        }
         /* Message */
-        messagePf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "message", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "message", NewStringType::kNormal).ToLocalChecked()), messagePf)) {
+            return;
+        }
         /* Drain */
-        drainPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "drain", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "drain", NewStringType::kNormal).ToLocalChecked()), drainPf)) {
+            return;
+        }
         /* Close */
-        closePf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked()), closePf)) {
+            return;
+        }
         /* Dropped */
-        droppedPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "dropped", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "dropped", NewStringType::kNormal).ToLocalChecked()), droppedPf)) {
+            return;
+        }
         /* Ping */
-        pingPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ping", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ping", NewStringType::kNormal).ToLocalChecked()), pingPf)) {
+            return;
+        }
         /* Pong */
-        pongPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "pong", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "pong", NewStringType::kNormal).ToLocalChecked()), pongPf)) {
+            return;
+        }
     	/* Subscription */
-        subscriptionPf.Reset(args.GetIsolate(), Local<Function>::Cast(behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "subscription", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()));
+        if (!readBehaviorHandler(args, behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "subscription", NewStringType::kNormal).ToLocalChecked()), subscriptionPf)) {
+            return;
+        }
 
     }
 
@@ -478,6 +526,9 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
         behavior.upgrade = [upgradePf = std::move(upgradePf), perContextData](auto *res, auto *req, auto *context) {
             Isolate *isolate = perContextData->isolate;
             HandleScope hs(isolate);
+
+            /* Handed to JS, which hands it back to upgrade(): that takes no context it was not given */
+            HttpResponseWrapper::upgradeContexts(std::is_same<APP, uWS::SSLApp>::value).insert((void *) context);
 
             Local<Function> upgradeLf = Local<Function>::New(isolate, upgradePf);
             auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
@@ -656,10 +707,72 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
         messageArrayBuffer->Detach();
     };
 
-    app->template ws<PerSocketData>(std::string(pattern.getString()), std::move(behavior));
+    app->template ws<PerSocketData>(std::move(patternCopy), std::move(behavior));
 
     /* Return this */
     args.GetReturnValue().Set(args.This());
+}
+
+/* The instructions of a DeclarativeResponse, checked once when its route is added: the parser that runs them
+ * for every request reads them without checks. Each must be whole, and the last one end(): without it there
+ * would be no response, for which uWS ends the process. A header value is written with spaces for CR, LF and
+ * NUL, as writeHeader writes it. Returns false after throwing */
+static bool checkDeclarativeResponse(const FunctionCallbackInfo<Value> &args, std::string_view in, std::string &out) {
+    Isolate *isolate = args.GetIsolate();
+    const char *error = "A declarative response must be the ArrayBuffer that uWS.DeclarativeResponse.end() gives.";
+    size_t i = 0;
+    bool ended = false;
+    while (i < in.length() && !ended) {
+        unsigned char op = in[i];
+        if (op == 0 || op == 5) {
+            /* END, WRITE: two bytes of length */
+            uint16_t length;
+            if (i + 3 > in.length() || (memcpy(&length, in.data() + i + 1, 2), i + 3 + length > in.length())) {
+                break;
+            }
+            out.append(in.substr(i, 3 + length));
+            i += 3 + length;
+            ended = op == 0;
+        } else if (op == 1) {
+            /* WRITE_HEADER: name and value, a byte of length each */
+            size_t nameLength = i + 1 < in.length() ? (unsigned char) in[i + 1] : in.length();
+            size_t valueLength = i + 2 + nameLength < in.length() ? (unsigned char) in[i + 2 + nameLength] : in.length();
+            if (i + 3 + nameLength + valueLength > in.length()) {
+                break;
+            }
+            std::string_view name = in.substr(i + 2, nameLength), value = in.substr(i + 3 + nameLength, valueLength);
+            if (!HttpResponseWrapper::isToken(name)) {
+                error = "A header name of a declarative response must be a token (RFC 9110 5.1).";
+                break;
+            }
+            out.append(in.substr(i, 3 + nameLength));
+            out.append(HttpResponseWrapper::hasLineBreak(value) ? HttpResponseWrapper::withSpaces(value) : std::string(value));
+            i += 3 + nameLength + valueLength;
+        } else if (op == 2) {
+            /* WRITE_BODY */
+            out += in[i++];
+        } else if (op == 3 || op == 4 || op == 6 || op == 7) {
+            /* WRITE_QUERY_VALUE, WRITE_HEADER_VALUE, WRITE_PARAMETER_VALUE, WRITE_STATUS: a byte of length */
+            size_t length = i + 1 < in.length() ? (unsigned char) in[i + 1] : in.length();
+            if (i + 2 + length > in.length()) {
+                break;
+            }
+            std::string_view status = in.substr(i + 2, length);
+            if (op == 7 && (!HttpResponseWrapper::isStatus(status) || HttpResponseWrapper::hasLineBreak(status))) {
+                error = "The status of a declarative response must begin with a code from 100 to 999, as \"200 OK\", on one line.";
+                break;
+            }
+            out.append(in.substr(i, 2 + length));
+            i += 2 + length;
+        } else {
+            break;
+        }
+    }
+    if (!ended || i != in.length()) {
+        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, error, NewStringType::kNormal).ToLocalChecked())));
+        return false;
+    }
+    return true;
 }
 
 /* This method wraps get, post and all http methods */
@@ -690,8 +803,12 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
         if (constantString.isInvalid(args)) {
             return;
         }
+        std::string checkedResponse;
+        if (!checkDeclarativeResponse(args, constantString.getString(), checkedResponse)) {
+            return;
+        }
 
-        (app->*f)(std::string(pattern.getString()), [response = std::string(constantString.getString().data(), constantString.getString().length())](auto *res, auto *req) {
+        (app->*f)(std::string(pattern.getString()), [response = std::move(checkedResponse)](auto *res, auto *req) {
             
 
             if constexpr (!std::is_same<APP, uWS::H3App>::value) {
@@ -893,7 +1010,7 @@ void uWS_App_listen_unix(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
 
     /* Require at least two arguments */
-    if (missingArguments(2, args)) {
+    if (missingArguments(2, args) || notAFunction(args, 0)) {
         return;
     }
 
@@ -927,7 +1044,7 @@ void uWS_App_listen(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
 
     /* Require at least two arguments */
-    if (missingArguments(2, args)) {
+    if (missingArguments(2, args) || notAFunction(args, args.Length() - 1)) {
         return;
     }
 
@@ -1077,9 +1194,14 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         Local<Object> optionsObject = Local<Object>::Cast(args[index]);
+        /* An option whose getter throws makes the call throw that */
+        Local<Value> value;
 
         /* Key file name */
-        NativeString keyFileNameValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "key_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "key_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString keyFileNameValue(isolate, value);
         if (keyFileNameValue.isInvalid(args)) {
             return {};
         }
@@ -1089,7 +1211,10 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         /* Cert file name */
-        NativeString certFileNameValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "cert_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "cert_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString certFileNameValue(isolate, value);
         if (certFileNameValue.isInvalid(args)) {
             return {};
         }
@@ -1099,7 +1224,10 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         /* Passphrase */
-        NativeString passphraseValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "passphrase", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "passphrase", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString passphraseValue(isolate, value);
         if (passphraseValue.isInvalid(args)) {
             return {};
         }
@@ -1109,7 +1237,10 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         /* DH params file name */
-        NativeString dhParamsFileNameValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "dh_params_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "dh_params_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString dhParamsFileNameValue(isolate, value);
         if (dhParamsFileNameValue.isInvalid(args)) {
             return {};
         }
@@ -1119,7 +1250,10 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         /* CA file name */
-        NativeString caFileNameValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ca_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ca_file_name", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString caFileNameValue(isolate, value);
         if (caFileNameValue.isInvalid(args)) {
             return {};
         }
@@ -1129,10 +1263,16 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
         }
 
         /* ssl_prefer_low_memory_usage */
-        options.ssl_prefer_low_memory_usage = optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ssl_prefer_low_memory_usage", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked()->BooleanValue(isolate);
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ssl_prefer_low_memory_usage", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        options.ssl_prefer_low_memory_usage = value->BooleanValue(isolate);
 
         /* ssl_ciphers */
-        NativeString sslCiphersValue(isolate, optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ssl_ciphers", NewStringType::kNormal).ToLocalChecked()).ToLocalChecked());
+        if (!optionsObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "ssl_ciphers", NewStringType::kNormal).ToLocalChecked()).ToLocal(&value)) {
+            return {};
+        }
+        NativeString sslCiphersValue(isolate, value);
         if (sslCiphersValue.isInvalid(args)) {
             return {};
         }
@@ -1151,7 +1291,20 @@ void uWS_App_adoptSocket(const FunctionCallbackInfo<Value> &args) {
 
     Isolate *isolate = args.GetIsolate();
 
-    int32_t fd = args[0]->Int32Value(isolate->GetCurrentContext()).ToChecked();
+    int32_t fd;
+    if (!args[0]->Int32Value(isolate->GetCurrentContext()).To(&fd)) {
+        return;
+    }
+#ifndef _WIN32
+    /* The event loop ends the process on what it cannot poll: only a connected stream socket is taken */
+    int type = 0, listening = 0;
+    socklen_t length = sizeof(type);
+    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) || type != SOCK_STREAM
+        || (length = sizeof(listening), getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &length)) || listening) {
+        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.App.adoptSocket: the descriptor must be of a connected stream socket.", NewStringType::kNormal).ToLocalChecked())));
+        return;
+    }
+#endif
 
     NativeString ip(isolate, args[1]);
     if (ip.isInvalid(args)) {
@@ -1163,16 +1316,39 @@ void uWS_App_adoptSocket(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* The apps of all threads: a descriptor is the pointer of an app, handed to another thread as a number, and is
+ * taken back only while it is one of an app of the same kind that exists */
+static std::mutex appsMutex;
+static std::unordered_set<void *> liveApps[2];
+
+/* The app of the descriptor in args[0], or nullptr after throwing */
+template <typename APP>
+static APP *appOfDescriptor(const FunctionCallbackInfo<Value> &args) {
+    Isolate *isolate = args.GetIsolate();
+    double descriptor;
+    if (!args[0]->NumberValue(isolate->GetCurrentContext()).To(&descriptor)) {
+        return nullptr;
+    }
+    APP *receivingApp;
+    memcpy(&receivingApp, &descriptor, sizeof(receivingApp));
+    std::lock_guard<std::mutex> lock(appsMutex);
+    if (!liveApps[std::is_same<APP, uWS::SSLApp>::value].count(receivingApp)) {
+        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "The descriptor must be one getDescriptor gave of an app of the same kind.", NewStringType::kNormal).ToLocalChecked())));
+        return nullptr;
+    }
+    return receivingApp;
+}
+
 template <typename APP>
 void uWS_App_removeChildApp(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
     Isolate *isolate = args.GetIsolate();
 
-    double descriptor = args[0]->NumberValue(isolate->GetCurrentContext()).ToChecked();
-
-    APP *receivingApp;
-    memcpy(&receivingApp, &descriptor, sizeof(receivingApp));
+    APP *receivingApp = appOfDescriptor<APP>(args);
+    if (!receivingApp) {
+        return;
+    }
 
     app->removeChildApp(receivingApp);
 
@@ -1185,12 +1361,10 @@ void uWS_App_addChildApp(const FunctionCallbackInfo<Value> &args) {
 
     Isolate *isolate = args.GetIsolate();
 
-    double descriptor = args[0]->NumberValue(isolate->GetCurrentContext()).ToChecked();
-
-
-    APP *receivingApp;// = (APP *) args[0]->ToObject(isolate->GetCurrentContext()).ToLocalChecked()->GetAlignedPointerFromInternalField(0);
-
-    memcpy(&receivingApp, &descriptor, sizeof(receivingApp));
+    APP *receivingApp = appOfDescriptor<APP>(args);
+    if (!receivingApp) {
+        return;
+    }
 
     /* Todo: check the class type of args[0] must match class type of args.This() */
     //if (args[0])
@@ -1276,6 +1450,9 @@ void uWS_App_missingServerName(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
     Isolate *isolate = args.GetIsolate();
 
+    if (notAFunction(args, 0)) {
+        return;
+    }
     NoexceptPersistent<Function> missingPf;
     missingPf.Reset(args.GetIsolate(), Local<Function>::Cast(args[0]));
 
@@ -1324,6 +1501,8 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
     }
 
     appTemplate->InstanceTemplate()->SetInternalFieldCount(1);
+    /* Called on what is not this app (a method taken off its object), a method throws a TypeError */
+    Local<Signature> signature = Signature::New(isolate, appTemplate);
 
 
     /* All the http methods */
@@ -1360,11 +1539,16 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
                 unsigned int lowerExpiry = 0;
                 unsigned int upperExpiry = 0;
 
-                if (optionsObj->Get(context, lowerKey).ToLocal(&lowerVal) && lowerVal->IsNumber()) {
+                /* A getter that throws makes this throw, with nothing added */
+                if (!optionsObj->Get(context, lowerKey).ToLocal(&lowerVal) || !optionsObj->Get(context, upperKey).ToLocal(&upperVal)) {
+                    return;
+                }
+
+                if (lowerVal->IsNumber()) {
                     lowerExpiry = lowerVal->Uint32Value(context).ToChecked();
                 }
 
-                if (optionsObj->Get(context, upperKey).ToLocal(&upperVal) && upperVal->IsNumber()) {
+                if (upperVal->IsNumber()) {
                     upperExpiry = upperVal->Uint32Value(context).ToChecked();
                 }
 
@@ -1443,75 +1627,75 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
             uWS_App_get<APP>(&APP::get, args);
         }
        
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "post", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::post, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "options", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::options, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "del", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::del, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "patch", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::patch, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "put", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::put, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "head", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::head, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "connect", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::connect, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "trace", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::trace, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     /* Any http method */
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "any", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
         uWS_App_get<APP>(&APP::any, args);
-    }, args.Data()));
+    }, args.Data(), signature));
 
     /* Handlers that run before all of the above */
     if constexpr (!std::is_same<APP, uWS::H3App>::value) {
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "use", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_use<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "use", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_use<APP>, args.Data(), signature));
     }
 
-    appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen<APP>, args.Data()));
+    appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen<APP>, args.Data(), signature));
     
     if constexpr (!std::is_same<APP, uWS::H3App>::value) {
 
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_close<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen_unix", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen_unix<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "filter", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_filter<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_close<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen_unix", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen_unix<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "filter", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_filter<APP>, args.Data(), signature));
 
         /* load balancing */
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeChildApp<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "addChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_addChildApp<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_getDescriptor<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "adoptSocket", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_adoptSocket<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeChildApp<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "addChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_addChildApp<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_getDescriptor<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "adoptSocket", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_adoptSocket<APP>, args.Data(), signature));
 
         /* ws, listen */
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "ws", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_ws<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "publish", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_publish<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "numSubscribers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_numSubscribers<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "ws", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_ws<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "publish", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_publish<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "numSubscribers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_numSubscribers<APP>, args.Data(), signature));
 
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "domain", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_domain<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "domain", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_domain<APP>, args.Data(), signature));
 
         /* SNI */
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "addServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_addServerName<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeServerName<APP>, args.Data()));
-        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "missingServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_missingServerName<APP>, args.Data()));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "addServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_addServerName<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeServerName<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "missingServerName", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_missingServerName<APP>, args.Data(), signature));
 
     }
 
@@ -1530,6 +1714,8 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         } else {
             perContextData->apps.emplace_back(app);
         }
+        std::lock_guard<std::mutex> lock(appsMutex);
+        liveApps[std::is_same<APP, uWS::SSLApp>::value].insert(app);
 
     }
 

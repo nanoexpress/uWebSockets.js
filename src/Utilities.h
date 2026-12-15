@@ -237,6 +237,16 @@ static inline bool toLength(const FunctionCallbackInfo<Value> &args, Local<Value
     return true;
 }
 
+/* A callback that is not a function would be called as one later, where nothing can catch what that throws
+ * (or, for a number, where the process crashes): it is refused when it is passed. Throws and returns true */
+static inline bool notAFunction(const FunctionCallbackInfo<Value> &args, int index) {
+    if (args[index]->IsFunction()) {
+        return false;
+    }
+    args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(args.GetIsolate(), "Passed callback is not a valid function.", NewStringType::kNormal).ToLocalChecked())));
+    return true;
+}
+
 struct Callback {
     bool invalid = false;
     NoexceptPersistent<Function> f;
@@ -252,7 +262,7 @@ struct Callback {
 
     bool isInvalid(const FunctionCallbackInfo<Value> &args) {
         if (invalid) {
-            args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::Error(String::NewFromUtf8(args.GetIsolate(), "Passed callback is not a valid function.", NewStringType::kNormal).ToLocalChecked())));
+            args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(args.GetIsolate(), "Passed callback is not a valid function.", NewStringType::kNormal).ToLocalChecked())));
         }
         return invalid;
     }

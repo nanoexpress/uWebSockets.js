@@ -570,6 +570,15 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
         PerContextData *perContextData = (PerContextData *) arg;
 
         /* Freeing apps here, it could be done earlier but not sooner */
+        {
+            std::lock_guard<std::mutex> lock(appsMutex);
+            for (auto &app : perContextData->apps) {
+                liveApps[0].erase(app.get());
+            }
+            for (auto &app : perContextData->sslApps) {
+                liveApps[1].erase(app.get());
+            }
+        }
         perContextData->apps.clear();
         perContextData->sslApps.clear();
         /* Freeing the loop here means we give time for our timers to close, etc */
