@@ -2,10 +2,10 @@
  * addon does not load. The router follows HttpRouter.h and use() and setYield() follow
  * AppWrapper.h, so an app routes the same on both engines. tests/yield.js runs on both.
  *
- * Not here: H3App, getParts, DeclarativeResponse responses, server names (domain() stays on the one
- * router), filter and app descriptors. Bun adds a content-type to a body that has none, sends a
- * body written in pieces chunked (no content-length), and its WebSocket settings are per server:
- * those of the first ws() route are used. */
+ * Not here: H3App, what threads share (setString() and the like), DeclarativeResponse
+ * responses, server names (domain() stays on the one router), filter, adoptSocket and app descriptors.
+ * What Bun does on the wire or in a Request, and no code in here can change, is listed with the
+ * experiments in benchmark/optimizations/bun-parity.md. */
 
 const EMPTY = new ArrayBuffer(0);
 const encoder = new TextEncoder();
@@ -13,21 +13,47 @@ const decoder = new TextDecoder();
 
 /* what a response is set to by upgrade(): fetch then returns nothing */
 const UPGRADED = {};
-/* bodies with a content-length up to this are read in one piece */
+/* bodies with a content-length up to this are read in one piece, and sent in one */
 const WHOLE_BODY_LIMIT = 1024 * 1024;
 const STREAM_HIGH_WATER_MARK = 256 * 1024;
+/* how long the first parts of such a body wait for the last one */
+const HOLD_MS = 100;
+/* how long a connection may be silent while it is the client's turn, as with the addon */
+const IDLE_SECONDS = 10;
+/* of a WebSocket message, where ws() gives none */
+const MAX_PAYLOAD_LENGTH = 16 * 1024;
+/* the option of listen() for a port that is not shared with other processes */
+const EXCLUSIVE_PORT = 1;
+/* the statuses Bun sends without a body */
+const BODILESS = new Set([101, 103, 204, 205, 304]);
 
 /* the methods a route of Bun.serve can be given for */
 const NATIVE_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
 const NOT_FOUND = '<html><body><h1>File Not Found</h1><hr><i>uWebSockets/20 Server</i></body></html>';
 /* cloned for each request no route takes: cheaper than a Response made from a string and an init */
-const NOT_FOUND_RESPONSE = new Response(NOT_FOUND, { status: 404 });
+const NOT_FOUND_RESPONSE = new Response(new Blob([NOT_FOUND], { type: 'text/html' }), { status: 404 });
 const REQ_INVALID = 'uWS.HttpRequest must not be accessed after await or route handler return. See documentation for uWS.HttpRequest and consult the user manual.';
 const RES_INVALID = 'uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback, or after a successful response. See documentation for uWS.HttpResponse and consult the user manual.';
 const WS_INVALID = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
 const NO_RESPONSE = 'Returning from a request handler without responding or attaching an abort handler is forbidden!';
 const ROUTES_LOCKED = 'Routes cannot be changed from inside a uWS.App.use handler.';
+const DATA_INVALID = 'Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.';
+const HANDLER_INVALID = 'Passed callback is not a valid function.';
+const UPGRADE_ARGUMENTS = 'Function requires at least 5 arguments.';
+const UPGRADE_KEY = 'uWS.HttpResponse.upgrade: the key must be the Sec-WebSocket-Key header of the request, 24 characters.';
+const UPGRADE_CONTEXT = 'uWS.HttpResponse.upgrade: the context must be the one the upgrade handler of uWS.App.ws was given.';
+const WRITE_STATUS_INVALID = 'uWS.HttpResponse.writeStatus: the status must begin with a code from 100 to 999, as "200 OK".';
+const STATUS_INVALID = 'The status must begin with a code from 100 to 999, as "200 OK".';
+const INTERIM_INVALID = 'An interim response needs a status from 100 to 199 other than 101, as "103 Early Hints".';
+const TOTAL_INVALID = 'uWS.HttpResponse.tryEnd: the total size must be a whole number from 0 to 2^53 - 1.';
+const REPORTED_INVALID = 'uWS.HttpResponse.endWithoutBody: the reported content length must be a whole number from 0 to 2^53 - 1.';
+const MAX_SIZE_INVALID = 'uWS.HttpResponse.collectBody: the maximum size must be a number from 0 up.';
+const BEHAVIOR_INVALID = 'uWS.App.ws: the behavior must be an object.';
+const BEHAVIOR_HANDLER_INVALID = 'uWS.App.ws: the handlers of the behavior must be functions.';
+const IDLE_TIMEOUT_INVALID = 'uWS.App.ws: idleTimeout must be 0, or from 8 to 960 seconds.';
+const HEADER_LEFT_OUT = 'Warning: uWS.HttpResponse.writeHeader leaves out a header whose name is not a token (RFC 9110 5.1).';
+const BODY_LEFT_OUT = 'Warning: Bun does not give the body of a GET, HEAD or TRACE request. It is read as empty.';
 const ASYNC_USE = 'Error: An async uWS.App.use handler must attach uWS.HttpResponse.onAborted before its first await, and respond. The request was closed.';
 
 /* a string as an ArrayBuffer: encoded into a reused buffer and sliced out, which is cheaper than
@@ -38,21 +64,143 @@ const arrayBufferOf = (string) => {
     return scratch.buffer.slice(0, encoder.encodeInto(string, scratch).written);
 };
 
-const text = (value) => (typeof value === 'string' ? value : decoder.decode(value));
+const text = (value) => (typeof value === 'string' ? value : decoder.decode(bytes(value)));
 
-/* a copy: the caller may reuse its buffer once the call returns */
+/* Bun refuses the empty topic, which the addon takes as any other: it goes by this name */
+const EMPTY_TOPIC = '\0';
+const topicName = (topic) => text(topic) || EMPTY_TOPIC;
+
+/* data that is no string, as bytes on the same memory. undefined is an empty string to the addon */
 const bytes = (value) => {
-    if (typeof value === 'string') return encoder.encode(value);
-    /* new Uint8Array(bytes) copies too, and costs less than ArrayBuffer.prototype.slice on Bun */
-    if (value instanceof Uint8Array) return new Uint8Array(value);
-    if (value instanceof ArrayBuffer) return new Uint8Array(new Uint8Array(value));
-    return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (value instanceof SharedArrayBuffer) return new Uint8Array(value).slice();
+    if (value === undefined) return new Uint8Array(EMPTY);
+    throw new Error(DATA_INVALID);
 };
+
+/* an error thrown by a callback of the app, where Bun or a promise would take it: it is an uncaught
+ * exception, as it is with the addon */
+const uncaught = (e) => queueMicrotask(() => { throw e; });
+
+const warned = new Set();
+const warnOnce = (message) => {
+    if (warned.has(message)) return;
+    warned.add(message);
+    console.error(message);
+};
+
+/* A Response with a status, which others take it from: new Response() refuses the statuses past 200
+ * to 599 in an init, but not those of another Response. It is cheaper than an init, too */
+const templates = new Map();
+const templateOf = (status) => {
+    let template = templates.get(status);
+    if (template === undefined) {
+        template = Response.json(null, status);
+        template.headers.delete('content-type');
+        templates.set(status, template);
+    }
+    return template;
+};
+
+/* The value of a header as Bun takes it, a character for each byte. The addon sends a string as UTF-8
+ * and bytes as they are */
+const ASCII = /^[\0-\x7f]*$/;
+const headerValue = (value) => (typeof value === 'string' && ASCII.test(value) ? value
+    : Buffer.from(typeof value === 'string' ? value : bytes(value)).toString('latin1'));
+
+/* What the addon would send and Bun refuses: a line end or NUL in a value is sent as a space (RFC 9110,
+ * 5.5), a header with a name that is not valid is left out */
+const appendRefused = (headers, key, value) => {
+    try {
+        headers.append(key, value.replace(/[\0\r\n]/g, ' '));
+    } catch {
+        warnOnce(HEADER_LEFT_OUT);
+    }
+};
+
+const appendAll = (target, headers) => {
+    for (let i = 0; i < headers.length; i++) {
+        try {
+            target.append(headers[i][0], headers[i][1]);
+        } catch {
+            appendRefused(target, headers[i][0], headers[i][1]);
+        }
+    }
+    return target;
+};
+
+/* Bun gives a body that has no content-type one: text/plain to a string, application/octet-stream to
+ * bytes. A browser then shows the source of a page, or saves it. So markup is sent the one way that
+ * adds none, which costs more */
+const isMarkup = (body) => {
+    for (let at = 0; ; at++) {
+        const code = typeof body === 'string' ? body.charCodeAt(at) : body[at];
+        if (code === 60) return true;
+        /* past white space */
+        if (code !== 32 && !(code >= 9 && code <= 13)) return false;
+    }
+};
+/* the length first: a toLowerCase() of every name costs more than the markup check saves */
+const isType = ([key]) => key.length === 12 && key.toLowerCase() === 'content-type';
+const isConnection = ([key]) => key.toLowerCase() === 'connection';
+const isFraming = ([key]) => {
+    const name = key.toLowerCase();
+    return name === 'content-length' || name === 'transfer-encoding';
+};
+const isCoding = ([key]) => key.length === 17 && key.toLowerCase() === 'transfer-encoding';
+const untyped = (body) => new ReadableStream({
+    type: 'direct',
+    pull(controller) {
+        controller.write(body);
+        controller.end();
+    },
+    /* what is below the mark is sent in one piece at the end, with its length */
+}, { highWaterMark: Buffer.byteLength(body) + 1 });
+
+/* the answer to HEAD is the only one Bun sends without a date */
+const dated = (response) => {
+    const headers = response.headers;
+    if (!headers.has('date')) headers.append('date', new Date().toUTCString());
+    return response;
+};
+
+const notFound = (head) => (head ? dated(NOT_FOUND_RESPONSE.clone()) : NOT_FOUND_RESPONSE.clone());
+
+/* the addon's answer to a request target it cannot take, after which it closes the connection */
+const badRequest = () => new Response(null, { status: 400, headers: { connection: 'close' } });
+
+/* what is written to a body that is not sent */
+const NOWHERE = { write() {}, flush() {}, end() {} };
+
+/* what a request tells of its body, NaN where it tells nothing. A header that came twice reads "5, 5" */
+const declaredLength = (request) => parseInt(request.headers.get('content-length'), 10);
 
 const HEAD_INVALID = 'Status and header lines can only be passed by String, ArrayBuffer or ArrayBufferView.';
 const LINES_INVALID = 'Header lines must each end with \\r\\n.';
 
 const BEYOND_LATIN1_INVALID = 'A status or header lines passed as a String can only have characters up to U+00FF, one byte each: pass other text as bytes, by ArrayBuffer or ArrayBufferView.';
+
+/* A code from 100 to 999, alone or before a space and the reason: anything else would be no status line */
+const STATUS = /^[1-9][0-9]{2}(?: |$)/;
+const INTERIM_STATUS = /^1(?!01)[0-9]{2}(?: |$)/;
+const statusOf = (status, message) => {
+    if (!STATUS.test(status)) throw new RangeError(message);
+    return status;
+};
+
+/* A whole number from 0 to 2^53 - 1, as the addon reads a length: what does not convert throws its TypeError */
+const lengthOf = (value, message) => {
+    const length = +value;
+    if (!Number.isSafeInteger(length) || length < 0) throw new RangeError(message);
+    return length;
+};
+
+const callback = (handler) => {
+    if (typeof handler !== 'function') throw new TypeError(HANDLER_INVALID);
+    return handler;
+};
 
 /* the status or the header lines of writeHead(), respond() and writeInterim() as Bun writes the characters
  * of a head, one byte each: a string is Latin-1 as the addon writes it, bytes are one character each */
@@ -66,7 +214,9 @@ const headText = (value) => {
     throw new Error(HEAD_INVALID);
 };
 
-/* "Name: value\r\n" lines as [name, value] pairs */
+/* "Name: value\r\n" lines as [name, value] pairs. Bun takes the white space off a value, no more:
+ * trim() would take a NBSP (0xa0) too. The space after the colon is left out here, where it costs
+ * less than in Bun, which copies a value it takes white space off */
 const headerLines = (value) => {
     if (value === undefined) return [];
     const lines = headText(value);
@@ -75,7 +225,7 @@ const headerLines = (value) => {
     for (const line of lines.split('\r\n')) {
         if (line.length === 0) continue;
         const colon = line.indexOf(':');
-        pairs.push(colon < 0 ? [line, ''] : [line.slice(0, colon), line.slice(colon + 1).trim()]);
+        pairs.push(colon < 0 ? [line, ''] : [line.slice(0, colon), line.slice(line.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1)]);
     }
     return pairs;
 };
@@ -173,6 +323,10 @@ const addressBuffer = (address) => {
     /* a copy: the caller may write to it */
     return buffer.slice(0);
 };
+
+/* the address in 4 or 16 bytes */
+const addressBytes = (address) => Uint8Array.from(address.includes(':')
+    ? Buffer.from(addressText(address).replaceAll(':', ''), 'hex') : address.split('.')).buffer;
 
 /* a name or value of a query as URLSearchParams decodes it, null when only URLSearchParams can */
 const queryDecoded = (part) => {
@@ -437,8 +591,9 @@ class HttpRequest {
     /* request.url is the costly part of a request: read when it is asked for */
     _parse() {
         const url = this._request.url;
-        /* past "http://" or "https://" and the host */
-        const start = url.indexOf('/', 8);
+        /* past "http://" or "https://" and the host. With a Host header that is none (empty, "?", "a/b"),
+         * Bun gives the path alone */
+        const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf('/', 8);
         const query = url.indexOf('?', start);
         this._query = query === -1 ? undefined : url.slice(query + 1);
         return query === -1 ? url.slice(start) : url.slice(start, query);
@@ -517,6 +672,7 @@ class HttpRequest {
     }
 
     forEach(cb) {
+        callback(cb);
         this._live().headers.forEach((value, key) => cb(key, value));
     }
 
@@ -541,10 +697,11 @@ class HttpRequest {
 
     /* what of the body is here is not known before it is read: onData reads it */
     getBody(target) {
-        const empty = this._live().body === null;
-        if (target === undefined) return empty ? new ArrayBuffer(0) : undefined;
-        if (!ArrayBuffer.isView(target)) throw new TypeError('uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.');
-        return empty ? 0 : undefined;
+        const request = this._live();
+        if (target !== undefined && !ArrayBuffer.isView(target)) throw new TypeError('uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.');
+        if (request.body !== null) return undefined;
+        if (declaredLength(request) > 0 || request.headers.has('transfer-encoding')) warnOnce(BODY_LEFT_OUT);
+        return target === undefined ? new ArrayBuffer(0) : 0;
     }
 
     setYield(_yield) {
@@ -555,10 +712,13 @@ class HttpRequest {
 }
 
 class HttpResponse {
-    constructor(request, server) {
+    /* head is whether the request is HEAD: its answer has no body, whatever is written */
+    constructor(request, server, head) {
         this._request = request;
         this._server = server;
-        this._status = 200;
+        this._head = head;
+        /* 0 until a status is written, which is 200 then */
+        this._status = 0;
         this._headers = undefined;
         /* responded, upgraded, closed or aborted: nothing more can be done with it */
         this._done = false;
@@ -577,102 +737,249 @@ class HttpResponse {
         else this._resolve(response === UPGRADED ? undefined : response);
     }
 
-    _init() {
-        return this._status === 200 && this._headers === undefined ? undefined : { status: this._status, headers: this._headers };
+    /* Bun closes a connection that is silent for IDLE_SECONDS. The addon does so only while it is the
+     * client's turn: not while the app works on the answer, or has nothing to write for now */
+    _idle(seconds) {
+        this._lifted = seconds === 0;
+        this._server.timeout(this._request, seconds);
     }
 
-    _stream() {
-        const stream = new ReadableStream({
-            start: (controller) => { this._controller = controller; },
-            pull: () => {
-                if (this._blocked && this._onWritable !== null) {
-                    this._blocked = false;
-                    this._onWritable(this._offset);
-                }
-            },
-            cancel: () => this._abort(),
-        }, { highWaterMark: STREAM_HIGH_WATER_MARK, size: (chunk) => chunk.byteLength });
-        this._respond(new Response(stream, this._init()));
-        return this._controller;
+    /* nothing more will be written: the connection is the client's again */
+    _finish(closeConnection) {
+        this._done = true;
+        if (this._lifted) this._idle(closeConnection ? 1 : IDLE_SECONDS);
     }
 
-    _enqueue(controller, chunk) {
-        const data = bytes(chunk);
-        if (data.byteLength) {
-            this._offset += data.byteLength;
-            controller.enqueue(data);
+    /* Appending to the headers of the Response is cheaper on Bun than a headers array in its init,
+     * and gives the same headers */
+    _make(body) {
+        const status = this._status;
+        const response = status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
+        if (this._headers !== undefined) appendAll(response.headers, this._headers);
+        return this._head && !this._dateless ? dated(response) : response;
+    }
+
+    /* A body in parts is a direct stream. Bun asks for it when it has the Response, once the handler
+     * has returned: what is written until then waits. An answer without a body is all head, which end()
+     * sends: the addon ends such a head only then, so a close() before it sends no answer. Bun cannot be
+     * made to take back a head it has */
+    _begin() {
+        if (this._head || BODILESS.has(this._status)) {
+            this._controller = NOWHERE;
+            return;
         }
+        this._respond(this._make(new ReadableStream({
+            type: 'direct',
+            pull: (controller) => this._pull(controller),
+            cancel: () => this._abort(),
+        })));
+        this._waiting = [];
+    }
+
+    _pull(controller) {
+        const waiting = this._waiting;
+        /* closed meanwhile. An error without a reason resets the connection and is not reported */
+        if (waiting === null) return Promise.reject();
+        this._waiting = null;
+        this._controller = controller;
+        const full = this._blocked;
+        this._blocked = false;
+        for (let i = 0; i < waiting.length; i++) this._send(waiting[i]);
+        if (this._done && !this._leftOpen) {
+            controller.end();
+            return undefined;
+        }
+        return new Promise((resolve, reject) => {
+            this._ended = resolve;
+            this._failed = reject;
+            if (full && !this._blocked) this._drained();
+        });
+    }
+
+    /* Sent at once, and so chunked: without the flush Bun sends what it has got at the end, with its length */
+    _send(chunk) {
+        const written = this._controller.write(chunk);
+        this._controller.flush();
+        /* a promise when the socket takes no more: the client has IDLE_SECONDS to read */
+        if (written instanceof Promise && !this._blocked) {
+            this._blocked = true;
+            this._idle(IDLE_SECONDS);
+            written.then(() => this._drained());
+        }
+    }
+
+    _drained() {
+        this._blocked = false;
+        if (this._done) return;
+        this._idle(0);
+        if (this._onWritable === null) return;
+        try {
+            this._onWritable(this._offset);
+        } catch (e) {
+            uncaught(e);
+        }
+    }
+
+    _part(chunk) {
+        if (this._waiting === null) {
+            this._send(chunk);
+            return;
+        }
+        /* a copy: the caller may reuse its buffer once the call returns */
+        this._waiting.push(typeof chunk === 'string' ? chunk : new Uint8Array(chunk));
+        this._waitingSize += chunk.length;
+        this._blocked = this._waitingSize >= STREAM_HIGH_WATER_MARK;
+    }
+
+    /* Bun sends a length only with a body that is all there, so the parts of one that is not large are
+     * kept until they are. If the last one takes its time, the client gets them as they come, chunked */
+    _hold(chunk) {
+        if (this._held === null) {
+            this._held = [];
+            this._holding = setTimeout(() => this._release(), HOLD_MS);
+        }
+        this._held.push(Buffer.from(chunk));
+    }
+
+    _release() {
+        const held = this._held;
+        if (held === null) return;
+        this._held = null;
+        clearTimeout(this._holding);
+        this._begin();
+        for (let i = 0; i < held.length; i++) this._part(held[i]);
     }
 
     _abort() {
         if (this._done) return;
         this._done = true;
-        if (this._onAborted !== null) this._onAborted();
-        if (this._resolve !== null) this._resolve(closedResponse());
+        this._waiting = null;
+        this._held = null;
+        if (this._onAborted !== null) {
+            try {
+                this._onAborted();
+            } catch (e) {
+                uncaught(e);
+            }
+        }
+        if (this._resolve !== null) this._resolve(this._refusal());
+    }
+
+    /* Closes the connection without an answer. Bun answers HEAD without a look at the body: such a
+     * request is left to the shortest timeout there is, up to 4 seconds */
+    _refusal() {
+        if (!this._head) return closedResponse();
+        this._server.timeout(this._request, 1);
+        return new Promise(() => {});
     }
 
     writeStatus(status) {
         this._open();
-        this._status = parseInt(text(status), 10);
+        const code = parseInt(statusOf(text(status), WRITE_STATUS_INVALID), 10);
+        /* the first one stays, as with the addon, which has sent it: a header before it has sent 200 */
+        if (this._status === 0 && this._headers === undefined) this._status = code;
         return this;
+    }
+
+    /* the head is out, for the addon, once a body is under way: nothing more goes into it */
+    _headOut() {
+        return this._waiting !== null || this._controller !== null || this._held !== null;
     }
 
     writeHeader(key, value) {
         this._open();
-        (this._headers ??= []).push([text(key), text(value)]);
+        if (!this._headOut()) (this._headers ??= []).push([text(key), headerValue(value)]);
         return this;
     }
 
     write(chunk) {
         this._open();
-        const controller = this._controller ?? this._stream();
-        this._enqueue(controller, chunk);
-        this._blocked = controller.desiredSize <= 0;
+        if (typeof chunk !== 'string') chunk = bytes(chunk);
+        if (this._total !== null) chunk = this._within(chunk);
+        if (this._held !== null) this._release();
+        else if (this._controller === null && this._waiting === null) {
+            /* an empty write begins no body, as with the addon: end() then sends the body with its length */
+            if (chunk.length === 0) return true;
+            this._beginParts();
+        }
+        if (chunk.length !== 0) this._part(chunk);
         return !this._blocked;
+    }
+
+    /* Bun sends a length or chunks to HEAD, so not the 0 of no body. The app's own goes as it is */
+    _beginParts() {
+        if (this._head && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
+        this._begin();
+    }
+
+    /* starts a body in parts. Bun sends the head with the first of them, not ahead of it */
+    beginWrite() {
+        this._open();
+        if (this._held !== null) this._release();
+        else if (this._controller === null && this._waiting === null) this._beginParts();
+        return this;
     }
 
     end(body, closeConnection) {
         this._open();
-        if (closeConnection) this.writeHeader('connection', 'close');
-        this._done = true;
-        if (this._controller !== null) {
-            if (body !== undefined) this._enqueue(this._controller, body);
-            this._controller.close();
-        } else {
-            this._respond(this._whole(body));
+        if (typeof body !== 'string' && body !== undefined) body = bytes(body);
+        if (this._total !== null) {
+            body = this._within(body ?? '');
+            if (this._offset < this._total) {
+                this._leaveOpen(body);
+                return this;
+            }
         }
+        if (this._waiting !== null || (this._controller !== null && this._controller !== NOWHERE)) {
+            if (body !== undefined && body.length !== 0) this._part(body);
+            this._finish(closeConnection);
+            if (this._controller !== null) this._controller.end();
+            if (this._ended !== null) this._ended();
+            return this;
+        }
+        /* the head of an answer without a body, kept since write() */
+        if (this._controller === NOWHERE) body = undefined;
+        const inParts = this._held !== null;
+        if (inParts) {
+            if (body !== undefined) this._hold(body);
+            clearTimeout(this._holding);
+            body = Buffer.concat(this._held);
+            this._held = null;
+        }
+        /* not where a head or the client has said so, as the addon: a client's Connection value of 5 characters */
+        if (closeConnection && !this._closes && this._request.headers.get('connection')?.length !== 5) this.writeHeader('connection', 'close');
+        if (body !== undefined && (inParts || isMarkup(body)) && !this._headers?.some(isType) && !this._head && !BODILESS.has(this._status)) {
+            /* a copy of bytes that are the caller's: they are sent once the handler has returned */
+            body = untyped(inParts || typeof body === 'string' ? body : new Uint8Array(body));
+        }
+        const response = this._make(body);
+        this._finish(closeConnection);
+        this._respond(response);
         return this;
-    }
-
-    /* Appending to the headers of the Response is cheaper on Bun than a headers array in its init,
-     * and gives the same headers. Not for a body that brings a content-type of its own (Blob,
-     * FormData, URLSearchParams): an appended one would join it instead of replacing it */
-    _whole(body) {
-        const headers = this._headers;
-        if (headers === undefined || !(body === undefined || typeof body === 'string' || body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
-            return new Response(body, this._init());
-        }
-        let response;
-        try {
-            response = this._status === 200 ? new Response(body) : new Response(body, { status: this._status });
-        } catch (e) {
-            /* the error of the init with the headers, which reports a bad header before a bad status */
-            return new Response(body, this._init());
-        }
-        const target = response.headers;
-        for (let i = 0; i < headers.length; i++) target.append(headers[i][0], headers[i][1]);
-        return response;
     }
 
     /* Status and header lines in one call, both read before any is taken */
     writeHead(status, lines, closeConnection) {
         this._open();
         const code = status === undefined ? undefined : headText(status);
-        const list = headerLines(lines);
-        if (closeConnection && !list.some(([name]) => name.toLowerCase() === 'connection')) list.push(['connection', 'close']);
-        if (code !== undefined) this.writeStatus(code);
-        if (list.length) (this._headers ??= []).push(...list);
+        const pairs = headerLines(lines);
+        this._writeHead(code === undefined ? undefined : statusOf(code, STATUS_INVALID), pairs, closeConnection);
         return this;
+    }
+
+    /* The head of writeHead() and respond(), read already, as the addon writes it: where the connection is
+     * to close (told so now or by a head before) the lines say so, unless they have a Connection field.
+     * The status is written then, 200 if there is none. The addon says so also to a client that asked to
+     * close, which Bun closes too: reading that header would make Bun build the request's Headers for
+     * every answer */
+    _writeHead(code, pairs, closeConnection) {
+        if (code !== undefined) this.writeStatus(code);
+        else if (this._status === 0) this._status = 200;
+        if (closeConnection || this._closes) {
+            if (!pairs.some(isConnection)) pairs.push(['connection', 'close']);
+            this._closes = true;
+        }
+        if (pairs.length !== 0 && !this._headOut()) (this._headers ??= []).push(...pairs);
     }
 
     /* Bun.serve sends no interim response: the arguments are checked as the addon checks them, and
@@ -680,57 +987,112 @@ class HttpResponse {
     writeInterim(status, lines) {
         this._open();
         if (status === undefined) throw new Error('An interim response needs a status, as "103 Early Hints".');
-        headText(status);
+        const interim = headText(status);
         headerLines(lines);
+        if (!INTERIM_STATUS.test(statusOf(interim, STATUS_INVALID))) throw new RangeError(INTERIM_INVALID);
         return this;
     }
 
-    /* Status, header lines and body in one call, which the addon corks */
+    /* Status, header lines and body in one call, which the addon corks: all are read before any is taken */
     respond(status, lines, body, closeConnection) {
-        this.writeHead(status, lines, closeConnection);
-        return body === undefined ? this.endWithoutBody() : this.end(body);
+        this._open();
+        const code = status === undefined ? undefined : headText(status);
+        const pairs = headerLines(lines);
+        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        if (typeof body !== 'string' && body !== undefined) body = bytes(body);
+        this._writeHead(code, pairs, closeConnection);
+        return body === undefined ? this.endWithoutBody(undefined, closeConnection) : this.end(body, closeConnection);
     }
 
-    /* Bun writes a Date on every response */
+    /* respond() with the entity tag of the body as the last of the header lines; returns the tag. The head
+     * is read first, then the body, as the addon reads them: undefined is no body to tag */
+    respondWithETag(status, lines, body, weak, closeConnection) {
+        this._open();
+        const code = status === undefined ? undefined : headText(status);
+        const pairs = headerLines(lines);
+        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        const tag = etag(body ?? null, weak);
+        if (typeof body !== 'string') body = bytes(body);
+        pairs.push(['ETag', tag]);
+        this._writeHead(code, pairs, closeConnection);
+        this.end(body, closeConnection);
+        return tag;
+    }
+
+    /* Bun writes a Date on every response but the answer to HEAD, which has it from _make() */
     omitDate() {
         this._open();
+        this._dateless = true;
         return this;
     }
 
     endWithoutBody(reportedContentLength, closeConnection) {
+        /* read first, as the addon reads it: its valueOf may end the response */
+        if (reportedContentLength !== undefined) reportedContentLength = lengthOf(reportedContentLength, REPORTED_INVALID);
+        this._open();
         if (reportedContentLength !== undefined) this.writeHeader('content-length', String(reportedContentLength));
+        /* Bun always sends one of the two to HEAD, and 0 would be wrong. It sends no length with a
+         * Transfer-Encoding, so not where the app has given one */
+        else if (this._head && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
         return this.end(undefined, closeConnection);
     }
 
     /* Takes the whole chunk, where the addon may take a part of it: getWriteOffset() says so, which
      * is what a caller resumes from in onWritable() */
     tryEnd(fullBodyOrChunk, totalSize) {
+        /* read first, as the addon reads it: its valueOf may end the response */
+        totalSize = totalSize === undefined ? 0 : lengthOf(totalSize, TOTAL_INVALID);
         this._open();
-        let controller = this._controller;
-        if (controller === null) {
-            if (fullBodyOrChunk.length >= totalSize || fullBodyOrChunk.byteLength >= totalSize) {
-                this.end(fullBodyOrChunk);
+        const chunk = typeof fullBodyOrChunk === 'string' ? fullBodyOrChunk : bytes(fullBodyOrChunk);
+        if (this._total === null) {
+            /* the whole body, or, after write(), the end of one in chunks */
+            if (chunk.length >= totalSize || this._waiting !== null || this._controller !== null) {
+                this.end(chunk);
                 return [true, true];
             }
-            controller = this._stream();
+            /* an answer without a body is all there with its first part, as with the addon. HEAD says the total */
+            if (this._head || BODILESS.has(this._status)) {
+                if (this._head && !this._headers?.some(isFraming)) this.writeHeader('content-length', String(totalSize));
+                this.end();
+                return [true, true];
+            }
+            this._total = totalSize;
+            /* the parts go chunked where the app said so, as with the addon */
+            if (totalSize > WHOLE_BODY_LIMIT || this._headers?.some(isCoding)) this._begin();
         }
-        this._enqueue(controller, fullBodyOrChunk);
-        const done = this._offset >= totalSize;
-        if (done) {
-            this._done = true;
-            controller.close();
-        }
-        this._blocked = !done && controller.desiredSize <= 0;
-        return [!this._blocked, done];
+        const part = this._within(chunk);
+        if (this._waiting === null && this._controller === null) this._hold(part);
+        else if (part.length !== 0) this._part(part);
+        const done = this._offset === this._total;
+        if (done) this.end();
+        return [done || !this._blocked, done];
+    }
+
+    /* After a first tryEnd() that did not end it, the body is as long as its total, as the head of the
+     * addon says: what goes beyond is left out */
+    _within(chunk) {
+        if (typeof chunk === 'string') chunk = Buffer.from(chunk);
+        const room = this._total - this._offset;
+        if (chunk.length > room) chunk = chunk.subarray(0, room);
+        this._offset += chunk.length;
+        return chunk;
+    }
+
+    /* An end short of that total: what there is goes out, and the response stays open until it times
+     * out, so that a client sees a short body, as with the addon */
+    _leaveOpen(body) {
+        if (this._held !== null) this._release();
+        if (body.length !== 0) this._part(body);
+        this._leftOpen = true;
+        this._done = true;
+        this._idle(IDLE_SECONDS);
     }
 
     close() {
-        if (!this._done) {
-            const controller = this._controller;
-            this._abort();
-            if (controller !== null) controller.error();
-            else if (this._resolve === null) this._response = closedResponse();
-        }
+        this._open();
+        this._abort();
+        if (this._failed !== null) this._failed();
+        if (this._resolve === null) this._response = this._refusal();
         return this;
     }
 
@@ -741,49 +1103,124 @@ class HttpResponse {
 
     onWritable(handler) {
         this._open();
-        this._onWritable = handler;
+        this._onWritable = callback(handler);
         return this;
     }
 
     onAborted(handler) {
         this._open();
-        this._onAborted = handler;
+        this._onAborted = callback(handler);
         return this;
     }
 
     onData(handler) {
         this._open();
+        const reads = this._onData !== null;
+        this._onData = callback(handler);
+        if (!reads) this._read();
+        return this;
+    }
+
+    /* told how much may follow: the largest number of 64 bits where the length is not known */
+    onDataV2(handler) {
+        const length = declaredLength(this._request);
+        let left = length >= 0 ? BigInt(length) : 2n ** 64n - 1n;
+        return this.onData((chunk, isLast) => {
+            if (length >= 0) left -= BigInt(chunk.byteLength);
+            handler(chunk, isLast ? 0n : left);
+        });
+    }
+
+    /* the body, for the handler that onData() was given last */
+    _read() {
         const request = this._request;
-        const length = request.headers.get('content-length');
-        if (length !== null && Number(length) <= WHOLE_BODY_LIMIT) {
+        const length = declaredLength(request);
+        this._receiving = true;
+        if (length <= WHOLE_BODY_LIMIT) {
             /* not request.body first: making that stream costs more than the read. A request without
              * a body reads as empty. One that fails is reported by onAborted() */
-            request.arrayBuffer().then((body) => handler(body.byteLength === 0 ? EMPTY : body, true), () => {});
+            request.arrayBuffer().then((body) => {
+                if (body.byteLength === 0 && length > 0) warnOnce(BODY_LEFT_OUT);
+                this._receive(body.byteLength === 0 ? EMPTY : body, true);
+            }, () => {});
         } else if (request.body === null) {
-            queueMicrotask(() => handler(EMPTY, true));
+            if (length > 0 || request.headers.has('transfer-encoding')) warnOnce(BODY_LEFT_OUT);
+            queueMicrotask(() => this._receive(EMPTY, true));
         } else {
-            (async () => {
-                /* one behind, to know which is the last */
-                let held;
-                for await (const chunk of request.body) {
-                    if (held !== undefined) handler(arrayBuffer(held), false);
-                    held = chunk;
-                }
-                handler(held === undefined ? EMPTY : arrayBuffer(held), true);
-            })().catch(() => {});
+            this._readParts(request.body, length).catch(() => {});
+        }
+    }
+
+    /* each chunk as it comes. The last one is known by the length, where there is none an empty one follows */
+    async _readParts(body, left) {
+        for await (const chunk of body) {
+            left -= chunk.byteLength;
+            this._receive(arrayBuffer(chunk), left === 0);
+            if (this._paused !== null) await this._paused;
+        }
+        if (left !== 0) this._receive(EMPTY, true);
+    }
+
+    _receive(chunk, isLast) {
+        if (isLast) this._receiving = false;
+        try {
+            this._onData(chunk, isLast);
+        } catch (e) {
+            uncaught(e);
+        }
+        /* the app has it all and answers later */
+        if (isLast && !this._done) this._idle(0);
+    }
+
+    /* null as soon as there is more than maxSize: the rest is not kept */
+    collectBody(maxSize, handler) {
+        /* read first, as the addon reads it. Infinity is no limit */
+        if (!(+maxSize >= 0)) throw new RangeError(MAX_SIZE_INVALID);
+        this._open();
+        callback(handler);
+        const chunks = [];
+        let size = 0;
+        return this.onData((chunk, isLast) => {
+            if (size > maxSize) return;
+            size += chunk.byteLength;
+            if (size > maxSize) {
+                chunks.length = 0;
+                handler(null);
+            } else if (!isLast) {
+                chunks.push(new Uint8Array(chunk));
+            } else if (chunks.length === 0) {
+                handler(chunk);
+            } else {
+                handler(arrayBuffer(Buffer.concat([...chunks, new Uint8Array(chunk)])));
+            }
+        });
+    }
+
+    /* of the body: a chunk that Bun has read already still comes */
+    pause() {
+        this._open();
+        if (this._paused === null) {
+            this._paused = new Promise((resolve) => { this._unpause = resolve; });
+            this._idle(0);
         }
         return this;
     }
 
-    collectBody(maxSize, handler) {
+    resume() {
         this._open();
-        this._request.arrayBuffer().then((body) => handler(body.byteLength > maxSize ? null : body), () => {});
+        if (this._paused !== null) {
+            this._paused = null;
+            this._unpause();
+            if (this._receiving) this._idle(IDLE_SECONDS);
+        }
         return this;
     }
 
-    pause() {}
-
-    resume() {}
+    getRemoteAddress() {
+        this._open();
+        const address = this._server.requestIP(this._request);
+        return address === null ? EMPTY : addressBytes(address.address);
+    }
 
     getRemoteAddressAsText() {
         this._open();
@@ -797,33 +1234,71 @@ class HttpResponse {
         return address === null ? 0 : address.port;
     }
 
+    getProxiedRemoteAddress() {
+        this._open();
+        return EMPTY;
+    }
+
     getProxiedRemoteAddressAsText() {
         this._open();
         return EMPTY;
     }
 
+    getProxiedRemotePort() {
+        this._open();
+        return 0;
+    }
+
     /* context is what the upgrade handler of ws() got: the behavior of its route */
     upgrade(userData, secWebSocketKey, secWebSocketProtocol, secWebSocketExtensions, context) {
         this._open();
+        if (context === undefined) throw new Error(UPGRADE_ARGUMENTS);
+        if (text(secWebSocketKey).length !== 24) throw new TypeError(UPGRADE_KEY);
+        if (!contexts.has(context)) throw new TypeError(UPGRADE_CONTEXT);
+        /* once a body is under way, this is no upgrade: the response is ended instead, as with the addon */
+        if (this._headOut()) {
+            this.end();
+            return;
+        }
         const protocol = secWebSocketProtocol ? text(secWebSocketProtocol).split(',')[0].trim() : '';
         if (protocol) this.writeHeader('sec-websocket-protocol', protocol);
-        const upgraded = this._server.upgrade(this._request, { data: { behavior: context, userData, ws: null }, headers: this._headers });
+        const upgraded = this._server.upgrade(this._request, {
+            data: { behavior: context, userData, ws: null, port: this.getRemotePort(), server: this._server, servers: siblings.get(this._server) },
+            headers: this._headers && appendAll(new Headers(), this._headers),
+        });
         this._done = true;
-        this._respond(upgraded ? UPGRADED : closedResponse());
+        this._respond(upgraded ? UPGRADED : this._refusal());
     }
 
     cork(cb) {
-        cb();
+        this._open();
+        callback(cb)();
         return this;
     }
 }
 
-/* of the body stream that write() and tryEnd() start: most responses have none, so these are
- * defaults the constructor does not set */
+/* of the body that write() and tryEnd() start, of the one that onData() reads, and of a head that closes the
+ * connection or goes without a date: most responses have none of these, so they are defaults the constructor
+ * does not set */
+HttpResponse.prototype._closes = false;
+HttpResponse.prototype._dateless = false;
 HttpResponse.prototype._controller = null;
+HttpResponse.prototype._waiting = null;
+HttpResponse.prototype._waitingSize = 0;
+HttpResponse.prototype._held = null;
+HttpResponse.prototype._holding = null;
+HttpResponse.prototype._ended = null;
+HttpResponse.prototype._failed = null;
 HttpResponse.prototype._offset = 0;
+HttpResponse.prototype._total = null;
+HttpResponse.prototype._leftOpen = false;
 HttpResponse.prototype._onWritable = null;
 HttpResponse.prototype._blocked = false;
+HttpResponse.prototype._lifted = false;
+HttpResponse.prototype._onData = null;
+HttpResponse.prototype._receiving = false;
+HttpResponse.prototype._paused = null;
+HttpResponse.prototype._unpause = null;
 
 /* the socket whose message handler runs: Bun has corked it for the handler already */
 let corked = null;
@@ -831,6 +1306,8 @@ let corked = null;
 /* What a behavior of ws() is called with: the user data of upgrade() is copied onto it, as it is by the addon */
 class WebSocket {
     #socket;
+    #fragments;
+    #subscriber = false;
 
     constructor(socket) {
         this.#socket = socket;
@@ -846,56 +1323,103 @@ class WebSocket {
         return this.#socket;
     }
 
-    /* 1 sent, 0 buffered as there is backpressure, 2 dropped */
-    #sent(result) {
-        return result > 0 ? 1 : result === -1 ? 0 : 2;
+    /* 1 sent, 0 buffered as there is backpressure, 2 dropped. Bun tells the bytes it sent, which are none
+     * of an empty message, too */
+    #sent(result, message, isBinary) {
+        if (result > 0) return 1;
+        if (result === -1) return 0;
+        if ((message.byteLength ?? message.length) === 0) return 1;
+        this.#socket.data.behavior.dropped?.(this, typeof message === 'string' ? arrayBufferOf(message) : arrayBuffer(bytes(message)), !!isBinary);
+        return 2;
     }
 
-    send(message, isBinary, compress) {
+    send(message = '', isBinary, compress) {
         const socket = this.#live();
-        return this.#sent(isBinary ? socket.sendBinary(typeof message === 'string' ? encoder.encode(message) : message, compress)
-            : socket.sendText(text(message), compress));
+        return this.#sent(isBinary ? socket.sendBinary(binary(message), compress)
+            : socket.sendText(text(message), compress), message, isBinary);
+    }
+
+    /* Bun sends a message in one piece only: its fragments are kept until the last one */
+    sendFirstFragment(message, isBinary, compress) {
+        this.#fragments = { kept: [], isBinary, compress };
+        return this.sendFragment(message);
+    }
+
+    sendFragment(message) {
+        this.#live();
+        (this.#fragments ??= { kept: [] }).kept.push(Buffer.from(typeof message === 'string' ? message : bytes(message)));
+        return 1;
+    }
+
+    sendLastFragment(message) {
+        this.sendFragment(message);
+        const { kept, isBinary, compress } = this.#fragments;
+        this.#fragments = undefined;
+        return this.send(Buffer.concat(kept), isBinary, compress);
     }
 
     getBufferedAmount() {
         return this.#live().getBufferedAmount();
     }
 
-    end(code, shortMessage) {
-        this.#live().close(code, shortMessage === undefined ? undefined : text(shortMessage));
+    /* 0 is a close frame without a code, Bun's default is 1000. A code that a close frame may not carry
+     * is left out, as the addon leaves it out */
+    end(code = 0, shortMessage) {
+        const sendable = code >= 1000 && code < 5000 && !(code >= 1004 && code <= 1006) && !(code >= 1015 && code < 3000);
+        this.#live().close(sendable ? code >>> 0 : 0, shortMessage === undefined ? undefined : text(shortMessage));
     }
 
     close() {
         this.#live().terminate();
     }
 
-    ping(message) {
-        return this.#sent(this.#live().ping(message));
+    ping(message = '') {
+        return this.#sent(this.#live().ping(binary(message)), message);
     }
 
     subscribe(topic) {
-        this.#live().subscribe(text(topic));
+        const socket = this.#live();
+        const name = topicName(topic);
+        const { data } = socket;
+        const isTold = data.behavior.subscription != null && !socket.isSubscribed(name);
+        socket.subscribe(name);
+        this.#subscriber = true;
+        if (isTold) {
+            (data.topics ??= new Set()).add(name);
+            tellSubscription(data, name, 1);
+        }
         return true;
     }
 
-    /* Bun's unsubscribe tells whether the socket was subscribed; isSubscribed throws for an empty
-     * topic with its own message */
+    /* Bun's unsubscribe tells whether the socket was subscribed */
     unsubscribe(topic) {
         const socket = this.#live();
-        const name = text(topic);
-        return name === '' ? socket.isSubscribed(name) : socket.unsubscribe(name);
+        const name = topicName(topic);
+        const wasSubscribed = socket.unsubscribe(name);
+        if (wasSubscribed && socket.data.topics?.delete(name)) tellSubscription(socket.data, name, -1);
+        return wasSubscribed;
     }
 
     isSubscribed(topic) {
-        return this.#live().isSubscribed(text(topic));
+        return this.#live().isSubscribed(topicName(topic));
     }
 
     getTopics() {
-        return this.#live().subscriptions;
+        return this.#live().subscriptions.map((topic) => (topic === EMPTY_TOPIC ? '' : topic));
     }
 
+    /* to all others. As with the addon, one that never subscribed to a topic publishes nothing */
     publish(topic, message, isBinary, compress) {
-        return this.#live().publish(text(topic), frame(message, isBinary), compress) > 0;
+        const socket = this.#live();
+        if (!this.#subscriber) return false;
+        const name = topicName(topic);
+        const data = frame(message, isBinary);
+        const { server, servers } = socket.data;
+        let published = socket.publish(name, data, compress) !== 0 || server.subscriberCount(name) > Number(socket.isSubscribed(name));
+        for (let i = 0; i < servers.length; i++) {
+            if (servers[i] !== server) published = publishTo(servers[i], name, data, compress) || published;
+        }
+        return published;
     }
 
     /* Bun calls the message handler with its socket corked already (uWS's cork() of the socket that
@@ -913,8 +1437,19 @@ class WebSocket {
         return this;
     }
 
+    /* Bun has none when the subscription handler is told of a close */
+    getRemoteAddress() {
+        const { remoteAddress } = this.#live();
+        return remoteAddress === undefined ? EMPTY : addressBytes(remoteAddress);
+    }
+
     getRemoteAddressAsText() {
-        return addressBuffer(this.#live().remoteAddress);
+        const { remoteAddress } = this.#live();
+        return remoteAddress === undefined ? EMPTY : addressBuffer(remoteAddress);
+    }
+
+    getRemotePort() {
+        return this.#live().data.port;
     }
 
     getUserData() {
@@ -922,26 +1457,78 @@ class WebSocket {
     }
 }
 
-/* Bun sends a string as text and anything else as binary */
-const frame = (message, isBinary) => (isBinary ? (typeof message === 'string' ? encoder.encode(message) : message) : text(message));
+/* Whether anyone got it. Bun tells the bytes it published, which are none of an empty message, too */
+const publishTo = (server, topic, message, compress) => server.publish(topic, message, compress) !== 0 || server.subscriberCount(topic) > 0;
 
-const websocketHandlers = (behavior = {}) => ({
-    maxPayloadLength: behavior.maxPayloadLength,
-    idleTimeout: behavior.idleTimeout,
-    backpressureLimit: behavior.maxBackpressure,
-    closeOnBackpressureLimit: behavior.closeOnBackpressureLimit ? true : undefined,
-    sendPings: behavior.sendPingsAutomatically,
-    perMessageDeflate: !!behavior.compression,
+/* the servers of an app by each of them, one for a listen(): a topic is one for all of them */
+const siblings = new WeakMap();
+/* a server is the listen socket listen() gives. Closed, by us_listen_socket_close or by its app, it has
+ * no port, and closing it again does nothing, as with the addon */
+const closedServers = new WeakSet();
+/* the behaviors of ws(): the contexts that upgrade() takes */
+const contexts = new WeakSet();
+const BEHAVIOR_HANDLERS = ['upgrade', 'open', 'message', 'drain', 'close', 'dropped', 'ping', 'pong', 'subscription'];
+const subscribersOf = (servers, topic) => servers.reduce((count, server) => count + server.subscriberCount(topic), 0);
+
+/* the subscription handler gets how many have the topic now and how many had it before */
+const tellSubscription = ({ ws, behavior, servers }, topic, change) => {
+    const count = subscribersOf(servers, topic);
+    behavior.subscription(ws, arrayBufferOf(topic === EMPTY_TOPIC ? '' : topic), count, count - change);
+};
+
+/* Bun sends a string as text and anything else as binary */
+const binary = (message) => (message instanceof ArrayBuffer ? message : typeof message === 'string' ? encoder.encode(message) : bytes(message));
+const frame = (message, isBinary) => (isBinary ? binary(message) : text(message));
+
+/* What Bun says is wrong with a frame, in the words of the addon */
+const FRAME_INVALID = 'Received invalid WebSocket frame';
+const REASONS = new Map([
+    ['Received an incorrectly masked frame', FRAME_INVALID],
+    ['Received unexpected RSV1 bit', FRAME_INVALID],
+    ['Received unexpected RSV2 or RSV3 bit', FRAME_INVALID],
+    ['Received invalid opcode', FRAME_INVALID],
+    ['Received continuation frame outside a fragmented message', FRAME_INVALID],
+    ['Received new message inside a fragmented message', FRAME_INVALID],
+    ['Received fragmented control frame', FRAME_INVALID],
+    ['Received too big control frame', FRAME_INVALID],
+    ['Received invalid close code', 'Received invalid close payload'],
+    ['Received invalid compressed data', 'Received too big message, or other inflation error'],
+]);
+const TOO_BIG = 'Received too big message';
+
+/* the most that any of the routes allows, the default of the addon without any. 0 is no limit */
+const widest = (behaviors, setting, otherwise) => {
+    const values = behaviors.map((behavior) => behavior[setting] ?? otherwise);
+    return values.length === 0 ? otherwise : values.includes(0) ? 0 : Math.max(...values);
+};
+
+/* A route of ws() has settings of its own with the addon. Bun has one set for the server: the widest
+ * of all routes, so that none is cut short. A smaller maxPayloadLength is seen to by message() */
+const websocketHandlers = (behaviors, maxPayloadLength = widest(behaviors, 'maxPayloadLength', MAX_PAYLOAD_LENGTH)) => ({
+    maxPayloadLength,
+    idleTimeout: widest(behaviors, 'idleTimeout', 120),
+    backpressureLimit: widest(behaviors, 'maxBackpressure', 64 * 1024),
+    closeOnBackpressureLimit: behaviors.every((behavior) => behavior.closeOnBackpressureLimit),
+    sendPings: behaviors.some((behavior) => behavior.sendPingsAutomatically ?? true),
+    perMessageDeflate: behaviors.some((behavior) => behavior.compression),
     open(socket) {
         socket.binaryType = 'arraybuffer';
         const data = socket.data;
         data.ws = Object.assign(new WebSocket(socket), data.userData);
         data.userData = null;
+        const minutes = data.behavior.maxLifetime;
+        if (minutes > 0) data.lifetime = setTimeout(() => socket.close(1000, 'please reconnect'), minutes * 60000);
         data.behavior.open?.(data.ws);
     },
     message(socket, message) {
+        const limit = socket.data.behavior.maxPayloadLength ?? MAX_PAYLOAD_LENGTH;
+        if (limit < maxPayloadLength && (typeof message === 'string' ? Buffer.byteLength(message) : message.byteLength) > limit) {
+            socket.data.tooBig = true;
+            socket.close(1009, TOO_BIG);
+            return;
+        }
         const handler = socket.data.behavior.message;
-        if (handler === undefined) return;
+        if (handler == null) return;
         corked = socket;
         try {
             if (typeof message === 'string') handler(socket.data.ws, arrayBufferOf(message), false);
@@ -954,15 +1541,24 @@ const websocketHandlers = (behavior = {}) => ({
         socket.data.behavior.drain?.(socket.data.ws);
     },
     ping(socket, message) {
-        socket.data.behavior.ping?.(socket.data.ws, arrayBuffer(message));
+        socket.data.behavior.ping?.(socket.data.ws, message);
     },
     pong(socket, message) {
-        socket.data.behavior.pong?.(socket.data.ws, arrayBuffer(message));
+        socket.data.behavior.pong?.(socket.data.ws, message);
     },
     close(socket, code, reason) {
-        const { ws, behavior } = socket.data;
+        const { ws, behavior, lifetime, tooBig, topics } = socket.data;
+        if (lifetime !== undefined) clearTimeout(lifetime);
+        /* Bun has taken the socket from its topics by now */
+        topics?.forEach((topic) => {
+            try {
+                tellSubscription(socket.data, topic, -1);
+            } catch (e) {
+                uncaught(e);
+            }
+        });
         ws._set(null);
-        behavior.close?.(ws, code, arrayBufferOf(reason ?? ''));
+        behavior.close?.(ws, tooBig ? 1006 : code, arrayBufferOf(code === 1006 ? REASONS.get(reason) ?? reason ?? '' : reason ?? ''));
     },
 });
 
@@ -982,17 +1578,22 @@ class TemplatedApp {
         this._table = {};
         this._stale = null;
         this._locked = false;
-        this._behavior = undefined;
+        this._behaviors = [];
+        /* whether the app has its own any('/*'), or took the one away that answers 404 */
+        this._ownDefault = false;
         this._servers = [];
         this._fetch = (request, server) => this._handle(request, server);
     }
 
     _handle(request, server) {
-        const tree = this._methods.get(request.method);
+        const method = request.method;
+        /* the host and port of CONNECT, which has no path: Bun refuses any other target of that form itself */
+        if (method === 'CONNECT' && !request.url.includes('/')) return badRequest();
+        const tree = this._methods.get(method);
         const early = this._early.children.length !== 0;
         /* no handler for the method anywhere: not found, whatever the url, which is not read */
-        if (tree === undefined && this._any === null && !early) return NOT_FOUND_RESPONSE.clone();
-        const res = new HttpResponse(request, server);
+        if (tree === undefined && this._any === null && !early) return notFound(method === 'HEAD');
+        const res = new HttpResponse(request, server, method === 'HEAD');
         const req = new HttpRequest(request, null, null, true);
         bounds.length = 0;
         let handled;
@@ -1051,7 +1652,7 @@ class TemplatedApp {
                 continue;
             }
             const run = (request, server) => {
-                const res = new HttpResponse(request, server);
+                const res = new HttpResponse(request, server, method === 'HEAD');
                 const req = fixed ? new HttpRequest(request, pattern, segments, false) : new HttpRequest(request, null, null, false);
                 let handled = false;
                 try {
@@ -1083,8 +1684,18 @@ class TemplatedApp {
         if (entry.GET !== undefined) entry.HEAD ??= this._fetch;
         let any = false;
         for (const method in entry) any = true;
-        if (any) this._table[pattern] = entry;
+        if (any) this._table[pattern] = pattern === '/*' ? this._everyMethod(entry) : entry;
         else if (this._table[pattern] !== undefined) delete this._table[pattern];
+    }
+
+    /* Where "/*" is given by method, Bun has no handler for PROPFIND, QUERY and others, not even fetch,
+     * and closes the connection. A function is for all methods that it knows */
+    _everyMethod(entry) {
+        const route = (request, server) => {
+            const run = route[request.method];
+            return run === undefined ? this._handle(request, server) : run(request, server);
+        };
+        return Object.assign(route, entry);
     }
 
     /* A handler was set, or taken away, where the pattern leads in the tree of a method, or in a
@@ -1120,14 +1731,14 @@ class TemplatedApp {
 
     /* routes may change while it listens */
     _changed() {
-        for (const server of this._servers) server.reload({ routes: this._routes(), fetch: this._fetch });
+        for (const server of this._servers) server.reload({ routes: this._routes(), fetch: this._fetch, websocket: websocketHandlers(this._behaviors) });
         return this;
     }
 
     /* an uncaught exception, as it is with the addon, and the request does not go on */
     _threw(res, e) {
-        res.close();
-        queueMicrotask(() => { throw e; });
+        if (!res._done) res.close();
+        uncaught(e);
         return true;
     }
 
@@ -1135,14 +1746,22 @@ class TemplatedApp {
         req._request = null;
 
         if (!handled) {
+            /* the 404 of the addon is an any('/*') that an app can replace: where that one yields, the connection is closed */
+            if (this._ownDefault) {
+                res.close();
+                return res._response;
+            }
             res._done = true;
-            return NOT_FOUND_RESPONSE.clone();
+            return notFound(res._head);
         }
         const response = res._response;
         if (response !== undefined) {
+            /* a body in parts that goes on */
+            if (!res._done && res._controller !== NOWHERE) res._idle(0);
             return response === UPGRADED ? undefined : response;
         }
         /* a handler has an abort handler and responds later */
+        if (!res._receiving) res._idle(0);
         return new Promise((resolve) => {
             res._resolve = resolve;
             res._request.signal.addEventListener('abort', () => res._abort());
@@ -1155,7 +1774,9 @@ class TemplatedApp {
 
     _add(method, pattern, handler, high = false) {
         if (this._locked) throw new Error(ROUTES_LOCKED);
+        if (handler !== null && typeof handler !== 'function') throw new TypeError(HANDLER_INVALID);
         pattern = text(pattern);
+        if (method === '*' && pattern === '/*') this._ownDefault = true;
         let tree = method === '*' ? this._any : this._methods.get(method);
         if (!tree) {
             tree = new Node('', false);
@@ -1173,7 +1794,7 @@ class TemplatedApp {
             this._native.set(pattern, { segments, names, fixed, plain });
         }
         const parameters = parametersOf(pattern);
-        addHandler(tree, pattern, (res, req) => {
+        addHandler(tree, pattern, handler === null ? null : (res, req) => {
             req._pattern = parameters;
             handler(res, req);
             if (req._yield) {
@@ -1216,6 +1837,7 @@ class TemplatedApp {
 
     use(pattern, handler) {
         if (this._locked) throw new Error(ROUTES_LOCKED);
+        if (handler !== null && typeof handler !== 'function') throw new TypeError(HANDLER_INVALID);
         pattern = text(pattern);
         const key = segmentsOf(pattern).join('/');
         /* every method has handlers from now on: what _compile() left out is due */
@@ -1237,8 +1859,15 @@ class TemplatedApp {
         return this._changed();
     }
 
-    ws(pattern, behavior) {
-        this._behavior ??= behavior;
+    /* the behavior as the addon checks it, before anything is registered: an object, undefined for the
+     * defaults; handlers that are functions, or null or undefined for none */
+    ws(pattern, behavior = {}) {
+        if (behavior === null || (typeof behavior !== 'object' && typeof behavior !== 'function')) throw new TypeError(BEHAVIOR_INVALID);
+        const idleTimeout = behavior.idleTimeout;
+        if (idleTimeout !== undefined && (idleTimeout | 0) !== 0 && ((idleTimeout | 0) < 8 || (idleTimeout | 0) > 960)) throw new RangeError(IDLE_TIMEOUT_INVALID);
+        if (BEHAVIOR_HANDLERS.some((name) => behavior[name] != null && typeof behavior[name] !== 'function')) throw new TypeError(BEHAVIOR_HANDLER_INVALID);
+        contexts.add(behavior);
+        this._behaviors.push(behavior);
         return this._add('GET', pattern, (res, req) => {
             const key = req.getHeader('sec-websocket-key');
             if (!key) {
@@ -1252,26 +1881,42 @@ class TemplatedApp {
     }
 
     listen(...args) {
-        const cb = args.pop();
+        if (args.length < 2) throw new Error('Function requires at least 2 arguments.');
+        const cb = callback(args.pop());
         const hostname = typeof args[0] === 'number' ? undefined : text(args.shift());
+        /* read as the addon reads them: a BigInt throws */
+        const [port = 0, flags = 0] = args.map((number) => +number >>> 0);
+        /* as the addon, which lets several processes listen to a port that is given */
+        return this._listen({ hostname, port, reusePort: port !== 0 && !(flags & EXCLUSIVE_PORT) }, cb);
+    }
+
+    listen_unix(cb, path) {
+        return this._listen({ unix: text(path) }, callback(cb));
+    }
+
+    _listen(address, cb) {
         const options = this._options;
         let server = false;
         try {
             server = Bun.serve({
-                hostname,
-                port: args[0],
+                ...address,
                 tls: options?.key_file_name ? {
                     key: Bun.file(options.key_file_name),
                     cert: Bun.file(options.cert_file_name),
                     passphrase: options.passphrase,
                     ca: options.ca_file_name && Bun.file(options.ca_file_name),
                     dhParamsFile: options.dh_params_file_name,
+                    ciphers: options.ssl_ciphers,
                 } : undefined,
+                idleTimeout: IDLE_SECONDS,
+                /* the addon has no limit: an app that reads a body sets its own */
+                maxRequestBodySize: Number.MAX_SAFE_INTEGER,
                 routes: this._routes(),
                 fetch: this._fetch,
-                websocket: websocketHandlers(this._behavior),
+                websocket: websocketHandlers(this._behaviors),
             });
             this._servers.push(server);
+            siblings.set(server, this._servers);
         } catch (e) {
             /* the callback is told */
         }
@@ -1282,13 +1927,13 @@ class TemplatedApp {
     publish(topic, message, isBinary, compress) {
         let published = false;
         for (const server of this._servers) {
-            published = server.publish(text(topic), frame(message, isBinary), compress) > 0 || published;
+            published = publishTo(server, topicName(topic), frame(message, isBinary), compress) || published;
         }
         return published;
     }
 
     numSubscribers(topic) {
-        return this._servers.reduce((count, server) => count + server.subscriberCount(text(topic)), 0);
+        return subscribersOf(this._servers, topicName(topic));
     }
 
     /* there are no server names: all of it is the one router */
@@ -1297,7 +1942,10 @@ class TemplatedApp {
     }
 
     close() {
-        for (const server of this._servers.splice(0)) server.stop(true);
+        for (const server of this._servers.splice(0)) {
+            closedServers.add(server);
+            server.stop(true);
+        }
         return this;
     }
 }
@@ -1308,6 +1956,68 @@ for (const [name, method] of [['get', 'GET'], ['post', 'POST'], ['options', 'OPT
         return this._add(method, pattern, handler);
     };
 }
+
+/* of a Content-Disposition: one of ; and =, a quoted string, or what comes before the next of them or a space */
+const TOKEN = /[\t-\r ]*(?:([;=])|"(?:([^"]*)"|[^]*)|([^;=\t-\r ]*))/y;
+
+/* the headers of a part, which end with an empty line, and what follows. As Multipart.h and MessageParser.h */
+const partOf = (bytes) => {
+    const part = { data: undefined };
+    let at = 0;
+    let isNamed = true;
+    for (let i = 0; i < 10; i++) {
+        let end = at;
+        while (end < bytes.length && bytes[end] !== 58 && bytes[end] > 32) end++;
+        if (end === bytes.length || bytes[end] === 13) {
+            if (bytes[end + 1] !== 10) return undefined;
+            part.data = arrayBuffer(bytes.subarray(end + 2));
+            return part;
+        }
+        const key = bytes.toString('latin1', at, end).toLowerCase();
+        for (end++; bytes[end] !== 13 && (bytes[end] === 58 || bytes[end] < 33);) end++;
+        const lineEnd = bytes.indexOf(13, end);
+        if (lineEnd === -1 || bytes[lineEnd + 1] !== 10) return undefined;
+        const value = bytes.toString('utf8', end, lineEnd);
+        at = lineEnd + 2;
+        isNamed &&= key !== '';
+        if (!isNamed) continue;
+        if (key === 'content-type') {
+            part.type = value;
+        } else if (key === 'content-disposition') {
+            TOKEN.lastIndex = 0;
+            const next = () => {
+                const [, operator, quoted, plain] = TOKEN.exec(value);
+                return operator ?? quoted ?? plain ?? '';
+            };
+            for (let name = next(); name !== ''; name = next()) {
+                const operator = next();
+                const given = operator === '' || operator[0] === ';' ? '' : next();
+                if (operator !== '' && operator[0] !== ';') next();
+                if (name === 'name' || name === 'filename') part[name] = given;
+            }
+        }
+    }
+    return undefined;
+};
+
+const getParts = (body, contentType) => {
+    const type = text(contentType);
+    const at = type.startsWith('multipart/') ? type.indexOf('=', 10) : -1;
+    const boundary = Buffer.from(`--${type.slice(at + 1)}`);
+    if (at === -1 || boundary.length < 3 || boundary.length > 72) return undefined;
+    const all = Buffer.from(typeof body === 'string' ? body : bytes(body));
+    const parts = [];
+    let start = all.indexOf(boundary);
+    while (start !== -1) {
+        start += boundary.length;
+        const end = all.indexOf(boundary, start);
+        const part = end - start < 4 ? undefined : partOf(all.subarray(start + 2, end - 2));
+        if (part === undefined) break;
+        parts.push(part);
+        start = end;
+    }
+    return parts;
+};
 
 /* The entity tag Express gives a body, as the addon makes it */
 const etag = (entity, weak) => {
@@ -1334,15 +2044,17 @@ const readFile = (path, maxSize, callback) => {
     if (typeof callback !== 'function') throw new TypeError('readFile: callback must be a function');
     if (path.includes('\0')) throw new TypeError('readFile: path must not contain null bytes');
     const fs = require('fs');
+    /* this is the callback, as with the addon, whose async resource it is */
+    const tell = (err, data, values) => Reflect.apply(callback, callback, [err, data, values]);
     fs.stat(path, (err, stat) => {
-        if (err) return callback(err, undefined, undefined);
-        if (!stat.isFile() || stat.size > maxSize) return callback(null, undefined, statValues(stat));
+        if (err) return tell(err, undefined, undefined);
+        if (!stat.isFile() || stat.size > maxSize) return tell(null, undefined, statValues(stat));
         /* not blocking, as the addon: a FIFO put at the path since the stat would hold a thread in open() */
         const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
         fs.open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY, (err, fd) => {
-            if (err) return callback(err, undefined, statValues(stat));
+            if (err) return tell(err, undefined, statValues(stat));
             /* the descriptor is closed before the callback, whatever happened */
-            const finish = (err, data, values) => fs.close(fd, () => callback(err, data, values));
+            const finish = (err, data, values) => fs.close(fd, () => tell(err, data, values));
             fs.fstat(fd, (err, opened) => {
                 if (err) return finish(null, undefined, statValues(stat));
                 if (!opened.isFile() || opened.size > maxSize) return finish(null, undefined, statValues(opened));
@@ -1367,11 +2079,32 @@ module.exports = {
     etag,
     readFile,
     SSLApp: (options) => new TemplatedApp(options),
-    us_listen_socket_close: (listenSocket) => listenSocket.stop(),
-    us_socket_local_port: (socket) => socket.port,
+    us_listen_socket_close: (listenSocket) => {
+        if (closedServers.has(listenSocket)) return;
+        closedServers.add(listenSocket);
+        listenSocket.stop();
+    },
+    us_socket_local_port: (socket) => (closedServers.has(socket) ? -1 : socket.port),
+    getParts,
+    LIBUS_LISTEN_EXCLUSIVE_PORT: EXCLUSIVE_PORT,
     DISABLED: 0,
     SHARED_COMPRESSOR: 1,
     SHARED_DECOMPRESSOR: 256,
     DEDICATED_COMPRESSOR: 248,
+    DEDICATED_COMPRESSOR_3KB: 145,
+    DEDICATED_COMPRESSOR_4KB: 146,
+    DEDICATED_COMPRESSOR_8KB: 163,
+    DEDICATED_COMPRESSOR_16KB: 180,
+    DEDICATED_COMPRESSOR_32KB: 197,
+    DEDICATED_COMPRESSOR_64KB: 214,
+    DEDICATED_COMPRESSOR_128KB: 231,
+    DEDICATED_COMPRESSOR_256KB: 248,
     DEDICATED_DECOMPRESSOR: 3840,
+    DEDICATED_DECOMPRESSOR_512B: 2304,
+    DEDICATED_DECOMPRESSOR_1KB: 2560,
+    DEDICATED_DECOMPRESSOR_2KB: 2816,
+    DEDICATED_DECOMPRESSOR_4KB: 3072,
+    DEDICATED_DECOMPRESSOR_8KB: 3328,
+    DEDICATED_DECOMPRESSOR_16KB: 3584,
+    DEDICATED_DECOMPRESSOR_32KB: 3840,
 };

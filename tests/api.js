@@ -2,8 +2,8 @@
  * that are not whole numbers, line breaks in header values and statuses, the request accessors called in any
  * order, empty lines before a request line, a removed handler, the address of a WebSocket, a head with
  * Content-Length 0 that comes in two packets, and calls that ended the process. Requests are written byte for
- * byte. Run with both: node api.js, bun api.js; what the adapter for Bun does not have, and what Bun.serve answers
- * otherwise (empty lines before a request line: 400), is checked on Node only */
+ * byte. Run with both: node api.js, bun api.js; what Bun.serve answers otherwise is checked on Node only: empty lines
+ * before a request line (400), the reason of a status (its own) and an answer to GET without a body (a length) */
 const uWS = require('../dist/index.js');
 const net = require('net');
 const { spawnSync } = require('child_process');
@@ -190,13 +190,13 @@ app.post('/zero', (res) => {
 app.ws('/ws', {
     open: (ws) => {
         seen.wsAddress = Buffer.from(ws.getRemoteAddressAsText()).toString();
-        if (!isBun) seen.wsBinary = Buffer.from(ws.getRemoteAddress()).toString('hex');
+        seen.wsBinary = Buffer.from(ws.getRemoteAddress()).toString('hex');
         ws.end(1000);
     },
 });
 app.get('/address', (res) => {
     seen.resAddress = Buffer.from(res.getRemoteAddressAsText()).toString();
-    if (!isBun) seen.resBinary = Buffer.from(res.getRemoteAddress()).toString('hex');
+    seen.resBinary = Buffer.from(res.getRemoteAddress()).toString('hex');
     res.end('ok');
 });
 
@@ -208,12 +208,7 @@ const sequences = [
     ['write, writeHeader, end', 'ab', (res) => { res.write('a'); res.writeHeader('x-late', 'y'); res.end('b'); }],
     ['write, writeHead, end', 'ab', (res) => { res.write('a'); res.writeHead('404 Not Found', 'x-late: y\r\n'); res.end('b'); }],
     ['write, respond', 'ab', (res) => { res.write('a'); res.respond('404 Not Found', 'x-late: y\r\n', 'b'); }],
-    /* the adapter for Bun has no respondWithETag yet */
-    ['write, respondWithETag', 'ab', (res) => {
-        res.write('a');
-        if (typeof res.respondWithETag === 'function') res.respondWithETag('404 Not Found', 'x-late: y\r\n', 'b', true);
-        else res.end('b');
-    }],
+    ['write, respondWithETag', 'ab', (res) => { res.write('a'); res.respondWithETag('404 Not Found', 'x-late: y\r\n', 'b', true); }],
     ['tryEnd("ab", 10), write, end', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.write('cdefghij'); res.end(); }],
     ['tryEnd("ab", 10), writeHeader, tryEnd', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.writeHeader('x-late', 'y'); res.tryEnd('cdefghij', 10); }],
     ['tryEnd("ab", 10), end of 8', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.end('cdefghij'); }],
@@ -356,29 +351,27 @@ async function run(routesPort) {
 
     /* 2: lengths */
     const undefinedTotal = await get('/try-end-undefined');
+    check('tryEnd("abc", undefined) is [true, true]', seen.undefinedTotal, '[true,true]');
+    check('tryEnd("abc", undefined) sends Content-Length: 3', /\r\ncontent-length: 3\r\n/i.test(headOf(undefinedTotal.text) + '\r\n'), true);
+    check('the body of tryEnd("abc", undefined)', bodyOf(undefinedTotal.text), 'abc');
     if (!isBun) {
-        check('tryEnd("abc", undefined) is [true, true]', seen.undefinedTotal, '[true,true]');
-        check('tryEnd("abc", undefined) sends Content-Length: 3', /\r\ncontent-length: 3\r\n/i.test(headOf(undefinedTotal.text) + '\r\n'), true);
-        check('the body of tryEnd("abc", undefined)', bodyOf(undefinedTotal.text), 'abc');
         const none = await get('/end-without-body-undefined');
         check('endWithoutBody(undefined) sends no Content-Length', /content-length/i.test(headOf(none.text)), false);
-        await get('/lengths');
-        check('lengths that are not whole numbers from 0 to 2^53 - 1 throw', seen.lengths, 'RangeError RangeError RangeError RangeError RangeError RangeError RangeError');
     }
+    await get('/lengths');
+    check('lengths that are not whole numbers from 0 to 2^53 - 1 throw', seen.lengths, 'RangeError RangeError RangeError RangeError RangeError RangeError RangeError');
 
     /* 3: header values and the status */
-    if (!isBun) {
-        const values = await get('/header-values');
-        const lines = headOf(values.text).split('\r\n');
-        check('CR and LF in a header value go as spaces', lines.includes('x-a: a  x-injected: b'), true);
-        check('no line of its own from a header value', lines.some((line) => line.startsWith('x-injected')), false);
-        check('NUL in a header value goes as a space', lines.includes('x-nul: a b'), true);
-        check('a header whose name is no token is left out', lines.some((line) => line.startsWith('bad name')), false);
-        check('the header after it is there', lines.includes('x-after: c'), true);
-        const status = await get('/status-line');
-        check('writeStatus("hello") throws a RangeError', seen.status, 'RangeError');
-        check('CR and LF in a status go as spaces', headOf(status.text).split('\r\n')[0], 'HTTP/1.1 200 OK  x-injected: b');
-    }
+    const values = await get('/header-values');
+    const lines = headOf(values.text).split('\r\n');
+    check('CR and LF in a header value go as spaces', lines.includes('x-a: a  x-injected: b'), true);
+    check('no line of its own from a header value', lines.some((line) => line.startsWith('x-injected')), false);
+    check('NUL in a header value goes as a space', lines.includes('x-nul: a b'), true);
+    check('a header whose name is no token is left out', lines.some((line) => line.startsWith('bad name')), false);
+    check('the header after it is there', lines.includes('x-after: c'), true);
+    const status = await get('/status-line');
+    check('writeStatus("hello") throws a RangeError', seen.status, 'RangeError');
+    if (!isBun) check('CR and LF in a status go as spaces', headOf(status.text).split('\r\n')[0], 'HTTP/1.1 200 OK  x-injected: b');
 
     /* 4, 5: the accessors in every order, and each twice */
     const names = Object.keys(accessors);
@@ -407,17 +400,15 @@ async function run(routesPort) {
     }
 
     /* 7: a removed handler of any() */
-    if (!isBun) {
-        const post = await exchange(['POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
-        check('POST /a after any("/*", null) reaches no handler of another method', ['get', 'put'].includes(bodyOf(post.text)), false);
-        const put = await exchange(['PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
-        check('PUT /a after it reaches its own', bodyOf(put.text), 'put');
-        const getA = await exchange(['GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'], 2000, routesPort);
-        check('GET /a after it reaches its own', bodyOf(getA.text), 'get');
-        const viaUse = await exchange(['POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
-        check('getMethod() in a use() handler', seen.useMethod, 'post');
-        check('the route after a use() handler that read the method', bodyOf(viaUse.text), 'post');
-    }
+    const post = await exchange(['POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+    check('POST /a after any("/*", null) reaches no handler of another method', ['get', 'put'].includes(bodyOf(post.text)), false);
+    const put = await exchange(['PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+    check('PUT /a after it reaches its own', bodyOf(put.text), 'put');
+    const getA = await exchange(['GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+    check('GET /a after it reaches its own', bodyOf(getA.text), 'get');
+    const viaUse = await exchange(['POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+    check('getMethod() in a use() handler', seen.useMethod, 'post');
+    check('the route after a use() handler that read the method', bodyOf(viaUse.text), 'post');
 
     /* 8: the address of a WebSocket in open, as res has it */
     await get('/address');
@@ -425,7 +416,7 @@ async function run(routesPort) {
     await exchange([`GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`], 500);
     check('res.getRemoteAddressAsText() has the address', seen.resAddress.length > 0, true);
     check('ws.getRemoteAddressAsText() in open is that of res', seen.wsAddress, seen.resAddress);
-    if (!isBun) check('ws.getRemoteAddress() in open is that of res', seen.wsBinary, seen.resBinary);
+    check('ws.getRemoteAddress() in open is that of res', seen.wsBinary, seen.resBinary);
 
     /* 9: Content-Length 0 with the head in two packets */
     for (const length of ['0', '00']) {
@@ -436,32 +427,30 @@ async function run(routesPort) {
     }
 
     /* tryEnd and lengths where the response frames its body otherwise */
-    if (!isBun) {
-        const names = Object.keys(framings);
-        for (let i = 0; i < names.length; i++) {
-            const method = names[i].startsWith('HEAD') ? 'HEAD' : 'GET';
-            seen.framing = undefined;
-            const reply = await exchange([`${method} /framing/${i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`], 1000);
-            const head = headOf(reply.text).toLowerCase();
-            const lengths = head.split('\r\n').filter((line) => line.startsWith('content-length:'));
-            const expected = {
-                'own Content-Length': ['[[true,false],[true,true]]', ['content-length: 3'], 'abc'],
-                'own Transfer-Encoding': ['[[true,false],[true,true]]', [], 'abc'],
-                'own Content-Length, total undefined': ['[[true,true]]', ['content-length: 3'], 'abc'],
-                'HEAD': ['[[true,true]]', ['content-length: 3'], ''],
-                'HEAD, endWithoutBody(undefined)': ['["ended"]', [], ''],
-                '204': ['[[true,true]]', [], ''],
-            }[names[i]];
-            check(`${names[i]}: what tryEnd gives`, seen.framing, expected[0]);
-            check(`${names[i]}: Content-Length`, JSON.stringify(lengths), JSON.stringify(expected[1]));
-            const list = method === 'HEAD' ? null : responses(reply.text);
-            check(`${names[i]}: the body`, method === 'HEAD' ? bodyOf(reply.text) : list && list.length === 1 ? list[0].body : list, expected[2]);
-        }
-        const named = await get('/framing-names');
-        const list = responses(named.text);
-        check('header names with CR for a hyphen: what came is HTTP', list !== null && list.length === 1, true);
-        check('header names with CR for a hyphen: the body by the Content-Length of the addon', list && list[0] && list[0].headers['content-length'] + ' ' + list[0].body, '3 abc');
+    const kinds = Object.keys(framings);
+    for (let i = 0; i < kinds.length; i++) {
+        const method = kinds[i].startsWith('HEAD') ? 'HEAD' : 'GET';
+        seen.framing = undefined;
+        const reply = await exchange([`${method} /framing/${i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`], 1000);
+        const head = headOf(reply.text).toLowerCase();
+        const lengths = head.split('\r\n').filter((line) => line.startsWith('content-length:'));
+        const expected = {
+            'own Content-Length': ['[[true,false],[true,true]]', ['content-length: 3'], 'abc'],
+            'own Transfer-Encoding': ['[[true,false],[true,true]]', [], 'abc'],
+            'own Content-Length, total undefined': ['[[true,true]]', ['content-length: 3'], 'abc'],
+            'HEAD': ['[[true,true]]', ['content-length: 3'], ''],
+            'HEAD, endWithoutBody(undefined)': ['["ended"]', [], ''],
+            '204': ['[[true,true]]', [], ''],
+        }[kinds[i]];
+        check(`${kinds[i]}: what tryEnd gives`, seen.framing, expected[0]);
+        check(`${kinds[i]}: Content-Length`, JSON.stringify(lengths), JSON.stringify(expected[1]));
+        const list = method === 'HEAD' ? null : responses(reply.text);
+        check(`${kinds[i]}: the body`, method === 'HEAD' ? bodyOf(reply.text) : list && list.length === 1 ? list[0].body : list, expected[2]);
     }
+    const named = await get('/framing-names');
+    const list = responses(named.text);
+    check('header names with CR for a hyphen: what came is HTTP', list !== null && list.length === 1, true);
+    check('header names with CR for a hyphen: the body by the Content-Length of the addon', list && list[0] && list[0].headers['content-length'] + ' ' + list[0].body, '3 abc');
 
     /* Calls in an order that wrote bytes that were no HTTP */
     for (let i = 0; i < sequences.length; i++) {
@@ -469,15 +458,14 @@ async function run(routesPort) {
         const twice = await exchange([`GET /sequence/${i} HTTP/1.1\r\nHost: x\r\n\r\nGET /sequence/${i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`], 1000);
         const list = responses(twice.text);
         check(`${what}: what came is HTTP`, list !== null, true);
-        /* The adapter streams what the addon cuts to the length the head announced */
-        if (!isBun && list !== null) {
+        if (list !== null) {
             check(`${what}: the body`, body === null ? list.length : list.length && list[0].body, body === null ? 0 : body);
             check(`${what}: nothing of the head after the body`, list.some((response) => 'x-late' in response.headers), false);
         }
     }
 
     /* Calls that ended the process */
-    if (!isBun) children();
+    children();
 }
 
 app.listen(port, (token) => {

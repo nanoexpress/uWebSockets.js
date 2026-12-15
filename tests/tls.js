@@ -365,9 +365,6 @@ notOnBun.set('two Host', 'takes the first');
 notOnBun.set('a trailer folded', 'answers the request before it reads the trailers, then refuses them');
 notOnBun.set('Transfer-Encoding: gzip, CHUNKED', 'answers 400');
 notOnBun.set('1000 behind a large answer, then one more', 'answers the first, then closes the connection as requests come in behind it');
-for (const name of ['1.0 without Host', 'empty Host', 'Host with spaces and , @ ? #']) {
-    notOnBun.set(name, 'answers 404 when the app has routes besides any(\'/*\'): src/bun.js finds no route without a Host it can make a URL of');
-}
 notOnBun.set('three answers of 3 MB pipelined', 'closes the connection as requests come in behind one that is not answered yet');
 for (const what of ['without close_notify', 'with close_notify']) {
     notOnBun.set(`a client that goes away in the middle of an answer by tryEnd, ${what}`, 'src/bun.js gives Bun.serve the whole answer at once: it is done before the client goes away');

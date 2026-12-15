@@ -275,7 +275,7 @@ async function checkTagged() {
             }
         }
     }
-    if (!bun) check('respondWithETag is there', taggedMissing, false);
+    check('respondWithETag is there', taggedMissing, false);
     check(`respondWithETag: the bytes of respond() with the tag, ${cases} cases`, differences, 0);
     check('respondWithETag: returns the tag of etag()', taggedReturned, true);
 }

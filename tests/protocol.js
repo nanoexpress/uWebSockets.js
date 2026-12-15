@@ -225,7 +225,6 @@ checks.push(['a listen socket closed twice', ({ app }) => new Promise((resolve) 
         resolve(uWS.us_socket_local_port(token) === -1 ? '' : '  it still has a port');
     });
 }))]);
-notOnBun.set('a listen socket closed twice', 'src/bun.js gives the port of a server that was stopped');
 checks.push(['a listen socket closed after its app', () => {
     const app = uWS.App();
     return new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => {
@@ -312,6 +311,7 @@ cases.push(
 
 notOnBun.set('empty lines before the request line', 'answers 400');
 notOnBun.set('an empty line in a packet of its own before the request line', 'answers 400');
+notOnBun.set('a method that is a token Node.js does not know', 'closes the connection without an answer: it passes on only the methods it knows');
 notOnBun.set('DEL in a header value', 'takes it');
 notOnBun.set('DEL in a long header value', 'takes it');
 
