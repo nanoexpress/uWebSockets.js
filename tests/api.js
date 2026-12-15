@@ -1,0 +1,496 @@
+/* The raw API given what it was not meant to get, and the defects it had: tryEnd() with an empty chunk, lengths
+ * that are not whole numbers, line breaks in header values and statuses, the request accessors called in any
+ * order, empty lines before a request line, a removed handler, the address of a WebSocket, a head with
+ * Content-Length 0 that comes in two packets, and calls that ended the process. Requests are written byte for
+ * byte. Run with both: node api.js, bun api.js; what the adapter for Bun does not have, and what Bun.serve answers
+ * otherwise (empty lines before a request line: 400), is checked on Node only */
+const uWS = require('../dist/index.js');
+const net = require('net');
+const { spawnSync } = require('child_process');
+
+const port = 9021;
+const isBun = process.versions.bun !== undefined;
+let failures = 0;
+let passes = 0;
+
+function check(what, actual, expected) {
+    if (actual !== expected) {
+        failures++;
+        console.error(`Test failed: ${what}\n  expected ${JSON.stringify(expected)}\n  actual   ${JSON.stringify(actual)}`);
+    } else {
+        passes++;
+    }
+}
+
+/* Writes the parts one by one with a pause in between, so that each comes in a packet of its own; resolves
+ * with all the bytes once the server closed the connection, or after the time given */
+function exchange(parts, wait = 2000, to = port) {
+    return new Promise((resolve) => {
+        const socket = net.connect(to, '127.0.0.1');
+        const chunks = [];
+        const started = Date.now();
+        const timer = setTimeout(() => socket.destroy(), wait);
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('error', () => {});
+        socket.on('close', () => {
+            clearTimeout(timer);
+            resolve({ text: Buffer.concat(chunks).toString('latin1'), ms: Date.now() - started });
+        });
+        socket.on('connect', async () => {
+            for (let i = 0; i < parts.length; i++) {
+                if (i !== 0) await new Promise((r) => setTimeout(r, 50));
+                socket.write(parts[i]);
+            }
+        });
+    });
+}
+
+const get = (path, headers = '') => exchange([`GET ${path} HTTP/1.1\r\nHost: x\r\n${headers}Connection: close\r\n\r\n`]);
+const headOf = (text) => text.slice(0, text.indexOf('\r\n\r\n'));
+const bodyOf = (text) => text.slice(text.indexOf('\r\n\r\n') + 4);
+const errorOf = (f) => {
+    try {
+        f();
+        return 'none';
+    } catch (e) {
+        return e.constructor.name;
+    }
+};
+
+/* A handler that throws (the defects make some throw) is a failure, and the others still run */
+process.on('uncaughtException', (e) => {
+    failures++;
+    console.error(`Test failed: a handler threw ${e && e.message}`);
+});
+
+/* What the handlers saw, by path */
+const seen = {};
+const app = uWS.App();
+
+/* tryEnd() and endWithoutBody(): a length that is no whole number from 0 to 2^53 - 1 throws, undefined is none */
+app.get('/try-end-empty', (res) => {
+    /* Kept from ending the process where the defect leaves the response unfinished */
+    res.onAborted(() => {});
+    res.cork(() => {
+        seen.empty = JSON.stringify(res.tryEnd('', 3));
+        try {
+            seen.rest = JSON.stringify(res.tryEnd('abc', 3));
+        } catch (e) {
+            seen.rest = e.constructor.name;
+        }
+    });
+});
+app.get('/try-end-undefined', (res) => {
+    res.onAborted(() => {});
+    res.cork(() => {
+        seen.undefinedTotal = JSON.stringify(res.tryEnd('abc', undefined));
+    });
+});
+app.get('/end-without-body-undefined', (res) => {
+    res.onAborted(() => {});
+    res.endWithoutBody(undefined);
+});
+app.get('/lengths', (res) => {
+    res.onAborted(() => {});
+    seen.lengths = [
+        errorOf(() => res.tryEnd('abc', -1)),
+        errorOf(() => res.tryEnd('abc', 1.5)),
+        errorOf(() => res.tryEnd('abc', 2 ** 53)),
+        errorOf(() => res.tryEnd('abc', NaN)),
+        errorOf(() => res.endWithoutBody(-1)),
+        errorOf(() => res.endWithoutBody(Infinity)),
+        errorOf(() => res.collectBody(-1, () => {})),
+    ].join(' ');
+    res.end('ok');
+});
+
+/* The same where the response frames its body otherwise: the application's own Content-Length or Transfer-Encoding,
+ * and a response without a body (to HEAD, or 204) */
+const framings = {
+    'own Content-Length': (res) => [res.writeHeader('Content-Length', '3').tryEnd('', 3), res.tryEnd('abc', 3)],
+    'own Transfer-Encoding': (res) => [res.writeHeader('Transfer-Encoding', 'chunked').tryEnd('', 3), res.tryEnd('abc', 3)],
+    'own Content-Length, total undefined': (res) => [res.writeHeader('Content-Length', '3').tryEnd('abc', undefined)],
+    'HEAD': (res) => [res.tryEnd('', 3)],
+    'HEAD, endWithoutBody(undefined)': (res) => [res.endWithoutBody(undefined) && 'ended'],
+    '204': (res) => [res.writeStatus('204 No Content').tryEnd('', 3)],
+};
+Object.entries(framings).forEach(([, calls], i) => app.any(`/framing/${i}`, (res) => {
+    res.onAborted(() => {});
+    res.cork(() => {
+        try {
+            seen.framing = JSON.stringify(calls(res));
+        } catch (e) {
+            seen.framing = e.constructor.name;
+        }
+    });
+}));
+
+/* A header name that is no token says nothing of the framing either: CR where Content-Length and Transfer-Encoding
+ * have their hyphen */
+app.get('/framing-names', (res) => {
+    res.onAborted(() => {});
+    res.writeHeader('Content\rLength', '5');
+    res.writeHeader('Transfer\rEncoding', 'chunked');
+    res.end('abc');
+});
+
+/* Header lines: CR, LF and NUL in a value go as spaces, a header whose name is no token is left out */
+app.get('/header-values', (res) => {
+    res.onAborted(() => {});
+    res.writeHeader('x-a', 'a\r\nx-injected: b');
+    res.writeHeader('x-nul', 'a\u0000b');
+    res.writeHeader('bad name', 'v');
+    res.writeHeader('x-after', 'c');
+    res.end('ok');
+});
+app.get('/status-line', (res) => {
+    res.onAborted(() => {});
+    seen.status = errorOf(() => res.writeStatus('hello'));
+    res.writeStatus('200 OK\r\nx-injected: b');
+    res.end('ok');
+});
+
+/* The request accessors in any order: each gives what it gives when called first */
+const accessors = {
+    getUrl: (req) => req.getUrl(),
+    getFullUrl: (req) => req.getFullUrl(),
+    'getQuery()': (req) => req.getQuery(),
+    'getQuery(key)': (req) => req.getQuery('a'),
+    getParameter: (req) => req.getParameter(0),
+    getHeader: (req) => req.getHeader('x-h'),
+    getHeaders: (req) => JSON.stringify(req.getHeaders()),
+    forEach: (req) => {
+        const each = [];
+        req.forEach((key, value) => each.push(`${key}=${value}`));
+        return each.join(',');
+    },
+    getMethod: (req) => req.getMethod(),
+    getCaseSensitiveMethod: (req) => req.getCaseSensitiveMethod(),
+};
+let order = [];
+app.get('/order/:id', (res, req) => {
+    let last;
+    for (const name of order) last = accessors[name](req);
+    seen.order = last;
+    res.end('ok');
+});
+
+/* A request line after empty lines */
+app.get('/after-empty-lines', (res) => res.end('answered'));
+
+/* A head with Content-Length 0 in two packets */
+app.post('/zero', (res) => {
+    res.onAborted(() => {});
+    res.onData((chunk, last) => {
+        if (last) res.cork(() => res.end('zero'));
+    });
+});
+
+/* The address of a WebSocket, in open */
+app.ws('/ws', {
+    open: (ws) => {
+        seen.wsAddress = Buffer.from(ws.getRemoteAddressAsText()).toString();
+        if (!isBun) seen.wsBinary = Buffer.from(ws.getRemoteAddress()).toString('hex');
+        ws.end(1000);
+    },
+});
+app.get('/address', (res) => {
+    seen.resAddress = Buffer.from(res.getRemoteAddressAsText()).toString();
+    if (!isBun) seen.resBinary = Buffer.from(res.getRemoteAddress()).toString('hex');
+    res.end('ok');
+});
+
+/* A removed handler leaves no route behind that sends a request to the handler of another method; a use()
+ * handler that reads the method leaves it as the router needs it */
+/* Calls in an order that wrote bytes that were no HTTP: the head after the body, or a body longer than its
+ * Content-Length. Each is answered twice, pipelined */
+const sequences = [
+    ['write, writeHeader, end', 'ab', (res) => { res.write('a'); res.writeHeader('x-late', 'y'); res.end('b'); }],
+    ['write, writeHead, end', 'ab', (res) => { res.write('a'); res.writeHead('404 Not Found', 'x-late: y\r\n'); res.end('b'); }],
+    ['write, respond', 'ab', (res) => { res.write('a'); res.respond('404 Not Found', 'x-late: y\r\n', 'b'); }],
+    ['tryEnd("ab", 10), write, end', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.write('cdefghij'); res.end(); }],
+    ['tryEnd("ab", 10), writeHeader, tryEnd', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.writeHeader('x-late', 'y'); res.tryEnd('cdefghij', 10); }],
+    ['tryEnd("ab", 10), end of 8', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.end('cdefghij'); }],
+    ['tryEnd("ab", 10), end of 12', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.end('cdefghijklmn'); }],
+    ['tryEnd("ab", 10), tryEnd of 12', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.tryEnd('cdefghijklmn', 10); }],
+    ['tryEnd("abc", 1)', 'abc', (res) => { res.tryEnd('abc', 1); }],
+    ['tryEnd of "\u00e9" with its length', '\u00c3\u00a9', (res) => { const text = '\u00e9'; res.tryEnd(text, text.length); }],
+    ['tryEnd("ab", 10), endWithoutBody', null, (res) => { res.tryEnd('ab', 10); res.endWithoutBody(); }],
+];
+sequences.forEach(([, , calls], i) => app.get(`/sequence/${i}`, (res) => {
+    res.onAborted(() => {});
+    calls(res);
+}));
+
+/* The responses in what came, as a client reads them: null when something in it is no HTTP. A response cut
+ * at the end, by a close, is no error */
+function responses(text) {
+    const list = [];
+    let at = 0;
+    while (at < text.length) {
+        const headEnd = text.indexOf('\r\n\r\n', at);
+        if (headEnd === -1) return /^HTTP\/1\.1 [0-9]{3} /.test(text.slice(at)) || 'HTTP/1.1 '.startsWith(text.slice(at)) ? list : null;
+        const [statusLine, ...lines] = text.slice(at, headEnd).split('\r\n');
+        if (!/^HTTP\/1\.1 [1-9][0-9]{2} [^\r\n]*$/.test(statusLine)) return null;
+        const headers = {};
+        for (const line of lines) {
+            const match = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+): ?([^\r\n]*)$/.exec(line);
+            if (match === null) return null;
+            headers[match[1].toLowerCase()] = match[2];
+        }
+        at = headEnd + 4;
+        let body = '';
+        if (headers['transfer-encoding'] === 'chunked') {
+            for (;;) {
+                const sizeEnd = text.indexOf('\r\n', at);
+                if (sizeEnd === -1) return list;
+                if (!/^[0-9a-fA-F]+$/.test(text.slice(at, sizeEnd))) return null;
+                const size = parseInt(text.slice(at, sizeEnd), 16);
+                if (text.length < sizeEnd + 2 + size + 2) return list;
+                if (text.slice(sizeEnd + 2 + size, sizeEnd + 4 + size) !== '\r\n') return null;
+                body += text.slice(sizeEnd + 2, sizeEnd + 2 + size);
+                at = sizeEnd + 4 + size;
+                if (size === 0) break;
+            }
+        } else {
+            const length = Number(headers['content-length'] ?? 0);
+            if (text.length < at + length) return list;
+            body = text.slice(at, at + length);
+            at += length;
+        }
+        list.push({ status: statusLine.slice(9, 12), headers, body });
+    }
+    return list;
+}
+
+const routes = uWS.App();
+routes.get('/a', (res) => res.end('get'));
+routes.put('/a', (res) => res.end('put'));
+routes.any('/*', (res) => res.end('any'));
+routes.any('/*', null);
+routes.use('/u', (res, req) => {
+    seen.useMethod = req.getMethod();
+});
+routes.post('/u', (res) => res.end('post'));
+
+/* A calls that ended the process: run in a process of its own, which prints the name of what it threw */
+function inChild(what, code, expected) {
+    const script = `const uWS = require(${JSON.stringify(require.resolve('../dist/index.js'))});\n${code}`;
+    const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+    const out = child.stdout.trim().split('\n').pop();
+    check(what, child.status === 0 ? out : `exit ${child.status ?? child.signal}: ${(child.stderr || '').split('\n').find((l) => l.trim()) || ''}`.slice(0, 200), expected);
+}
+
+/* In the handler of a request made to the app of the child, and printed */
+const inHandler = (body) => `
+const app = uWS.App();
+app.get('/*', (res, req) => {
+    let name = 'none';
+    try { ${body} } catch (e) { name = e.constructor.name; }
+    try { res.end('x'); } catch {}
+    console.log(name);
+    setTimeout(() => process.exit(0), 10);
+});
+app.listen('127.0.0.1', 0, (token) => {
+    require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('error', () => {});
+});`;
+
+function children() {
+    inChild('res.onData(5) throws a TypeError', inHandler('res.onData(5);'), 'TypeError');
+    inChild('res.onAborted(5) throws a TypeError', inHandler('res.onAborted(5);'), 'TypeError');
+    inChild('res.collectBody(1024, 5) throws a TypeError', inHandler('res.collectBody(1024, 5);'), 'TypeError');
+    inChild('res.cork(5) throws a TypeError', inHandler('res.cork(5);'), 'TypeError');
+    inChild('end taken off res throws a TypeError', inHandler('const { end } = res; end("x");'), 'TypeError');
+    inChild('res.end called on req throws a TypeError', inHandler('res.end.call(req, "x");'), 'TypeError');
+    inChild('req.forEach(5) throws a TypeError', inHandler('req.forEach(5);'), 'TypeError');
+    inChild('a total whose valueOf throws: tryEnd throws it', inHandler('res.tryEnd("abc", { valueOf() { throw new SyntaxError(); } });'), 'SyntaxError');
+    inChild('app.listen with a BigInt port throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 1n, () => {}); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.listen without a callback throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 0, 5); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.ws with null for the behavior throws a TypeError', 'try { uWS.App().ws("/ws", null); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.ws with an idleTimeout of 5 throws a RangeError', 'try { uWS.App().ws("/ws", { idleTimeout: 5 }); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'RangeError');
+    inChild('app.ws with a handler that is no function throws a TypeError', 'try { uWS.App().ws("/ws", { message: 5 }); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.adoptSocket of what is no socket throws a TypeError', 'try { uWS.App().adoptSocket(require("fs").openSync("/dev/null", "r")); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.addChildAppDescriptor of a made up descriptor throws a TypeError', 'try { uWS.App().addChildAppDescriptor(12345); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('a declarative response without end() throws a TypeError', 'try { uWS.App().get("/d", new ArrayBuffer(0)); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('a listen socket closed twice', 'uWS.App().listen("127.0.0.1", 0, (token) => { uWS.us_listen_socket_close(token); uWS.us_listen_socket_close(token); console.log(uWS.us_socket_local_port(token)); });', '-1');
+    inChild('res.upgrade with a key that is not 24 characters throws a TypeError', `
+const app = uWS.App();
+app.ws('/*', { upgrade: (res, req, context) => {
+    let name = 'none';
+    try { res.upgrade({}, 'short', '', '', context); } catch (e) { name = e.constructor.name; }
+    try { res.end('x'); } catch {}
+    console.log(name);
+    setTimeout(() => process.exit(0), 10);
+} });
+app.listen('127.0.0.1', 0, (token) => {
+    require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
+});`, 'TypeError');
+    inChild('res.upgrade with a context that is not the one given throws a TypeError', `
+const app = uWS.App();
+app.ws('/*', { upgrade: (res, req, context) => {
+    let name = 'none';
+    try { res.upgrade({}, req.getHeader('sec-websocket-key'), '', '', {}); } catch (e) { name = e.constructor.name; }
+    try { res.end('x'); } catch {}
+    console.log(name);
+    setTimeout(() => process.exit(0), 10);
+} });
+app.listen('127.0.0.1', 0, (token) => {
+    require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
+});`, 'TypeError');
+}
+
+async function run(routesPort) {
+    /* 1: an empty chunk of tryEnd ends nothing */
+    const empty = await get('/try-end-empty');
+    check('tryEnd("", 3) is [true, false]', seen.empty, '[true,false]');
+    check('tryEnd("abc", 3) after it ends the response', seen.rest, '[true,true]');
+    check('the body of tryEnd("", 3) then tryEnd("abc", 3)', bodyOf(empty.text), 'abc');
+
+    /* 2: lengths */
+    const undefinedTotal = await get('/try-end-undefined');
+    if (!isBun) {
+        check('tryEnd("abc", undefined) is [true, true]', seen.undefinedTotal, '[true,true]');
+        check('tryEnd("abc", undefined) sends Content-Length: 3', /\r\ncontent-length: 3\r\n/i.test(headOf(undefinedTotal.text) + '\r\n'), true);
+        check('the body of tryEnd("abc", undefined)', bodyOf(undefinedTotal.text), 'abc');
+        const none = await get('/end-without-body-undefined');
+        check('endWithoutBody(undefined) sends no Content-Length', /content-length/i.test(headOf(none.text)), false);
+        await get('/lengths');
+        check('lengths that are not whole numbers from 0 to 2^53 - 1 throw', seen.lengths, 'RangeError RangeError RangeError RangeError RangeError RangeError RangeError');
+    }
+
+    /* 3: header values and the status */
+    if (!isBun) {
+        const values = await get('/header-values');
+        const lines = headOf(values.text).split('\r\n');
+        check('CR and LF in a header value go as spaces', lines.includes('x-a: a  x-injected: b'), true);
+        check('no line of its own from a header value', lines.some((line) => line.startsWith('x-injected')), false);
+        check('NUL in a header value goes as a space', lines.includes('x-nul: a b'), true);
+        check('a header whose name is no token is left out', lines.some((line) => line.startsWith('bad name')), false);
+        check('the header after it is there', lines.includes('x-after: c'), true);
+        const status = await get('/status-line');
+        check('writeStatus("hello") throws a RangeError', seen.status, 'RangeError');
+        check('CR and LF in a status go as spaces', headOf(status.text).split('\r\n')[0], 'HTTP/1.1 200 OK  x-injected: b');
+    }
+
+    /* 4, 5: the accessors in every order, and each twice */
+    const names = Object.keys(accessors);
+    const first = {};
+    for (const name of names) {
+        order = [name];
+        await get('/order/1?a=%41&b=1', 'X-H: v%41\r\n');
+        first[name] = seen.order;
+    }
+    check('getMethod() called first', first.getMethod, 'get');
+    check('getQuery(key) called first', first['getQuery(key)'], 'A');
+    for (const before of names) {
+        for (const name of names) {
+            order = [before, name];
+            await get('/order/1?a=%41&b=1', 'X-H: v%41\r\n');
+            check(`${name} after ${before}`, seen.order, first[name]);
+        }
+    }
+
+    /* 6: empty lines before the request line. Bun.serve answers them 400 */
+    if (!isBun) {
+        const afterEmpty = await exchange(['\r\n\r\nGET /after-empty-lines HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n']);
+        check('a request after empty lines is answered', bodyOf(afterEmpty.text), 'answered');
+        const afterEmptySplit = await exchange(['\r', '\nGET /after-empty-lines HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n']);
+        check('a request after an empty line in two packets is answered', bodyOf(afterEmptySplit.text), 'answered');
+    }
+
+    /* 7: a removed handler of any() */
+    if (!isBun) {
+        const post = await exchange(['POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+        check('POST /a after any("/*", null) reaches no handler of another method', ['get', 'put'].includes(bodyOf(post.text)), false);
+        const put = await exchange(['PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+        check('PUT /a after it reaches its own', bodyOf(put.text), 'put');
+        const getA = await exchange(['GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+        check('GET /a after it reaches its own', bodyOf(getA.text), 'get');
+        const viaUse = await exchange(['POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'], 2000, routesPort);
+        check('getMethod() in a use() handler', seen.useMethod, 'post');
+        check('the route after a use() handler that read the method', bodyOf(viaUse.text), 'post');
+    }
+
+    /* 8: the address of a WebSocket in open, as res has it */
+    await get('/address');
+    const key = 'dGhlIHNhbXBsZSBub25jZQ==';
+    await exchange([`GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`], 500);
+    check('res.getRemoteAddressAsText() has the address', seen.resAddress.length > 0, true);
+    check('ws.getRemoteAddressAsText() in open is that of res', seen.wsAddress, seen.resAddress);
+    if (!isBun) check('ws.getRemoteAddress() in open is that of res', seen.wsBinary, seen.resBinary);
+
+    /* 9: Content-Length 0 with the head in two packets */
+    for (const length of ['0', '00']) {
+        const text = `POST /zero HTTP/1.1\r\nHost: x\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n`;
+        const split = await exchange([text.slice(0, 20), text.slice(20)], 5000);
+        check(`Content-Length: ${length}, the head in two packets, is answered`, bodyOf(split.text), 'zero');
+        check(`Content-Length: ${length}, the head in two packets, is answered at once`, split.ms < 1000, true);
+    }
+
+    /* tryEnd and lengths where the response frames its body otherwise */
+    if (!isBun) {
+        const names = Object.keys(framings);
+        for (let i = 0; i < names.length; i++) {
+            const method = names[i].startsWith('HEAD') ? 'HEAD' : 'GET';
+            seen.framing = undefined;
+            const reply = await exchange([`${method} /framing/${i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`], 1000);
+            const head = headOf(reply.text).toLowerCase();
+            const lengths = head.split('\r\n').filter((line) => line.startsWith('content-length:'));
+            const expected = {
+                'own Content-Length': ['[[true,false],[true,true]]', ['content-length: 3'], 'abc'],
+                'own Transfer-Encoding': ['[[true,false],[true,true]]', [], 'abc'],
+                'own Content-Length, total undefined': ['[[true,true]]', ['content-length: 3'], 'abc'],
+                'HEAD': ['[[true,true]]', ['content-length: 3'], ''],
+                'HEAD, endWithoutBody(undefined)': ['["ended"]', [], ''],
+                '204': ['[[true,true]]', [], ''],
+            }[names[i]];
+            check(`${names[i]}: what tryEnd gives`, seen.framing, expected[0]);
+            check(`${names[i]}: Content-Length`, JSON.stringify(lengths), JSON.stringify(expected[1]));
+            const list = method === 'HEAD' ? null : responses(reply.text);
+            check(`${names[i]}: the body`, method === 'HEAD' ? bodyOf(reply.text) : list && list.length === 1 ? list[0].body : list, expected[2]);
+        }
+        const named = await get('/framing-names');
+        const list = responses(named.text);
+        check('header names with CR for a hyphen: what came is HTTP', list !== null && list.length === 1, true);
+        check('header names with CR for a hyphen: the body by the Content-Length of the addon', list && list[0] && list[0].headers['content-length'] + ' ' + list[0].body, '3 abc');
+    }
+
+    /* Calls in an order that wrote bytes that were no HTTP */
+    for (let i = 0; i < sequences.length; i++) {
+        const [what, body] = sequences[i];
+        const twice = await exchange([`GET /sequence/${i} HTTP/1.1\r\nHost: x\r\n\r\nGET /sequence/${i} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`], 1000);
+        const list = responses(twice.text);
+        check(`${what}: what came is HTTP`, list !== null, true);
+        /* The adapter streams what the addon cuts to the length the head announced */
+        if (!isBun && list !== null) {
+            check(`${what}: the body`, body === null ? list.length : list.length && list[0].body, body === null ? 0 : body);
+            check(`${what}: nothing of the head after the body`, list.some((response) => 'x-late' in response.headers), false);
+        }
+    }
+
+    /* Calls that ended the process */
+    if (!isBun) children();
+}
+
+app.listen(port, (token) => {
+    if (!token) {
+        console.error(`Test failed: could not listen on ${port}`);
+        process.exit(1);
+    }
+    routes.listen(port + 1, async (routesToken) => {
+        try {
+            await run(port + 1);
+        } catch (e) {
+            failures++;
+            console.error('Test failed:', e);
+        }
+        uWS.us_listen_socket_close(token);
+        if (routesToken) uWS.us_listen_socket_close(routesToken);
+        if (failures) {
+            console.error(`${failures} of ${failures + passes} api tests failed`);
+            process.exit(1);
+        }
+        console.log(`All ${passes} api tests passed`);
+        process.exit(0);
+    });
+});
