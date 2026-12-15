@@ -1082,7 +1082,8 @@ function responseType(proto) {
     return Response;
 }
 
-/* The constructor of requests with the prototype given (an application's). All fields, in one order */
+/* The constructor of requests with the prototype given (an application's). All fields, in one order, but body and
+ * route: middleware asks whether a body parser ('body' in req) or a route ('route' in req) has set them */
 function requestType(proto) {
     function Request(uwsReq, res, method, url) {
         this._events = undefined;
@@ -1093,10 +1094,8 @@ function requestType(proto) {
         this.originalUrl = undefined;
         this.baseUrl = undefined;
         this.params = undefined;
-        this.route = undefined;
         this.next = undefined;
         this.res = res;
-        this.body = undefined;
         this.complete = false;
         this.aborted = false;
         this.upgrade = false;
