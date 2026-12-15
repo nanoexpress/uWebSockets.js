@@ -10,7 +10,7 @@
  * Loaded when the first such response comes (application.js) */
 
 const http = require('http');
-const { linkNodeHttp, requestType, responseType } = require('./http');
+const { IncomingMessage, ServerResponse, linkNodeHttp, requestType, responseType } = require('./http');
 const request = require('./request');
 const response = require('./response');
 
@@ -24,8 +24,9 @@ function propertyOf(proto, key) {
 
 /* proto is express.request or express.response, made of the layer's class, which extends nodeClass. An object
  * of the layer is told by layerField, which its constructor (layerType) sets */
-function membersInFront(proto, nodeClass, layerType, layerField) {
-    const layerClass = Object.getPrototypeOf(proto);
+function membersInFront(proto, layerClass, nodeClass, layerType, layerField) {
+    /* a library has put its own class of node:http's there (light-my-request's inject() does): it stays */
+    if (Object.getPrototypeOf(proto) !== layerClass) return;
     const fields = Object.keys(new (layerType(Object.create(null)))());
     const members = Object.create(layerClass);
     for (const key of Reflect.ownKeys(layerClass)) {
@@ -33,8 +34,9 @@ function membersInFront(proto, nodeClass, layerType, layerField) {
         /* for...in lists what it lists on node:http's objects */
         const enumerable = node.enumerable === true;
         /* a field the layer's constructor sets: a setter would make each construction call it, so it is node:http's
-         * value, unless node:http has an accessor there (_headers of Node 22, aborted of Bun) */
-        if (fields.includes(key) && node.get === undefined && node.set === undefined) {
+         * value, unless node:http has an accessor there (_headers of Node 22, aborted of Bun). And the constructor:
+         * V8's messages name an object by it ("Cannot set property query of #<IncomingMessage>") */
+        if (key === 'constructor' || (fields.includes(key) && node.get === undefined && node.set === undefined)) {
             Object.defineProperty(members, key, { configurable: true, enumerable, writable: true, value: node.value });
             continue;
         }
@@ -56,5 +58,5 @@ function membersInFront(proto, nodeClass, layerType, layerField) {
 
 /* the classes of the layer extend node:http's from here on, as once a server of the layer listens */
 linkNodeHttp();
-membersInFront(request, http.IncomingMessage.prototype, requestType, '_uwsReq');
-membersInFront(response, http.ServerResponse.prototype, responseType, '_uws');
+membersInFront(request, IncomingMessage.prototype, http.IncomingMessage.prototype, requestType, '_uwsReq');
+membersInFront(response, ServerResponse.prototype, http.ServerResponse.prototype, responseType, '_uws');
