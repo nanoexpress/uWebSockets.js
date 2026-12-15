@@ -177,10 +177,10 @@ Where the addon loads, nothing was measured. `require()` takes 4.14 ms (3.50–4
 the change on Node 26, 3.10 and 3.14 on Node 22, medians of 41 interleaved rounds; the first response and the requests
 per second differ within the spread too. Without the addon `require()` takes 1.4 ms.
 
-**gcompat.** On Alpine with gcompat installed, which lends musl the names of glibc, the binary for glibc is loaded
-and the process dies with SIGSEGV inside `dlopen`, on Node.js 22, 24 and 26, before this change and with it. No
-JavaScript can catch that. Without gcompat the package serves as above. A binary for musl, or a look for musl before
-the binary is loaded (0.08 to 0.3 ms at the first `require()`), would end it. Neither is built.
+**gcompat.** On Alpine with gcompat installed, which lends musl the names of glibc, the binary for glibc was loaded
+and the process died with SIGSEGV inside `dlopen`, on Node.js 22, 24 and 26, before this change and with it. No
+JavaScript can catch that. Now a Node.js built for musl is asked for the binary for musl, never for the one for glibc
+(`portability.md`, section 5): where there is none, the package serves as above, with gcompat or without.
 
 Not checked: macOS, Windows and arm64; a real processor without AVX2 and a real older glibc, both simulated with the
 message glibc gives; an Alpine container, as Alpine's loader and libraries ran on this machine's kernel.
