@@ -111,7 +111,8 @@ app.get('/lone/:name/:call', (res, req) => {
         case 'write': res.write(text); res.end(); break;
         case 'tryEnd': res.tryEnd(text, Buffer.byteLength(text)); break;
         case 'status': res.writeStatus('200 ' + text).end(); break;
-        case 'header': res.writeHeader('x-' + text, text).end(); break;
+        /* in a value: a name with one is no token, and its header is left out (tests/api.js) */
+        case 'header': res.writeHeader('x-lone', text).end(); break;
         case 'respond': res.respond(undefined, undefined, text); break;
         /* the head of these is Latin-1, one byte per character: other text is refused */
         case 'head': res.end([() => res.respond('200 ' + text), () => res.writeHead(undefined, `x: ${text}\r\n`), () => res.writeInterim('103 ' + text)]
@@ -180,7 +181,7 @@ app.listen(port, async (token) => {
         const expected = {
             end: utf8, write: utf8, tryEnd: utf8, respond: utf8,
             status: Buffer.concat([Buffer.from('HTTP/1.1 200 '), utf8, Buffer.from('\r\n')]),
-            header: Buffer.concat([Buffer.from('x-'), utf8, Buffer.from(': '), utf8, Buffer.from('\r\n')]),
+            header: Buffer.concat([Buffer.from('x-lone: '), utf8, Buffer.from('\r\n')]),
             head: Buffer.from('refused,refused,refused')
         };
         for (const call in expected) {
