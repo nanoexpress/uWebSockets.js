@@ -113,7 +113,10 @@ them: `pattern`, `format`, `patternProperties`, `uniqueItems`, `contains`, `depe
 between, and a property named `__proto__`, also throw at compile time (see [Findings](#findings)). Two limits apply,
 the same under Bun. Values validated inside one another may nest 1024 deep (`keyword: "maxDepth"`). A validation may
 take 1,000,000 steps plus 64 per byte of the text (`keyword: "maxSteps"`), which ends a schema that would take
-exponential time, such as nested `anyOf`s.
+exponential time, such as nested `anyOf`s. A step is a value validated, a member or an item passed, or 64 characters
+of a string or bytes of a key, so that no step takes longer with the text. The same holds for what a sender can
+choose: keys made to share a hash are sorted instead of probed, a long string is compared with an `enum` or `const`
+only when its length could match, and a chain of `$ref` longer than the depth limit throws at compile time.
 
 Where it pays: on Node.js 26 the verdict alone is 1.2–5.3× faster than `JSON.parse` followed by Ajv's compiled
 validator (1.3–6.3× on 24, 1.7–6.2× on 22). In most workloads `JSON.parse` is the larger part of that time (compare

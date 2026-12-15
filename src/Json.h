@@ -56,9 +56,11 @@ static constexpr uint8_t TYPE_BY_VALUE = 128;
 
 /* A validation fails past MAX_DEPTH values validated inside one another, and past a number of steps that grows with
  * the text: enough for a schema that looks at each value a bounded number of times, an end to one that would take
- * exponential time (anyOf in a recursive schema). src/json.js counts the same */
+ * exponential time (anyOf in a recursive schema). A step is a value validated, a member or an item passed, or 64
+ * characters of a string or bytes of a key: no step takes longer with the text. src/json.js counts the same, but for
+ * what it does not see: keys that repeat, the digits of a long number and how many bytes a key has */
 static constexpr uint32_t MAX_DEPTH = 1024;
-static constexpr uint64_t MIN_STEPS = 1000000, STEPS_PER_BYTE = 64;
+static constexpr int64_t MIN_STEPS = 1000000, STEPS_PER_BYTE = 64;
 
 static inline bool isSpace(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -106,14 +108,16 @@ struct Text {
     /* idx[n] is len */
     const uint32_t *idx = nullptr;
     uint32_t n = 0;
-    /* at an opening bracket, the index of the one that closes it; at a number, its type (numberGrammar) */
+    /* at an opening bracket, the index of the one that closes it; at a string, where it ends; at a number, its type
+     * (numberGrammar) */
     uint32_t *close = nullptr;
 
     uint8_t at(uint32_t i) const {
         return buf[idx[i]];
     }
 
-    /* The end of the token at i: the next structural index, less the whitespace before it */
+    /* The end of the token at i: the next structural index, less the whitespace before it, which may be long. Only the
+     * grammar looks for it */
     size_t tokenEnd(uint32_t i) const {
         size_t end = idx[i + 1];
         while (end > idx[i] && isSpace(buf[end - 1])) end--;
@@ -133,21 +137,12 @@ struct Text {
     }
 
     double number(uint32_t i) const {
-        return simdjson::internal::from_chars((const char *) buf + idx[i], (const char *) buf + tokenEnd(i));
-    }
-
-    /* The JSON Schema type of the number at i as JSON.parse makes it: NUMBER_TYPE, with INTEGER_TYPE for a whole
-     * number, 0 for Infinity. The grammar has left in close[i] the type its characters tell (numberGrammar), or
-     * TYPE_BY_VALUE */
-    uint8_t numberType(uint32_t i) const {
-        if (close[i] != TYPE_BY_VALUE) return (uint8_t) close[i];
-        double d = number(i);
-        return !std::isfinite(d) ? 0 : d == std::floor(d) ? NUMBER_TYPE | INTEGER_TYPE : NUMBER_TYPE;
+        return simdjson::internal::from_chars((const char *) buf + idx[i], (const char *) buf + idx[i + 1]);
     }
 
     /* The content of the string at i, between its quotes, as it is in the text */
     std::string_view raw(uint32_t i) const {
-        return {(const char *) buf + idx[i] + 1, tokenEnd(i) - idx[i] - 2};
+        return {(const char *) buf + idx[i] + 1, close[i] - idx[i] - 2};
     }
 };
 
@@ -297,6 +292,7 @@ static bool isString(const Text &t, uint32_t i) {
             return false;
         }
     }
+    t.close[i] = (uint32_t) end;
     return true;
 }
 
@@ -521,7 +517,7 @@ static uint32_t child(const Text &t, uint32_t i, std::string_view token, std::st
     if (t.at(i) == '{') {
         for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
             /* a key is at least as long as its decoded form */
-            if (t.tokenEnd(j) - t.idx[j] - 2 >= token.size() && decode(t, j, decoded) == token) found = j + 2;
+            if (t.raw(j).size() >= token.size() && decode(t, j, decoded) == token) found = j + 2;
         }
     } else if (t.at(i) == '[') {
         /* an index is written without leading zeros */
@@ -651,7 +647,7 @@ public:
     bool acyclic() {
         std::unordered_map<Node *, int> state;
         for (auto &node : nodes) {
-            if (!visit(node.get(), state)) return false;
+            if (!visit(node.get(), state, 0)) return false;
         }
         return true;
     }
@@ -662,11 +658,16 @@ private:
         return nullptr;
     }
 
-    bool visit(Node *node, std::unordered_map<Node *, int> &state) {
+    bool visit(Node *node, std::unordered_map<Node *, int> &state, uint32_t level) {
         int &s = state[node];
         if (s == 2) return true;
         if (s == 1) {
             fail(node->path, "refers to itself without going into the value");
+            return false;
+        }
+        /* no text would pass a chain this long */
+        if (level >= MAX_DEPTH) {
+            fail(node->path, "is nested too deep");
             return false;
         }
         s = 1;
@@ -675,7 +676,7 @@ private:
         next.insert(next.end(), node->anyOf.begin(), node->anyOf.end());
         next.insert(next.end(), node->oneOf.begin(), node->oneOf.end());
         for (Node *n : next) {
-            if (n && !visit(n, state)) return false;
+            if (n && !visit(n, state, level + 1)) return false;
         }
         state[node] = 2;
         return true;
@@ -1000,18 +1001,21 @@ class Validation {
     Scratch &scratch;
     std::string decoded, a, b;
     uint32_t depth = 0;
-    uint64_t steps;
+    int64_t steps;
+    /* the number read last, see number() */
+    uint32_t numberAt = UINT32_MAX;
+    double numberValue = 0;
 
 public:
     Failure failure;
     /* past the steps or the depth: the text fails, whatever passes after */
     bool stopped = false;
 
-    Validation(const Text &t, Scratch &scratch) : t(t), scratch(scratch), steps(MIN_STEPS + STEPS_PER_BYTE * (uint64_t) t.len) {}
+    Validation(const Text &t, Scratch &scratch) : t(t), scratch(scratch), steps(MIN_STEPS + STEPS_PER_BYTE * (int64_t) t.len) {}
 
     bool value(uint32_t i, const Node *node) {
         if (stopped) return false;
-        if (!--steps) return stop(i, node, "maxSteps");
+        if (--steps <= 0) return stop(i, node, "maxSteps");
         if (node->onlyType) {
             return !node->types || (typeOf(i) & node->types) || fail(i, node, "type");
         }
@@ -1019,7 +1023,7 @@ public:
         depth++;
         bool ok = check(i, node);
         depth--;
-        return ok;
+        return steps > 0 ? ok : stop(i, node, "maxSteps");
     }
 
 private:
@@ -1039,7 +1043,26 @@ private:
         return false;
     }
 
-    uint8_t typeOf(uint32_t i) const {
+    /* The number at i. It is kept, as each value of an enum is compared with it */
+    double number(uint32_t i) {
+        if (numberAt != i) {
+            numberAt = i;
+            numberValue = t.number(i);
+            steps -= (t.idx[i + 1] - t.idx[i]) >> 6;
+        }
+        return numberValue;
+    }
+
+    /* The JSON Schema type of the number at i as JSON.parse makes it: NUMBER_TYPE, with INTEGER_TYPE for a whole
+     * number, 0 for Infinity. The grammar has left in close[i] the type its characters tell (numberGrammar), or
+     * TYPE_BY_VALUE */
+    uint8_t numberType(uint32_t i) {
+        if (t.close[i] != TYPE_BY_VALUE) return (uint8_t) t.close[i];
+        double d = number(i);
+        return !std::isfinite(d) ? 0 : d == std::floor(d) ? NUMBER_TYPE | INTEGER_TYPE : NUMBER_TYPE;
+    }
+
+    uint8_t typeOf(uint32_t i) {
         switch (t.at(i)) {
         case '{': return OBJECT_TYPE;
         case '[': return ARRAY_TYPE;
@@ -1047,7 +1070,7 @@ private:
         case 't': case 'f': return BOOLEAN_TYPE;
         case 'n': return NULL_TYPE;
         /* as JSON.parse makes it: 1e400 is Infinity, which is no number to Ajv */
-        default: return t.numberType(i);
+        default: return numberType(i);
         }
     }
 
@@ -1067,7 +1090,7 @@ private:
         if (node->hasConst && !equals(i, node->constValue)) return fail(i, node, "const");
         uint8_t c = t.at(i);
         if (node->numberKeywords && (c == '-' || isDigit(c))) {
-            double number = t.number(i);
+            double number = this->number(i);
             /* Ajv applies them to finite numbers only */
             if (std::isfinite(number)) {
                 if (node->hasMaximum && number > node->maximum) return fail(i, node, "maximum", "<=", node->maximum);
@@ -1083,6 +1106,7 @@ private:
         }
         if (c == '"' && node->stringKeywords) {
             uint64_t length = codePoints(t, i);
+            steps -= length >> 6;
             if (length > node->maxLength) return fail(i, node, "maxLength", "", (double) node->maxLength);
             if (length < node->minLength) return fail(i, node, "minLength", "", (double) node->minLength);
         }
@@ -1129,6 +1153,8 @@ private:
             } else if (node->items) {
                 if (node->items->never) return fail(i, node, "items", "", (double) prefix);
                 if (!value(j, node->items)) return false;
+            } else {
+                steps--;
             }
         }
         if (count < node->minItems) return fail(i, node, "minItems", "", (double) node->minItems);
@@ -1153,6 +1179,7 @@ private:
                 return fail(j, node, "propertyNames", std::string(decode(t, j, decoded)));
             }
             std::string_view name = decode(t, j, decoded);
+            steps -= 1 + (name.size() >> 6);
             int k = node->find(name);
             bool other = k < 0;
             if (k >= 0) {
@@ -1188,7 +1215,7 @@ private:
 
     /* The members from others on, made what JSON.parse keeps: one member per key, at the place of the first, holding
      * the value of the last. Returns how many are left. The keys are hashed to find whether one repeats; only then
-     * are they sorted */
+     * are they sorted, or when they take too many probes: whoever sends them can choose them to have the same hash */
     size_t dedupe(size_t others) {
         size_t count = scratch.others.size() - others;
         if (count < 2) return count;
@@ -1197,21 +1224,22 @@ private:
         size_t mask = 4;
         while (mask < 2 * count) mask <<= 1;
         table.assign(mask--, UINT32_MAX);
-        bool repeated = false;
-        for (uint32_t k = 0; k < count && !repeated; k++) {
+        size_t probes = 8 * count;
+        bool sorted = false;
+        for (uint32_t k = 0; k < count && !sorted; k++) {
             std::string_view name = keyOf(k, a);
             for (size_t h = std::hash<std::string_view>()(name) & mask;; h = (h + 1) & mask) {
                 if (table[h] == UINT32_MAX) {
                     table[h] = k;
                     break;
                 }
-                if (keyOf(table[h], b) == name) {
-                    repeated = true;
+                if (!--probes || keyOf(table[h], b) == name) {
+                    sorted = true;
                     break;
                 }
             }
         }
-        if (!repeated) return count;
+        if (!sorted) return count;
         std::vector<uint32_t> byKey(count);
         for (uint32_t k = 0; k < count; k++) byKey[k] = k;
         std::stable_sort(byKey.begin(), byKey.end(), [&](uint32_t x, uint32_t y) { return keyOf(x, a) < keyOf(y, b); });
@@ -1232,7 +1260,11 @@ private:
         case 'n': return k.type == NULL_TYPE;
         case 't': return k.type == BOOLEAN_TYPE && k.boolean;
         case 'f': return k.type == BOOLEAN_TYPE && !k.boolean;
-        case '"': return k.type == STRING_TYPE && decode(t, i, decoded) == k.string;
+        case '"': {
+            /* an escape takes up to six times what it stands for: a string of another length is not decoded */
+            size_t size = t.raw(i).size();
+            return k.type == STRING_TYPE && size >= k.string.size() && size / 6 <= k.string.size() && decode(t, i, decoded) == k.string;
+        }
         case '[': {
             if (k.type != ARRAY_TYPE) return false;
             size_t count = 0;
@@ -1246,7 +1278,10 @@ private:
             /* every key of the value is a key of the constant, and the last member of each key of the constant equals
              * its value: then the keys are the same */
             std::vector<uint32_t> last(k.items.size(), UINT32_MAX);
+            size_t count = 0;
             for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
+                /* past the members of the constant a key repeats, which it can do any number of times */
+                if (++count > k.items.size() && --steps <= 0) return false;
                 std::string_view name = decode(t, j, decoded);
                 auto it = std::lower_bound(k.items.begin(), k.items.end(), name, [](const Constant &m, std::string_view n) { return m.name < n; });
                 if (it == k.items.end() || it->name != name) return false;
@@ -1257,7 +1292,7 @@ private:
             }
             return true;
         }
-        default: return k.type == NUMBER_TYPE && t.number(i) == k.number;
+        default: return k.type == NUMBER_TYPE && number(i) == k.number;
         }
     }
 };
@@ -1285,8 +1320,26 @@ static std::string instancePath(const Text &t, uint32_t target) {
     return path;
 }
 
+/* s is WTF-8, as decode() makes it: a lone surrogate, which V8 does not take in UTF-8, stays one */
 static Local<String> v8String(Isolate *isolate, std::string_view s) {
-    return String::NewFromUtf8(isolate, s.data(), NewStringType::kNormal, (int) s.size()).ToLocalChecked();
+    size_t lone = 0;
+    while ((lone = s.find('\xED', lone)) != std::string_view::npos && (uint8_t) s[lone + 1] < 0xA0) lone++;
+    if (lone == std::string_view::npos) {
+        return String::NewFromUtf8(isolate, s.data(), NewStringType::kNormal, (int) s.size()).ToLocalChecked();
+    }
+    std::vector<uint16_t> units;
+    for (size_t p = 0; p < s.size();) {
+        uint8_t c = (uint8_t) s[p++];
+        int more = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        uint32_t cp = more ? c & (0x3F >> more) : c;
+        for (; more; more--) cp = (cp << 6) | ((uint8_t) s[p++] & 0x3F);
+        if (cp >= 0x10000) {
+            units.push_back((uint16_t) (0xD7C0 + (cp >> 10)));
+            cp = 0xDC00 + (cp & 0x3FF);
+        }
+        units.push_back((uint16_t) cp);
+    }
+    return String::NewFromTwoByte(isolate, units.data(), NewStringType::kNormal, (int) units.size()).ToLocalChecked();
 }
 
 /* Sets a property without calling a setter */
@@ -1476,7 +1529,7 @@ static MaybeLocal<Value> valueAt(Isolate *isolate, const Text &t, uint32_t i) {
     }
     default: return Number::New(isolate, t.number(i));
     }
-    size_t start = t.idx[i], end = t.at(i) == '"' ? t.tokenEnd(i) : t.idx[t.close[i]] + 1;
+    size_t start = t.idx[i], end = t.at(i) == '"' ? t.close[i] : t.idx[t.close[i]] + 1;
     Local<String> text;
     if (end - start > (size_t) String::kMaxLength || !String::NewFromUtf8(isolate, (const char *) t.buf + start, NewStringType::kNormal, (int) (end - start)).ToLocal(&text)) {
         isolate->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(isolate, "Invalid string length")));
@@ -1493,13 +1546,16 @@ static void get(const FunctionCallbackInfo<Value> &args) {
     Scratch &scratch = threadState->scratch;
     const bool many = args[1]->IsArray();
     const uint32_t count = many ? args[1].As<Array>()->Length() : 1;
+    /* the pointers first, then the values they point to */
+    std::vector<Local<Value>> values(count, args[1]);
+    /* reading an array may run a getter, which may call json.get() */
+    for (uint32_t k = 0; many && k < count; k++) {
+        if (!args[1].As<Array>()->Get(context, k).ToLocal(&values[k])) return;
+    }
     scratch.tokens.clear();
     scratch.tokenEnds.clear();
     scratch.pointerEnds.clear();
-    /* the pointers first: reading an array may run a getter */
-    for (uint32_t k = 0; k < count; k++) {
-        Local<Value> pointer = args[1];
-        if (many && !args[1].As<Array>()->Get(context, k).ToLocal(&pointer)) return;
+    for (Local<Value> pointer : values) {
         bool valid = pointer->IsString();
         if (valid) {
             scratch.pointer.clear();
@@ -1522,7 +1578,6 @@ static void get(const FunctionCallbackInfo<Value> &args) {
         return;
     }
     std::vector<uint32_t> targets(count);
-    std::vector<Local<Value>> values(count);
     std::string decoded;
     bool ok = true;
     for (uint32_t k = 0, token = 0, start = 0; k < count && ok; k++) {

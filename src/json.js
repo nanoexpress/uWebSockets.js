@@ -26,7 +26,8 @@ const addon = process.versions.bun ? undefined : require('./uws_' + process.plat
 const SMALL = 1024;
 
 /* As in the addon: a validation fails past MAX_DEPTH values validated inside one another, and past a number of steps
- * that grows with the length of the text */
+ * that grows with the length of the text. A step is a value validated, a member or an item passed, or 64 characters
+ * of a string or a key */
 const MAX_DEPTH = 1024, MIN_STEPS = 1000000, STEPS_PER_BYTE = 64;
 
 const encoder = new TextEncoder();
@@ -165,13 +166,14 @@ function typeOf(value) {
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const pointerToken = (name) => name.replace(/~/g, '~0').replace(/\//g, '~1');
 
-/* Equality of JSON values, as Ajv's */
-function equal(a, b) {
-  if (a === b) return true;
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a)) return a.length === b.length && a.every((item, k) => equal(item, b[k]));
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every((key) => own.call(b, key) && equal(a[key], b[key]));
+/* Equality of a JSON value and one in a schema, as Ajv's. The keys of the latter are gone through, as a value may have
+ * any number of them */
+function equal(value, constant) {
+  if (value === constant) return true;
+  if (typeof value !== 'object' || typeof constant !== 'object' || value === null || constant === null || Array.isArray(value) !== Array.isArray(constant)) return false;
+  if (Array.isArray(value)) return value.length === constant.length && value.every((item, k) => equal(item, constant[k]));
+  const keys = Object.keys(constant);
+  return keys.every((key) => own.call(value, key) && equal(value[key], constant[key])) && keys.length === Object.keys(value).length;
 }
 
 /* The length of a string in code points, a lone surrogate counting one */
@@ -238,16 +240,18 @@ class Compiler {
   /* A cycle of $ref and of the keywords that apply a schema to the same value would never end */
   acyclic() {
     const state = new Map();
-    const visit = (node) => {
+    const visit = (node, level) => {
       if (state.get(node) === 2) return;
       if (state.get(node) === 1) this.fail(node.path, 'refers to itself without going into the value');
+      /* no text would pass a chain this long */
+      if (level >= MAX_DEPTH) this.fail(node.path, 'is nested too deep');
       state.set(node, 1);
       for (const next of [node.not, node.if, node.then, node.else, node.ref, ...node.allOf, ...node.anyOf, ...node.oneOf]) {
-        if (next) visit(next);
+        if (next) visit(next, level + 1);
       }
       state.set(node, 2);
     };
-    this.nodes.forEach(visit);
+    for (const node of this.nodes) visit(node, 0);
   }
 
   count(value, path) {
@@ -404,7 +408,8 @@ class Validation {
   constructor(length) {
     this.steps = MIN_STEPS + STEPS_PER_BYTE * length;
     this.depth = 0;
-    this.path = [];
+    /* the key or index of the value, with that of what it is in as outer: null for the root */
+    this.path = null;
     this.failure = undefined;
     /* past the steps or the depth: the text fails, whatever passes after */
     this.stopped = false;
@@ -417,27 +422,27 @@ class Validation {
   }
 
   fail(node, keyword, name = '', limit = 0) {
-    if (this.stopped) return false;
-    this.failure = { instancePath: this.path.map((token) => '/' + pointerToken(String(token))).join(''), node, keyword, name, limit };
+    if (!this.stopped) this.failure = { path: this.path, node, keyword, name, limit };
     return false;
   }
 
   value(value, node) {
     if (this.stopped) return false;
-    if (!--this.steps) return this.stop(node, 'maxSteps');
+    if (--this.steps <= 0) return this.stop(node, 'maxSteps');
     if (node.onlyType) return !node.types || (typeOf(value) & node.types) !== 0 || this.fail(node, 'type');
     if (this.depth >= MAX_DEPTH) return this.stop(node, 'maxDepth');
     this.depth++;
     const ok = this.check(value, node);
     this.depth--;
-    return ok;
+    return this.steps > 0 ? ok : this.stop(node, 'maxSteps');
   }
 
   /* the value of the member or item of a container, by its schema */
   inner(container, key, node) {
-    this.path.push(key);
+    const outer = this.path;
+    this.path = { key, outer };
     const ok = this.value(container[key], node);
-    this.path.pop();
+    this.path = outer;
     return ok;
   }
 
@@ -458,6 +463,7 @@ class Validation {
     }
     if (typeof value === 'string' && node.stringKeywords) {
       const length = codePoints(value);
+      this.steps -= length >> 6;
       if (length > node.maxLength) return this.fail(node, 'maxLength', '', node.maxLength);
       if (length < node.minLength) return this.fail(node, 'minLength', '', node.minLength);
     }
@@ -495,6 +501,8 @@ class Validation {
       } else if (node.items) {
         if (node.items.never) return this.fail(node, 'items', '', prefix);
         if (!this.inner(value, k, node.items)) return false;
+      } else {
+        this.steps--;
       }
     }
     if (value.length < node.minItems) return this.fail(node, 'minItems', '', node.minItems);
@@ -508,6 +516,7 @@ class Validation {
     let count = 0;
     for (const key of Object.keys(value)) {
       if (node.propertyNames && !this.value(key, node.propertyNames)) return this.fail(node, 'propertyNames', key);
+      this.steps -= 1 + (key.length >> 6);
       const k = node.propertyIndex.get(key);
       /* a name that is only required is not in properties: another member all the same */
       const other = k === undefined || !node.properties[k].schema;
@@ -536,9 +545,10 @@ class Validation {
 const MAX_DEPTH_MESSAGE = 'must NOT be nested deeper than ' + MAX_DEPTH + ' validated values';
 
 /* A failure as Ajv reports one: { instancePath, schemaPath, keyword, params, message } */
-function errorOf({ instancePath, node, keyword, name, limit }) {
+function errorOf({ path, node, keyword, name, limit }) {
   const params = {};
-  let message;
+  let message, instancePath = '';
+  for (; path !== null; path = path.outer) instancePath = '/' + pointerToken(String(path.key)) + instancePath;
   switch (keyword) {
     case 'type': params.type = node.typeNames; message = 'must be ' + node.typeNames; break;
     case 'required': params.missingProperty = name; message = "must have required property '" + name + "'"; break;
