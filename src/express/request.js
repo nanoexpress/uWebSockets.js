@@ -6,7 +6,7 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
-const { IncomingMessage } = require('./http');
+const { IncomingMessage, keyOf } = require('./http');
 
 /* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
 let accepts;
@@ -25,7 +25,8 @@ function defineGetter(name, getter) {
 req.get = req.header = function header(name) {
     if (!name) throw new TypeError('name argument is required to req.get');
     if (typeof name !== 'string') throw new TypeError('name must be a string to req.get');
-    const lc = name.toLowerCase();
+    /* name.toLowerCase(), kept for the next request */
+    const lc = keyOf(name);
     if (lc === 'referer' || lc === 'referrer') return this.headers.referrer || this.headers.referer;
     return this.headers[lc];
 };

@@ -365,6 +365,15 @@ function readRawHeaders(uwsReq) {
     return uwsReq.getHeaders();
 }
 
+/* The headers of a request whose handler returned, for whoever asks later: one string, which the
+ * list is made of when asked for (splitHeaders); on Bun, which has no getJoinedHeaders, the list */
+function keepHeaders(req, uwsReq) {
+    if (typeof uwsReq.getJoinedHeaders === 'function') req._joinedHeaders = uwsReq.getJoinedHeaders();
+    else req._rawHeaders = readRawHeaders(uwsReq);
+}
+
+const splitHeaders = (joined) => (joined === null || joined === '' ? [] : joined.split('\0'));
+
 /* Whether it is an HTTP/1.0 request: uWS is asked while it has the request, and once more at the end of that */
 function isAncient(req) {
     return req._uwsReq === null ? req._ancient : req._uwsReq.isAncient();
@@ -410,9 +419,10 @@ Object.defineProperties(IncomingMessage.prototype, {
         enumerable: true,
         get() {
             if (this._headers == null) {
-                /* read from uWS here, the names are as uWS gave them; else rawHeaders was handed out */
-                this._headers = this._rawHeaders === null && this._uwsReq !== null
-                    ? headersOf(this._rawHeaders = readRawHeaders(this._uwsReq), false)
+                /* read from uWS here, or from what release() kept of them, the names are as uWS gave them; else
+                 * rawHeaders was handed out */
+                this._headers = this._rawHeaders === null
+                    ? headersOf(this._rawHeaders = this._uwsReq !== null ? readRawHeaders(this._uwsReq) : splitHeaders(this._joinedHeaders), false)
                     : headersOf(this.rawHeaders, true);
             }
             return this._headers;
@@ -442,7 +452,7 @@ Object.defineProperties(IncomingMessage.prototype, {
         configurable: true,
         enumerable: true,
         get() {
-            if (this._rawHeaders === null) this._rawHeaders = this._uwsReq === null ? [] : readRawHeaders(this._uwsReq);
+            if (this._rawHeaders === null) this._rawHeaders = this._uwsReq === null ? splitHeaders(this._joinedHeaders) : readRawHeaders(this._uwsReq);
             return this._rawHeaders;
         },
         set(value) {
@@ -759,9 +769,9 @@ function writeHead(res, uws) {
 /* Node writes a head in Latin-1, one byte per character, as uws.respond() and uws.writeHead() write a
  * string; but in UTF-8 when the head goes in one write with the first part of the body and that part is
  * a string in UTF-8 (OutgoingMessage _send()): end(string) or a first write(string) with a length,
- * flushHeaders(). _utf8Head says so, decided where Node decides it. UTF-8 goes to uWS as bytes */
-const NOT_ASCII = /[^\x00-\x7f]/;
-const utf8 = (text) => (NOT_ASCII.test(text) ? Buffer.from(text, 'utf8') : text);
+ * flushHeaders(). _utf8Head says so, decided where Node decides it. UTF-8 goes to uWS as bytes; a text in ASCII,
+ * as long in UTF-8 as it is, as it is (Buffer.byteLength() counts that faster than a regex finds it) */
+const utf8 = (text) => (Buffer.byteLength(text, 'utf8') !== text.length ? Buffer.from(text, 'utf8') : text);
 
 /* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or no length
  * known when the head was stored (when not stored by end()) and none of the application */
@@ -884,8 +894,17 @@ function sendsTagged(res) {
     if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
     if (req === undefined || res._forHead || req.method === 'HEAD') return false;
-    /* req.fresh reads the request's fields for GET (or HEAD) with 2xx only, false else */
-    if (req.method !== 'GET' || code > 299) return true;
+    /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
+    if ((req.method !== 'GET' && req.method !== 'QUERY') || code > 299) return true;
+    /* while uWS has the request and nobody read its headers, they are kept now as release() keeps them, and the
+     * fields are read only where that string has "if-" in it: where one of the two is there (or another field
+     * of a conditional request, or a value with that text). Not under Bun, which says close where the headers
+     * were read (closesConnection) */
+    const uwsReq = req._uwsReq;
+    if (!isBun && uwsReq !== null && req._headers === null && req._rawHeaders === null) {
+        if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
+        if (req._joinedHeaders !== null && !req._joinedHeaders.includes('if-')) return true;
+    }
     const headers = req.headers;
     return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
 }
@@ -1080,6 +1099,8 @@ function requestType(proto) {
         this._response = res;
         this._headers = null;
         this._rawHeaders = null;
+        /* the headers kept when nobody read them in the handler, see keepHeaders */
+        this._joinedHeaders = null;
         this._socket = undefined;
         this._parsedUrl = undefined;
         this._parsedOriginalUrl = undefined;
@@ -1114,16 +1135,31 @@ function headerKey(name) {
     return key;
 }
 
-/* The key of any name, for a lookup */
-const keyOf = (name) => HEADER_KEYS.get(name) ?? name.toLowerCase();
+/* The key of any name, for a lookup: a valid one is kept, as headerKey() keeps it, since the same few are asked for
+ * on every request, set or not (res.send() asks for ETag and Transfer-Encoding, finalhandler removes
+ * Content-Encoding, req.get() the fields of a request) */
+function keyOf(name) {
+    let key = HEADER_KEYS.get(name);
+    if (key === undefined) {
+        key = name.toLowerCase();
+        if (HEADER_KEYS.size < HEADER_KEYS_MAX && TOKEN.test(name)) HEADER_KEYS.set(name, key);
+    }
+    return key;
+}
+
+/* _headers ({ key: value }) and _headerNames ({ key: name }) of a response. What Object.create(null) makes is a
+ * hash table in V8, slower to fill, read and list; objects of a constructor are not, and with a prototype that
+ * has nothing on it, nothing is inherited either */
+function Fields() {}
+Fields.prototype = Object.create(null);
 
 ServerResponse.prototype.setHeader = function setHeader(name, value) {
     if (this._headerSent) throw headersSentError('set');
     const key = headerKey(name);
     validateHeaderValue(name, value);
     if (this._headers === null) {
-        this._headers = Object.create(null);
-        this._headerNames = Object.create(null);
+        this._headers = new Fields();
+        this._headerNames = new Fields();
     }
     this._headers[key] = value;
     this._headerNames[key] = name;
@@ -1162,6 +1198,8 @@ ServerResponse.prototype.removeHeader = function removeHeader(name) {
     if (this._headerSent) throw headersSentError('remove');
     if (this._headers === null) return;
     const key = keyOf(name);
+    /* delete makes a hash table of an object it takes a field off, and is slow on one that has not that field */
+    if (!(key in this._headers)) return;
     delete this._headers[key];
     delete this._headerNames[key];
 };
@@ -1215,8 +1253,8 @@ const outHeaders = {
     },
     set(res, key, entry) {
         if (res._headers === null) {
-            res._headers = Object.create(null);
-            res._headerNames = Object.create(null);
+            res._headers = new Fields();
+            res._headerNames = new Fields();
         }
         res._headers[key] = entry[1];
         res._headerNames[key] = entry[0];
@@ -1725,11 +1763,15 @@ function attachLate(req, res, uwsReq) {
 
 /* Called when the uWS handler returns with the response sent, which it is if it ended there. uWS has the
  * request until then only: headers nobody read yet are read now, for a listener of 'finish' (a logger) or a
- * timer that asks later */
+ * timer that asks later. With a listener of the response they are read as a list, which it reads soon and
+ * which is the quicker to read; else they are kept as one string, the quicker to keep */
 function release(req) {
     const uwsReq = req._uwsReq;
     req._ancient = uwsReq.isAncient();
-    if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
+    if (req._rawHeaders === null) {
+        if (req._response._events !== undefined) req._rawHeaders = readRawHeaders(uwsReq);
+        else if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
+    }
     req._uwsReq = null;
     req.complete = true;
     /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */
@@ -1758,6 +1800,7 @@ function setCurrent(res) {
 module.exports = {
     IncomingMessage,
     ServerResponse,
+    keyOf,
     requestType,
     responseType,
     attachLate,

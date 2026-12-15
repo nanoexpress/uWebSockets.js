@@ -344,7 +344,8 @@ res.append = function append(field, val) {
 res.set = res.header = function header(field, val) {
     if (arguments.length === 2) {
         let value = Array.isArray(val) ? val.map(String) : String(val);
-        if (field.length === 12 && field.toLowerCase() === 'content-type') {
+        /* the name res.type() and res.send() give is not lower-cased again */
+        if (field.length === 12 && (field === 'Content-Type' || field.toLowerCase() === 'content-type')) {
             if (Array.isArray(value)) throw new TypeError('Content-Type cannot be set to an Array');
             value = contentTypeOf(value);
         }

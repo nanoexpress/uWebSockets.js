@@ -316,7 +316,7 @@ class Server extends EventEmitter {
 
     _serve(uwsRes, uwsReq) {
         const method = uwsReq.getCaseSensitiveMethod();
-        /* compared once: the string uWS gives is not internalized, each comparison reads it */
+        /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
         /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
          * what its parser refuses, or for CONNECT the connection closed, as with no 'connect' listener */
