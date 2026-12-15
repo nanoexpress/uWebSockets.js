@@ -2,9 +2,9 @@
 
 /* What app.listen() returns: a uWS app serving the application, with the surface of a node:http
  * server that applications and tests use (listen, address, close, the timeouts, getConnections, the
- * listening, connection, request, timeout, error and close events). It serves from an App of its own, or from
- * the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the caller's.
- * This is how it serves; how it listens and closes is in the class it extends */
+ * listening, connection, request, upgrade, timeout, error and close events). It serves from an App of its own,
+ * or from the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the
+ * caller's. This is how it serves; how it listens and closes is in the class it extends */
 
 const Listener = process.versions.bun !== undefined || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
 const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout } = require('./http');
@@ -36,8 +36,10 @@ class Server extends Listener {
         /* the last app the application was added to as the catch-all route */
         this._routed = null;
         this._requests = 0;
-        /* the connections open, as filter() of uWS counts them, see _connections */
+        /* the connections open, as filter() of uWS counts them, see _connections; and those of them that 'upgrade'
+         * listeners have */
         this._counted = 0;
+        this._upgrades = 0;
         /* whether 'connection' was listened for: noted then, as a look into the listeners at each request costs
          * about 130 instructions */
         this._connects = false;
@@ -50,6 +52,11 @@ class Server extends Listener {
         this._Request = null;
         this._Response = null;
         this._onRequest = (uwsRes, uwsReq) => this._serve(uwsRes, uwsReq);
+        this._onUpgrade = (uwsRes, uwsReq) => this._serveUpgrade(uwsRes, uwsReq);
+        /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
+        this.shouldUpgradeCallback = function () {
+            return this.listenerCount('upgrade') > 0;
+        };
         this._onConnection = (uwsRes, count) => this._connection(uwsRes, count);
         /* node:http's, with its defaults. Of these only timeout acts, and keepAliveTimeout once the server closes:
          * uWS closes idle connections and slow heads itself after 10 s, and takes up to 100 headers */
@@ -62,10 +69,10 @@ class Server extends Listener {
     }
 
     /* The application is the catch-all route of the app, which counts its connections (Bun.serve has
-     * no filter) */
+     * no filter, and nothing for upgrades: there they are requests as any other) */
     _serveOn(app) {
         if (this._routed === app) return;
-        app.any('/*', this._onRequest);
+        app.any('/*', this._onRequest, this._onUpgrade);
         if (typeof app.filter === 'function') app.filter(this._onConnection);
         this._routed = app;
     }
@@ -80,10 +87,16 @@ class Server extends Listener {
         }
     }
 
+    /* An upgraded connection closed. It left HTTP, and uWS tells filter() of those in HTTP only */
+    _upgradeClosed() {
+        this._upgrades--;
+        this._connection(null, -1);
+    }
+
     /* What net.Server and node:cluster compare with maxConnections. uWS does not tell when a connection becomes a
      * WebSocket, as on an app the caller gave: there they are counted anew when they seem to be as many */
     get _connections() {
-        if (!this._ownApp && this._counted >= this.maxConnections) this._counted = this._uws.getConnections();
+        if (!this._ownApp && this._counted >= this.maxConnections) this._counted = this._uws.getConnections() + this._upgrades;
         return this._counted;
     }
 
@@ -91,10 +104,10 @@ class Server extends Listener {
         this._counted = count;
     }
 
-    /* The connections open, without WebSockets; on Bun, where uWS does not count them, the requests in flight */
+    /* The connections open, without WebSockets of uWS; on Bun, where uWS does not count them, the requests in flight */
     getConnections(callback) {
         let count = this._requests;
-        if (typeof this._routed?.filter === 'function') count = this._ownApp ? this._connections : this._uws.getConnections();
+        if (typeof this._routed?.filter === 'function') count = this._ownApp ? this._connections : this._uws.getConnections() + this._upgrades;
         if (typeof callback === 'function') process.nextTick(callback, null, count);
         return this;
     }
@@ -150,6 +163,21 @@ class Server extends Listener {
             if (res._uwsDone) release(req);
             else attachLate(req, res, uwsReq);
         }
+    }
+
+    /* A request that asks for an upgrade. With a method that is not served it is no more than that */
+    _serveUpgrade(uwsRes, uwsReq) {
+        const method = uwsReq.getCaseSensitiveMethod();
+        let taken = false;
+        try {
+            taken = METHODS.has(method) && require('./upgrade')(this, uwsRes, uwsReq, method);
+        } catch (err) {
+            /* as Node leaves the connection when shouldUpgradeCallback throws: open, and without an answer */
+            uwsRes.onAborted(() => {});
+            throw err;
+        }
+        if (taken) this._upgrades++;
+        else this._serve(uwsRes, uwsReq);
     }
 
     /* 'connection', where it is listened for, one per request: uWS gives JavaScript no object for the connection

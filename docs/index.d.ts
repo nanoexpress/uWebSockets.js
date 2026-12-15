@@ -1235,8 +1235,29 @@ export interface Socket extends SocketBase {
 }
 
 /** What app.listen() returns: a uWS app serving the application, as Node's http.Server where the program has
- * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close', and 'connection'
- * with the socket of each request, ahead of the request: uWS has no object for the connection itself. */
+ * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close', 'request' (the
+ * application is its first listener), 'upgrade', and 'connection' with the socket of each request, ahead of the
+ * request: uWS has no object for the connection itself.
+ *
+ * WebSockets on the server of an application: what listens for 'upgrade' on a server of Node does so here, over TLS
+ * (app.listen(uWS.SSLApp(...), port)) as well. Not under Bun, where this server has no such event: that of
+ * http.createServer(app) has it there too.
+ *
+ * ```
+ * const server = app.listen(3000);
+ * const wss = new WebSocketServer({ server });   // ws
+ * const io = new Server(server);                 // socket.io
+ * ```
+ *
+ * The WebSockets of uWS do the same work for less, and on Bun too: app.listen() takes the uWS app they are routes of.
+ * socket.io knows uWS apps itself.
+ *
+ * ```
+ * const uwsApp = uWS.App().ws('/chat', { message: (ws, message, isBinary) => ws.send(message, isBinary) });
+ * io.attachApp(uwsApp);                          // socket.io
+ * app.listen(uwsApp, 3000);
+ * ```
+ */
 export interface Server extends ServerBase {}
 
 /** What app.listen() takes as an object: a port and a host, the path of a unix socket, or the descriptor of a socket that
@@ -1949,6 +1970,33 @@ interface OwnSocket extends OwnEmitter {
     unref(): this;
 }
 
+/* The connection an 'upgrade' listener gets is a whole net.Socket, with pause() and setTimeout() as that has them */
+interface OwnUpgradedSocket extends OwnSocket {
+    /** Over TLS. */
+    encrypted?: true;
+    readonly bytesWritten: number;
+    readonly readyState: string;
+    readonly writableLength: number;
+    readonly writableNeedDrain: boolean;
+    readonly writableEnded: boolean;
+    readonly readableEnded: boolean;
+    /** False when the client reads slower than this writes, until 'drain'. */
+    write(chunk: any, callback?: (error?: Error | null) => void): boolean;
+    write(chunk: any, encoding: string, callback?: (error?: Error | null) => void): boolean;
+    end(callback?: () => void): this;
+    end(chunk: any, callback?: () => void): this;
+    end(chunk: any, encoding: string, callback?: () => void): this;
+    cork(): void;
+    uncork(): void;
+    destroySoon(): void;
+    read(size?: number): any;
+    unshift(chunk: any): void;
+    setEncoding(encoding: string): this;
+    isPaused(): boolean;
+    pipe<T>(destination: T, options?: { end?: boolean | undefined }): T;
+    unpipe(destination?: any): this;
+}
+
 interface OwnAddressInfo {
     address: string;
     family: string;
@@ -2000,13 +2048,15 @@ interface OwnServer extends OwnEmitter {
     /** { address, family, port }, the path of a unix socket, or null when not listening. */
     address(): OwnAddressInfo | string | null;
     /** Stops listening and closes the idle connections. The others are closed with the answer to their next request, which
-     * says Connection: close, or when they were idle for 5 s; 'close' comes after the last one. Of a uWS app the
-     * caller gave this concerns the HTTP connections to the port of listen(): the app keeps its routes (the application
-     * among them), its other listen sockets and its WebSockets until its own close(). When the caller closed the app
-     * first, the listen socket went with it, and close() only stops the server. On Bun and on Windows all connections
-     * are closed once no request is in flight, and an app the caller gave keeps its connections. */
+     * says Connection: close, or when they were idle for 5 s; 'close' comes after the last one. The connections that
+     * 'upgrade' listeners have are theirs to close, and 'close' waits for them too. Of a uWS app the caller gave this
+     * concerns the connections to the port of listen(): the app keeps its routes (the application among them), its other
+     * listen sockets and its WebSockets until its own close(). When the caller closed the app first, the listen socket
+     * went with it, and close() only stops the server. On Bun and on Windows all connections but the upgraded ones are
+     * closed once no request is in flight, and an app the caller gave keeps its connections. */
     close(callback?: (err?: Error) => void): this;
-    /** Closes all connections, also while they are served. On Bun and on Windows not those of an app the caller gave. */
+    /** Closes all connections, also while they are served, but those that 'upgrade' listeners have. On Bun and on Windows
+     * not those of an app the caller gave. */
     closeAllConnections(): void;
     /** Closes the connections that have all they asked for and have not begun to ask again. On Bun and on Windows:
      * closeAllConnections() when no request is in flight. */
@@ -2017,7 +2067,8 @@ interface OwnServer extends OwnEmitter {
     setTimeout(msecs?: number, callback?: (socket: express.Socket) => void): this;
     /** Connections over it are closed at once. */
     maxConnections?: number;
-    /** The HTTP connections open, without the WebSockets of an app the caller gave; on Bun, the requests in flight. */
+    /** The connections open, with those that 'upgrade' listeners have and without the WebSockets of an app the caller gave;
+     * on Bun, the requests in flight. */
     getConnections(callback: (error: Error | null, count: number) => void): this;
     /** Has the server keep the process going while it listens, as it does from the start. */
     ref(): this;
@@ -2028,17 +2079,24 @@ interface OwnServer extends OwnEmitter {
     on(event: 'error', listener: (err: Error) => void): this;
     on(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
     on(event: 'connection' | 'timeout', listener: (socket: express.Socket) => void): this;
+    /** A request for another protocol on its connection: socket is that connection, out of HTTP, and head what the client
+     * sent behind the request. */
+    on(event: 'upgrade', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     once(event: 'listening' | 'close', listener: () => void): this;
     once(event: 'error', listener: (err: Error) => void): this;
     once(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
     once(event: 'connection' | 'timeout', listener: (socket: express.Socket) => void): this;
+    once(event: 'upgrade', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
     once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
 /* server.listen() from a uWS app the caller made, as app.listen() takes it (see there); the rest are the arguments
- * of listen() */
+ * of listen(). And what Node's types do not have of its server */
 interface ServerOfApp {
+    /** Asked of each request for an upgrade: whether 'upgrade' gets it (without a listener its connection is closed), or the
+     * application. By default, whether 'upgrade' has a listener. In Node an option of http.createServer(). */
+    shouldUpgradeCallback: (req: HasNode extends true ? NodeIncomingMessage : OwnRequest) => boolean;
     listen(app: express.TemplatedApp, port?: number | string, hostname?: string, backlog?: number, listeningListener?: () => void): this;
     listen(app: express.TemplatedApp, port?: number | string, hostname?: string, listeningListener?: () => void): this;
     listen(app: express.TemplatedApp, port?: number | string, listeningListener?: () => void): this;

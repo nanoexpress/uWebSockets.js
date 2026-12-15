@@ -89,6 +89,7 @@ function connection(port) {
         opened: event(socket, 'connect'),
         send: (pathname) => socket.write(`GET ${pathname} HTTP/1.1\r\nHost: ${host}\r\n\r\n`),
         write: (text) => socket.write(text),
+        end: () => socket.end(),
         async answer(text) {
             for (let i = 0; i < 300 && !received.includes(text) && !ended; i++) await wait(5);
             return received.includes(text);
@@ -99,6 +100,26 @@ function connection(port) {
         },
         destroy: () => socket.destroy(),
     };
+}
+
+const SWITCHED = 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n';
+const upgradeRequest = (pathname) => `GET ${pathname} HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n`;
+
+/* A server with an upgraded connection that a client in a process of its own has open, for so long */
+async function upgradedByAnother(ms = 3000) {
+    const server = await listening(0, host);
+    server.on('upgrade', (req, socket) => {
+        socket.on('error', () => {});
+        socket.on('end', () => socket.end()).resume();
+        socket.write(SWITCHED);
+    });
+    const client = spawn(process.execPath, ['-e', `
+        const socket = require('net').connect(${server.address().port}, '${host}', () => socket.write(${JSON.stringify(upgradeRequest('/'))}));
+        socket.on('data', () => console.log()); setTimeout(() => process.exit(), ${ms})`], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await event(client.stdout, 'data');
+    client.stdout.destroy();
+    client.unref();
+    return server;
 }
 
 const temporary = (name) => path.join(os.tmpdir(), `uws-lifecycle-${process.pid}-${name}.sock`);
@@ -435,6 +456,28 @@ const probes = {
             return [received > size, closedAt > 0];
         },
     },
+    'close() in an upgrade listener, and the connection it has': async () => {
+        const seen = [];
+        const server = await listening(0, host);
+        const { port } = server.address();
+        server.on('close', () => seen.push('close'));
+        server.on('upgrade', (req, socket) => {
+            server.close(() => seen.push('callback'));
+            socket.on('close', () => seen.push('socket closed'));
+            socket.on('end', () => socket.end('bye'));
+            socket.write(SWITCHED);
+        });
+        const [idle, upgraded] = [connection(port), connection(port)];
+        await Promise.all([idle.opened, upgraded.opened]);
+        idle.send('/');
+        await idle.answer('answer');
+        upgraded.write(upgradeRequest('/'));
+        seen.push(await upgraded.answer(SWITCHED), await idle.closes(), await request(port), [...seen]);
+        upgraded.end();
+        seen.push(await upgraded.closes());
+        await wait(20);
+        return [...seen, await upgraded.answer('bye')];
+    },
     'closeIdleConnections() leaves those in use': async () => {
         const server = await listening(0, host);
         const { port } = server.address();
@@ -523,6 +566,21 @@ const probes = {
             server.close();
         },
     },
+    'close() with an upgraded connection of another process': {
+        program: async () => {
+            (await upgradedByAnother()).close();
+        },
+    },
+    'close() with an upgraded connection of another process that ends soon': {
+        program: async () => {
+            (await upgradedByAnother(300)).close(() => process.stdout.write('closed, '));
+        },
+    },
+    'unref() with an upgraded connection open': {
+        program: async () => {
+            (await upgradedByAnother()).unref();
+        },
+    },
     'a signal that closes the server, with a request in flight': {
         program: async () => {
             const server = await listening(0, host);
@@ -552,6 +610,39 @@ const probes = {
             else thread.postMessage('end');
             if (end === 'server.unref();') open.destroy();
             seen.push((await ended)[0], await open.closes(), await request(port));
+        }
+        return seen;
+    },
+
+    'a worker thread that ends with upgraded connections open: the process goes on': async () => {
+        const seen = [];
+        for (const end of ['', 'process.exit(3);']) {
+            const thread = new Worker(`
+                const { parentPort } = require('worker_threads');
+                const server = require(${JSON.stringify(expressPath)})().listen(0, '${host}', () => parentPort.postMessage(server.address().port));
+                /* one that echoes, and one that is paused with more written to it than the client takes */
+                server.on('upgrade', (req, socket) => {
+                    if (req.url === '/echo') socket.pipe(socket);
+                    socket.write(${JSON.stringify(SWITCHED)});
+                    if (req.url !== '/echo') socket.pause().write(Buffer.alloc(20e6));
+                });
+                parentPort.once('message', () => { ${end} });
+            `, { eval: true });
+            const [port] = await event(thread, 'message');
+            const open = connection(port);
+            open.write(upgradeRequest('/echo'));
+            await open.answer(SWITCHED);
+            open.write('echo');
+            seen.push(await open.answer('echo'));
+            const full = net.connect(port, host).on('error', () => {});
+            full.write(upgradeRequest('/full'));
+            await event(full, 'readable');
+            const ended = event(thread, 'exit');
+            if (end === '') thread.terminate();
+            else thread.postMessage('end');
+            seen.push((await ended)[0], await open.closes());
+            full.resume();
+            await event(full, 'close');
         }
         return seen;
     },

@@ -16,6 +16,8 @@ const host = '127.0.0.1';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const event = (emitter, name) => new Promise((resolve) => emitter.once(name, (...args) => resolve(args)));
 
+const { ANSWER, dial, urlOf, connect, WebSocketServer } = require('./compat/lib/upgrade.js');
+
 const { ENGINE, SCENARIO } = process.env;
 const express = ENGINE === undefined ? undefined : require(ENGINE === 'reference' ? 'express' : '../../dist/index.js');
 
@@ -152,6 +154,49 @@ const scenarios = {
             return { first: first.body, soon: Date.now() - began < 1500, code: worker.process.exitCode };
         },
         worker: {},
+    },
+
+    'upgraded connections hold a worker that is disconnected, until they close': {
+        async run({ tls = false }) {
+            const seen = watch();
+            const port = {};
+            const [worker] = await forkListening(1, port);
+            const at = { port: port.address.port, tls };
+            const echo = async (client, text) => {
+                client.write(text);
+                return String((await event(client, 'data'))[0]);
+            };
+            const raw = dial(at);
+            const upgraded = await echo(raw, `GET /raw HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n`) === ANSWER;
+            const ws = connect(`${urlOf(at)}/ws`);
+            const result = { upgraded, opened: await ws.opened };
+            worker.disconnect();
+            await wait(300);
+            result.another = (await request(port.address.port, { tls })).error;
+            ws.send('a message');
+            result.went = [await echo(raw, 'some bytes'), await ws.next(), worker.isDead()];
+            raw.end();
+            await wait(100);
+            result.withOne = worker.isDead();
+            ws.close(1000, 'done');
+            result.closed = await ws.closed;
+            const began = Date.now();
+            await exited(worker);
+            return { ...result, soon: Date.now() - began < 1500, seen };
+        },
+        worker: {},
+        inWorker(server) {
+            const wss = new WebSocketServer({ noServer: true });
+            server.on('upgrade', (req, socket, head) => {
+                if (req.url === '/ws') {
+                    wss.handleUpgrade(req, socket, head, (ws) => ws.on('message', (data) => ws.send(`echo of ${data}`)));
+                } else {
+                    socket.write(ANSWER);
+                    socket.on('data', (data) => socket.write(`echo of ${data}`));
+                    socket.on('end', () => socket.end());
+                }
+            });
+        },
     },
 
     'a worker killed': {
@@ -344,6 +389,9 @@ scenarios['a rolling reload under load loses no request, TLS'] = {
     run: () => scenarios['a rolling reload under load loses no request'].run({ tls: true }),
     worker: { tls: true },
 };
+const held = scenarios['upgraded connections hold a worker that is disconnected, until they close'];
+scenarios['upgraded connections hold a worker that is disconnected, until they close, TLS'] = { ...held, run: () => held.run({ tls: true }), worker: { tls: true } };
+scenarios['upgraded connections hold a worker that is disconnected, the operating system distributes'] = { ...held, policy: 'none' };
 /* As "pm2 reload" does it (pm2 7): SIGINT to the old worker, and SIGKILL if it still lives 1.6 s later. The worker
  * disconnects before it exits, which waits for the primary: else the connection that the primary hands over at that
  * moment is lost, also on node:http */

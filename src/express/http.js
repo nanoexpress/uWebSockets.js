@@ -169,6 +169,10 @@ class Socket extends EventEmitter {
         return server === null ? undefined : server._port;
     }
 
+    get server() {
+        return this._response._server;
+    }
+
     /* What ends a server by its connections has the answer they wait for say Connection: close */
     get _httpMessage() {
         return this._response;
@@ -301,11 +305,14 @@ class TLSSocket extends Socket {
         return this._readCertificate() !== '';
     }
 
-    /* As Node's, but without issuerCertificate when detailed */
     getPeerCertificate() {
-        const pem = this._readCertificate();
-        return pem === '' ? {} : new (require('crypto').X509Certificate)(pem).toLegacyObject();
+        return peerCertificate(this._readCertificate());
     }
+}
+
+/* A certificate in PEM, or '', as getPeerCertificate() of Node gives it, but without issuerCertificate when detailed */
+function peerCertificate(pem) {
+    return pem === '' ? {} : new (require('crypto').X509Certificate)(pem).toLegacyObject();
 }
 
 function socketClosed(socket, err) {
@@ -1869,6 +1876,8 @@ function setCurrent(res) {
 }
 
 module.exports = {
+    formatAddress,
+    peerCertificate,
     IncomingMessage,
     ServerResponse,
     keyOf,

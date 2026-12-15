@@ -186,7 +186,7 @@ class Listener extends net.Server {
             setImmediate(() => {
                 this._countsSoon = false;
                 if (this._handle !== null) return;
-                this._left = this._uws.getConnections(this._uwsPort());
+                this._left = this._uws.getConnections(this._uwsPort()) + this._upgrades;
                 if (this._left > 0) return;
                 this._stopClosing();
                 this.emit('close');

@@ -215,8 +215,11 @@ class Listener extends EventEmitter {
         await promisify(this.close).call(this);
     }
 
-    /* Called for each connection that closes after close(): 'close' waits for the requests here, not for connections */
-    _emitCloseIfDrained() {}
+    /* Called for each connection that closes after close(): 'close' waits for the requests here, and for the connections
+     * that 'upgrade' listeners have, not for the others */
+    _emitCloseIfDrained() {
+        if (this._requests === 0 && this._upgrades === 0) this._closeConnections();
+    }
 
     /* The socket of a request that is answered was ended: uWS has no way from there to its connection */
     _endIdle() {}
@@ -231,7 +234,9 @@ class Listener extends EventEmitter {
         /* a turn of the loop, for uWS to send what it holds */
         setImmediate(() => {
             this.closeAllConnections();
-            this.emit('close');
+            if (this._upgrades === 0) this.emit('close');
+            /* it comes with the last of them, unless the server listens again */
+            else this._closing = this._listenSocket === null;
         });
     }
 

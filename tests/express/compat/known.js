@@ -84,9 +84,9 @@ module.exports = [
     /* The layer, as the bindings of uWS let it be */
     {
         difference: 'http-terminator does not have the answers it waits for say Connection: close',
-        reason: "It asks it of the sockets whose server (socket.server) is an instance of node:http's Server: the sockets of the layer name no "
-            + "server, and on Bun the server is none of node:http's. They are closed once the answers are out, and at its timeout, all the same",
-        engines: ['node', 'bun'],
+        reason: "It asks it of the sockets whose server (socket.server) is an instance of node:http's Server, which the server of the layer "
+            + 'is not under Bun. They are closed once the answers are out, and at its timeout, all the same',
+        engines: ['bun'],
         scenarios: ['software/http-terminator'],
         lines: ['exchange 2 (GET /slow HTTP/1.1) header connection: reference "close" | target (absent)'],
     },
@@ -119,6 +119,43 @@ module.exports = [
         engines: ['bun'],
         scenarios: ['api/server-properties'],
         lines: ['record 4 "getConnections".count: reference 1 | target 0'],
+    },
+
+    /* The 'upgrade' event of the server */
+    {
+        difference: '100 Continue goes to a request that asks for an upgrade and expects it',
+        reason: 'uWS answers this expectation itself, whatever else the request asks for, and RFC 9110 7.8 demands the 100 before the '
+            + '101; node:http does not look at Expect when a request upgrades. It stays so',
+        engines: ['node'],
+        scenarios: ['upgrade/conditions'],
+        lines: ['exchange 8 (GET /up HTTP/1.1) interim: reference (none) | target [{"status":"HTTP/1.1 100 Continue","headers":[]}]'],
+    },
+    {
+        difference: "The body of a request that asks for an upgrade is the beginning of the listener's head",
+        reason: 'Node 26 reads the body into the request and gives what follows it as the head; Node 22 and 24 give everything behind '
+            + 'the request line and headers as the head, the body first, and so does the layer on every version: libraries that '
+            + 'upgrade a connection read neither',
+        engines: ['node'],
+        nodes: [26],
+        scenarios: ['upgrade/request-body'],
+        lines: ['record 1 "request".body: reference "body" | target ""', 'record 1 "request".head: reference "behind" | target "bodybehind"'],
+    },
+    {
+        difference: "The server emits no 'upgrade' event under Bun",
+        reason: 'Bun.serve gives no connection to read and write: its server.upgrade() makes a WebSocket of Bun, and nothing else. A '
+            + "request that asks for an upgrade goes to the application, as on a server without an 'upgrade' listener; what "
+            + 'src/bun.js would need is in benchmark/optimizations/express-upgrade.md',
+        engines: ['bun'],
+        scenarios: [
+            'upgrade/backpressure', 'upgrade/behind-file', 'upgrade/conditions', 'upgrade/destroy', 'upgrade/express-ws',
+            'upgrade/faye-websocket', 'upgrade/half-close', 'upgrade/http-proxy-ws', 'upgrade/listeners',
+            'upgrade/max-connections', 'upgrade/proxy-middleware-ws', 'upgrade/raw-echo', 'upgrade/request-body',
+            'upgrade/server-close', 'upgrade/server-connections', 'upgrade/should-upgrade-callback', 'upgrade/socket-io',
+            'upgrade/socket-properties', 'upgrade/sockjs', 'upgrade/timeouts', 'upgrade/ws-deflate', 'upgrade/ws-frames',
+            'upgrade/ws-many-clients', 'upgrade/ws-no-server', 'upgrade/ws-server', 'upgrade/ws-server-close',
+            'upgrade/ws-slow-client',
+        ],
+        lines: [/^/],
     },
 
     /* How the layer writes a response */
@@ -544,6 +581,36 @@ module.exports = [
         tls: true,
         scenarios: ['patterns/events-order'],
         lines: ['record 1 "order"[7]: reference "req close" | target "res finish"', 'record 1 "order"[8]: reference "res finish" | target "req close"'],
+    },
+    {
+        difference: 'What was just written to an upgraded socket is not in its writableLength',
+        reason: 'A TLSSocket of Node counts a write until it hears that it is out, later in the same turn of the loop; uWS has taken it '
+            + 'when write() returns, as a net.Socket has',
+        engines: ['node'],
+        tls: true,
+        scenarios: ['upgrade/socket-properties'],
+        lines: ['record 7 "written".writableLength: reference 69 | target 0'],
+    },
+    {
+        difference: 'listen() again without the SSLApp serves without TLS',
+        reason: `${SSL_APP}: the next listen() has to be given it again, else the server makes an App of its own`,
+        engines: ['node', 'bun'],
+        tls: true,
+        scenarios: ['api/server-listen-again'],
+        lines: ['exchange 2 (GET / HTTP/1.1) error: reference "closed without a response" | target (none)', exchange(2, 'GET / ')],
+    },
+    {
+        difference: "The 'close' of a server that listens again at once does not come",
+        reason: 'The connections to an app the caller gave are counted a turn of the loop after close(); when the server listens again '
+            + "by then, 'close' and the callback come with its next close() (src/express/net-listener.js). On an App of its own they come",
+        engines: ['node'],
+        tls: true,
+        scenarios: ['api/server-listen-again'],
+        lines: [
+            'record 1: reference "close event" | target (none)',
+            'record 2: reference "close callback" null | target (none)',
+            'record 1 of the target: reference (none) | target "waitFor timed out" "close callback"',
+        ],
     },
     {
         difference: 'server.maxRequestsPerSocket is 0 where https.Server has none',
