@@ -86,6 +86,35 @@ then stays for a next request, which is answered with `Connection: close`, or un
 the caller gave (`app.listen(uWS.SSLApp(…), port)`) all this concerns the HTTP connections to the port of that
 `listen()`, and neither its WebSockets nor its other listen sockets.
 
+### 'request', 'connection', and what ends a server by its sockets
+
+Found with the programs that are built on a server of node:http (`tests/express/compat/scenarios/software`), after
+the rest of this page.
+
+The application is a listener of 'request', as with `http.createServer(app)`: `server.listeners('request')` has
+it, and what wraps the listeners of a server finds it. @godaddy/terminus puts its health checks there; with no
+listener to wrap, their paths answered 404. While the application is the only listener it is called directly,
+without `emit()`; with others, or once it was removed, 'request' is emitted and the listeners run in their order.
+
+'connection' is emitted with the socket of each request, ahead of 'request', once something has listened for it:
+uWS gives JavaScript no object for a connection. stoppable, @godaddy/terminus, http-terminator,
+http-graceful-shutdown and the drain plugin of Apollo Server note each socket at 'connection' and each request at
+'request', to end the idle sockets at once and the others with their answers. Without the event they counted
+requests on sockets they had never seen, and kept every one: with stoppable the heap grew from 6 MB to 1,052 MB in
+400,000 requests (now it stays near 6 MB; Express has about 9), and none of them could end a request that
+outlasts its timeout. Such a socket closes with its response, has the response as `_httpMessage`, and one that a
+listener destroys closes its connection before the application is called.
+
+Whether something listens is noted when the listener is added ('newListener'), not asked at each request: to V8
+the listeners of an emitter are a dictionary, and to look there for a name that is not in it took about 130
+instructions per request, more than the rest of this together (see "What it costs").
+
+These programs end a server by ending its sockets, each when its answer is out. From a request that is answered
+uWS has no way to its connection; but of a server that closes it is one of the idle ones by then, so `destroy()`
+and `end()` of such a socket close the idle connections of that server on the next turn of the loop. `stop()` of
+stoppable with one connection that waits for its answer took 5,072 ms, the `keepAliveTimeout` that `close()`
+leaves such a connection, and takes 72 ms, as on Express (71 to 73).
+
 ### unref(), and a thread that ends
 
 An open listen socket is a poll handle on Node's loop, found by its descriptor and unreferenced like any handle. A
@@ -133,6 +162,25 @@ Outside a cluster, with `SCHED_NONE`, and per request on an open connection, not
 handover of round robin is Node's: the primary accepts, writes a message and passes the descriptor over the
 channel, the worker reads it. For many short connections the policy is the thing to change.
 
+The application as a listener, 'connection', and a request that has no `body` and no `route` until they are set
+(found with the same programs: `'body' in req` is how middleware asks whether a body parser has been there).
+`benchmark/express`, the layer over the addon, Node 26, gcc; instructions per request, median (min–max) of 15
+rounds in five runs before, and of 9 rounds in three runs for the other two:
+
+| | before | now | with a look into the listeners for 'connection' at each request |
+| --- | ---: | ---: | ---: |
+| text | 21,296 (21,260–21,355) | 21,292 (21,265–21,308) | 21,421 (21,384–21,427) |
+| middleware | 22,772 (22,746–22,785) | 22,830 (22,805–22,858) | 22,949 (22,896–22,966) |
+| params | 24,655 (24,566–24,720) | 24,733 (24,686–24,793) | 24,875 (24,732–24,917) |
+| post-json | 52,400 (52,283–52,789) | 52,518 (52,393–52,932) | 52,601 (52,498–52,913) |
+
+The smallest request costs what it did. The others cost 58 to 118 instructions more, 0.2 to 0.3 %, which for
+`params` and `post-json` is inside what the runs of one build differ by, and for `middleware` just outside. It
+came with `body` and `route`: a request gets them as new fields when they are set, as on node:http, and no longer
+has them from its constructor. V8 still keeps `route` in the object (`%DebugPrint`: 27 fields in the object, none
+outside it). Setting `req.params` ahead of `req.route` in the router, so that this store sees one hidden class,
+changed nothing (`middleware` 22,834) and was dropped. CPU time per request does not differ beyond the noise.
+
 A process that makes and closes 6,000 servers grows from 88 to 405 MB (before: from 86 to 374, on node:http from 82
 to 142): the addon frees no app before its thread ends, which is older than this work. Descriptors do not grow.
 
@@ -154,6 +202,10 @@ to 142): the addon frees no app before its thread ends, which is older than this
   addresses, errors (class, code, message, first line of the stack, fields and their order), the order of events,
   `close()` in every state, descriptors, `signal`, whether the process ends, unix sockets, worker threads. On Node
   22, 24 and 26.
+- **What ends a server by its sockets** (`tests/express/compat/scenarios`): `software/stoppable`,
+  `software/terminus`, `software/http-terminator`, `software/http-graceful-shutdown`,
+  `software/apollo-server-drain` and `api/server-connections`, each on Express over node:http and on this package,
+  plain and over TLS; what still differs there is in `tests/express/compat/known.js`.
 - **Memory and descriptors**: AddressSanitizer and UndefinedBehaviorSanitizer over these, the raw API's tests, the
   compatibility harness, and two fuzzers: one against a model of which connection is idle, busy or half asked
   (62,065 requests, 24,718 calls of the new functions from handlers, aborts and the filter: no difference), one in
@@ -192,7 +244,12 @@ to 142): the addon frees no app before its thread ends, which is older than this
 - An open WebSocket of an app given to `listen()` is none of the server's connections: `getConnections()` and
   `maxConnections` leave it out, and 'close' does not wait for it. On node:http it is one, whatever library serves
   it.
-- No 'connection' and no 'drop' event: no connection becomes a socket of Node (`tests/express/compat/known.js`).
+- 'connection' comes once for each request, not once for each connection, and the requests of one connection have
+  a socket object each: who counts connections by it counts requests in flight. No 'drop' event. No connection
+  becomes a socket of Node (`tests/express/compat/known.js`).
+- A socket that is ended after its answer, on a server that closes, closes all idle connections of that server,
+  not its own alone. http-terminator's answers do not say `Connection: close`: it asks that of sockets that name
+  their server (`socket.server`), which these do not.
 - Requests pipelined behind the one that is answered with `Connection: close` are dropped; the client asks again.
 - TLS session tickets: each worker has its own keys, so a client that comes to another worker makes a full
   handshake. node:cluster gives its workers common ones; an app of uWS has no way to set them yet.
