@@ -10,11 +10,14 @@ Now `pause()` stops the reading and nothing else. It holds until `resume()` or t
 client that sends as fast as it can, and over TLS. The layer uses it whenever a body is read too slowly, so that at
 most one read of the socket (512 KiB) waits in memory.
 
+An upload that is answered before it has come, as in `req.pipe(file); res.status(202).end()`, was lost: the file was
+empty. Now it comes whole, and is held back as any other (see "After the response").
+
 The change is in the core (`AsyncSocket.h`, `AsyncSocketData.h`, `HttpContext.h`, `HttpResponse.h` and one line of
-`WebSocketContext.h`), in `src/express/http.js` and in `docs/index.d.ts`, with a new `tests/flow.js`. uSockets is not
-changed. "The base" in this text is the tree before it (`c1aa8cc5`, submodule `1ebb4ea`). Machine: Intel Xeon E5-2696
-v3 (Haswell, 18 cores / 36 threads), Linux 6.12, shared and loaded. gcc 14.2 and clang 18. Node 22.23, 24.23 and 26.15;
-Bun 1.4.5.
+`WebSocketContext.h`), in the addon (`HttpRequestWrapper.h`), in `src/express/http.js` and in `docs/index.d.ts`, with a
+new `tests/flow.js`. uSockets is not changed. "The base" in this text is the tree before it (`c1aa8cc5`, submodule
+`1ebb4ea`). Machine: Intel Xeon E5-2696 v3 (Haswell, 18 cores / 36 threads), Linux 6.12, shared and loaded. gcc 14.2
+and clang 18. Node 22.23, 24.23 and 26.15; Bun 1.4.5.
 
 ## What was wrong
 
@@ -56,8 +59,9 @@ and requests that go on do not end a pause.
   Held requests gain by it too. A client that wrote 400 000 GETs at once and read nothing for 2 s was read until 8 MiB
   were held, and lost its connection after about 1500 answers (3 of 3). Now it gets all 400 000 (3 of 3).
 - The end of the response ends the pause (`markDone()`). Nobody can call `resume()` then: the response is gone for the
-  program. What is left of the body is read and dropped, or goes to `onData`, and then the next request is served. On the
-  base such a connection stayed unread until its timeout closed it. An upgrade to a WebSocket is such an end too.
+  program. What is left of the body is read and dropped, or goes to `onData` (which can have it held back again, see
+  "After the response"), and then the next request is served. On the base such a connection stayed unread until its
+  timeout closed it. An upgrade to a WebSocket is such an end too.
 - The writable event sends what the core holds before it calls `onWritable`, and does not look at what that returns:
   after a write that failed it comes again anyway. The documentation asked for `true` or `false`, and a handler that
   returned nothing, after ending the response, kept the next pipelined request waiting for ever.
@@ -99,11 +103,67 @@ submodule now does it.
 also while the response waits to be sent. `resumeUws()`, which called `pause()` and `resume()` to get the shared table
 right, is gone. `req.socket.pause()` and the reader of the body pause independently of each other, as before.
 
-The bound of 16 MB, at which the request is destroyed, stays where nothing can be held back: after the response is out.
-The response of uWS is gone with it, so there is no `pause()`. Node lets a handler read the rest of the body as slowly
-as it likes; here it has to keep up with the client within 16 MB.
+The bound of 16 MB, at which the request is destroyed, stays in one place: under Bun, once the response is out, where
+nothing holds a body back (see "After the response").
 
 A request whose whole body is in is read again although nobody took the body yet: else nobody would see the client leave.
+
+## After the response
+
+A program may answer an upload before it has come: `req.pipe(file); res.status(202).end()` accepts it early. Node
+drops the rest of a body at the `'finish'` of the response, a tick after the handler, and only when nobody reads it
+(`resOnFinish` in `_http_server.js`). The layer looked at it when the handler returned. A response that had ended by
+then ended the stream of the request with what had come of the body, which was nothing, and said that this was all: 0
+bytes and `'end'`, at any size, on the addon and on Bun. A response that ended later left the body to its reader, but
+nothing could hold it back: once 16 MB waited for a reader slower than the client, the request was destroyed as if the
+client had gone.
+
+Now the core can hold a body back after the response as well, until its last part has come, and the layer takes the
+body whenever the handler has touched the stream of the request: a listener, `pipe()`, `for await`, a body parser, also
+when it was attached after `res.end()` in the same tick. A handler that did not touch it costs nothing: the core reads
+the rest and drops it, as before.
+
+- **`req.onData(handler)`** is new in the addon. `res` is of no use once the response has ended, but `req` is until the
+  handler returns. So the body can be asked for there, and what the call returns, an object with `pause()` and
+  `resume()`, stays valid until the last part has come or the connection is gone. `res.onData()` is as it was, and the
+  last of the two calls counts.
+- **60 seconds.** A body that is paused after the response would keep its connection for ever when the reader stops for
+  good, because a connection that is not read does not tell that the client has left. Before the response that is the
+  program's business; after it nobody else would close it. 60 s are enough to work through one read (512 KiB) at 10 kB
+  a second, and each `resume()` starts anew. Express closes such a connection 5 to 6 s after the response, when nothing
+  moves on it.
+- **The next request** on the connection waits for the end of the body, which ends the pause if the reader did not.
+
+Compared with Express 5.3.0 on `node:http`: four ways to answer early with 100 bytes, 100 kB and 8 MB, with a
+Content-Length and chunked, and 27 handlers with three sizes. Every body that Express delivers comes here, too. A
+reader that is attached once the handler has returned, after the response, is too late: it finds the stream ended and
+empty. So it is with Express, but for one in `process.nextTick()`, which gets what has come by then (1000 bytes whole,
+65 kB of 8 MB). What else differs is older than this: `req.destroy()` and a failed `pipeline()` after the response do
+not close the connection, and `'end'` may come a tick earlier or later. 64 MB into a sink that is slower than the
+client, all after the answer, arrive whole with one read waiting at most.
+
+Under Bun, `Bun.serve` gives nothing more of a body once its response is complete, at any size. So the layer holds the
+end of the response back until the body is there, where the adapter reads the whole body anyway: up to 1 MB with a
+Content-Length, when the handler touched the stream. The client then gets its answer after its upload, not before it.
+A longer or a chunked body is lost there after an early answer: its stream stays open, without an `'end'` that would
+say that it was all (marked in `known.js`).
+
+| instructions per request, Node 26 | before | now | |
+| --- | --- | --- | --- |
+| GET of a text, the layer | 21 323 (21 293–21 357) | 21 331 (21 292–21 344) | 0.0 % |
+| POST of JSON, the layer | 52 508 (52 316–53 379) | 52 513 (52 249–53 488) | 0.0 % |
+| POST of JSON that is answered and not read | 19 849 (19 731–20 186) | 19 787 (19 767–19 854) | −0.3 % |
+| the same, read as a stream, then answered | 38 698 (38 480–39 894) | 39 346 (39 221–39 422) | +1.7 % |
+| the same, answered, then read | 29 424 (no body came) | 37 608 (37 484–38 113) | |
+| raw API, `res.onData()` | 12 167 (12 150–12 178) | 12 191 (12 166–12 209) | +0.2 % |
+| raw API, `req.onData()` against `res.onData()` | 12 167 (12 159–12 174) | 12 692 (12 683–12 704) | +4.3 % |
+
+The object that holds a body back costs 500 to 650 instructions, for a request whose body is read as a stream. It is
+made whenever the stream is read, since nobody knows in the handler when the response will end. The cycles per request
+are the same on the layer: 24.4 and 24.5 thousand for a text, 81.9 and 80.8 thousand for a POST of JSON (median of 16
+and 24 processes each). The raw POST took 6 % more cycles in this build, at the same number of instructions, and none
+more with the functions of both builds aligned to 64 bytes: that is where the linker put the code, and is dealt anew
+with every build.
 
 ## What `pause()` and `resume()` do, against the base
 
@@ -115,6 +175,7 @@ A request whose whole body is in is read again although nobody took the body yet
 | `resume()` without `pause()` | could take the events of another socket, started 10 s | does nothing |
 | `resume()` with held requests | read them | reads once they have gone on |
 | The end of the response | connection unread, closed after 10 s | ends the pause |
+| A body after the response | cannot be held back | `req.onData()` returns what holds it back, for 60 s at a time |
 | A closing connection | could end the process | does nothing |
 
 A program that never pauses gets the same bytes. Three things differ for it: what defect 7 and the return value of
@@ -208,21 +269,25 @@ These were measured on this change alone, before the sending of files came under
 
 ## Checked
 
-- `tests/flow.js`, new: 187 checks in 20 s, over TCP and TLS, with the clients in a thread of their own. A body held
+- `tests/flow.js`, new: 314 checks in 20 s, over TCP and TLS, with the clients in a thread of their own. A body held
   back once and after every part; `tryEnd()` with `onWritable`, an echo, a file and one large `write()`, paused before
   the response, while it waits and in `onWritable`, to clients that read at once and late; `pause()` and `resume()` in
-  every order and state; five requests and 16 MB of requests behind a paused one; connections that open, close and
-  upgrade; a client that leaves; the timeouts above. On the base 29 to 36 checks fail, by how fast the client is, and the
-  part about closing connections ends the process.
+  every order and state; `req.onData()` before and after the end of the response, with its pause at any time and the
+  next request behind it; five requests and 16 MB of requests behind a paused one; connections that open, close and
+  upgrade; a client that leaves; the timeouts above. On the base 29 to 36 of the first 187 checks fail, by how fast the
+  client is, and the part about closing connections ends the process.
 - `tests/tls.js`: the flood of 100 000 requests of defect U1 is now expected to be answered whole, as is a new burst of
   30 000 WebSocket messages; 24 checks of reads whose first half closes, shuts down or upgrades the connection.
 - `tests/express/security.js`: the case of a fast client and a slow handler is no longer marked as known on Node, and
-  the bound for a client that never reads is 4 MB (24 before). Four new ones: a 64 MB echo to a client that reads late, a
-  body read slowly once the response is out, a body that is paused while a file is sent, and a client that leaves while
-  its whole body waits. `tests/express/compat` has a new scenario, `patterns/body-echo-read-late`: an echo of 48 MB with a
-  Content-Length, which the base cuts every time.
-- `uWebSockets/tests/HttpResponse.cpp`: a 64 MB echo, and a file that is sent while the upload is paused, with a request
-  pipelined behind each, to a client that reads nothing at first.
+  the bound for a client that never reads is 4 MB (24 before). Eight new ones: a 64 MB echo to a client that reads
+  late, a body read slowly once the response is out, a body that is paused while a file is sent, a client that leaves
+  while its whole body waits, three of uploads that are answered at once (small ones, long ones, and one that is read
+  slowly afterwards), and a request that its reader destroys. `tests/express/compat` has two new scenarios:
+  `patterns/body-echo-read-late`, an echo of 48 MB with a Content-Length, which the base cuts every time, and
+  `patterns/early-answer`.
+- `uWebSockets/tests/HttpResponse.cpp`: a 64 MB echo, a file that is sent while the upload is paused, and an upload that
+  is answered first and then paused over and over, also in its last part, with a request pipelined behind each, to a
+  client that reads nothing at first.
 - Old against new: random connections of 1 to 12 requests (GET, HEAD, POST, PUT; bodies by length and chunked, in random
   pieces; seven ways to answer, at once and later; clients that read fast, slowly and late), none of them pausing. The
   status, the headers and the bodies of every answer and how the connection ended were compared. 13 500 connections,
@@ -252,9 +317,10 @@ gives no more of a body once its response is complete. Reading on before that wo
 behind the body while the response is still sent, and Bun closes such a connection: a 32 MB answer arrived as 2.6 MB
 (`bun-parity.md`, fifth round). So the three cases of `security.js` and `patterns/body-echo-read-late` pass under Bun
 (3 of 3 runs; plain and TLS), `held()` of `flow.js` runs there with a bound of 4 MB, as Bun hands over what it has read
-in larger parts, and the layer has the same rule for both engines. The rest of `flow.js` is skipped under Bun:
-`tryEnd()` of `src/bun.js` takes all of its chunk at once, so the response ends there, and `Bun.serve` answers no request
-behind one that is pending.
+in larger parts, and the layer pauses an echo whose client does not read on both engines. The rest of `flow.js` is
+skipped under Bun: `tryEnd()` of `src/bun.js` takes all of its chunk at once, so the response ends there, and
+`Bun.serve` answers no request behind one that is pending. What the adapter lacks for an upload that is answered early
+is in "After the response".
 
 ## Not changed
 

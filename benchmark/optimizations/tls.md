@@ -12,7 +12,8 @@ It found two defects in our code and fixed them:
 
 It also found two defects in uSockets (upstream, not changed here, see "uSockets"): TLS drops input when uWS writes
 while uSockets hands over a full read buffer, and a request that comes with the client's `close_notify` in the same
-read is not answered.
+read is not answered. uWS no longer lets a buffer fill, so the first does not show any more (see
+[flow-control.md](flow-control.md)).
 
 The cost of the ten items over TLS is inside the spread in requests per second and server CPU, with gcc and with
 clang. In instructions it is +0.6 % (clang) to +1.8 % (gcc) for hello world, +0.5 % to +2.0 % pipelined and 0.0 to
@@ -61,12 +62,14 @@ What it covers:
 - Client certificates (Node only): with `ca_file_name` a certificate of that CA is given by `getX509Certificate()`,
   a request without one has none, and one of another CA is refused in the handshake.
 
-On Node 22, 24 and 26: `tls: 415 checked, 175 byte for byte as node:https, 19 cases different on purpose (×3 ways
-to send), known defects of uSockets shown: U2 U1, …, 0 failed`, in about 75 s. The 19 cases are those that
-`protocol.js` marks, for the same reasons. U1 and U2 are checked to still be there. When uSockets fixes one, the
-test says so on stderr and does not fail. On Bun: 79 checked, 31 cases left out with what Bun does instead (see
-"Bun"), in about 15 s. It also passed once with TLS 1.2 only (the rest ran on TLS 1.3), under ASan and UBSan, and
-built with clang.
+On Node 22, 24 and 26: `tls: 441 checked, 175 byte for byte as node:https, 19 cases different on purpose (×3 ways
+to send), known defects of uSockets shown: U2, …, 0 failed`, in about 90 s. The 19 cases are those that
+`protocol.js` marks, for the same reasons. U2 is checked to still be there. When uSockets fixes it, the test says so
+on stderr and does not fail. What U1 broke has to come whole: 100 000 requests in one write, and 30 000 WebSocket
+messages at once. 24 checks are of reads whose first half closes, shuts down or upgrades the connection
+([flow-control.md](flow-control.md) hands a read over in two halves). On Bun: 83 checked, 28 cases left out with what
+Bun does instead (see "Bun"), in about 15 s. It also passed once with TLS 1.2 only (the rest ran on TLS 1.3), under
+ASan and UBSan, and built with clang.
 
 A slow answer (20 ms) waits until no client has written for 20 ms. Without that, under load (12 cases at a time,
 under ASan), the server could close behind `Connection: close` while the client still wrote the request behind it.
@@ -122,9 +125,10 @@ uSockets is upstream's (`uWebSockets/uSockets`, `86097c4`) and was not changed. 
   rest of the read is dropped. The next read starts in the middle of a record, and the connection breaks
   (`WRONG_VERSION_NUMBER`). A build with prints in `ssl_on_data` showed 2580 bytes of input left before the
   hand-over and 0 after. 100 000 pipelined GETs (3.1 MB) in one write: 897 answers, then the connection closed.
-  Over TCP, 200 000 are all answered (and 400 000 hit the 8 MiB bound of item 02, as designed). The same path is
-  taken by any write during a large upload (an early answer, an echo of the body) and by a WebSocket pong while a
-  large frame comes in. A fix: in `ssl_on_data`, keep
+  Any write during a large upload (an early answer, an echo of the body) and a WebSocket pong while a large frame
+  came in did the same. uSockets still does it, but uWS does not get there any more: it hands a read over in two
+  halves, so the buffer never fills (`splitTlsReads()`, [flow-control.md](flow-control.md)). The 100 000 are all
+  answered, as 400 000 over TCP are. A fix: in `ssl_on_data`, keep
   `ssl_read_input`, its length and offset, and `ssl_socket` around the call of line 291, and set them back after
   it (or have the write and shutdown functions set them back instead of zeroing them).
 - **U2: a request and the client's `close_notify` in one read is not answered.** `SSL_read` returns
@@ -132,10 +136,12 @@ uSockets is upstream's (`uWebSockets/uSockets`, `86097c4`) and was not changed. 
   bytes read before it. Node answers such a request. A fix: take `SSL_ERROR_ZERO_RETURN` as `SSL_ERROR_WANT_READ`
   (hand over what was read), and let the `SSL_RECEIVED_SHUTDOWN` check of line 317 close.
 - **U3: a paused socket is read on** (`src/loop.c`, lines 355–365). When a read fills the 512 KiB buffer, the loop
-  reads the socket again at once, without looking whether the read callback paused it (uWS's `pause()` sets its
-  poll to no events). A client that sends faster than that is read to the end of what it sends: on loopback the rest
-  of a 10 MB body, 19 pieces, came into `onData` within 4 ms of `res.pause()` (14 ms over TLS). A fix: read again
-  only while the poll still asks for readable. Found with the Express layer (see the last section).
+  reads the socket again at once, without looking whether the read callback paused it (uWS's `pause()` takes
+  readable out of its poll). A client that sends faster than that was read to the end of what it sends: on loopback
+  the rest of a 10 MB body, 19 pieces, came into `onData` within 4 ms of `res.pause()` (14 ms over TLS). uWS now ends
+  that loop itself, by giving it no socket back ([flow-control.md](flow-control.md)): what still comes is the rest of
+  the read. A fix: read again only while the poll still asks for readable. Found with the Express layer (see the last
+  section).
 - `us_internal_ssl_socket_context_find_server_name_userdata` prints `finding <name>` to stdout (line 539). It runs
   on every `domain()` and `removeServerName`.
 - `ssl_on_end` (lines 187–194) closes at once, as `on_end` does over TCP: a client that sends its last request and
@@ -261,15 +267,13 @@ it once empty. The 100 kB answer is AES-GCM (70 % in one function).
   A chunked HTTP/1.0 body: 400. `Expect: 100-continue` on HTTP/1.0: a 100 Continue is sent.
 - 1000 headers: 431. `OPTIONS *`: 400. `Transfer-Encoding: gzip, CHUNKED`: 400. A host with `<` in an absolute
   URL: taken. Two Host: the first is taken. A folded trailer: the request is answered before the trailers are read.
-- HTTP/1.0 without Host, an empty Host, a Host with spaces: 404 when the app has routes besides `any('/*')`. The
-  adapter makes a URL from Host and finds no route without one. A gap of the adapter.
 - A client that goes away during an answer by `tryEnd`: the adapter gives `Bun.serve` the whole answer at once,
   so it is done before the client goes away.
 - What needs the client's own records: Bun's TLS client works on the socket itself, so on Bun every case goes one
   way (as Bun's client makes the records), and one record per byte, and a request with `close_notify` or a FIN in
   one read, are left out.
-- `getBody()`: on the adapter it gives no body (a body is read by `onData`). `res.pause()` and `res.resume()` do
-  nothing there, so the count of paused bodies is not checked.
+- `getBody()`: on the adapter it gives no body (a body is read by `onData`). The 6 MB bodies are paused there too,
+  but that they were is checked on Node only.
 - The comparison with `node:https`: on Bun what uWS answers is checked against what it should answer.
 
 Gaps of the adapter over TLS, not covered by the test on Bun:
@@ -278,7 +282,7 @@ Gaps of the adapter over TLS, not covered by the test on Bun:
   apply to all names.
 - No `getX509Certificate()`. `ca_file_name` is given to `Bun.serve` as `ca`, but without `requestCert`, so no
   client certificate is asked for.
-- `ssl_ciphers` and `ssl_prefer_low_memory_usage` are ignored.
+- `ssl_prefer_low_memory_usage` is ignored.
 
 ## Not verified
 
@@ -289,7 +293,7 @@ Gaps of the adapter over TLS, not covered by the test on Bun:
 
 ## In CI
 
-`.github/workflows/build.yml` runs `node tls.js` behind the other tests. On Linux it takes about 75 s, mostly the
+`.github/workflows/build.yml` runs `node tls.js` behind the other tests. On Linux it takes about 90 s, mostly the
 6 MB and 7 MB transfers under three ways of sending. It has not run on macOS or Windows yet.
 
 ## The Express layer over TLS
@@ -371,8 +375,8 @@ size.
 | the same, 100 clients, per client | 52 KB | 122 KB | 82 KB | 240 KB |
 | `res.end()` of a `Buffer` of 100 MB, 1 client | 99 MB | 102 MB | 0 | 102 MB |
 | the same, 100 clients | over 6 GB, stopped | over 6 GB, stopped | 9 KB per client | over 6 GB, stopped |
-| an upload of 100 MB read at 1 MB/s, 1 client | 103 MB | 102 MB | 3 MB | 2 MB |
-| the same, 100 clients | over 5 GB, stopped | over 5 GB, stopped | 77 MB | 56 MB |
+| an upload of 100 MB read at 1 MB/s, 1 client | 4 MB | 4 MB | 3 MB | 2 MB |
+| the same, 100 clients | 123 MB | 126 MB | 77 MB | 56 MB |
 
 - An answer written in pieces is bounded over TLS as over TCP, and not by its size: the layer writes a piece once uWS
   has taken the one before. With the stream, a client that does not read costs about 70 KB more over TLS than over
@@ -381,16 +385,14 @@ size.
   uWS's buffer, over TCP as over TLS, so a client that does not read keeps a copy of the answer. node:https does the
   same (it encrypts all of it at once), node:http keeps a reference to the application's buffer. Over TLS the layer
   is as node:https.
-- An upload is taken whole, however slowly the application reads it, over TCP as over TLS. The layer pauses uWS when
-  the request holds more than its high-water mark, but uSockets reads on (U3). With 100 clients the server held 5 GB
-  after 4.6 s over TCP; over TLS, where decrypting is the limit, 0.6 GB after 2.6 s and 5 GB after 12.5 s. While
-  it reads a socket on, the loop does nothing else: a timer of 250 ms ran 4.3 s late over TCP and 6 s late over
-  TLS. U3 holds for the `pause()` that stops reading only (another task) as well.
-- An upload that the application answers while it comes in breaks over TLS. `req.pipe(res)` of 1 MB to 20 MB: every
-  connection closed after 200–800 KB of the echo (the client gets `ECONNRESET` or a `protocol_version` alert). Raw
-  uWS that writes back each piece of `onData` does the same over TLS and not over TCP: U1. Over TCP the layer's echo
-  fails now and then too (2 of 5 at 20 MB), for another reason (the 16 MB cut of a body that cannot be paused, see
-  the task of `pause()`). Express on node:http and node:https: 5 of 5 echoed.
+- An upload comes in as fast as the application reads it, over TCP as over TLS. The layer pauses uWS when the request
+  holds more than its high-water mark, and one read of 512 KiB waits at most: 132 MB for 100 clients at any time in
+  8 s, with no timer more than 35 ms late. Before [flow-control.md](flow-control.md) uSockets read on (U3) and the
+  upload was taken whole: 103 MB for one client and over 5 GB for 100, and a timer ran 4 to 6 s late.
+- An upload that the application answers while it comes in arrives whole: `req.pipe(res)` of 64 MB, 1800 of 1800 over
+  TCP and 180 of 180 over TLS ([flow-control.md](flow-control.md)), as with Express on node:http and node:https. Before,
+  every connection over TLS closed after 200–800 KB of the echo of 1 MB to 20 MB (U1), and over TCP it failed now and
+  then (2 of 5 at 20 MB).
 
 Clients that go away: 500 clients, 100 at a time, that leave a `res.sendFile()` of 100 MB or a stream after 256 KiB,
 or an upload after 1 MB. No file stays open (20 descriptors before and after), and the server answers after it.
@@ -466,13 +468,14 @@ What the adapter does differently over TLS, besides what "Bun" above lists:
 - `close()` of a server on a given `SSLApp` closes the idle connections; `closeAllConnections()` closes none.
 - `maxConnections` does nothing, over TCP as over TLS.
 - No client certificate: `req.socket.authorized` is false and `getPeerCertificate()` is `{}`.
-- `res.pause()` and `res.resume()` do nothing there, so the layer cannot hold back a body at all. A 100 MB upload
-  read at 1 MB/s is taken whole (1 client: 100 MB after 2 s; 100 clients: over 5 GB), over TCP as over TLS.
+- `Bun.serve` reads further ahead of a paused body, over TLS the most. Of 100 MB read at 1 MB/s the server held 8 to
+  9 MB at most over TCP and 10 to 18 MB over TLS; of 100 such uploads 314 to 353 MB and 487 to 644 MB (8 s, three
+  runs).
 
 ### Left
 
-- U1 and U3 are uSockets' and were not changed. Over TLS they make the layer unfit for large uploads that are read
-  slowly (U3, over TCP too) or answered while they come (U1).
+- U1 and U3 are uSockets' and were not changed. uWS does not run into them any more
+  ([flow-control.md](flow-control.md)).
 - An answer given whole keeps a copy per client that does not read, over TCP too (node:http keeps none). A piece
   at a time (a stream, `res.sendFile()`) keeps it bounded.
 - Not run: macOS, Windows and arm64; client certificates under a server name with a `ca_file_name` of its own;

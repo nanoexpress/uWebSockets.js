@@ -62,9 +62,10 @@ Now the parser stops at the end of a request whose response is pending (`PAUSEPT
 are held in a buffer of the connection (`HttpResponseData::held`). Once the response has ended, they are handled
 in the writable event that follows, not inside the call that ended the response, so that no handler runs inside
 another one's `end()`. They are handled one at a time and in order. What is held is bounded. Above 16 KiB the
-socket is polled for writable only, so that the kernel buffers the rest and the client is slowed down. Because
-uSockets reads on in its read loop whatever the poll says (see "uSockets" below), a hard bound of 8 MiB
-(16 × the receive buffer) closes the connection.
+socket is not read on, so that the kernel buffers the rest and the client is slowed down. What has been read by then
+adds one or two reads of 512 KiB. A hard bound of 8 MiB (16 × the receive buffer), which closes the connection, stays
+behind that: a fast client reached it as long as uSockets read on in its loop whatever the poll said (see "uSockets"
+below).
 
 A request whose answer is given in its handler (synchronous pipelining) takes the same path as before: the parser
 goes on in the same read. Bodies (Content-Length and chunked, in any pieces), `onAborted`, `onData`,
@@ -113,7 +114,8 @@ Memory, the worst case per connection:
   of them, never allocate.
 - `req.getHeaders()` in the addon builds its array of the first 100 headers on the stack, as before, and adds the
   rest one by one.
-- Held pipelined requests (02): 16 KiB before reading slows down, 8 MiB at most.
+- Held pipelined requests (02): 16 KiB before reading stops, and the one or two reads of 512 KiB that were on their
+  way.
 
 ## 05: the request target
 
@@ -459,7 +461,8 @@ Not changed here:
 uSockets is upstream's and was not changed. Found on the way:
 
 - `read_more` in `loop.c` reads on as long as a read fills the 512 KiB buffer, whatever the socket's poll says, and
-  timers wait meanwhile. So a poll change cannot stop reading: 02 needs its hard bound because of this.
+  timers wait meanwhile. So a poll change alone cannot stop reading, and 02 got its hard bound. Now uWS ends that
+  loop by giving it no socket back ([flow-control.md](flow-control.md)).
 - A write that falls short polls for readable again, also on a socket that asked for writable only.
 - The poll event constants are not public. `AsyncSocket.h` names its own.
 - `on_end` closes a half-closed socket at once, so a client that sends its last request and shuts down its side gets
