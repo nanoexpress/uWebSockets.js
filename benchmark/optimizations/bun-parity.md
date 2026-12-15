@@ -1,0 +1,1663 @@
+# Bun adapter parity (`src/bun.js`)
+
+What an application sees when the same uWS code runs on Bun (the adapter `src/bun.js` over `Bun.serve`)
+and on Node (the native addon), what the adapter now does about it, and what it cannot do.
+
+Four rounds. The first took the API as it was at `04b10e7f`. The second, on `d7fb6fd7`, took the
+eight methods that the Express layer now sends nearly every response and reads every request through:
+`respond()`, `writeHead()`, `writeInterim()`, `omitDate()`, `getHeaders()`, `getFullUrl()`,
+`getBody()` and `etag()`. The adapter's side of them was written against the adapter as it was before
+the first round. They now go through the same rules as `writeStatus()`, `writeHeader()` and `end()`:
+one check of a status, one of a header value, one way to make the `Response`, one framing rule.
+The third, on `f762d462` and then `a605ab3b`, followed the HTTP/1.1 items of the core (`http-protocol.md`)
+and `uWS.readFile()`. The fourth (below, "Fourth round") is on `c1aa8cc5` with the tree `e64b7205` on
+top of it (the addon's `res.respondWithETag()` and the layer's use of it, not a commit yet): the addon
+now writes a lone surrogate as U+FFFD, sends CR, LF and NUL in a header value as spaces, throws a
+RangeError for what is no status, checks the receiver and the arguments of every method
+(`tests/api.js`), cuts a body to the length it announced, takes any token as a method and skips empty
+lines before a request line. The known differences, the difference table and the native defects were
+checked again against that addon, by the suites that test them and by the probes of the appendix; the
+sections of the earlier rounds keep what they measured then, with a note where the addon has changed
+since. The adapter follows the addon where Bun lets it, takes `respondWithETag()`, and the Express layer
+gets its lines for Bun (`closesConnection()`, `beginWrite()`).
+
+Tools: Bun 1.4.5 (`a7733435`), Node 26.15.0 (the suites also on 24.23.0 and 22.23.5), the addon built
+from the tree of each round. Bun's sources for the claims about its router: `src/runtime/server/mod.rs` and
+`packages/bun-uws/src/HttpRouter.h` of Bun 1.4.5.
+
+## Known differences on Bun
+
+For the user documentation: what `Bun.serve` decides and the adapter cannot change, one line each, as of
+Bun 1.4.5 and the addon of `e64b7205`. Each was checked by an experiment (the tables below name it); the
+ones checked again in the fourth round with `head-now.js` (appendix) say so.
+
+Requests, decided by Bun before the application runs:
+
+- The target is normalized: dot segments, `%2e` and backslashes are resolved (`/public/../admin` is served as `/admin`), and bytes over 0x7f are served percent-encoded (one that is no UTF-8 as `%EF%BF%BD`); the addon serves the target as sent, and answers 400 to such bytes (fourth round: `GET /\xff` gets 400 there, 200 on Bun).
+- Methods: Bun takes the 36 methods it knows, in upper case. Any other token of letters and `-` (`FOOBAR`, `get`, `Post`) closes the connection without an answer, and one with other characters (`BAR!`, `X1`, `GET_PARAMETER`) gets 400; the addon hands every token to the application (fourth round: `BAR!` and `X1` reach `any()` there). `CONNECT host:443` gets 400 and the connection closed on both engines (Bun adds a `Date` and `Content-Length: 0`).
+- Empty lines before a request line get 400; the addon skips them (fourth round).
+- A DEL (0x7f) in a header value is taken; the addon answers 400 (fourth round).
+- An absolute URL (`GET http://host/path`) is routed on its path as on the addon, but `getFullUrl()` is that path and query: Bun puts the Host header's host in place of the target's.
+- A request pipelined behind one whose answer is not sent yet closes the connection without an answer to it or to those behind it; the addon answers them in order.
+- HTTP/1.0 is served, but `isAncient()` is always false, the connection closes after every answer (also with `Connection: keep-alive`), a 1.0 request with `Expect: 100-continue` gets `100 Continue`, and a chunked 1.0 body gets 400.
+- A head of more than 198 header lines gets 431; the addon takes 1000. Both answer 431 above 16,384 bytes.
+- `OPTIONS *` gets 400; the addon serves it with `getUrl()` `*`.
+- Two `Host` headers are served, the URL with the first, `getHeader('host')` with both joined by `, `; the addon answers 400. An absolute URL whose host has a character a host may not have (`http://exa<mple.com/`) is served; the addon answers 400.
+- `HTTP/1.2`, `HTTP/2.0`, a bare LF as a line end and a request line with a space too many get 505; the addon answers 400.
+- `Transfer-Encoding: gzip, chunked` gets 400; the addon takes it.
+- A chunked body with trailers is answered before the trailers are read, which then get a 400 of their own, also those the addon refuses before the handler.
+- A GET, HEAD or TRACE request has no body: Bun drops it, and `onData()` gets one empty last chunk (the adapter warns once).
+- `forEach()` and `getHeaders()` give the headers in Bun's order, and a header sent twice as one value joined by `, ` (`; ` for `Cookie`), which `getHeader()` gives too; the addon gives each line in order, `getHeader()` the first.
+- `getBody()` gives `undefined` for a request with a body until `onData()` reads it: Bun reads every body after the head.
+
+Responses, written by Bun:
+
+- The reason phrase is Bun's: `writeStatus('202 Accepted Thing')` sends `202 Accepted`, an unknown code Bun's text (`299 HM`).
+- Header names that Bun writes are in lower case, all headers are in Bun's order, and several values of one name go as one line joined by `, `, except `Set-Cookie`.
+- A body without a `Content-Type` gets Bun's (`text/plain;charset=utf-8` for a string, `application/octet-stream` for bytes); the adapter sends pages (a body that starts with `<`) and bodies in parts without one, as the addon does.
+- The framing is Bun's: a `Transfer-Encoding` of the application is dropped from a body given whole, which goes with its length (a coding such as gzip that the application applied is then not announced), and a `Content-Length` of the application from a body written with `write()`, which goes chunked (`tryEnd()` with the total keeps a length). A body begun with `beginWrite()` that ends without data goes with `Content-Length: 0`; the addon sends an empty chunked body.
+- A `Content-Length` of the application that is not the length of the body is replaced by that length; the addon sends it as given (fourth round: `Content-Length: 3` and `end('hello')` send 3 and five bytes there).
+- An answer to GET without a body (`endWithoutBody()`, `endWithoutBody(n)`, `respond(status, lines)`) says `Content-Length: 0`; the addon sends the length it is given, or none and keeps the connection (fourth round: `endWithoutBody(5)` sends 5 there, 0 on Bun).
+- Every answer to HEAD says a length or `Transfer-Encoding: chunked`. The adapter says `Transfer-Encoding: chunked`, which promises no length, where none is known (`endWithoutBody()`, `respond(status, lines)`, a body in parts), and Bun says `Content-Length: 0` for `end()` without a body; the addon then says neither (fourth round).
+- A 204 drops a `Content-Length` of the application, also the one `endWithoutBody(n)` gives; the addon sends it, which RFC 9110 does not allow on a 204.
+- `writeInterim()` sends nothing: `Bun.serve` cannot write a 1xx ahead of the response.
+- `omitDate()` works on HEAD only: Bun writes a `Date` on every other answer (one of the application's replaces it).
+- A request that asks to close (`Connection: close`, HTTP/1.0) is closed after its answer, which does not say `Connection: close` (the addon's `respond()` and `writeHead()` say it); for HTTP/1.0 no form of the request tells the adapter. The Express layer says it where it has read the request's headers.
+- `close()` resets the connection (ECONNRESET) where the addon ends it with a FIN; to HEAD, which Bun answers without a look at the body, no answer goes and the connection is closed after up to 4 seconds, Bun's shortest timeout.
+- The head goes out with the first part of the body, not before: `writeHead()` and an empty `write()` send nothing until there is data or an end (the addon sends the status line and the headers so far).
+
+WebSocket:
+
+- A message over the size limit gets a close frame 1009 from Bun (the addon drops the connection, 1006), and its fragments are dropped with it, not closed one by one.
+- `dropped()` is called for `send()` but not for a message of `publish()`, which Bun publishes natively.
+- During the subscription events of a closing socket, `numSubscribers()` no longer counts it; a message published right before a hard `close()` is delivered (the addon drops it); the reason text of a 1006 close is Bun's (`""`).
+
+Files (`uWS.readFile()`), decided by Bun's `fs`:
+
+- The nanoseconds of the four times in the stat are taken from Bun's milliseconds, which is all Bun gives: they are within about 0.12 µs of the addon's. The other numbers are the same.
+- An error is the one Bun's `fs` gives for the step (stat, open, read): the addon's `code`, `errno` and `syscall`, but the properties in Bun's order and no `stack`; the empty path and a read that fails have no `path`, and a path longer than 4,096 bytes gets `ENAMETOOLONG` from `open`, without a `syscall`.
+- Async hooks see no `uWS.readFile` resource, as Bun runs no async hooks; `AsyncLocalStorage` keeps the store of the call, as on the addon.
+
+TLS (`SSLApp`):
+
+- No `addServerName()`, `removeServerName()` or `missingServerName()`, and `domain()` gives the app itself, one router for every name: `Bun.serve` takes its certificates when it starts, `reload()` takes none, and nothing is told of a name it has no certificate for.
+- No `getX509Certificate()`, and a client certificate is not asked for: `Bun.serve` gives a handler no certificate of the client, so asking for one (Bun's `requestCert`) would give the application nothing.
+- `ssl_prefer_low_memory_usage` is ignored. Bun's `lowMemoryMode` is the same OpenSSL mode, but nothing a client or the application sees tells it, so it is not passed on untested.
+
+Not on Bun: `H3App`, `filter`, `addServerName`/`removeServerName`/`missingServerName`/`domain` (one router), `adoptSocket`, app descriptors, and values shared between threads (`setString()` and the like).
+
+Left to Bun on purpose, for their cost (the adapter could change them):
+
+- An untyped string or bytes body that is not a page keeps Bun's `Content-Type`: sending every untyped body without one costs +55 % per request (a direct stream).
+- A request body of up to 1 MB with a `Content-Length` comes in one `onData()` call once complete, and an upload aborted before its end delivers none of its data: reading every upload in parts is slower.
+- `respond()` and `writeHead()` do not say `Connection: close` to a client that asked to close: reading its header makes Bun build the request's `Headers` for every answer, +14 to +17 % per `respond()`. The Express layer, which reads them for most answers anyway, says it on Bun where it has.
+
+Kept on purpose for other reasons (the adapter could change them):
+
+- Body chunks (`onData()`) and a body collected whole (`collectBody()`) can still be read after the callback; the addon detaches them when it returns (a collected body only when it came in one piece), so a chunk kept without a copy reads as empty there. Detaching them on Bun too would turn that missing copy into lost data on both.
+
+No longer differences (fourth round; each has an engine check): a lone surrogate goes as U+FFFD on both, and
+`etag()` of such a string is the same (the addon wrote WTF-8 before); CR, LF and NUL in a header value go as
+spaces on both; what is no status throws the addon's RangeError on both; an empty `write()` begins no body on
+both, so a body given to `end()` after it goes with its length (the adapter started chunks).
+
+## The difference table
+
+Status: **removed** (the test in `tests/engines.js` that covers it, passes on both engines, fails on the
+adapter as found), **cannot** (the experiment that shows it), **layer** (diff below), **native**
+(reproduction below), **addon bug** (the addon is wrong, the adapter right).
+
+### From the raw comparison (section 1 of the task)
+
+| Difference | Status | Evidence |
+|---|---|---|
+| `content-type` added by Bun | partly removed: pages (body starting with `<`) and bodies in parts go out untyped; other untyped bodies keep Bun's type | `wire: a page without a content-type has none`, `wire: a page in bytes`. Untyped on every body costs +55 % per request (a direct stream; below) |
+| status text | removed for the code (100–999, was: 200–599 only, then a throw); the text is Bun's: cannot | `wire: the status ${code}`. Experiment: `statusText` in the init, `Response.json(null, s)`, a clone with a new init: Bun writes its own phrase in every form |
+| framing (length/chunked) | removed where it was wrong (lost length of parts, wrong `Content-Length: 0` on HEAD); the rest: see the rule | `wire: write() and end()`, `wire: beginWrite() and end()`, `wire: tryEnd() in parts has the length`, `wire: tryEnd() with another total has all parts`, `wire: HEAD has a date, and no length it was not given` |
+| header order, spelling | cannot | `Headers` in every form (record, pairs, `Headers`) is reordered and lower-cased by Bun; `Content-Length`/`Date` are written by Bun's C++ |
+| duplicate headers joined (response) | cannot (except `Set-Cookie`) | `Headers.append` joins; pairs and records the same |
+| duplicate headers joined (request), `getHeader()` of a header sent twice | cannot | `request.headers` (and `toJSON()`, `entries()`, `getAll`) only exposes the joined value; `getAll` is `Set-Cookie`-only |
+| `forEach` order | cannot | as above: no form keeps the order received |
+| `Connection: close` echoed | removed: `end(body, true)` wrote it also where the client had said `Connection: close`, where the addon leaves it out (uWS: a request `connection` header of 5 characters) | `wire: Connection: close where the client has not said it`; raw class `connection header added` 86 → 0 |
+| `close()` resets the connection | cannot after the head was sent; before it: FIN on both | Bun ends a stream with an error by RST; `controller.end()` sends a well-formed end; there is no half-close. `wire: close() on HEAD` |
+| the empty topic throws | removed | `ws: the empty topic` |
+| the 1006 close reason | cannot | the reason text is Bun's (`""`) |
+| `onAborted` only on the adapter (37 seeds) | removed: answers in parts that have no body (HEAD, 204, 304) reported an abort when Bun cancelled their stream | `wire: an answer without a body is not aborted`; raw classes `nothing / aborted` 339 → 9, `aborted / nothing` 138 → 43 (races of clients that close) |
+| 9 upgrade sessions answered differently | removed: header values Bun refuses threw out of `upgrade()` (connection reset) | `ws: a line end in a header value of the upgrade` |
+| 249 requests: the addon closes, the adapter answers 404 | mostly removed: unknown and lower-case methods (`FOOBAR`, `get`) reached the adapter as `GET` through a second registration of a `ws('/*')` route, and are now closed by Bun as the addon closed them then; the 24 left by the first round are removed in the second ("The 24 requests" below). Since `c1aa8cc5` the addon hands every token to the application, so these are answered there and closed on Bun: cannot (known differences, "Methods") | raw class `no answer on the addon (FIN), answered on the adapter` 1,276 → 24 → 0; compat `patterns/methods-invalid` 30 → 17. Related addon defect: native repro 10, fixed since |
+| a Host header that is not a host changed the path: with `Host: ?`, `GET /public/xx/admin` ran the handler of `/admin` (security review R2) | removed: the path is the whole of `request.url` where Bun gives the path alone; served where the addon answers 400 (listed) | `wire: a Host header does not change the path`. All Host forms: below the appendix's `bl-raw-target.js` |
+| the target normalized: `/public/../admin`, `/%2e%2e/admin`, `/public\..\admin` reach `/admin` (R3) | cannot | `bl-raw-target.js`: `request.url` is `http://x/admin` for all four; no form of the request gives the target as sent, except a Host that is no host and `node:http` on Bun (+92 % per request) |
+| R10: a `maxPayloadLength` per WebSocket route; `collectBody()` reading all of a large body before its 413; `pause()`/`resume()` doing nothing | removed (before the review reached this tree) | `ws: each route has a limit of its own`, `wire: collectBody() over the limit`, `wire: a body that pauses for 13 seconds`. The same three sent by a raw client to both engines: 1 MB to a 1024 route is not delivered on either engine (the addon closes 1006, the adapter 1009); a 100 MB upload to `collectBody(1024)` gets its 413 after 2.6 MB (addon) and 6.5 MB (adapter), rss +1 MB on both; no data while paused on both |
+| `PROPFIND`/`QUERY` etc. dropped where `any('/*')` and other routes are both registered (also on the adapter as found) | removed | `wire: any('/*') is for rare methods, too`. Cause: Bun registers the fetch fallback only for the methods that have no route, and only knows nine; the adapter gives `/*` a function route, which Bun registers for every method it knows |
+| a body with HEAD, with 204 | addon bug, fixed in the third round | native repro 6 |
+| `getMethod()` lower-cases in place | addon bug, fixed in `c1aa8cc5` | native repro 4 |
+| `getQuery(key)` decodes in place | addon bug, fixed in `c1aa8cc5` | native repro 5 |
+| `WebSocket.getRemoteAddressAsText()` empty | addon bug, fixed in `c1aa8cc5` | native repro 11 |
+| an empty `write()` before `end(body)` (found in the third round: 230 requests): the addon ignores it and sends the body with its length, the adapter of the third round started chunks | removed in the fourth round: the layer begins its bodies in parts with `beginWrite()` (applied, "Needs the layer"), and the adapter ignores an empty `write()`, as the addon and the adapter of `c1aa8cc5` do | `wire: an empty write(), then end() with a body` (a guard: `end()` in a later tick, where Bun has the head); raw class `framing: length / chunked`, all 230 with only empty writes before `end()` |
+| a body chunk of `onData()`, or a body `collectBody()` got in one piece, read after the callback (found in the third round) | not removed, a decision: the addon detaches them when the callback returns, the adapter keeps them; detaching them would make a missing copy lose data on Bun too. The addon detaches the last chunk too, where its documentation asks for a copy only of the others: native repro 16 | `c16-detach.js` (appendix); raw class `body`, 22 of 43 |
+
+### From the Express layer on Bun (section 2)
+
+| # | Difference | Status | Evidence |
+|---|---|---|---|
+| 1 | bodies in parts lose their `Content-Length` (10 scenarios) | removed | compat: all express-session scenarios, passport-local, lusca, connect-flash now equal; `wire: tryEnd() in parts has the length` |
+| 2 | HEAD without `Date`, `Content-Length: 0` on a streamed HEAD | removed (date); a streamed HEAD says `Transfer-Encoding: chunked` (cannot: Bun sends one of the two) | `wire: HEAD has a date, and no length it was not given`; compat `patterns/head-requests` 9 → 2 differences |
+| 3 | default `Content-Type` on untyped bodies | partly removed (pages, parts); see row above | compat `express-fileupload`, `on-headers-order`, `passport-callback`, `proxy-events-errors`, `end-twice` keep it: plain-text bodies |
+| 4 | reason phrases | cannot | compat `response-helpers`, `statuses-forms` (31 → 9), `cors-dynamic`, `on-headers` |
+| 5 | several values joined | cannot | `response-helpers`, `route-chaining`, `set-cookie-forms` |
+| 6 | socket destroyed after the head: ECONNRESET | cannot | `errorhandler`, `finalhandler`, `errors-in-streams` |
+| 7 | bodies up to 1 MB whole; an aborted upload delivers nothing | not removed, for cost: the `WHOLE_BODY_LIMIT` decision of the earlier report (reading every upload in parts is slower); the abort is reported | `abort-upload`, `abort-upload-json` |
+| 8 | target normalized | cannot | `url-forms`, `path-raw-bytes`. `request.url` is normalized in Bun's C++ before JS |
+| 9 | request header order | cannot | `proxy-basic` |
+| 10 | a throw in a data listener: unhandled rejection | removed | `wire: an error thrown in onData()` |
+| 11 | JavaScriptCore's `JSON.parse` messages | cannot (the engine) | `builtin-parsers`, `keepalive-after-errors` |
+
+### From the author of the Express core (section 3) and the second message
+
+| Case | Addon | Adapter as found | Adapter now | Status / Express tests |
+|---|---|---|---|---|
+| `writeStatus('700 Custom')` | `700 Custom` | RangeError, no answer or a dead process | `700 HM` | removed (code), text cannot. Won back: `res.status` "should set the response status code to 700", "… 800", "… 900" |
+| every throw after a state change (`end`, `tryEnd`, `write`, `endWithoutBody`, `upgrade`, `close`, stream callbacks, `onData` handlers) | answer or error to the caller | request left without answer; `upgrade()` reset | the `Response` is made before any state changes; refused header values are sent with spaces for CR/LF/NUL (a name Bun refuses is left out with one warning); a throw in `onData` is reported as uncaught, as on the addon | `wire: the status ${code}`, `wire: a line end in a header value`, `ws: a line end in a header value of the upgrade`, `wire: an error thrown in onData()`, `wire: what is no data is refused` |
+| dot segments | raw URL | normalized | normalized | cannot (above). Express tests left: `express.static` ×4, `downloads` "GET /files/../index.js should respond with 403" |
+| GET with a body | `got: hello` | empty, silent | empty, one warning | cannot: Bun gives no body for GET/HEAD/TRACE (`request.body` is `null`, the bytes are discarded). Left: `middleware.basic` "should behave like connect" |
+| `write()` then `end()` | chunked | `Content-Length: 2` | chunked | removed. `wire: write() and end()` |
+| `Transfer-Encoding` written by the app | sent together with `Content-Length`, body not chunk-framed (invalid); since the third round the header alone, the body in chunks | dropped | dropped, Bun's framing | addon bug (native repro 7), fixed; Bun's framing of a whole body stays (known differences). Won back: `res.send` "when Transfer-Encoding header is present should still generate an ETag". Left: `res.send` "should not add Content-Length header if Transfer-Encoding header is equal to chunked/compress/deflate/gzip": cannot: Bun sends `Content-Length: 0` for every empty body, a stream included, also after `flush()` (a direct stream that writes nothing, flushed or not, then ends) |
+
+Express's own suite on Bun: 1245 passed / 16 failed as found, 1249 / 12 now; no test lost. The 12 left:
+the 5 dot-segment tests, `middleware.basic`, the 4 Transfer-Encoding tests above, and
+`acceptance/cookie-sessions` ×2, which fail on Node in this tree too (the layer).
+
+Fourth round, on the tree `e64b7205`: 1247 passed / 14 failed with the adapter of `c1aa8cc5`, 1251 / 10
+with this one, 1261 / 0 on Node 26. Won back: `res.status` 700, 800 and 900 (the status above 599) and
+`res.send` "when Transfer-Encoding header is present should still generate an ETag". The 10 left are all
+Bun's: the 5 dot-segment tests (Bun normalizes the target), the 4 Transfer-Encoding tests (Bun sends
+`Content-Length: 0` for a stream that ends without data) and `middleware.basic` (Bun drops the body of a GET).
+
+### The eight methods (second round, base `d7fb6fd7`)
+
+"As found" is the adapter of `d7fb6fd7`: the first round's fixes, and the eight methods as they were
+written against the adapter before it. Tests are in `tests/engines.js`, under "respond(), writeHead(),
+writeInterim() and omitDate() answer as writeStatus(), writeHeader() and end() do".
+
+| Method, input | Addon | As found | Now | Status, evidence |
+|---|---|---|---|---|
+| `respond()` with status 600, 700, 999 | the code | a `RangeError` from `new Response()`, no answer | the code (Bun's text) | removed: `respond: the status ${code}` |
+| a value with CR, LF or NUL in the lines | sent as written (a lone LF splits the line); since `c1aa8cc5` as spaces | Bun refuses it: a throw, no answer | a space, as `writeHeader()` does | removed: `respond: values in Latin-1, a NBSP kept, a CR, LF or NUL in a value does not end the head` |
+| a value that ends in NBSP (0xa0) | kept | cut (`trim()`) | kept: Bun trims only spaces and tabs | removed: same test |
+| status and lines as bytes, bytes over 0x7f | as they are | as they are | as they are | guard: `respond: status and lines as bytes` |
+| a call that throws: a body that is no data, a line beyond Latin-1 | throws, nothing taken | the status and the lines are kept and sent by the next call; `{}` as a body was sent as `[object Object]` | throws, nothing taken: status, lines and body are read before any is kept | removed: `respond: a call that throws takes nothing` |
+| HEAD, lines with `Content-Length`, no body | that length, a `Date` | that length, no `Date` | that length, a `Date` | removed: `respond: HEAD keeps the length it is given, and has a date`. In the merge, `endWithoutBody()` added `Transfer-Encoding: chunked` beside it, and Bun then drops the length: it now adds that only where the app gave neither |
+| `omitDate()` | no `Date` | ignored | no `Date` on HEAD; on other answers cannot (Bun's) | guard: `respond: omitDate() on HEAD` |
+| HEAD with a body | the length and the body (defect 6) | the length | the length | guard: `respond: HEAD with a body has its length` |
+| 204 without a body; 304 with the application's length | no length; that length | the same | the same | guards: `respond: 204`, `respond: 304 keeps its length`. A 204 with the application's `Content-Length: 0`: Bun leaves it out (cannot) |
+| a GET answered without a body | neither length nor chunks, the connection kept: the client waits | `Content-Length: 0` | `Content-Length: 0` | addon bug (defect 14); respond pass of the raw comparison: `framing: none / length` |
+| `closeConnection` | `Connection: close` once, closed | the same | the same | guards: `respond: closeConnection says it once and closes`, `… with a Connection field of the app` |
+| a request with `Connection: close` | `Connection: close` in the answer, closed | closed, not said | closed, not said | not removed, for its cost: reading the request's `Connection` makes Bun build the request's `Headers` for every answer, +14 to +17 % per `respond()` (Timings); the layer says it for Express where it has read the request's headers (applied in the fourth round). Guard: `respond: a request that asks to close is closed` |
+| `writeHead(…, true)`, then `end(…, true)` | `Connection: close` once | `Connection: close, close` | once | removed: `writeHead: closeConnection, then end() told to close` |
+| an HTTP/1.0 request | `Connection: close`, closed | closed, not said | closed, not said | cannot: no form of the request tells the version |
+| `write()` after `writeHead()` | chunked | `Content-Length` (Bun's framing of a whole body) | chunked | removed: `writeHead: then write() and end()` |
+| `tryEnd()` in parts after `writeHead()` | the length | chunked | the length | removed: `writeHead: then tryEnd() in parts has the length` |
+| `writeInterim()` | sent | not sent, the arguments checked as the addon checks them | the same | cannot; guard: `writeInterim: what it refuses, and the response after it` |
+| a status after a status or a header; `respond()` after either | the first stays (a header has sent 200) | the last | the first | removed: `writeStatus: the first status stays, a header or a head writes 200`. Also for `writeStatus()`/`writeHeader()` |
+| HEAD: `write()`, then `close()`, in one callback after the handler returned | nothing sent, closed | the head sent, closed after up to 4 s | nothing sent, closed after up to 4 s | removed (the head); the delay cannot. `wire: close() after write() on HEAD, in a later tick`. The 24 requests below |
+| `getHeaders()`: a name sent twice, bytes over 0x7f | each line in order, Latin-1 | Bun's order, joined, Latin-1 | the same | guard for names, values and joins: `getHeaders: a name sent twice, values in Latin-1`; the order and the lines cannot (`request.headers` keeps neither) |
+| `getBody()`: a body that came with the head | the body | `undefined` | `undefined` | cannot: Bun reads bodies asynchronously. Guard: `getBody: a body that came with the head is all there, or not known yet` |
+| `getBody()`: a body after the head; no body; a target that is no view | `undefined`; empty, 0; `TypeError` | the same | the same | guards: `getBody: a body that comes after the head is not known yet`, `getBody: no body` |
+| `getBody()` of a GET with a body | the body | empty | empty, with the warning `onData()` gives | cannot: Bun drops the body |
+| `getFullUrl()` | as sent | normalized | normalized | cannot (R3) |
+| `etag()` | | | | the same tag for strings, bytes, views, `ArrayBuffer` and `SharedArrayBuffer` (`tests/respond.js` on both engines), and since `c1aa8cc5` for a string with a lone surrogate too (native defect 13, fixed: U+FFFD on both, `wire: a lone surrogate goes as U+FFFD, in a header value and in a body`) |
+
+Respond pass of the raw comparison: the plan of the same 400 seeds, with every `writeStatus()` +
+`writeHeader()` + `end()` answer made by `respond()` and every head by `writeHead()`. Of 60,000
+requests, 4,874 have no difference as found and 6,662 now. No server died either time. What is left
+is the same set of rows as in the first round's raw comparison, plus `framing: none / length`
+(defect 14).
+
+### The protocol items (third round, base `f762d462`)
+
+The items of `http-protocol.md`, each as the addon of `f762d462` now does it and as the adapter does
+it on Bun. "As found" is the adapter of `f762d462`: the one the second round started from, plus
+`isAncient()`. The tests named are in `tests/engines.js` (the last block of `engineParity()`: 6
+checks, 5 of which fail on the adapter as found) and `tests/protocol.js` on Bun. The experiments are described in the
+appendix ("Experiments of the third round"). At `a605ab3b` the submodule and the addon's HTTP code are
+the same; the native reproductions give the same output on its addon, and the raw comparison was run
+again against it (Evidence).
+
+| Item, input | Addon now | Adapter | Status, evidence |
+|---|---|---|---|
+| 01 a head in two reads with `Content-Length: 0`; requests behind `Connection: close` | answered once; nothing behind it read | the same | agree: `protocol.js` on Bun |
+| 01 a chunked body with a trailer | answered once the trailer is in | answered, then the trailer read as a request: 400 | cannot: Bun's parser |
+| 02 a request behind one whose answer is not sent yet | answered in order | the connection closed, no answer to any | cannot: a plain `Bun.serve` does the same ("pipelining"); the 7 such cases of `protocol.js` are Bun's. Requests answered at once, in one packet: in order on both |
+| 03 HTTP/1.0 | served; kept open on `keep-alive` where the length is known; no chunks, no 1xx; `isAncient()` true | served; closed after every answer; `isAncient()` false; `100 Continue` sent; a chunked 1.0 body 400. A body in parts goes without chunks, ended by the close, as on the addon | the version cannot: no form of a request on Bun tells it. As found, a 1.0 request without Host was routed on a wrong path (Bun gives its url as the path alone): removed, `getUrl: HTTP/1.0 without Host` |
+| 04 the size of the head | 431 above 16,384 bytes or 1000 header lines | 431 above 16,384 bytes (the same byte) or 198 header lines | the size agrees; the count cannot, `Bun.serve` has no option for it ("limits") |
+| 05 an absolute URL | routed on its path; `getUrl()` the path, `getFullUrl()` the target as sent | routed on its path; `getUrl()` and `getQuery()` the same; `getFullUrl()` the path and query | `getUrl()`: agree, `getUrl: the path of an absolute URL, any value of Host` (as found: a wrong path where the Host is no host). `getFullUrl()` cannot: Bun puts the Host header's host into `request.url` in place of the target's ("targets") |
+| 05 `OPTIONS *`; an absolute URL with `<` in its host | served (`getUrl()` `*`); 400 | 400; served | cannot: Bun's parser |
+| 06 any value of Host (`http://example.com`, `a b,c@d?e#f`, empty) | served, `getHeader('host')` as sent | the same | agree: `protocol.js` on Bun and the test above |
+| 06 two `Host` headers | 400 | served, the URL with the first, `getHeader()` both joined | cannot ("targets") |
+| 07 HEAD, `end(body)` or `tryEnd(body, total)` | the length of the body, no body | the same, `content-length` in lower case | agree. Raw class `a body sent with HEAD`: 7,555 against the addon of the second round, 0 now (the addon's fix) |
+| 07 HEAD, `write()` first | no framing header; the head is ended only by `end()` | `transfer-encoding: chunked`; as found, the head went out at `write()` | the header cannot: Bun sends a length or chunks to every HEAD, and `0` would be wrong. The head: removed, it now waits for `end()` (the 31 requests below) |
+| 07 HEAD, the application's `Content-Length` or `Transfer-Encoding`, then `write()` | that header alone | as found `transfer-encoding: chunked` in place of the length; with the second round's file also `chunked, chunked` (the adapter's value joined to the application's) | removed: `wire: HEAD with its own framing, then write()` |
+| 07 HEAD, `end()` without a body | no length | `content-length: 0` | cannot: Bun |
+| 07 `tryEnd()` in parts to HEAD, 204 or 304 | `[true, true]` at the first part, which ends the answer; HEAD says the total | `[true, false]`; the last part ended it | removed: `wire: tryEnd() without a body ends with its first part, HEAD says the total` |
+| 07 1xx, 204, 304 with a body | no body; the application's `Content-Length` kept | no body; a 204 drops the application's `Content-Length: 0` | agree but for the 204: cannot ("framing") |
+| 07 the application's `Content-Length`, then `end(body)` | the application's | the length of the body: the same unless the application's is wrong | cannot for a wrong one: Bun frames a whole body itself |
+| 07 the application's `Content-Length`, then `write()` | the application's, the parts as they are | chunked, the application's dropped | cannot: Bun drops a length from a stream ("framing"); `tryEnd()` with the total keeps one |
+| 07 the application's `Transfer-Encoding`, then `end(body)`; then `write()`; to HTTP/1.0 | chunked; chunked; left out, with the length | the length of the body; chunked; the length | the first cannot: Bun frames a whole body with its length and drops the header; the others agree |
+| 07 `respond()` or `writeHead()` with `Content-Length` or `Transfer-Encoding` in the header lines | the lines and its own framing too: `Transfer-Encoding: chunked` with `Content-Length: 5` and the body unchunked; two `Content-Length` | one framing, Bun's | addon bug: native repro 15 (item 07 covers `writeHeader()`, not the lines) |
+| 08 a listen socket closed twice, or after `close()` of its app | nothing done; `us_socket_local_port()` -1 | as found: `stop()` again; the port 0 | removed (`closedServers`): `listen: a socket closed twice, or with its app, has no port`; the case taken out of `notOnBun` in `protocol.js` |
+| 08 `H3App()` without options | an app | no `H3App` on Bun | cannot |
+| 09 answers that a client does not read | fewer than a quarter of 40,000 served | the same | agree: `protocol.js` on Bun |
+| 10 request framing: Content-Length forms (`5a`, `+5`, `5,5`), two lengths, a length with chunked, `xchunked`, `chunked, chunked`, `chunked, identity`, two Transfer-Encoding, bad chunk sizes and line ends, a CR alone | 400 before the handler, closed | the same, from Bun's parser | agree: `protocol.js` on Bun |
+| 10 `Transfer-Encoding: gzip, CHUNKED`; bad trailers | taken; 400 before the handler | 400; the request answered, then 400 | cannot: Bun's parser |
+| `isAncient()` | true for HTTP/1.0 | always false; throws once the handler has returned, as all of the request | guard: `isAncient: HTTP/1.1, and after the handler` |
+
+`tests/protocol.js` on Bun left 30 of its 98 checks out as found, each with what `Bun.serve` does
+instead. One was the adapter's: a listen socket closed twice. It now passes and is taken out, so the
+test checks 69 on Bun. The other 29 are Bun's (all in the table and the list above): 7 pipelining,
+5 HTTP/1.0, `HTTP/1.2` and `HTTP/2.0`, 2 header counts, 2 `OPTIONS *`, the `<` in a host and two
+Hosts, 5 trailers, `gzip, CHUNKED`, the bare LF, the 505 to a bad request behind a good one, `H3App`.
+
+Fourth round: `protocol.js` has 105 checks on Node (78 byte for byte as `node:http`, 23 different on
+purpose). On Bun 71 are checked and 34 left out: the 29 above and 5 that came with the addon of
+`c1aa8cc5`, all Bun's: two cases of empty lines before a request line (Bun answers 400, the addon skips
+them), two of a DEL in a header value (Bun takes it, the addon answers 400), and a method token
+`node:http` does not know (Bun closes the connection without an answer; the addon answers it). The last
+is the one added here: no form of a route makes `Bun.serve` hand such a request over with its method (a
+route of methods, as the adapter of `c1aa8cc5` had for `any()`, has it answered as a GET; "Methods" in the
+known differences).
+
+The addon also fixed what the first two rounds listed as its defects 6 (a body to HEAD, 204 and 304),
+7 (the application's `Transfer-Encoding` beside a `Content-Length`, for `writeHeader()`) and 12 (the
+crash of `close-all-connections`): see "Needs native code".
+
+### `uWS.readFile()` (third round, base `a605ab3b`)
+
+`a605ab3b` added `uWS.readFile(path, maxSize, callback)`: the stat of a file and, when it is a regular
+file of at most `maxSize` bytes, its bytes (`src/FileReader.h`, one job on libuv's thread pool). The
+adapter's version came with it: the same steps on Bun's `fs` (stat; then open without blocking,
+fstat, read, close), each a trip to Bun's thread pool. "As found" is that version. The comparison
+below makes the same 20,256 calls of both on the same files (appendix, "The readFile comparison");
+`tests/readfile.js` checks each engine against its own `fs` (125 checks on Node, 122 on Bun, both
+passing as found and now).
+
+| Input | Addon | As found | Now | Status, evidence |
+|---|---|---|---|---|
+| `this` in the callback | the callback (the addon calls it as its async resource) | `globalThis` (`undefined` in strict code) | the callback | removed: `readFile: three arguments, the callback as this` (fails as found) |
+| regular files of 0 B to 1 MB + 7 B, `maxSize` 0, the size ± 1, ± 0.5, `Infinity`, 2^53, 2^64, `Number.MAX_VALUE`, `-0`, `1e-300`; directories, symbolic links (to a file, to a directory, relative), FIFOs, `/dev/null`, `/dev/zero`, files of `/proc` (size 0: an empty `ArrayBuffer`); names beyond ASCII, with a newline, of 255 bytes, with a lone surrogate (both send U+FFFD) | | the same | the same | agree: the same bytes, the same 13 numbers of the stat that do not move with a read (all but the access time), on every call |
+| the nanoseconds of the times (`stat[14..17]`) | from the system | from Bun's milliseconds | the same | cannot: Bun gives the times in milliseconds only (a double: to about a quarter of a microsecond today); the largest difference measured is 121 ns. `tests/readfile.js` allows 1 µs on Bun |
+| a path, `maxSize` or callback of the wrong type (32 argument sets: `Buffer`, `URL`, `String` objects, symbols, `NaN`, `-1`, `-1e-300`, `'10'`, `10n`, `null`, a missing callback, a NUL byte, and their order) | a `TypeError` | the same message, in the same order | the same | agree |
+| a missing file, a dangling link, a path through a file, a name of 256 bytes, a loop of links, a file that may not be read, a directory that may not be searched | the error of Node's `fs` for the step (`stat` or `open`) | the error of Bun's `fs` for the step | the same | the same `code`, `errno`, `syscall`, `path` and `message`; the own properties in Bun's order (`code, path, syscall, errno`) and no `stack`: cannot, Bun's errors, which `tests/readfile.js` asks for |
+| the empty path; a path of more than 4,096 bytes | `stat ''` with `path: ''`; `ENAMETOOLONG` of `stat` | `stat` without a path; `ENAMETOOLONG` of `open`, no `syscall`, the path cut in the message | the same | cannot: Bun's `fs.stat()` gives these |
+| a read that fails (a file of `/sys` that refuses: `/sys/class/net/lo/speed`, `EINVAL`) | the path in the message and as `path` | no path (Bun's `fs.read()`), and an `fd` | the same | cannot, as the rule above: Bun's error for the step. Node's own `fs.read()` has no path either |
+| `AsyncLocalStorage` | the store of the call | the same | the same | agree: `tests/readfile.js` on both |
+| async hooks | a `uWS.readFile` resource, `before`/`after` around the callback | none: Bun does not run async hooks | the same | cannot (Bun); the check is Node's only in `tests/readfile.js` |
+| an exception of the callback; `process.exit()` or a worker's end with reads in flight; a FIFO put at the path after the stat; 100,000 calls (descriptors, memory) | uncaught; no callback after the end; not opened blocking, told by its own stat; none left, no growth | the same | the same | agree: `tests/readfile.js` on both |
+
+Bun's `readFile()` takes five trips to the thread pool where the addon takes one: that is its speed,
+not its results (the Express timings below have the two file scenarios that use it).
+
+### TLS (`SSLApp`, third round, from the orchestrator's `tests/tls.js`)
+
+`uWS.SSLApp` against `node:https` in `tests/tls.js`, in the tree since `c1aa8cc5` (415 checks on Node). On
+Bun it leaves 31 of its cases out with the adapter of `c1aa8cc5`, and 28 with this one, which checks 82
+there: the three without a Host that is a host (the last row) pass now. Each item as it was reported,
+checked here where it could be:
+
+| Item | Addon | Adapter | Status, evidence |
+|---|---|---|---|
+| `addServerName()`, `removeServerName()`, `missingServerName()`; `domain()` | a context and a router for each name (SNI), a callback for a name it does not know | none; `domain()` gives the app | cannot as the addon does it: `Bun.serve` takes its certificates when it starts (`tls`, an array with `serverName`), `reload()` changes routes and handlers only, and an unknown name is not reported. Names added before `listen()` could be passed in that array: left, as a router per name (`domain()`) would still be one |
+| `getX509Certificate()`; a client certificate asked for with `ca_file_name` | the certificate; asked | none; not asked | cannot: `Bun.serve` gives a handler no certificate of the client. Bun's `requestCert` would ask for one that nothing could read |
+| `ssl_ciphers` | the suites of TLS 1.2 a client may agree on | ignored | removed: passed as Bun's `tls.ciphers`. `SSLApp: ssl_ciphers, the suites of TLS 1.2` (with the option, a client that offers only another suite is refused on both engines; without it, either suite is agreed on). It fails on the adapter as found |
+| `ssl_prefer_low_memory_usage` | OpenSSL's `SSL_MODE_RELEASE_BUFFERS` | ignored | left: Bun's `lowMemoryMode` sets the same mode, but no client or application can tell it, so no test shows it |
+| `pause()` and `resume()` do nothing, `getBody()` gives no body | | | the same as over TCP, both in the list above: a body of up to 1 MB with a `Content-Length` comes whole, in one `onData()` call (a decision for its cost), so there is nothing to pause; `getBody()` gives `undefined` while Bun has not read the body |
+| a request without a Host that is a host (HTTP/1.0 without Host, `Host:` empty, `Host: a b,c@d?e#f`) gets 404 where the app has routes besides `any('/*')` | served | 404 with the adapter of `c1aa8cc5`, which makes a URL of the Host | removed by the first round's `_parse()` (R2 above: the path is all of `request.url` where Bun gives the path alone), over TLS as over TCP: the three cases are out of `notOnBun` in `tests/tls.js` and pass on Bun. HTTP/1.1 without a Host gets 400 from both |
+
+### The 24 requests the addon closes and the adapter answered
+
+The first round left 24 requests in the raw class "no answer on the addon (FIN), answered on the
+adapter" (of 1,276). They are one kind. Each is a HEAD request whose handler, in a later tick
+(a timer or a microtask) and inside `cork()`, writes a status and headers, starts a body with
+`write('part')` and then calls `close()`. There were 18 such requests on one route of seed 17
+(status `500 Oops`) and 6 on routes of seeds 226 and 375.
+
+- Addon: the head is still in the cork buffer when `close()` comes. Nothing is sent, and the
+  connection gets a FIN at once.
+- Adapter: `write()` handed the `Response` to Bun. A HEAD answer is all head, so the client got a
+  complete answer (`500 Internal Server Error`, `transfer-encoding: chunked`), and the connection
+  was closed 4 seconds later.
+
+The addon is right. The application aborted the response, and a client must not take it for a
+complete one. (Without `cork()` the addon would have sent the head before `close()` too.)
+
+The adapter now hands the head of an answer without a body (HEAD, 204, 304) to Bun once the code
+that wrote it has run, in a microtask, and only where the handler has returned already. A `close()`
+in the same callback therefore sends nothing. The connection still closes after up to 4 seconds,
+where the addon closes it at once. That delay cannot be removed: see `close()` in the known
+differences. After the change the class held none of them (the second round's final raw run: 0 of
+60,000). They are now in "no answer: FIN / timeout", with the 526 other requests that call `close()`
+on HEAD: 550 in all.
+
+Third round: are they requests pipelined behind an unfinished response? No. The raw comparison opens
+a connection for each request and sends that one request on it; it never pipelines. The 24 are what
+is described above, and on the addon of `f762d462` they are still closed without an answer, as on the
+adapter (they stay in "no answer: FIN / timeout").
+
+The new addon put 31 others of a related kind into the class (1,307 against the adapter as found, 31
+against the second round's file): an answer without a body, to HEAD (11) or with status 304 (18) or
+204 (2), whose handler writes a head and `write('part')`, then calls `close()` 5 ms later, in a
+callback of its own. The addon of `f762d462` sends the head of such an answer without the empty line
+that ends it, and ends it in `end()` (experiment "bodiless write"): with `close()` first, the client
+never has a whole answer. The adapter had handed Bun the whole head at `write()` (the second round
+held it back only to the end of the callback that wrote it). Now `_begin()` keeps the head of an
+answer without a body until `end()`, so a `close()` before that sends no answer, whichever callback
+it is in. In the final raw run the class holds 0 of 60,000.
+
+## The framing rule on the wire (Bun 1.4.5)
+
+Bun writes `Content-Length` when the whole body is there by the time it starts to send:
+
+| Body given to `Response` | Wire |
+|---|---|
+| string, bytes, `Blob`, `null`, `''` | `Content-Length` (`0` for none) |
+| a `ReadableStream` already complete (enqueued and closed in `start`) | `Content-Length` |
+| a direct stream that writes and ends inside its first `pull`, below its `highWaterMark`, without `flush()` | `Content-Length`, one piece |
+| a direct stream that flushes, passes the mark, or whose `pull` waits | `Transfer-Encoding: chunked` |
+| any stream that ends without data, `flush()` or not | `Content-Length: 0` |
+| any of these with a `content-length` header from the app | the header is dropped where Bun streams; a whole body gets its own length, whatever the header says |
+| any of these with a `transfer-encoding` header from the app | dropped, Bun's own framing |
+| no body, to HEAD | the app's `content-length` as given, else `content-length` of what a GET would get (`0` for `null`); with both a length and `transfer-encoding`, the length is dropped |
+| no body, status 204 / 304 | 204: no length, an app's `Content-Length: 0` dropped; 304: the app's length kept |
+
+Measured with `bj-framing.js` and `bp-bun-head.js` (appendix), and with a direct stream that ends
+without data, with and without `flush()`. That last experiment also found a Bun defect the adapter
+must not reach: a direct stream that calls `flush()` with nothing written, then waits, then ends,
+sends the status line and nothing more. The adapter flushes only after a write of data. The adapter
+therefore: sends `end(body)` as a whole body;
+starts a direct stream on the first `write()`/`beginWrite()` and flushes each part (chunked, as the
+addon); holds the parts of `tryEnd(chunk, total)` up to 1 MB for up to 100 ms and sends them in one
+piece with their length (as the addon's `Content-Length`), and streams them chunked when the last part
+is late or the total is larger. An answer without a body (HEAD, 204, 304) has no stream: written in
+parts, its head waits for `end()`, as the addon ends such a head only there, and `tryEnd()` ends it with
+its first part, as the addon does. HEAD: a declared total is sent as `content-length`; otherwise
+`transfer-encoding: chunked`, because Bun writes one of the two and `0` would be wrong, unless the
+application gave a `Content-Length` or `Transfer-Encoding` itself, which then goes as given (by
+`writeHeader()` or in the lines of `writeHead()` and `respond()`).
+`respond()` is `writeHead()` and then `end(body)`, or `endWithoutBody()` where there is no body, so it
+frames as they do.
+
+## What changed in `src/bun.js`
+
+- `end()`: the `Response` is built before any state changes (`_make`), so a throw leaves the response
+  open and is raised to the caller. Statuses 100–999 go through a template made by `Response.json(null, s)`,
+  which Bun accepts for any code; what is no status becomes 500.
+- Header values: strings outside ASCII and bytes are sent as their bytes (latin1 of the UTF-8, as the
+  addon); CR, LF and NUL are sent as spaces where Bun refuses them; a refused name is left out with one
+  warning (`appendAll`, `appendRefused`, `headerValue`). Same for `upgrade()`.
+- Bodies: `write()` streams chunked; `tryEnd()` holds parts up to 1 MB to send them with their length
+  (and no longer loses held parts when the total changes); pages and bodies in parts go out untyped;
+  HEAD answers get a `Date` and no length they were not given; `SharedArrayBuffer` is data, `undefined`
+  is empty, other values are refused with the addon's message.
+- `end(body, true)` leaves `Connection: close` out where the client has said it, as the addon.
+- Requests: `declaredLength()` reads `Content-Length` once for `onData`/`onDataV2` (a header sent twice
+  read `"5, 5"`: a throw, then the last chunk twice); bodies of GET/HEAD/TRACE warn once; an abort is
+  reported only while a response is open.
+- Routes: `any('/*')` is a function route on Bun (`_everyMethod`), so methods outside Bun's nine reach
+  it; the 404 page is a typed `Blob` (labelled `text/html;charset=utf-8`, cloned as cheaply as before);
+  a Host header that is not a host no longer changes the path (`_parse()`).
+- WebSocket: `dropped` and `subscription` handlers (with counts across the ports of the app), the empty
+  topic, ping/pong data, a limit per route, the close handler's remote address.
+- Added `getParts()` (a port of the addon's multipart parser; 300,000 random bodies give the same parts).
+
+Second round, the eight methods of `d7fb6fd7` (merged three-way with the first round):
+
+- `respond()` reads the status, the lines and the body before it keeps anything, then is `writeHead()`
+  and `end()` (or `endWithoutBody()`), with `closeConnection` passed on: one way to make the
+  `Response` (`_make()`), whichever methods the application calls.
+- `writeHead()` and `respond()` write their status through `writeStatus()` and their header lines
+  through the same pairs as `writeHeader()`, so a value Bun refuses is sent as `writeHeader()` sends
+  it. The lines are no longer `trim()`med (Bun trims spaces and tabs, `trim()` also took a NBSP).
+- The first status stays, as on the addon, where a header written before it counts as a `200`
+  (`writeStatus()`; `_status` is 0 until a status is written).
+- `Connection: close` as the addon writes it (`_writeHead()`, `_closes`): a head says it where the
+  connection is to close (told so, by this or an earlier head), unless its lines have a `Connection`
+  field; `end(body, true)` then does not say it again. Not where only the request asked to close: see
+  the decisions.
+- `omitDate()` leaves out the adapter's `Date` on HEAD (`_dateless`); on other answers it is Bun's.
+- `endWithoutBody()` on HEAD adds `transfer-encoding: chunked` only where the application gave no
+  `Content-Length` or `Transfer-Encoding`.
+- The head of an answer without a body (HEAD, 204, 304) goes to Bun once the code that wrote it has run,
+  where the handler has returned already: a `close()` in the same callback sends nothing (`_begin()`).
+- `getBody()` checks its target first and warns once where Bun dropped a declared body, as `onData()` does.
+
+Third round, on `f762d462` and then `a605ab3b` (the addon's HTTP/1.1 items, and `readFile()`; the
+second round's file merged three-way with the new `isAncient()`, which is kept as it came: false, and a
+throw once the request is gone, and then with the new `readFile()`):
+
+- A listen socket that is closed, by `us_listen_socket_close()` or by `close()` of its app, is
+  remembered (`closedServers`): closing it again does nothing and `us_socket_local_port()` gives -1, as
+  the addon now does. It gave the port 0 of a stopped server and stopped it again.
+- HEAD: `write()` adds `transfer-encoding: chunked` only where the application gave no `Content-Length`
+  or `Transfer-Encoding`. With one of them it sent `chunked, chunked` or dropped the length.
+- `tryEnd()` of an answer without a body (HEAD, 204, 304) ends it with its first part and gives
+  `[true, true]`, as the addon; for HEAD the total is its length. It held the parts until the total.
+- The head of an answer without a body written in parts waits for `end()` (`_begin()`), as the addon
+  ends such a head only there: a `close()` before `end()` sends no answer. The second round sent it
+  once the callback that wrote it had returned.
+- `readFile()` (new in `a605ab3b`, merged three-way and kept as it came) calls back with the callback
+  as `this`, as the addon does, which calls it as its async resource; it called it as a plain function.
+- `SSLApp`: `ssl_ciphers` is passed to Bun as `tls.ciphers`; it was ignored.
+
+Fourth round, on `31eae702`, then `c1aa8cc5` with the tree `e64b7205` (the third round's file moved forward
+each time with a three-way merge):
+
+- `tests/api.js` runs on Bun with all but four of its checks (204 of 208), as the adapter now does what it
+  asks of the addon: a length that is no whole number from 0 to 2^53 - 1 throws the addon's RangeError
+  (`lengthOf()`), `tryEnd(chunk, undefined)` takes the length of the chunk, a body is cut to the length
+  `tryEnd()` announced, `writeStatus('hello')` throws, a header whose name is no token is left out with
+  one warning, a response and its WebSocket give the same `getRemoteAddress()`, `any('/*', null)` takes
+  the handlers off, and the arguments of `onData()`, `onAborted()`, `collectBody()`, `listen()`, `ws()`,
+  `upgrade()` and of a declarative response are checked as the addon checks them.
+- `respondWithETag(status, lines, body, weak, closeConnection)`: `respond()` with the entity tag of the
+  body as the last header line, the head read before the body, as the addon reads them; it returns the
+  tag (`etag()`). The layer's `res.send()` now leaves the tag to it on Bun too.
+- `beginWrite()` begins a body in parts itself (`_beginParts()`), and an empty `write()` begins none, as
+  on the addon, so a body given to `end()` after it goes with its length.
+- `CONNECT host:port` gets 400 and the connection closed (`badRequest()`), as from the addon; Bun hands it
+  over, and it got the 404 page.
+- `headerLines()` leaves out the space after the colon of a line: Bun takes white space off a value by
+  copying it, which cost 245 ns a response of six lines (Timings). Only one space, as `trim()` would take a
+  NBSP too.
+
+## Evidence
+
+### Fourth round (base `c1aa8cc5`, tree `e64b7205`)
+
+On the tree `e64b7205` (the addon's `respondWithETag()` and the layer's use of it on `c1aa8cc5`), the addon
+built from it for Node 22, 24 and 26:
+
+- `runtests all`: PASS on Node 26, 24 and 22, on Bun and for the C++ tests. On Node: api 208, protocol 105
+  (78 byte for byte as `node:http`, 23 different on purpose), tls 415, the engine checks. On Bun: api 204,
+  protocol 71 checked and 34 left out, tls 82 checked and 28 cases left out, the engine checks.
+- `tests/engines.js`: 129 checks, all passing on Node and on Bun. Five are new: a lone surrogate as U+FFFD
+  in a header value and a body; what is no status, or no interim one, refused; `respondWithETag()`; an
+  empty `write()`, then `end()` with a body; `CONNECT` to a host and port. All but the empty `write()`
+  fail on the adapter of `c1aa8cc5` (a throw for the surrogate in a header value, a status taken, no
+  `respondWithETag`, the 404 page). The empty `write()` is a guard: that adapter, the addon and this one
+  send the body with its length; the third round's adapter sent chunks.
+- `tests/api.js` on Bun, with the guards of what the adapter did not have taken out: 204 checks, all
+  passing. The adapter of `c1aa8cc5` fails 42 of them (211 in its count, as some handlers throw). Left
+  out, all Bun's: empty lines before a request line (2: Bun answers 400), CR and LF in a status (Bun
+  writes its own reason), `endWithoutBody(undefined)` to GET (Bun says `Content-Length: 0`).
+- `tests/respond.js` and `tests/express/lib/etag.js` take `respondWithETag()` on Bun too: their
+  exemptions are out, and their 1,008 byte-for-byte cases and 48,396 cases pass there.
+- The compatibility scenarios (`tests/express/compat/run.js`): on Bun 155 of 205 the same and 50 more only
+  as `known.js` says (136 and 69 on the head); on Node 194 and 11, as on the head. `known.js` is a
+  regression test now, so the entries this adapter makes untrue went, and those it changes were given the
+  lines it shows: 41 entries before, 36 now, 31 of them name Bun. Gone: "An answer to HEAD has no Date",
+  "A body written in parts goes chunked, without the application's Content-Length", "A status above 599
+  gets no answer, and an uncaught exception", "CONNECT gets the 404 page of src/bun.js", "A throw in a
+  request's 'data' listener is an unhandled rejection". Narrowed: the HEAD framing entry (now "An answer
+  to HEAD without a length says Transfer-Encoding: chunked", four lines), the unknown methods (now
+  "closed without a response"), and `Connection: close` asked for by the request, which is left only
+  where the application has not read the request's headers (`patterns/head-method-changed`, one line).
+  "CONNECT gets 400 Bad Request" names Bun beside Node now: the adapter answers it as uWS does.
+- Express's own suite: on Bun 1251 passed / 10 failed (1247 / 14 on the head), on Node 26 1261 / 0. The
+  10 are Bun's ("From the author of the Express core" above).
+- `tests/express/security.js` on Bun: 66 passed, 0 failed, 5 known and skipped (65 / 6 on the head). Two
+  marks went or shrank: "a Host header does not change the path" runs on Bun (the first round's R2 fix),
+  and "a handler that reads slowly holds back a fast client" is marked for Node only. One was added:
+  "a method in other case does not pass where its name is checked" is skipped on Bun, which closes the
+  connection to `get` before any handler sees it. On Node 68 / 0 / 3, but for "an upload that is echoed
+  arrives whole" (64 MB): it stalls in about one run of four when run alone on a loaded machine, on
+  `c1aa8cc5` (2 of 12), on `e64b7205` (3 of 12) and with this delivery (6 of 24, its two copies in
+  rotation) alike: on Node the layer's lines here run the code they ran before.
+- `node-headers.js`, `node-prototypes.js`, `uws-app.js` and the 30 checks of `tests/express/lib/` pass on
+  both engines.
+- The native reproductions (`bh-native.js`, `c16-detach.js`) on the addon of `e64b7205`: "Needs native
+  code".
+- The known differences were checked again with `head-now.js` and `tokens.js` (appendix) on both engines.
+
+### Third round (base `a605ab3b`)
+
+Both columns were run on this tree with the addon of `a605ab3b` built for Node 22, 24 and 26: the left
+one with `src/bun.js`, `tests/engines.js` and `tests/protocol.js` of `a605ab3b`, the right one with
+this change. Node runs the addon, which this change does not touch; the raw comparison compares the
+addon under Node with the adapter under Bun, by the same seeds. The checks were first run on
+`f762d462` (before `next` moved) and gave the same counts where the trees agree.
+
+| Check | `a605ab3b` as found | Now |
+|---|---|---|
+| `runtests all` | PASS: node, node24, node22 418 lines each, bun 326, cpp 8,577 | PASS: node, node24, node22 496 lines each, bun 404, cpp 8,577. Every line of the logs as found is in these, but for addresses, durations, the count of unread answers of the C++ test, the memory figure of `tests/readfile.js`, and the summary of `tests/protocol.js` on Bun |
+| `tests/protocol.js` on Node 26 / 24 / 22 | 98 checked, 72 byte for byte as `node:http`, 22 different on purpose, 0 failed | the same |
+| `tests/protocol.js` on Bun | 68 checked, 30 left out, 0 failed | 69 checked, 29 left out, 0 failed (the listen socket closed twice no longer left out) |
+| `tests/readfile.js` on Node 26 / 24 / 22, Bun | 125 checks each, 122 on Bun, all passing | the same |
+| `tests/engines.js` | 46 checks | 124 checks on Bun and on Node (45 added in the first round, 25 in the second, 8 in this one). Of this round's 8, 7 fail on the adapter as found (each statement run alone with a time limit, and the `ssl_ciphers` check with the file before that change); `isAncient` is a guard |
+| `tests/request.js` on Bun / Node | 61 / 82 checks | 61 / 82; 71 / 82 with the `forEach()` diffs |
+| `tests/respond.js` on Bun / Node | 48 / 65 checks | 48 / 65; 61 / 65 with the diff in "Needs the tests" |
+| compat, Bun vs Express | 120 / 202 equal | 138 / 202: 18 won, 0 lost. 139 with the layer diff (`patterns/connection-close`), none lost |
+| compat, Node vs Express | 170 / 202 | 170 / 202, none won or lost (also with the layer diff) |
+| Express suite on Bun | 1245 passed, 16 failed | 1249 passed, 12 failed: 4 won, 0 lost |
+| Express suite on Node 26 | 1259 passed, 2 failed | the same 2 (`acceptance/cookie-sessions` ×2, the layer's) |
+| raw comparison, plain (400 seeds × 150 requests and 264 WebSocket sessions) | 6,607 of 60,000 without a difference, no server died | 8,465, no server died |
+| raw comparison, respond pass (the same plan through `respond()` and `writeHead()`) | 5,918 of 60,000 | 7,660 |
+| `readFile()` against the addon: 20,258 records, 20,256 calls on the same files (256 chosen, 20,000 random) | 33 records alike: every call that called back had another `this` | 15,899 alike; the other 4,359 are the calls that end in an error, which differ only in Bun's error object (the `readFile()` table) |
+
+Two runs of the same adapter code differ in 125 of the 60,000 requests, two runs of the addon in 248:
+races of clients that close and of uploads, the noise of the raw counts.
+
+The last change, `ssl_ciphers` passed to Bun, came after these runs. It is read by `SSLApp` only, which
+no run but the suites uses; `runtests all` was run again with it (the counts above), and its logs differ
+from those of the runs before it in that one check alone (and the addresses). The timings below are of
+the file before it.
+
+Compat scenarios won on Bun, as in the second round: `api/settings-etag`, `middleware/compression-conditional`,
+`middleware/compression-encodings`, `middleware/connect-flash`, `middleware/express-session-file-cookie-parser`,
+`middleware/lusca`, `middleware/passport-local`, `middleware/response-time`, `middleware/serve-favicon`,
+`middleware/session-basic`, `middleware/session-cookie-options`, `middleware/session-expiry`,
+`middleware/session-regenerate-destroy`, `middleware/session-rolling-resave`, `middleware/session-touch-store`,
+`patterns/errors-uncaught`, `patterns/redirects`, `patterns/static-files`. The Express tests won on Bun:
+`res.send` "when Transfer-Encoding header is present should still generate an ETag" and `res.status`
+"should set the response status code to 700", "… 800", "… 900". The 12 left: the 5 dot-segment tests
+(`express.static` ×4, `downloads`), `middleware.basic` (a GET with a body), the 4 `Transfer-Encoding`
+tests of `res.send` (Bun sends `Content-Length: 0` for an empty body), `acceptance/cookie-sessions` ×2.
+
+Raw comparison, plain, counts per class against the addon of `a605ab3b`, with the second round's file
+against its own addon (`d7fb6fd7`) for the rows the addon moved:
+
+| Class (addon / adapter) | Second round, addon of `d7fb6fd7` | `a605ab3b` as found | Now |
+|---|---|---|---|
+| content-type added (Bun labels an untyped body) | 26,926 | 23,178 | 26,984 (more requests are answered) |
+| status text (Bun's reason phrase) | 18,689 | 17,871 | 18,727 |
+| header order / spelling | 12,926 / 9,872 | 11,752 / 9,636 | 12,923 / 9,182 |
+| date missing | 0 | 7,825 | 0 |
+| a body sent with HEAD (addon defect 6, fixed in the addon of `f762d462`) | 7,555 | 0 | 0 |
+| bytes after the answer (the addon of `d7fb6fd7`) | 2,061 | 0 | 0 |
+| several values of a header joined | 7,278 | 7,278 | 7,277 |
+| `forEach` values (UTF-8 on the addon) | 4,043 | 3,529 | 4,053 |
+| log: an API call that threw on one engine only (statuses, header values, `pause()`, `resume()`, `close()`, `cork()` after the end, `null` or a number as a body, uncaught errors) | 0 | 4,213 | 0 |
+| log: offset N | 0 | 2,568 | 0 |
+| answered on the addon, no answer on the adapter (timeout) | 0 | 2,449 | 0 |
+| no answer on the addon (FIN), answered on the adapter | 0 | 1,307 | 0 |
+| `close()`: no answer on either, FIN on the addon, reset on the adapter | 2,368 | 1,651 | 2,395 |
+| `close()` on HEAD: no answer on either, FIN on the addon, the adapter's after up to 4 s | 550 | 0 | 561 |
+| `close()` after a complete answer: FIN / ECONNRESET | 298 | 305 | 310 |
+| `endWithoutBody()` on GET: the addon's answer incomplete, the connection kept (defect 14) | 2,090 / 1,656 | 1,812 / 1,656 | 1,816 / 1,656 |
+| framing: none / length (`endWithoutBody()` without a length: none on the addon, defect 14; `Content-Length: 0` from Bun) | 1,063 | 1,061 | 1,061 |
+| length differs (`endWithoutBody(n)` on GET: the addon says n, Bun 0) | 760 | 1,192 | 767 |
+| framing: length / none (`endWithoutBody(n)` with 204: the addon says `Content-Length: n`, which RFC 9110 does not allow on a 204; Bun none) | 2,433 + 351 HEAD | 142 + 23 HEAD | 143 + 23 HEAD |
+| framing: length / chunked (an empty `write()` before `end(body)`: the addon ignores it and sends the length, the adapter starts chunks) | 230 | 1,207 | 230 |
+| framing: chunked / length | 0 | 1,711 | 0 |
+| HEAD, `write()`: no framing on the addon, `transfer-encoding: chunked` on Bun | 223 | 783 | 1,015 |
+| HEAD, `end()` without a body: no length on the addon, `content-length: 0` on Bun | 0 | 833 | 629 |
+| HEAD: length / chunked | 94 | 381 | 0 |
+| framing: chunked / none; two lengths / length (the addon of `d7fb6fd7`) | 292; 256 | 0 | 0 |
+| a final 1xx (`connection: open / timeout`, the addon of `d7fb6fd7`) | 263 | 0 | 0 |
+| header value (a CR, LF or NUL in a value: the addon sends it as written, defect 3, the adapter a space; two empty values joined) | 477 | 383 | 478 |
+| status code (a status that is no code: the addon's text, the adapter's 500) | 475 | 0 | 475 |
+| header missing (a name Bun refuses, left out) | 442 | 0 | 442 |
+| date (the addon sends its own `Date` beside the application's, Bun the application's) | 307 | 308 | 307 |
+| body (22: a body that `collectBody()` got in one piece is detached on the addon once the callback returns, and the handler that reads its length later reads 0; the rest are uploads cut short, races) | 319 | 466 | 43 |
+| other handlers ran (seeds whose `use()` middleware picks another route, also as found) | 458 | 462 | 458 |
+| connection header added | 0 | 86 | 0 |
+| WebSocket frames / the logs of WebSocket handlers | 125 / 237 | 144 / 924 | 124 / 237 |
+| no answer on either, the adapter's reset after a status line (`close()` while the body still comes) | 1 | 0 | 4 |
+
+The respond pass has the same rows, with `framing: none / length` at 2,390 (defect 14: `respond()`
+without a body) and `header missing` at 2,520: the `Connection: close` the adapter leaves out of the
+answer to a request that asked (2,080, a decision), a header line cut by a CR LF in a value (282, defect
+3) and a name Bun refuses (158).
+
+### Second round (base `d7fb6fd7`)
+
+Both columns were run on this tree, the left one with `src/bun.js` of `d7fb6fd7` before the merge, the
+right one with this file. Node runs the addon, which this change does not touch.
+
+| Check | `d7fb6fd7` as found | Now |
+|---|---|---|
+| `runtests all` | PASS: node, node24, node22 286 lines each, bun 200, cpp 8,570 | PASS: node, node24, node22 356 lines each, bun 270, cpp 8,570. Every line of the logs as found is in these |
+| `tests/engines.js` | 46 checks | 116 checks (45 added in the first round, 25 in this one), the same output on Bun and Node. Of the 70 added, 55 fail on the adapter as found and 15 are guards that pass on it; of this round's 25, 12 fail as found. Each statement was run alone with a time limit, as the adapter as found ends the process at the first status 600 |
+| `tests/request.js` on Bun / Node | 61 / 82 checks | 61 / 82 |
+| `tests/respond.js` on Bun / Node | 48 / 65 checks | 48 / 65. With the diff in "Needs the tests" 61 on Bun, of which the adapter as found fails one (`writeHead then parts: chunked`) |
+| compat, Bun vs Express | 120 / 202 equal | 138 / 202: 18 won, 0 lost. 139 with the layer diff (`patterns/connection-close`) |
+| compat, Node vs Express | 165 / 202 | 165 / 202, every scenario result identical (also with the layer diff) |
+| Express suite on Bun | 1245 passed, 16 failed | 1249 passed, 12 failed, 0 lost |
+| Express suite on Node 26 | 1256 passed, 5 failed | 1256 passed, 5 failed, the same failures |
+| raw comparison, plain (400 seeds × 150 requests) | 5,586 of 60,000 without a difference, no server died | 7,249, no server died |
+| raw comparison, respond pass (the same plan through `respond()` and `writeHead()`) | 4,874 of 60,000 | 6,447 (6,662 with the read of the request's `Connection`: the 2,086 answers that leave out `Connection: close` now) |
+
+Compat scenarios won on Bun: the 17 of the first round, and `patterns/static-files`. The Express tests
+won on Bun: `res.send` "when Transfer-Encoding header is present should still generate an ETag", and
+`res.status` "should set the response status code to 700", "… 800", "… 900". The 5 failures on Node are
+the layer's: 3 of `res.redirect` (no `Content-Type` on the redirect body) and `acceptance/cookie-sessions`
+×2; on Bun the first 3 pass, as Bun labels an untyped body.
+
+Raw comparison, plain, counts per class (the same seeds; the addon against the adapter):
+
+| Class | As found | Now |
+|---|---|---|
+| content-type added | 23,128 | 26,926 (more requests are answered) |
+| status text | 17,842 | 18,689 |
+| header order / spelling | 11,750 / 10,454 | 12,926 / 9,872 |
+| date missing | 7,836 | 0 |
+| a body sent with HEAD (addon bug) | 7,248 | 7,555 |
+| several values of a header joined | 7,279 | 7,278 |
+| `forEach` values (UTF-8 on the addon) | 3,551 | 4,043 |
+| log: offset N | 2,565 | 0 |
+| answered on the addon, no answer on the adapter (timeout) | 2,448 | 0 |
+| framing: chunked / length | 1,708 | 0 |
+| framing: length / chunked | 1,207 + 466 (HEAD) | 230 + 0 |
+| length differs | 1,182 | 760 |
+| no answer on the addon (FIN), answered on the adapter | 1,268 | 0 |
+| no answer: FIN on the addon, timeout on the adapter (`close()` on HEAD) | 0 | 550 |
+| a status or header value that threw and left the response unusable (log classes) | 2,456 | 0 |
+| `pause()`, `resume()`, `close()`, `cork()` after the response: the addon throws, the adapter took them | 834 | 0 |
+| `null` or a number as a body: the addon throws, the adapter sent it | 473 | 0 |
+| an error thrown out of the adapter as uncaught | 91 | 0 |
+| `Connection: close` added where the client had said it | 84 | 0 |
+| a status that is no code: the addon's text, the adapter's 500 | 0 | 475 |
+| a header name Bun refuses, left out | 0 | 442 |
+| a final 1xx: no client reads it on either engine | 0 | 263 (`connection: open / timeout`) |
+
+The respond pass has the same rows; it adds `framing: none / length` (2,393 on both: defect 14) and
+`header missing` (2,081 as found, 2,525 now: `Connection: close` to a request that asked, and refused names).
+
+### First round (base `04b10e7f`)
+
+| Check | As found | Now |
+|---|---|---|
+| `runtests bun` | PASS, 86 lines | PASS, 131 lines |
+| `runtests node` | PASS, 134 lines | PASS, 179 lines (the new cases; Node loads nothing changed) |
+| `tests/engines.js` | 46 checks | 91 checks, same output on Bun and Node. Of the 45 checks added, 43 fail on the adapter as found; 2 are guards that pass on it (`listen: a port that is not shared`, `wire: tryEnd() with another total has all parts`). The first report said 51, 48 and 3, a miscount: `listen: port` was there before, and a recount by name (the checks of the file as found against those of this one, each statement run on the adapter as found with a time limit) gives these |
+| compat, Bun vs Express | 120 / 202 equal | 137 / 202: 17 won, 0 lost |
+| compat, Node vs Express | 157 / 202 | 157 / 202, every scenario result identical |
+| Express suite on Bun | 1245 passed, 16 failed | 1249 passed, 12 failed, 0 lost |
+| raw comparison | 60,000 requests, 5,522 without a difference | 60,000 requests, 7,137 without a difference (7,140 and 7,145 in the runs before the last edits: races); 264 WebSocket sessions; no server died |
+
+Compat scenarios won on Bun: api/settings-etag, middleware/compression-conditional,
+compression-encodings, connect-flash, express-session-file-cookie-parser, lusca, passport-local,
+response-time, serve-favicon, session-basic, session-cookie-options, session-expiry,
+session-regenerate-destroy, session-rolling-resave, session-touch-store, patterns/errors-uncaught,
+patterns/redirects. `patterns/methods-invalid` 30 → 17 differences.
+
+Raw comparison, counts per class (400 seeds × 150 requests, the same seeds):
+
+| Class | Before | After |
+|---|---|---|
+| content-type added | 23,167 | 26,986 (more requests now get an answer) |
+| status text | 17,856 | 18,719 |
+| header order / spelling | 11,775 / 10,460 | 12,953 / 9,881 |
+| date missing | 7,836 | 0 |
+| a body sent with HEAD (addon bug) | 7,248 | 7,555 |
+| several values joined | 7,297 | 7,296 |
+| log: offset N | 2,836 | 3 |
+| answered on the addon, timeout on the adapter | 2,448 | 0 |
+| framing: chunked / length | 1,713 | 0 |
+| framing: length / chunked | 1,674 | 324 |
+| length differs | 1,227 | 767 |
+| no answer on the addon (FIN), answered on the adapter | 1,276 | 24 |
+| incomplete answer | 1,814 | 2,097 (1xx statuses are now sent: no client reads them on either engine) |
+| statuses / header values that threw and left the response unusable | 2,295 | 0 |
+| aborted on one side only | 477 | 52 (races of clients that close) |
+| connection header added | 86 | 0 |
+
+Two runs of the adapter differ in 168 of 60,000 requests, all races of unread uploads.
+Other differential checks: 300,000 random multipart bodies (`getParts`, two runs), an argument matrix of every
+method against strings, bytes, `SharedArrayBuffer`, numbers, `undefined`, `null`; 300 seeds of a pub/sub
+fuzz (24 lines differ, all in the rows "cannot" above); a stress run with vanishing clients and
+`app.close()`: no error on either engine.
+
+## Timings
+
+### Fourth round (base `c1aa8cc5`, tree `e64b7205`)
+
+The open costs of the third round's delivery against the head were +4.9 to +5.4 % in CPU time for the
+Express scenario `static` on Bun, +5.6 % for `any('/*')` hello and +4.7 % for the raw json case. Each was
+measured again, taken apart with variants of `src/bun.js`, and traced to the fixes it pays for.
+
+Method: `benchslot`, the variants interleaved in one call, the order reversed every other round, 10 to 12
+rounds of 2 s; per response, the server's CPU time (user + system) and its instructions; the median, the
+range, and the median of the per-round ratios with its range and the rounds where the second is lower.
+`head2` is the adapter of `c1aa8cc5` with the layer of `e64b7205`, `mine2` this delivery. Only the
+instruction counts lie outside the spread for the raw cases; there the CPU time moves within it.
+
+| Scenario | Rounds | CPU ns, head2 → mine2 | CPU | Lower | Instructions | Instructions | Lower |
+|---|---|---|---|---|---|---|---|
+| Express `static` | 10 | 154,250 (148,434–159,450) → 158,011 (155,739–163,185) | +2.6 % [+1.8 … +5.8] | 0/10 | 184.7k → 192.1k | +4.5 % [+3.2 … +7.1] | 0/10 |
+| Express `text` | 10 | 39,490 (38,246–41,731) → 39,766 (38,448–42,149) | +1.9 % [−7.1 … +8.2] | 4/10 | 49.4k → 46.6k | −5.8 % [−6.1 … −5.4] | 10/10 |
+| Express `json` | 10 | 44,630 (41,880–46,537) → 43,110 (40,778–44,218) | −2.8 % [−10.4 … +3.7] | 8/10 | 54.7k → 50.0k | −8.7 % [−9.1 … −1.5] | 10/10 |
+| raw hello | 11 | 11,279 (11,096–12,573) → 11,624 (11,214–11,753) | +1.7 % [−6.5 … +5.0] | 3/11 | 11.1k → 11.3k | +1.8 % [+1.6 … +1.9] | 0/11 |
+| raw json | 11 | 14,891 (14,440–15,245) → 15,093 (14,814–15,948) | +2.1 % [−2.2 … +10.4] | 2/11 | 15.5k → 16.2k | +4.3 % [+3.9 … +4.8] | 0/11 |
+| raw late | 11 | 14,548 (13,947–17,521) → 14,975 (14,290–16,741) | +2.1 % [−5.1 … +9.6] | 4/11 | 14.9k → 15.4k | +3.4 % [+3.3 … +3.5] | 0/11 |
+| raw `any('/*')` | 11 | 11,203 (11,026–11,763) → 11,616 (11,448–12,074) | +3.7 % [−0.4 … +7.8] | 2/11 | 10.8k → 11.1k | +3.3 % [+3.1 … +3.5] | 0/11 |
+
+`text` and `json` are cheaper: `res.send()` leaves the ETag to `respondWithETag()` on Bun now, whose SHA-1
+is Bun's native one.
+
+Where the rest comes from, each part with the fix it is the price of:
+
+- **Every answer: +0.2k instructions (+1.8 %, raw hello).** Spread over the request and the response
+  path; no function stands out in the profiles (in `static` the functions that differ add up to about
+  0.9 µs, the rest is not attributable at that level).
+- **Header values: 3.0 of the 4.4 points of the raw json case.** Its three `writeHeader()` calls each test
+  that the value is ASCII (`headerValue()`), about 170 instructions a value. That is the price of the
+  first round's fix that sends a value outside ASCII as its UTF-8 bytes, as the addon does, where Bun
+  would send Latin-1 (`café` as `caf\xe9`) or throw (a character above U+00FF). The test costs the same
+  written as an anchored or a searching regular expression, a loop or `Buffer.byteLength()` (10 to 35 ns
+  a call in a micro-benchmark, inside its noise), so it stays. `_headOut()` (no header once the body has
+  begun, as `docs/index.d.ts` says of the addon) costs nothing measurable:
+
+  | Variant, raw json, 11 rounds | CPU ns | CPU | Lower | Instructions | Lower |
+  |---|---|---|---|---|---|
+  | head2 | 13,941 (13,375–14,609) | | | 15.5k | |
+  | mine2 | 14,489 (13,982–14,959) | +2.6 % [−0.5 … +11.8] | 2/11 | 16.2k, +4.4 % [+4.3 … +4.6] | 0/11 |
+  | without the ASCII test | 14,150 (13,688–15,531) | +1.1 % [−4.4 … +11.4] | 5/11 | 15.7k, +1.4 % [+1.2 … +1.5] | 0/11 |
+  | without it and `_headOut()` | 14,390 (13,819–15,081) | +5.0 % [−5.1 … +7.7] | 3/11 | 15.7k, +1.4 % [+1.2 … +1.5] | 0/11 |
+
+- **`any('/*')`: 1.5 of its 3.3 points** (without `_everyMethod`: +1.8 %, as hello), about 160
+  instructions a request. The
+  function route that Bun registers for every method it knows is the price of PROPFIND, QUERY and the other
+  methods outside Bun's nine reaching `any('/*')` with their names where other routes exist (`wire:
+  any('/*') is for rare methods, too`), and of an unknown token no longer reaching the app as a GET.
+- **A late answer: 2.3 of the 3.4 points of raw late** (without the timer: +1.1 %). `_idle()` calls
+  `server.timeout()` twice for an answer that comes after the handler has returned: 38 ns a call in a
+  loop, about 330 ns of user time a late answer on the wire. The price of a connection that waits for the
+  application not being closed by Bun's idle timeout (`wire: an answer after 13 seconds`, `wire: a body
+  that pauses for 13 seconds`). Keeping the state on the response as an own field (`_lifted`) made no
+  difference measurable; nine methods were optimized again once, nothing more.
+- **`static`: four parts, each smaller than the noise alone, together all of it.** The file comes from
+  `uWS.readFile()` and is sent by `respond()` after the handler has returned, under Express's `any('/*')`.
+  On `31eae702`, 10 to 12 rounds each:
+
+  | Variant of mine | CPU | Lower | Instructions | Lower |
+  |---|---|---|---|---|
+  | mine (five runs) | +2.1 to +4.4 % | 0 to 2 of 10–12 | +3.6 to +7.0 % | 0 to 1 |
+  | without the four parts below | −1.3 % [−10.9 … +4.7] | 8/12 | −0.3 % [−4.2 … +3.2] | 6/12 |
+  | the head's `respond()` | +1.9 % and +2.6 % | 1/12, 2/12 | +1.8 % and +2.5 % | 1/12, 2/12 |
+  | without the idle timer, or the readFile `this`, or `_everyMethod` | +1.4 %, +2.6 %, +2.4 % | 4, 1, 1 of 10 | +4.0 %, +4.5 %, +4.4 % | 1, 0, 0 of 10 |
+  | the head, with a loop of about 1 µs in `respond()` | +2.3 % [−0.1 … +5.9] | 1/12 | +7.8 % [+5.1 … +10.4] | 0/12 |
+
+  `respond()` as `writeHead()` and `end()` is 3 to 4.5 of the points in instructions: the price of the
+  second round's fixes (status, lines and body read before anything is kept, statuses 600–999, values Bun
+  refuses sent as spaces, the first status stays, one way to make the `Response`). The idle timer (the
+  answer is late), the readFile callback called with itself as `this` (third round) and `_everyMethod`
+  are the other 2 together. The loop of about 1 µs shows the scale: what this delivery adds is about half
+  of it. Leaving out the space after a header line's colon (`headerLines()`, this round) took 0.8 to 0.9
+  points of CPU time and 1.3 to 1.8 of instructions off (two runs): Bun copies a value it takes white space off, 1,162 ns for a `Response` of 1 kB with six
+  headers against 1,407 ns with the space (a micro-benchmark).
+
+### Third round (base `a605ab3b`)
+
+Against the adapter of `a605ab3b` as found, whose `src/bun.js` is that of `d7fb6fd7` with `isAncient()`
+and `readFile()`. Both files were copied out of the tree before the first call. Each call goes through
+`benchslot`, the two files interleaved in every round (the order reversed every other round), 9 rounds
+of 2 s with 16 connections after a 1.2 s warm-up. The numbers are CPU ns per request of the server; the
+change is the median of the per-round ratios.
+
+| Scenario | req/s, as found → now | CPU ns per request, as found → now | Change | Range | Rounds lower |
+|---|---|---|---|---|---|
+| hello | 89,933 → 90,230 | 11,116 → 11,079 | +0.6 % | −6.6 … +4.2 % | 2 of 9 |
+| json (three headers) | 74,475 → 71,254 | 13,420 → 14,028 | +4.7 % | +0.4 … +8.7 % | 0 of 9 |
+| created (status and a header) | 71,033 → 72,415 | 14,070 → 13,797 | −0.7 % | −9.9 … +3.7 % | 5 of 9 |
+| late (the answer from a microtask) | 70,956 → 67,505 | 14,055 → 14,806 | +4.0 % | −3.7 … +25.5 % | 2 of 9 |
+| post (1 KB upload) | 40,529 → 40,625 | 24,667 → 24,596 | −0.5 % | −4.3 … +1.9 % | 7 of 9 |
+| stream (`write()` twice, then `end()`) | 38,005 → 50,175 | 26,303 → 19,923 | −23.5 % | −33.8 … −22.4 % | 9 of 9 |
+| parts (`tryEnd()` twice) | 33,713 → 37,673 | 29,645 → 26,494 | −10.2 % | −12.8 … −3.1 % | 9 of 9 |
+| notfound | 64,617 → 66,523 | 15,455 → 15,055 | −2.3 % | −11.3 … +0.0 % | 8 of 9 |
+| `any('/*')` hello | 91,034 → 86,156 | 10,985 → 11,601 | +5.6 % | −3.1 … +9.8 % | 1 of 9 |
+| `respond()` with a status, three lines and JSON | 60,000 → 61,200 | 16,661 → 16,333 | −1.6 % | −6.8 … +1.3 % | 7 of 9 |
+| `respond()` hello | 86,106 → 83,106 | 11,610 → 12,051 | +3.0 % | +0.5 … +6.7 % | 0 of 9 |
+| `respond()` 201 with a line and JSON | 61,352 → 64,551 | 16,296 → 15,487 | −5.1 % | −9.4 … −3.2 % | 9 of 9 |
+
+The first two of these three calls (hello to `respond()` with JSON) ran while the final checks of this
+round ran on other cores. Both files of a round saw that load, but it widens the spread.
+
+The function level: the route function of the adapter called directly with one `Request` and a stub
+server, 100,000 calls a sample, the median of 15 samples a run, 7 runs of each file interleaved, in one
+call. ns per call, the median of the 7 runs (min–max):
+
+| Scenario | As found | Now |
+|---|---|---|
+| hello | 198 (196–205) | 219 (216–225) |
+| one header | 436 (416–446) | 472 (461–497) |
+| json (three headers) | 736 (712–762) | 823 (803–846) |
+| ten headers | 3,397 (3,340–3,539) | 3,568 (3,526–3,671) |
+| created | 592 (570–646) | 605 (568–648) |
+| notfound | 435 (421–442) | 422 (392–483) |
+| `respond()` with a status, three lines and JSON | 1,647 (1,532–1,902) | 1,650 (1,574–1,691) |
+| `respond()` hello | 221 (214–230) | 232 (230–242) |
+| `respond()` 201 with a line and JSON | 983 (972–1,178) | 918 (904–1,301) |
+| `respond()` of the layer's 404 page (three lines, 146 bytes) | 1,936 (1,904–1,956) | 2,033 (1,988–2,096) |
+
+The late answer again, three ways in one call (9 rounds): the adapter as found, this change, and this
+change without the two calls of Bun's idle timer in `_idle()`; hello beside it, which makes no such call,
+as a control. CPU ns per request, the change against the adapter as found (range, rounds lower):
+
+| Scenario | As found | Now | Now without the two calls |
+|---|---|---|---|
+| late | 14,145 | 15,181: +6.5 % (+0.6 … +10.5 %, 0 of 9) | 14,651: +3.5 % (−0.8 … +6.1 %, 2 of 9) |
+| hello | 11,195 | 11,619: +2.1 % (−8.6 … +8.7 %, 3 of 9) | 11,463: +2.5 % (−6.7 … +7.6 %, 3 of 9) |
+
+The two calls cost about 530 ns a late answer, half of its cost; hello moves within its spread.
+
+`readFile()`, whose one change is the `this` of the callback: one call at a time on one file, 1,000 calls
+a sample, the median of 15 samples a run, 7 runs of each interleaved in one call; µs per call, the median
+of the runs (min–max), with the addon under Node 26 beside it:
+
+| File | As found | Now | The addon |
+|---|---|---|---|
+| 1,000 bytes | 123.3 (121.5–125.7) | 123.7 (121.3–127.4) | 57.2 (56.0–58.1) |
+| 65,536 bytes | 144.9 (142.2–157.2) | 147.3 (143.3–149.2) | 104.2 (102.6–111.3) |
+
+No change outside the spread. One call at a time, Bun's five trips to its thread pool take 2.2 times as
+long as the addon's one job for a small file, and 1.4 times for 64 kB.
+
+Express on Bun: `benchmark/express` with `--target` a build of this tree, the layer of `a605ab3b` on the
+adapter as found and on this one, 5 alternations of 2 rounds of each in one `benchslot` call a scenario.
+CPU µs and instructions per request of the server, medians (min–max), and in how many of the 10 rounds
+this change was lower:
+
+| Scenario | CPU µs per request, as found → now | Change | Lower | Instructions per request, as found → now | Change | Lower |
+|---|---|---|---|---|---|---|
+| text | 38.87 (36.18–40.78) → 37.51 (36.80–41.70) | −3.5 % | 6 of 10 | 46.9k (46.8–47.2) → 47.2k (47.2–47.3) | +0.8 % | 0 of 10 |
+| json | 41.37 (40.59–45.00) → 43.20 (40.90–48.08) | +4.4 % | 3 of 10 | 50.4k (50.3–50.5) → 50.8k (50.6–50.9) | +0.8 % | 0 of 10 |
+| headers | 47.97 (45.97–50.48) → 47.44 (47.05–49.05) | −1.1 % | 5 of 10 | 70.0k (69.9–70.2) → 70.3k (70.1–70.4) | +0.3 % | 0 of 10 |
+| cookies | 46.35 (44.16–48.46) → 46.11 (44.01–48.88) | −0.5 % | 5 of 10 | 61.2k (61.1–61.3) → 61.5k (61.2–61.7) | +0.4 % | 1 of 10 |
+| post-json | 75.44 (74.21–80.31) → 77.63 (76.12–78.67) | +2.9 % | 2 of 10 | 79.7k (79.5–80.0) → 80.7k (80.5–80.8) | +1.2 % | 0 of 10 |
+| conditional | 44.67 (44.05–44.97) → 43.95 (43.53–45.17) | −1.6 % | 8 of 10 | 50.3k (50.2–50.5) → 50.1k (50.0–50.3) | −0.4 % | 10 of 10 |
+| not-found | 37.51 (36.67–39.37) → 37.53 (36.54–38.09) | +0.1 % | 6 of 10 | 52.0k (51.8–52.0) → 52.8k (52.7–52.8) | +1.6 % | 0 of 10 |
+| write | 48.38 (47.02–49.96) → 36.84 (36.62–37.42) | −23.8 % | 10 of 10 | 54.6k (54.4–54.9) → 40.7k (40.6–40.8) | −25.6 % | 10 of 10 |
+| static | 115.61 (113.17–119.50) → 121.81 (118.35–127.21) | +5.4 % | 0 of 10 | 110.4k (107.6–119.4) → 118.4k (117.8–122.1) | +7.2 % | 1 of 10 |
+| static-64k | 346.18 (337.36–355.53) → 350.35 (336.70–367.87) | +1.2 % | 3 of 10 | 196.3k (189.5–209.1) → 200.4k (188.1–225.6) | +2.0 % | 3 of 10 |
+
+How many times the adapter's `_idle()` runs (a counter in a copy, 5 requests each): twice a request in
+post-json, static and static-64k, whose answers come after the handler has returned (after the body,
+after `readFile()`), never in the others. static again, four ways in one call (10 rounds of each), to
+find its cost:
+
+| static | CPU µs per request | Change | Lower | Instructions per request | Change | Lower |
+|---|---|---|---|---|---|---|
+| as found | 117.06 (113.22–128.24) | | | 108.5k (107.7–115.7) | | |
+| now | 122.77 (118.08–134.70) | +4.9 % | 2 of 10 | 118.0k (112.7–126.7) | +8.8 % | 1 of 10 |
+| now without the two idle-timer calls | 122.47 (117.41–127.46) | +4.6 % | 2 of 10 | 117.6k (113.0–121.0) | +8.4 % | 0 of 10 |
+| now, `readFile()` calling back as a plain function | 121.36 (118.83–129.19) | +3.7 % | 2 of 10 | 117.3k (112.6–125.0) | +8.1 % | 1 of 10 |
+
+The adapter's methods that the layer calls for it are the same in number on both files (counted: one
+each of `getFullUrl()`, `getUrl()`, `getHeaders()`, `onAborted()`, `cork()`, `respond()`, `end()`).
+The answer the layer gives for such a file, at the function level (as above, 20,000 answers a sample;
+`onAborted()`, then `cork()` and `respond()` with six header lines and 1,000 bytes): 5,684 (5,600–5,863)
+→ 6,062 ns (5,948–6,181) where it comes after the handler returned, 3,848 (3,754–3,903) → 4,144 ns
+(4,047–4,367) where it comes in it. That is some 300 to 400 ns of the 5 to 6 µs.
+
+Decisions:
+- **json +4.7 %** (0 of 9 rounds lower; +87 ns a call): kept, as in the first two rounds. It is the safe
+  `end()`, which keeps the process alive on a status of 700, keeps answers that have a header value Bun
+  refuses, and keeps non-ASCII header values from being corrupted (first round).
+- **`any('/*')` +5.6 %** (1 of 9 rounds lower; +4.6 % in the second round, +0.7 to +3 % in the first):
+  kept. `any('/*')` is a function route, so methods outside Bun's nine reach it; without that, `PROPFIND`
+  and `QUERY` got no answer where other routes exist. The path is also taken from the whole URL where a
+  Host header is no host; that fixes a security defect (R2).
+- **late +4.0 %** (2 of 9 rounds lower; +6.5 %, 0 of 9 lower, in the three-way run): kept. About half
+  of it is the two calls of Bun's idle timer (`server.timeout()`) that an answer pays which comes after
+  its handler returned: the timer is lifted while the application works on it and set again when it is
+  done, some 530 ns. Without them Bun closes a connection whose answer takes longer than 10 seconds, and
+  the answer is lost (`wire: an answer after 13 seconds`, `wire: a body that pauses for 13 seconds`, both
+  failing on the adapter as found). The other half is that of `end()`, as for hello. The calls could be
+  saved where an answer comes within a few seconds, by one timer per app that lifts the timeout only of
+  answers still open after some seconds: not done in this round (a decision).
+- **`respond()` hello +3.0 %** (0 of 9 rounds lower; +11 ns a call): kept. `respond()` is now
+  `writeHead()` and `end()`. It checks the status and the values as the other methods do, and leaves
+  nothing half-written when it throws (second round). `respond()` with a status and lines is as fast as
+  before or faster (−1.6 %, −5.1 %).
+- **Express on Bun**: the CPU time stays within its spread in eight of the ten scenarios, and `write` is
+  23.8 % faster (as `stream` above). The instructions grow by 0.3 to 1.6 % where the answer is given at
+  once, the most for the not-found page (its `respond()` costs +97 ns at the function level), and by
+  1.2 % for post-json, which pays the two idle-timer calls. **static is +4.9 to +5.4 % in CPU time (0 and 2 of 10 rounds lower) and +7 to +9 % in
+  instructions, and its cause was not found in this round**: neither the timer calls nor the `this` of
+  `readFile()`, with the same calls into the adapter, and a function level that explains 300 to 400 ns of
+  it. static-64k moves within its spread. An open item: the next step is to take the adapter as found and
+  this file apart against each other on this scenario.
+
+### Second round (base `d7fb6fd7`)
+
+Against the adapter of `d7fb6fd7`, 9 rounds a scenario, CPU ns per request, the median of the
+per-round ratios (rounds lower in brackets): hello +2.0 % (2 of 9), json +7.0 % (0 of 9), created
++0.6 % (4 of 9), late +6.9 % (1 of 9), post −1.6 % (7 of 9), stream −24.8 % (9 of 9), parts −9.9 % (9
+of 9), notfound −1.9 % (8 of 9), `any('/*')` hello +4.6 % (0 of 9). `respond()` with the read of the
+request's `Connection` header (to say `Connection: close` where the client asked): +5.4 %, +17.3 % for
+a hello and +6.7 % for a 201; without it −1.4 %, +3.4 % and −1.7 % (in one call, three-way): the read
+was dropped (decisions). In the Express layer on Bun the not-found page first cost +3.4 % in
+instructions, the check for an application's `Content-Type` on every `end()` with a body; it now
+compares the length of the name first (`isType`). The third round's numbers above, against
+`a605ab3b`, whose adapter is that of `d7fb6fd7` with `isAncient()` and `readFile()`, take the place of
+these.
+
+### First round (base `04b10e7f`)
+
+Through `benchslot`, before = the adapter as found, interleaved per round, CPU ns per request, medians:
+
+| Scenario | Rounds | After vs before | Range | Rounds lower |
+|---|---|---|---|---|
+| hello | 9 | +0.6 % | −10.6 … +6.2 % | |
+| json (three headers) | 13 | +4.1 % | −0.7 … +11.7 % | 1 of 13 |
+| created (status + header) | 9 | −0.2 % | | |
+| late (answer from a microtask) | 9 | +5.3 % | −4.3 … +26.1 % | |
+| post | 9 | +0.5 % | | |
+| stream | 9 | −24.1 % | | 9 of 9 |
+| parts (`tryEnd` in parts) | 9 | −8.7 % | | 8 of 9 |
+| notfound | 11 | −1.1 % | −10.1 … +90.3 % | 7 of 11 |
+| `any('/*')` hello / read / late | 13 / 13 / 9 | +0.7 / +1.1 / +0.6 % | base against itself −1.0 / −0.0 / −0.6 % | |
+| `any('/*')` hello, the Host fix alone | 9 | +1.2 % | −2.7 … +6.2 % | 4 of 9 (noise) |
+
+In that last run the adapter as found was 3.1 % faster than the current file without the Host fix (9 of 9
+rounds), where the 13-round run above gave +0.7 %. The two runs disagree; the cost of the current file
+on `any('/*')` is somewhere between +0.7 % and +3 %.
+
+The final file against the adapter as found, one call, 7 rounds:
+
+| Scenario | After vs before | Range | Rounds lower |
+|---|---|---|---|
+| hello | +1.6 % | −1.0 … +4.3 % | 3 of 7 |
+| json | +5.0 % | −3.8 … +10.4 % | 1 of 7 |
+| notfound | −2.0 % | −4.0 … +4.1 % | 4 of 7 |
+| `any('/*')` hello | +2.1 % | −3.8 … +17.6 % | 2 of 7 |
+| post (1 KB upload) | +1.6 % | +0.2 … +5.9 % | 0 of 7 |
+
+hello, notfound and `any('/*')` are inside the noise. json and post are not: see the decisions.
+
+Function level (the route function of the adapter called directly with one `Request` and a stub
+server, 100,000 calls per sample, the median of 15 samples per run, 7 runs of each file interleaved; ns
+per call of the handler and the `Response`): hello 202 → 222,
+one header 425 → 485, json 684 → 766, ten headers 3,302 → 3,522, created 578 → 575, notfound 423 → 430.
+
+Decisions:
+- **json +4 to +5 %**: kept. The cost is spread over the safe `end()` (template for every status, the
+  `Response` made before state changes, header values checked); variants without the ASCII check,
+  without the per-header `try` and without the markup check measured +3.5 % to +5.3 % in the same run,
+  so no single piece can be dropped for it. These fix a process that dies (status 700), answers lost on
+  a header value Bun refuses, and corrupted non-ASCII header values.
+- **post +1.6 %** (0 of 7 rounds lower; +0.5 % in an earlier 9-round run): kept. The upload path reads
+  `Content-Length` with `declaredLength()`, which fixes a throw and a last chunk delivered twice when the
+  header comes twice.
+- **The 404 page** cost +3 % with a `content-type` header; a typed `Blob` gives the label at the cost
+  of the original (430 vs 423 ns).
+- **Untyped bodies** (leaving out Bun's `Content-Type` everywhere) dropped: a direct stream per answer
+  costs +55 % on a 100-byte page. Kept only for pages and parts.
+- **`node:http` on Bun** as the base (for raw targets and header order) dropped: +92 % per request;
+  Bun's internal `onNodeHTTPRequest` form answered 403 or crashed.
+
+## Needs the layer (`src/express/**`)
+
+Applied in the fourth round to the `src/express/http.js` of the tree `e64b7205`, these lines only (two
+other tasks change other parts of the file):
+
+- `beginChunked()` goes: the adapter's `beginWrite()` begins the body in parts as on the addon, where
+  the layer's `write('')` did on Bun. One path on both engines, no change on the wire. With it the
+  adapter can ignore an empty `write()` as the addon does: that item of the third round waited for this
+  diff and is done (`wire: an empty write(), then end() with a body`).
+- `closesConnection()` also says close on Bun where the request said close and the application did not
+  set `Connection`, as Node decides it. uWS closes such a connection and says `Connection: close`
+  without being told; Bun closes it too, but says so only when told, and the adapter does not read the
+  request's header for it (see the decisions). The layer tells it where it has read the request's
+  headers already: `res.send()` has, for `req.fresh` on GET and HEAD, and so have most middlewares.
+  Reading them for the purpose costs where nothing else does. The second round's form of this diff read
+  them on both engines: an answer written with `res.write()` then cost on Node, where it changes
+  nothing, +21.6 % in instructions and +7.9 % in CPU time (0 of 10 rounds lower); read on Bun only, it
+  cost there +18.3 % and +12.0 % (2 of 10 lower). `renderHead()` keeps its own reading of the header.
+- `sendsTagged()` no longer asks whether `uws.respondWithETag` is a function: the adapter has it now, so
+  `res.send()` leaves the ETag to it on Bun as on the addon (Timings, fourth round: −5.8 % and −8.7 % in
+  instructions for the text and json scenarios).
+
+The idle timer of a late answer (`_idle()`) does not wait for the layer: it is the adapter's alone.
+
+Checked with the compatibility scenarios on the tree `e64b7205`: on Bun 155 of 205 the same and 50 only
+as `known.js` says (136 and 69 with the adapter and layer of `c1aa8cc5`), on Node 194 and 11, as before;
+`patterns/connection-close` is the same on both engines. The second round measured the cost of the two
+first changes: none. The layer as it was against the layer with the diff, 5 alternations of 2 rounds in
+one `benchslot` call an engine: on Node text −3.0 % in CPU time (5 of 10 rounds lower) and −0.1 % in
+instructions, write −4.1 % (6 of 10) and +0.5 %; on Bun text +1.0 % (3 of 10) and +0.1 %, write −2.1 %
+(5 of 10) and +0.2 %. On Node all three changes run the code they ran before.
+
+```diff
+--- a/src/express/http.js
++++ b/src/express/http.js
+@@ -749,12 +749,19 @@ const KEEP_ALIVE = /(?:^|\W)keep-alive(?:$|\W)/i;
+ const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
+ 
+ /* Whether the connection closes after the response, as Node decides it: the application said close in
+- * Connection or, saying nothing there, answered 204 or 304 with a chunked Transfer-Encoding */
++ * Connection or, saying nothing there, the request said close or the answer is 204 or 304 with a chunked
++ * Transfer-Encoding. uWS closes a connection whose request said close, and says so, untold. Bun closes it
++ * too but says so only when told: the layer tells it where it has read the request's headers already, as
++ * reading them costs where nothing else does (res.write()) */
+ function closesConnection(res) {
+     const headers = res._headers;
+-    if (headers === null) return false;
+-    const connection = headers.connection;
++    const connection = headers === null ? undefined : headers.connection;
+     if (connection !== undefined) return CONNECTION_CLOSE.test(connection);
++    if (isBun && res.req !== undefined && res.req._headers != null) {
++        const asked = res.req._headers.connection;
++        if (asked !== undefined && CONNECTION_CLOSE.test(asked)) return true;
++    }
++    if (headers === null) return false;
+     const code = res.statusCode;
+     return (code === 204 || code === 304) && headers['transfer-encoding'] !== undefined && CHUNKED.test(headers['transfer-encoding']);
+ }
+@@ -797,7 +804,7 @@ function writeEnd(res, chunk, encoding) {
+     } else if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) {
+         /* chunked, even when empty; uWS writes the Transfer-Encoding */
+         writeHead(res, uws);
+-        beginChunked(uws);
++        uws.beginWrite();
+         if (chunk) uws.write(bodyOf(chunk, encoding));
+         uws.end();
+     } else {
+@@ -829,7 +836,7 @@ function respond(res, uws, body) {
+ /* res.send() can leave the ETag of Express to uWS, which makes it of the body as it writes it, in the call that
+  * sends the response: the body is written once, whatever its length. Only for a response of uWS that goes out
+  * whole, in one respond() with a body, and that nothing sees go: end() and writeHead() as they are, and no
+- * conditional request, whose freshness needs the tag before the status is chosen. Bun has no respondWithETag */
++ * conditional request, whose freshness needs the tag before the status is chosen */
+ const NOT_TAGGING = 0;
+ const WEAK_TAG = 1;
+ const STRONG_TAG = 2;
+@@ -839,7 +846,7 @@ function sendsTagged(res) {
+     const uws = res._uws;
+     const req = res.req;
+     const code = res.statusCode;
+-    if (uws === undefined || typeof uws.respondWithETag !== 'function' || res._aborted || res._uwsDone) return false;
++    if (uws === undefined || res._aborted || res._uwsDone) return false;
+     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead) return false;
+     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
+     if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) return false;
+@@ -1361,13 +1368,7 @@ function beginParts(res) {
+     const uws = res._uws;
+     writeHead(res, uws);
+     res._stream = newStream(-1);
+-    beginChunked(uws);
+-}
+-
+-/* Sends the head and begins a chunked body. src/bun.js has no beginWrite: a write, even empty, does there */
+-function beginChunked(uws) {
+-    if (isBun) uws.write('');
+-    else uws.beginWrite();
++    uws.beginWrite();
+ }
+ 
+ function writeAfterEnd(res, callback) {
+```
+
+The layer no longer calls `writeHeader()`, so the first round's note on non-ASCII values passed to it
+is void: `respond()` and `writeHead()` take the head in Latin-1 on both engines.
+`closeIdleConnections()` in `src/express/server.js` (l. 290–292) still closes the whole app when no
+request is running, not the idle connections.
+
+## Needs the tests of the package (`tests/respond.js`, `tests/request.js`)
+
+`tests/respond.js` leaves 19 checks out on Bun. 13 of them pass there now; the diff runs them on both
+engines (respond.js on Bun: 48 checks as it is, 61 with the diff; on Node it is unchanged, 65). The 6
+still left out cannot pass on Bun: the values of a name sent as one line, a 204's `Content-Length: 0`
+(Bun leaves it out), `Connection: close` in the answer to a request that asked to close (see the
+decisions), the two checks of interim responses, and a GET answered without a body (Bun sends
+`Content-Length: 0`). Both files are as they were in `d7fb6fd7`; the diffs of this section were
+applied again on `f762d462` and on `a605ab3b` with the final file and give the same counts.
+
+Fourth round: on the tree `e64b7205` `respond.js` checks 68 on Node and 51 on Bun as it is, its 1,008
+byte-for-byte cases of `respondWithETag()` included, whose exemption for Bun this delivery takes out. Its
+other guards for Bun are those the diff below takes out; the diff was not applied again on this tree.
+
+```diff
+--- a/tests/respond.js
++++ b/tests/respond.js
+@@ -228,8 +228,8 @@
+     check('respond: length of the body', r.field('content-length')[0], String(BODY.length));
+     check('respond: body', r.body.toString(), BODY);
+     check('respond: kept open', r.closed, false);
++    check('respond: Latin-1 byte of a string', r.head.includes(Buffer.from('X-Latin: caf\xe9\r\n', 'latin1')), true);
+     if (!bun) {
+-        check('respond: Latin-1 byte of a string', r.head.includes(Buffer.from('X-Latin: caf\xe9\r\n', 'latin1')), true);
+         check('respond: fields in order, Date and length last', r.fields.map(([name]) => name).join(','), 'content-type,x-latin,x-twice,x-twice,date,content-length');
+     } else {
+         check('respond: Latin-1 value of a string', r.field('x-latin')[0], 'caf\xe9');
+@@ -252,27 +252,23 @@
+ 
+     r = await request('/respond-empty');
+     check('respond without a body: status', r.status, 'HTTP/1.1 204 No Content');
+-    if (!bun) {
+-        check('respond without a body: the length of the application only', r.field('content-length').join(','), '0');
+-        check('respond without a body: nothing after the head', r.raw.length, r.head.length);
+-    }
++    /* Bun leaves out a Content-Length of a 204 */
++    if (!bun) check('respond without a body: the length of the application only', r.field('content-length').join(','), '0');
++    check('respond without a body: nothing after the head', r.raw.length, r.head.length);
+ 
+     r = await request('/respond-close');
+     check('respond closing: Connection: close once', r.field('connection').join(','), 'close');
+-    if (!bun) check('respond closing: closed', r.closed, true);
++    check('respond closing: closed', r.closed, true);
+ 
+     r = await request('/respond-close-own');
+     check('respond closing, own Connection field: as it is, once', r.field('connection').join(','), 'Close');
+-    if (!bun) {
+-        check('respond closing, own Connection field: spelled as given', r.head.includes(Buffer.from('Connection: Close\r\n')), true);
+-        check('respond closing, own Connection field: closed', r.closed, true);
+-    }
++    check('respond closing, own Connection field: spelled as given', r.head.includes(Buffer.from('Connection: Close\r\n')), true);
++    check('respond closing, own Connection field: closed', r.closed, true);
+ 
+-    if (!bun) {
+-        r = await request('/respond-asked', 'Connection: close\r\n');
+-        check('respond to a request that closes: Connection: close', r.field('connection').join(','), 'close');
+-        check('respond to a request that closes: closed', r.closed, true);
+-    }
++    r = await request('/respond-asked', 'Connection: close\r\n');
++    /* Bun closes it without saying so */
++    if (!bun) check('respond to a request that closes: Connection: close', r.field('connection').join(','), 'close');
++    check('respond to a request that closes: closed', r.closed, true);
+ 
+     r = await request('/respond-later');
+     check('respond from a later tick: field', r.field('x-later')[0], 'yes');
+@@ -286,21 +282,17 @@
+ 
+     r = await request('/head-parts');
+     check('writeHead then parts: body', r.body.toString(), 'abcd');
+-    if (!bun) {
+-        check('writeHead then parts: chunked', r.field('transfer-encoding')[0], 'chunked');
+-        check('writeHead then parts: Latin-1 byte of a string', r.head.includes(Buffer.from('X-Latin: caf\xe9\r\n', 'latin1')), true);
+-    }
++    check('writeHead then parts: chunked', r.field('transfer-encoding')[0], 'chunked');
++    check('writeHead then parts: Latin-1 byte of a string', r.head.includes(Buffer.from('X-Latin: caf\xe9\r\n', 'latin1')), true);
+ 
+     r = await request('/head-close');
+     check('writeHead closing: body', r.body.toString(), 'abcd');
+     check('writeHead closing: Connection: close once', r.field('connection').join(','), 'close');
+-    if (!bun) {
+-        check('writeHead closing: the declared length', r.field('content-length')[0], '4');
+-        check('writeHead closing: closed once the body is out', r.closed, true);
+-    }
++    check('writeHead closing: the declared length', r.field('content-length')[0], '4');
++    check('writeHead closing: closed once the body is out', r.closed, true);
+ 
+     r = await request('/omit-date');
+-    if (!bun) check('omitDate: the Date of the application only', r.field('date').join(','), 'Thu, 01 Jan 2026 00:00:00 GMT');
++    check('omitDate: the Date of the application only', r.field('date').join(','), 'Thu, 01 Jan 2026 00:00:00 GMT');
+     check('omitDate: body', r.body.toString(), BODY);
+ 
+     r = await request('/interim');
+@@ -316,12 +308,11 @@
+     check('writeInterim once the response began: not written', r.interim.length, 0);
+     check('writeInterim once the response began: the response', r.body.toString(), 'late');
+ 
+-    if (!bun) {
+-        r = await request('/without-body-close');
+-        check('endWithoutBody without a length, closing: no length', r.field('content-length').length, 0);
+-        check('endWithoutBody without a length, closing: Connection: close', r.field('connection').join(','), 'close');
+-        check('endWithoutBody without a length, closing: closed', r.closed, true);
+-    }
++    r = await request('/without-body-close');
++    /* Bun sends a length with every answer to GET */
++    if (!bun) check('endWithoutBody without a length, closing: no length', r.field('content-length').length, 0);
++    check('endWithoutBody without a length, closing: Connection: close', r.field('connection').join(','), 'close');
++    check('endWithoutBody without a length, closing: closed', r.closed, true);
+ 
+     uWS.us_listen_socket_close(token);
+     if (failures) {
+```
+
+`tests/request.js` checks on Bun that `forEach()` gives what `getHeaders()` gives, a character per byte.
+The addon's `forEach()` decodes the values from UTF-8, so a value with bytes over 0x7f differs. The adapter
+can decode them too, at no cost to any other path (the layer reads headers with `getHeaders()`), but
+that changes what 6 checks of `tests/request.js` expect on Bun, so it is not in this change: a
+decision. With the two diffs below, `request.js` passes on both engines (on Bun 71 checks, 61 as it is; on
+Node 82, as it is), and `forEach()` gives the same values on both.
+
+```diff
+--- a/src/bun.js
++++ b/src/bun.js
+@@ -634,11 +634,12 @@
+         return queryValue(this._query, key);
+     }
+ 
++    /* the values decoded from UTF-8, as the addon gives them; getHeader() and getHeaders() give a character per byte */
+     forEach(cb) {
+-        this._live().headers.forEach((value, key) => cb(key, value));
++        this._live().headers.forEach((value, key) => cb(key, ASCII.test(value) ? value : Buffer.from(value, 'latin1').toString('utf8')));
+     }
+ 
+-    /* what forEach gives, in one array: the values as the runtime gives them, not converted */
++    /* the headers in one array, the values a character per byte, as getHeader() gives them */
+     getHeaders() {
+         const headers = [];
+         this._live().headers.forEach((value, key) => headers.push(key, value));
+```
+
+```diff
+--- a/tests/request.js
++++ b/tests/request.js
+@@ -148,8 +148,9 @@
+         ['X-Unicode', Buffer.from('a café ✓ b', 'utf8').toString('latin1')], ['X-Latin1', 'x été x'], ['Connection', 'close']];
+     const [r] = await send([Buffer.from(head('GET', '/a/b?x=1&y=%20z', headers), 'latin1')]);
+     if (isBun) {
+-        /* as the runtime gives them */
+-        check('getHeaders gives what forEach gives', JSON.stringify(r.headers), JSON.stringify(r.each));
++        /* in the runtime's order, forEach decoding from UTF-8 what getHeaders gives a character per byte */
++        const decoded = r.headers.map((item, i) => (i % 2 === 0 ? item : Buffer.from(item, 'latin1').toString('utf8')));
++        check('forEach gives the values of getHeaders decoded from UTF-8', JSON.stringify(r.each), JSON.stringify(decoded));
+     } else {
+         const names = ['host', 'x-custom', 'accept', 'x-custom', 'cookie', 'cookie', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site',
+             'empty', 'x-unicode', 'x-latin1', 'connection'];
+@@ -203,13 +204,9 @@
+         const value = highTrimmed(bytes);
+         const each = r.each[r.each.indexOf(key) + 1];
+         const all = r.headers[r.headers.indexOf(key) + 1];
+-        if (isBun) {
+-            check(`getHeaders of ${name} with bytes from 0x80 up is what forEach gives`, all, each);
+-        } else {
+-            check(`getHeader of ${name} with bytes from 0x80 up, Latin-1`, r.high[key], value.toString('latin1'));
+-            check(`forEach of ${name} with bytes from 0x80 up, UTF-8`, each, value.toString('utf8'));
+-            check(`getHeaders of ${name} with bytes from 0x80 up, Latin-1`, all, value.toString('latin1'));
+-        }
++        check(`getHeader of ${name} with bytes from 0x80 up, Latin-1`, r.high[key], value.toString('latin1'));
++        check(`forEach of ${name} with bytes from 0x80 up, UTF-8`, each, value.toString('utf8'));
++        check(`getHeaders of ${name} with bytes from 0x80 up, Latin-1`, all, value.toString('latin1'));
+     }
+ 
+     /* the Express layer: as node:http, one character per byte (on Bun: as the runtime gives them) */
+```
+
+## Needs native code
+
+What the addon of `e64b7205` still does that the adapter does not copy. Run with `node bh-native.js <dist>`
+and `node c16-detach.js <dist>` (appendix):
+
+| # | Defect | Wire / result |
+|---|---|---|
+| 14 | `endWithoutBody()` and `respond(status, lines)` without a body, on a GET | neither `Content-Length` nor chunks, the connection kept: the client waits for the close. `docs/index.d.ts` now says that no length is written |
+| 15 | `respond()` and `writeHead()` with `Content-Length` or `Transfer-Encoding` in the header lines | the addon's framing as well: `respond('200 OK', 'Transfer-Encoding: chunked\r\n', 'hello')` sends `Transfer-Encoding: chunked`, `Content-Length: 5` and `hello` unchunked; `Content-Length: 5` in the lines sends two `Content-Length`; with `writeHead()` and `write()`, `Content-Length: 5` and `Transfer-Encoding: chunked` with a chunked body. Item 07 of the addon looks at `writeHeader()` only (the Express layer leaves both out of its lines where uWS frames) |
+| 16 | `onData()` detaches every chunk when the handler returns, the last one too; `collectBody()` detaches a body that came in one piece, not one that came in parts | `c16-detach.js` (appendix): a chunk kept from `onData()` reads 0 bytes later, also the last one, which the documentation of `onData()` ("You MUST copy the data of chunk if isLast is not true") lets the application keep; a body of `collectBody()` in one piece reads 0 bytes, one in three pieces stays whole. Either the documentation says to copy every chunk, or the last is not detached |
+
+Fixed in the addon, and no longer reproduced on `e64b7205` (the same scripts): 1 (`tryEnd('', 3)` ended the
+response; now `[true, false]`, and the body follows), 2 (`tryEnd('abc', undefined)` sent
+`Content-Length: 9223372036854775808`; now 3), 3 (CR LF in a header value went as written; now as spaces),
+4 (`getMethod()` lower-cased in place), 5 (`getQuery(key)` decoded in place), 9 (CR LF before the request
+line left the connection open; now skipped, as RFC 9112 2.2 asks of a server), 10 (after `any('/*', null)`,
+`POST /a` ran the handler of `get('/a')`), 11 (`WebSocket.getRemoteAddressAsText()` was empty) and 13 (a
+lone surrogate went as WTF-8, and `etag()` hashed those bytes; now U+FFFD on both engines). Since the third
+round: 6 (a body sent with HEAD, 204 and 304), 7 (`Transfer-Encoding` of `writeHeader()` beside the addon's
+`Content-Length`) and 12 (`api/close-all-connections` killed the process). Since the second round: close
+codes 3000–3999 (sent as given), `app.ws('/x', 5)` (no crash), a request header byte over 0x7f cutting the
+value (defect 8 of the first round). A header written before `upgrade()` without `writeStatus('101 …')`
+gives `200 OK` (documented).
+
+## Appendix
+
+`bh-native.js` (native reproductions):
+
+```js
+const dist = process.argv[2]; const uWS = require(dist + '/index.js'); const net = require('net');
+const WS = require('ws');
+const app = uWS.App();
+const late = (res, f) => setTimeout(() => { try { res.cork(f); } catch (e) { console.log('   later:', e.message); } }, 20);
+app.get('/tryend-empty', (res) => { res.onAborted(() => {}); console.log(res.tryEnd('', 3)); late(res, () => res.tryEnd('abc', 3)); })
+   .get('/endwithoutbody-undefined', (res) => res.endWithoutBody(undefined))
+   .get('/tryend-undefined', (res) => { res.onAborted(() => {}); console.log(res.tryEnd('abc', undefined)); })
+   .get('/crlf-value', (res) => res.writeHeader('x-a', 'a\r\nx-injected: b').end('ok'))
+   .get('/method', (res, req) => res.end([req.getCaseSensitiveMethod(), req.getMethod(), req.getCaseSensitiveMethod()].join(' ')))
+   .get('/query', (res, req) => res.end([req.getQuery(), req.getQuery('a'), req.getQuery()].join(' | ')))
+   .any('/head-body', (res) => res.end('hello'))
+   .get('/204-body', (res) => res.writeStatus('204 No Content').end('hello'))
+   .get('/te', (res) => res.writeHeader('Transfer-Encoding', 'chunked').end('body'))
+   .get('/latin1', (res, req) => res.end(JSON.stringify(Buffer.from(req.getHeader('x-a')).toString('latin1'))))
+   .get('/surrogate', (res) => res.writeHeader('x-s', 'a\ud800b').end('a\ud800b'))
+   .get('/no-length', (res) => res.endWithoutBody())
+   .get('/respond-304-body', (res) => res.respond('304 Not Modified', 'ETag: "x"\r\n', 'hello'))
+   .get('/lines-te', (res) => res.respond('200 OK', 'Transfer-Encoding: chunked\r\n', 'hello'))
+   .get('/lines-length', (res) => res.respond('200 OK', 'Content-Length: 5\r\n', 'hello'))
+   .get('/lines-length-write', (res) => { res.writeHead('200 OK', 'Content-Length: 5\r\n'); res.write('he'); res.end('llo'); })
+   .ws('/ws', { open: (ws) => console.log(JSON.stringify(Buffer.from(ws.getRemoteAddressAsText()).toString())) });
+const other = uWS.App().get('/a', (res) => res.end('the get handler')).any('/*', null);
+const raw = (port, text) => new Promise((resolve) => { const s = net.connect(port, '127.0.0.1', () => s.write(Buffer.from(text, 'latin1'))); let out = '';
+    s.on('data', (d) => { out += d.toString('latin1'); }); setTimeout(() => { s.destroy(); resolve(JSON.stringify(out)); }, 200); });
+app.listen('127.0.0.1', 0, (ls) => other.listen('127.0.0.1', 0, async (ls2) => {
+    const port = uWS.us_socket_local_port(ls), port2 = uWS.us_socket_local_port(ls2);
+    const get = (path, extra = '') => `GET ${path} HTTP/1.1\r\nHost: x\r\n${extra}\r\n`;
+    for (const [p, text] of [[port, get('/tryend-empty')], [port, get('/endwithoutbody-undefined')], [port, get('/tryend-undefined')],
+        [port, get('/crlf-value')], [port, get('/method')], [port, get('/query?a=%41&b=1')], [port, 'HEAD /head-body HTTP/1.1\r\nHost: x\r\n\r\n'],
+        [port, get('/204-body')], [port, get('/te')], [port, get('/latin1', 'x-a: caf\xe9\r\n')], [port, '\r\n' + get('/method')],
+        [port2, 'POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n'], [port, get('/surrogate')], [port, get('/no-length')], [port, get('/respond-304-body')],
+        [port, get('/lines-te')], [port, get('/lines-length')], [port, get('/lines-length-write')]]) console.log(await raw(p, text));
+    console.log(uWS.etag('a\ud800b'));
+    const c = new WS(`ws://127.0.0.1:${port}/ws`); c.on('open', () => { c.close(); setTimeout(() => process.exit(0), 50); });
+}));
+```
+Output on the addon of `f762d462` (Date taken out; the same on that of `a605ab3b`), in the order of the requests:
+```
+[ true, true ]
+   later: uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback, or after a successful response. See documentation for uWS.HttpResponse and consult the user manual.
+"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+"HTTP/1.1 200 OK\r\n\r\n"
+[ true, false ]
+"HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775808\r\n\r\nabc"
+"HTTP/1.1 200 OK\r\nx-a: a\r\nx-injected: b\r\nContent-Length: 2\r\n\r\nok"
+"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nGET get get"
+"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\na=%41&b=1 | A | a=A\u00001&b=1"
+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+"HTTP/1.1 204 No Content\r\n\r\n"
+"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n\"cafÃÂ©\""
+""
+"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nthe get handler"
+"HTTP/1.1 200 OK\r\nx-s: aí b\r\nContent-Length: 5\r\n\r\naí b"
+"HTTP/1.1 200 OK\r\n\r\n"
+"HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n"
+"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello"
+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n"
+"5-canzTXvoXYXG5264aIcyDy/4IB4"
+""
+```
+
+`c16-detach.js` (native repro 16; `node c16-detach.js <dist>` and `bun c16-detach.js <dist>`):
+
+```js
+/* c16-detach.js <dist>: are body chunks (onData) and a collected body (collectBody) still readable after the callback? */
+const uWS = require(process.argv[2] + '/index.js'); const net = require('net');
+const app = uWS.App();
+app.post('/data', (res) => {
+    const kept = [];
+    res.onAborted(() => {});
+    res.onData((chunk, last) => { kept.push([chunk, chunk.byteLength]); if (last) setTimeout(() => res.cork(() => res.end(kept.map(([c, n]) => `${n}->${c.byteLength}`).join(' '))), 5); });
+}).post('/collect', (res) => {
+    res.onAborted(() => {});
+    res.collectBody(1 << 20, (body) => { const n = body.byteLength; setTimeout(() => res.cork(() => res.end(`${n}->${body.byteLength}`)), 5); });
+});
+const ask = (port, parts) => new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1'); let out = '';
+    s.on('data', (d) => { out += d; }); s.on('close', () => resolve(out.split('\r\n\r\n')[1])); s.on('error', () => {});
+    s.write(parts[0]); let i = 1; const next = () => { if (i < parts.length) { s.write(parts[i++]); setTimeout(next, 30); } }; setTimeout(next, 30);
+});
+app.listen('127.0.0.1', 0, async (token) => {
+    const port = uWS.us_socket_local_port(token);
+    const head = (path, n) => `POST ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${n}\r\n\r\n`;
+    console.log('onData, one piece:     ', await ask(port, [head('/data', 10) + '0123456789']));
+    console.log('onData, three pieces:  ', await ask(port, [head('/data', 9), 'abc', 'def', 'ghi']));
+    console.log('collectBody, one piece:', await ask(port, [head('/collect', 10) + '0123456789']));
+    console.log('collectBody, 3 pieces: ', await ask(port, [head('/collect', 9), 'abc', 'def', 'ghi']));
+    uWS.us_listen_socket_close(token); setTimeout(() => process.exit(0), 50);
+});
+```
+Output on the addon of `a605ab3b`, then on the adapter (Bun):
+```
+onData, one piece:      10->0
+onData, three pieces:   0->0 3->0 3->0 3->0
+collectBody, one piece: 10->0
+collectBody, 3 pieces:  9->9
+---
+onData, one piece:      10->10
+onData, three pieces:   9->9
+collectBody, one piece: 10->10
+collectBody, 3 pieces:  9->9
+```
+(The adapter gives a body of up to 1 MB with a length in one `onData()` call: "Left to Bun on purpose".)
+
+Experiments of the third round. Each runs one app and sends raw requests over TCP, one connection for
+each request, and prints what comes back, with the `Date` taken out. Run on both engines, the same
+script loads the addon under Node (`dist/index.js`) and the adapter under Bun.
+
+- *pipelining*: a plain `Bun.serve` whose `fetch` answers `/slow` from a timer (a pending promise) and
+  `/quick` at once, sent in one packet: slow then quick; three slow; three quick. Bun closes the
+  connection without an answer in the first two, and answers the third in order, kept open.
+- *targets*: a plain `Bun.serve` that answers with `request.url` and `headers.get('host')`, sent 17
+  forms: absolute targets with `Host: x` (`http://example.com/path?x=1`, no path, a query only,
+  `HTTPS://`, userinfo and port, `<` in the host), Hosts that are no host (`http://example.com`,
+  `a b,c@d?e#f`, `a/b`, `?`, `h#x`, empty), two Host lines, `//two/slashes`, percent forms. Bun gives
+  `http://<Host><path>` for a valid Host, whatever the authority of an absolute target; the path alone
+  for a Host that is no host; `x, y` for two Host lines, and the URL with the first.
+- *framing*: a uWS app of 32 routes (`end()`, `write()`, an application's `Transfer-Encoding` or
+  `Content-Length` before `end()`, `write()` or `endWithoutBody()`, `tryEnd()` whole and in parts,
+  204, 304, 100 and 199 with and without a body, `respond()` and `writeHead()` with and without framing
+  lines, `end(body, true)`), asked with GET and HEAD, eight of them also over HTTP/1.0 with and without
+  `keep-alive`: 81 requests, on the addon and on the adapter as found and now. With it, a plain
+  `Bun.serve` with 15 forms of `Response` (null, empty, string, bytes, a direct stream, each with an
+  application's `content-length` right or wrong, `transfer-encoding: chunked` or `gzip, chunked`, a
+  `statusText`), asked with GET and HEAD.
+- *tryEnd and listen sockets*: `tryEnd('he', 5)` then `tryEnd('llo', 5)` to HEAD, GET, 204 and 304;
+  `end('')` and `endWithoutBody(0)` to HEAD and GET; `isAncient()` in the handler and in a timer; a
+  listen socket closed twice, and one whose app was closed, each followed by `us_socket_local_port()`.
+- *limits*: a plain `Bun.serve`, binary searches for the most header lines (`x<i>: <i>` after `Host`)
+  and the longest head (one long value) that get 200: 198 lines and 16,384 bytes; one more gets 431.
+- *request forms*: an `any('/*')` app on both engines, asked with `CONNECT host:443`, `FOOBAR /`,
+  `get /`, two Host lines, a raw 0xe9 in the target, and in a header value.
+- *bodiless write*: HEAD, and GET answered 204 or 304, whose handler writes a header and
+  `write('part')`, then `end('rest')` or `close()` 60 ms later; what the client has after 30 ms and at
+  the end. The addon: the head without the empty line that ends it at 30 ms, that line with `end()`,
+  nothing more with `close()`, then a FIN. The adapter now: nothing at 30 ms, the whole head with
+  `end()`, no answer with `close()`.
+
+The readFile comparison (third round, `a605ab3b`). One script, run once under Node 26 with the addon
+and once under Bun with the adapter (as found, and now), against the same directory of files made
+beforehand, so that both see the same inodes and times:
+files of 0 B, 1 B, 13 B, 4 kB, 64 kB, 64 kB + 1 B and 1 MB + 7 B of known bytes; a directory and a
+file in it; links to a file, to the directory, a relative one, a dangling one and a loop of two;
+names beyond ASCII, with a space, with a newline, of 255 and of 256 bytes, with U+FFFD, and paths with
+lone surrogates (made at run time); a file of mode 000; a file in a directory of mode 600; a FIFO.
+Outside it: `/dev/null`, `/dev/zero`, `/`, `.`, `..`, the empty path, a relative directory and file,
+`/etc/hostname`, `/sys/class/net/lo/speed` (a read that fails with `EINVAL`), a file of
+`/sys/kernel/mm`, `/proc/version`, and three files of `/proc/self` (compared by mode and size, as
+they belong to each process). Each file of known size with up to 13 values of `maxSize` (0, the
+size − 1, the size, + 1, ± 0.5, `Infinity`, 1.5, 2^53, 2^64, `Number.MAX_VALUE`, −0, 1e−300), the
+other paths with 0, 1024 and `Infinity`; 32 sets of wrong arguments (types, order of the checks, a NUL
+byte, missing and extra arguments): 256 calls in all; `AsyncLocalStorage` with three stores; `length`
+and `name`; then 20,000 calls drawn by a seeded generator from 31 of the paths and 13 sizes, 64 at a
+time. 20,258 records.
+
+Recorded for each call: whether it threw (class, message); whether the callback came during the call,
+how often, with how many arguments and with which `this`; the error (class, `name`, `message`, `code`,
+`errno`, `syscall`, `path`, the own properties in order, the first line of `stack`); the bytes (type,
+prototype, length, FNV-1a hash, `resizable`); the stat (an `Array` of 18 numbers, the 13 that a read
+does not move compared exactly, the three nanoseconds that do not belong to the access time within
+1,000 ns; the access time is left out, as reading moves it). The lines of the two runs are compared
+field by field. Results: "`uWS.readFile()`" in the difference table, and the evidence table.
+
+`bl-raw-target.js` (R3: where the target as sent can be found, `bun bl-raw-target.js`):
+
+```js
+const net = require('net'); const http = require('http');
+const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (r) => new Response(r.url) });
+const node = http.createServer((req, res) => res.end(req.url));
+const raw = (port, host, target) => new Promise((resolve) => { const s = net.connect(port, '127.0.0.1', () => s.write(`GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
+    let out = ''; s.on('data', (d) => { out += d; }); s.on('error', () => {}); setTimeout(() => { s.destroy(); resolve(JSON.stringify(out.split('\r\n\r\n')[1])); }, 120); });
+node.listen(0, '127.0.0.1', async () => {
+    for (const t of ['/public/../admin', '/%2e%2e/admin', '/public\\..\\admin', '/public/%2e%2e/admin'])
+        console.log(t, await raw(server.port, 'x', t), await raw(server.port, '?', t), await raw(node.address().port, 'x', t));
+    server.stop(true); node.close();
+});
+```
+Output: `http://x/admin` for all four with `Host: x`; the target as sent with `Host: ?` and from `node:http`.
+A raw client sent `GET /public/xx/admin` with 26 forms of Host and target: Bun gives `http://<host><path>`
+for a valid host (IPv6 literals, ports, `..` included) and the path alone otherwise; with the fix,
+`getUrl()` is `/public/xx/admin` in every form.
+
+`bj-framing.js` (the framing rule, `bun bj-framing.js`):
+
+```js
+const net = require('net');
+const direct = (parts, flush, mark) => new ReadableStream({ type: 'direct', async pull(c) {
+    for (const p of parts) { c.write(p); if (flush) c.flush(); await Bun.sleep(5); } c.end(); } }, mark ? { highWaterMark: mark } : undefined);
+const complete = () => new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hello')); c.close(); } });
+const forms = [() => new Response('hello'), () => new Response(complete()), () => new Response(complete(), { headers: { 'content-length': '5' } }),
+    () => new Response(direct(['he', 'llo'], false, 1024)), () => new Response(direct(['he', 'llo'], true, 1024)),
+    () => new Response(direct(['he', 'llo'], false, 2)), () => new Response(direct(['he', 'llo'], true, 1024), { headers: { 'content-length': '5' } }),
+    () => new Response('hello', { headers: { 'transfer-encoding': 'chunked' } }), () => new Response('', { headers: { 'transfer-encoding': 'chunked' } })];
+const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => forms[Number(new URL(req.url).pathname.slice(1))]() });
+const raw = (i) => new Promise((resolve) => { const s = net.connect(server.port, '127.0.0.1', () => s.write(`GET /${i} HTTP/1.1\r\nHost: x\r\n\r\n`));
+    let out = ''; s.on('data', (d) => { out += d; }); setTimeout(() => { s.destroy(); resolve(out); }, 150); });
+(async () => { for (let i = 0; i < forms.length; i++) console.log(i, JSON.stringify(await raw(i))); server.stop(true); })();
+```
+
+`bp-bun-head.js` (what Bun does with the head a `Response` gives it, `bun bp-bun-head.js`):
+
+```js
+const net = require('net');
+const R = {
+    '/plain': () => new Response('x'),
+    '/204-length': () => new Response(null, { status: 204, headers: { 'content-length': '0' } }),
+    '/304-length': () => new Response(null, { status: 304, headers: { 'content-length': '7' } }),
+    '/length-and-chunked': () => new Response(null, { headers: { 'content-length': '5', 'transfer-encoding': 'chunked' } }),
+    '/wrong-length': () => new Response('abc', { headers: { 'content-length': '5' } }),
+    '/date': () => new Response('x', { headers: { date: 'Thu, 01 Jan 2026 00:00:00 GMT' } }),
+    '/date-empty': () => new Response('x', { headers: { date: '' } }),
+    '/spaces': () => new Response('x', { headers: { 'x-sp': '  a b  ', 'x-nbsp': 'a\xa0' } }),
+};
+const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => R[new URL(req.url).pathname]() });
+const raw = (text) => new Promise((resolve) => { const s = net.connect(server.port, '127.0.0.1', () => s.write(Buffer.from(text, 'latin1')));
+    let out = ''; s.on('data', (d) => { out += d.toString('latin1'); }); s.on('close', () => { out += '<closed>'; }); s.on('error', () => {});
+    setTimeout(() => { s.destroy(); resolve(JSON.stringify(out.replace(/Date: (?!Thu, 01 Jan 2026)\w{3},[^\r]*/, 'Date: <now>'))); }, 200); });
+(async () => {
+    console.log(await raw('GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'));
+    console.log(await raw('GET /plain HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n'));
+    for (const p of ['/204-length', '/304-length', '/length-and-chunked', '/wrong-length', '/date', '/date-empty', '/spaces']) console.log(await raw(`GET ${p} HTTP/1.1\r\nHost: x\r\n\r\n`));
+    for (const p of ['/length-and-chunked', '/plain']) console.log(await raw(`HEAD ${p} HTTP/1.1\r\nHost: x\r\n\r\n`));
+    server.stop(true);
+})();
+```
+Output:
+```
+a GET with `Connection: close`: "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nDate: <now>\r\nContent-Length: 1\r\n\r\nx<closed>"
+HTTP/1.0 with `Connection: keep-alive`: "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nDate: <now>\r\nContent-Length: 1\r\n\r\nx<closed>"
+204 with `content-length: 0`: "HTTP/1.1 204 No Content\r\nDate: <now>\r\n\r\n"
+304 with `content-length: 7`: "HTTP/1.1 304 Not Modified\r\ncontent-length: 7\r\nDate: <now>\r\n\r\n"
+null body with a length and `transfer-encoding: chunked`: "HTTP/1.1 200 OK\r\nDate: <now>\r\nContent-Length: 0\r\n\r\n"
+a length that is wrong: "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nDate: <now>\r\nContent-Length: 3\r\n\r\nabc"
+a `date` of the app: "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 2026 00:00:00 GMT\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 1\r\n\r\nx"
+an empty `date`: "HTTP/1.1 200 OK\r\nDate: \r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 1\r\n\r\nx"
+spaces and a NBSP: "HTTP/1.1 200 OK\r\nx-sp: a b\r\nx-nbsp: a \r\ncontent-type: text/plain;charset=utf-8\r\nDate: <now>\r\nContent-Length: 1\r\n\r\nx"
+HEAD: a length and `transfer-encoding: chunked`: "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+HEAD: a body: "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n"
+```
+
+Experiments of the fourth round, on the tree `e64b7205`; each takes the folder of the package
+(`node head-now.js dist`, `bun head-now.js dist`).
+
+`head-now.js`: the framing of answers to HEAD and GET without a body, an empty `write()`, and what each
+engine does with tokens, a DEL, an empty line and a byte over 0x7f before the handler:
+
+```js
+// head-now.js <dist>: framing of answers to HEAD and of a few other cases, as sent
+setTimeout(() => process.exit(2), 8000).unref();
+const net = require('net');
+const uWS = require(process.argv[2] + '/index.js');
+const ask = (port, text) => new Promise((resolve) => {
+  const s = net.connect(port, '127.0.0.1', () => s.write(text));
+  let out = '';
+  s.on('data', (d) => (out += d));
+  s.on('error', (e) => (out += `<${e.code}>`));
+  s.on('end', () => (out += '<FIN>'));
+  setTimeout(() => { s.destroy(); resolve(JSON.stringify(out.replace(/Date: [^\r]*\r\n/i, '').replace(/uWebSockets[^<]*/, ''))); }, 250);
+});
+uWS.App()
+  .any('/end', (res) => res.end())
+  .any('/ewb', (res) => res.endWithoutBody())
+  .any('/ewb5', (res) => res.endWithoutBody(5))
+  .any('/parts', (res) => { res.write('a'); res.end('b'); })
+  .any('/respond', (res) => res.respond('200 OK', 'X-A: 1\r\n'))
+  .any('/body', (res) => res.end('hello'))
+  .any('/empty-write', (res) => { res.write(''); res.end('x'); })
+  .any('/*', (res, req) => res.end(`any ${req.getCaseSensitiveMethod()}`))
+  .listen('127.0.0.1', 0, async (ls) => {
+    const port = uWS.us_socket_local_port(ls);
+    for (const p of ['/end', '/ewb', '/ewb5', '/parts', '/respond', '/body']) console.log(`HEAD ${p}`.padEnd(16), await ask(port, `HEAD ${p} HTTP/1.1\r\nHost: x\r\n\r\n`));
+    for (const p of ['/ewb', '/ewb5', '/empty-write']) console.log(`GET ${p}`.padEnd(16), await ask(port, `GET ${p} HTTP/1.1\r\nHost: x\r\n\r\n`));
+    for (const m of ['BAR!', 'X1', 'PROPFIND', 'QUERY']) console.log(`${m} /`.padEnd(16), await ask(port, `${m} / HTTP/1.1\r\nHost: x\r\n\r\n`));
+    console.log('DEL in value'.padEnd(16), await ask(port, 'GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x7fb\r\n\r\n'));
+    console.log('empty line'.padEnd(16), await ask(port, '\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+    console.log('byte 0xff'.padEnd(16), await ask(port, 'GET /\xff HTTP/1.1\r\nHost: x\r\n\r\n'));
+    process.exit(0);
+  });
+```
+
+```
+== node (addon)
+HEAD /end        "HTTP/1.1 200 OK\r\n\r\n"
+HEAD /ewb        "HTTP/1.1 200 OK\r\n\r\n"
+HEAD /ewb5       "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+HEAD /parts      "HTTP/1.1 200 OK\r\n\r\n"
+HEAD /respond    "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n"
+HEAD /body       "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+GET /ewb         "HTTP/1.1 200 OK\r\n\r\n"
+GET /ewb5        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+GET /empty-write "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"
+BAR! /           "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nany BAR!"
+X1 /             "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nany X1"
+PROPFIND /       "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nany PROPFIND"
+QUERY /          "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nany QUERY"
+DEL in value     "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<FIN>"
+empty line       "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nany GET"
+byte 0xff        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<FIN>"
+== bun (adapter)
+HEAD /end        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+HEAD /ewb        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+HEAD /ewb5       "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n"
+HEAD /parts      "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+HEAD /respond    "HTTP/1.1 200 OK\r\nX-A: 1\r\ntransfer-encoding: chunked\r\n\r\n"
+HEAD /body       "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n"
+GET /ewb         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+GET /ewb5        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+GET /empty-write "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 1\r\n\r\nx"
+BAR! /           "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<FIN>"
+X1 /             "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<FIN>"
+PROPFIND /       "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 12\r\n\r\nany PROPFIND"
+QUERY /          "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 9\r\n\r\nany QUERY"
+DEL in value     "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 7\r\n\r\nany GET"
+empty line       "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<FIN>"
+byte 0xff        "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nContent-Length: 7\r\n\r\nany GET"
+```
+
+`tokens.js`: method tokens, with a route of one method and `any('/*')`:
+
+```js
+/* tokens.js <dist>: what each method token gets from the engine that runs this */
+setTimeout(() => process.exit(2), 20000).unref();
+const uWS = require(require('path').resolve(process.argv[2], 'index.js'));
+const net = require('net');
+const raw = (port, text) => new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(text));
+    let out = '';
+    s.on('data', (d) => { out += d.toString('latin1'); });
+    s.on('error', (e) => { out += ` [${e.code}]`; });
+    const t = setTimeout(() => { s.destroy(); resolve(`${out.split('\r\n')[0] || '(nothing)'} ${out.slice(out.indexOf('\r\n\r\n') + 4)} open`); }, 1500);
+    s.on('close', () => { clearTimeout(t); resolve(`${out.split('\r\n')[0] || '(nothing)'} ${out.includes('\r\n\r\n') ? out.slice(out.indexOf('\r\n\r\n') + 4) : ''} closed`); });
+});
+uWS.App().get('/x', (res) => res.end('get')).any('/*', (res, req) => res.end(`any ${req.getCaseSensitiveMethod()}`)).listen('127.0.0.1', 0, async (token) => {
+    const port = uWS.us_socket_local_port(token);
+    for (const m of ['FOOBAR', 'get', 'Post', 'FOO-BAR', 'M-SEARCH', 'BAR!', 'X1', 'GET_PARAMETER', 'PROPFIND', 'QUERY']) {
+        console.log(m.padEnd(14), await raw(port, `${m} /y HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n`));
+    }
+    process.exit(0);
+});
+```
+
+```
+== bun (adapter)
+FOOBAR         (nothing)  closed
+get            (nothing)  closed
+Post           (nothing)  closed
+FOO-BAR        (nothing)  closed
+M-SEARCH       HTTP/1.1 200 OK any M-SEARCH open
+BAR!           HTTP/1.1 400 Bad Request  closed
+X1             HTTP/1.1 400 Bad Request  closed
+GET_PARAMETER  HTTP/1.1 400 Bad Request  closed
+PROPFIND       HTTP/1.1 200 OK any PROPFIND open
+QUERY          HTTP/1.1 200 OK any QUERY open
+== node (addon)
+FOOBAR         HTTP/1.1 200 OK any FOOBAR open
+get            HTTP/1.1 200 OK any get open
+Post           HTTP/1.1 200 OK any Post open
+FOO-BAR        HTTP/1.1 200 OK any FOO-BAR open
+M-SEARCH       HTTP/1.1 200 OK any M-SEARCH open
+BAR!           HTTP/1.1 200 OK any BAR! open
+X1             HTTP/1.1 200 OK any X1 open
+GET_PARAMETER  HTTP/1.1 200 OK any GET_PARAMETER open
+PROPFIND       HTTP/1.1 200 OK any PROPFIND open
+QUERY          HTTP/1.1 200 OK any QUERY open
+```
