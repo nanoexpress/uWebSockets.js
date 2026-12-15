@@ -245,6 +245,26 @@ void uWS_us_socket_local_port(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(listenSocket ? us_socket_local_port(0, (struct us_socket_t *) listenSocket) : -1);
 }
 
+/* An open listen socket keeps the loop, and so the process, going unless it is unreferenced, as any handle of Node. The
+ * poll handle is uSockets' own: it is the one on the descriptor of the listen socket */
+template <bool REF>
+void uWS_us_listen_socket_ref(const FunctionCallbackInfo<Value> &args) {
+    if (invalidSocket(args, REF ? "us_listen_socket_ref must be passed the listen socket given by listen." : "us_listen_socket_unref must be passed the listen socket given by listen.")) {
+        return;
+    }
+    us_listen_socket_t *listenSocket = ListenSockets::ofThread().find(args[0]);
+    if (!listenSocket) {
+        return;
+    }
+    void *descriptor = us_socket_get_native_handle(0, (us_socket_t *) listenSocket);
+    uv_walk(node::GetCurrentEventLoop(args.GetIsolate()), [](uv_handle_t *handle, void *descriptor) {
+        uv_os_fd_t fd;
+        if (handle->type == UV_POLL && !uv_fileno(handle, &fd) && (void *) (uintptr_t) fd == descriptor) {
+            REF ? uv_ref(handle) : uv_unref(handle);
+        }
+    }, descriptor);
+}
+
 /* Temporary KV store (doesn't belong here) */
 #include <unordered_map>
 #include <string>
@@ -527,6 +547,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_ref", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_ref<true>)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_unref", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_ref<false>)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_socket_local_port", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_socket_local_port)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
 
     /* Compression enum */
@@ -584,6 +606,15 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
                 liveApps[1].erase(app.get());
             }
         }
+        /* A thread may end with its apps open: by terminate(), by process.exit(), or on its own when their listen sockets
+         * are unreferenced. Node ends the process over a handle that is open then. No handler is called any more */
+        for (auto &app : perContextData->apps) {
+            app->close();
+        }
+        for (auto &app : perContextData->sslApps) {
+            app->close();
+        }
+        us_internal_free_closed_sockets((us_loop_t *) uWS::Loop::get());
         perContextData->apps.clear();
         perContextData->sslApps.clear();
         /* Freeing the loop here means we give time for our timers to close, etc */

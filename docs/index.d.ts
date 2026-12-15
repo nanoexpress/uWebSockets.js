@@ -539,6 +539,15 @@ export interface TemplatedApp {
     listen(port: number, options: ListenOptions, cb: (listenSocket: us_listen_socket | false) => void | Promise<void>) : TemplatedApp;
     /** Listens to unix socket. Callback hands either false or a listen socket. */
     listen_unix(cb: (listenSocket: us_listen_socket) => void | Promise<void>, path: RecognizedString) : TemplatedApp;
+    /** Listens on a socket that is bound already, as a service manager or Node's net gives one, by its descriptor. The app
+     * accepts on a duplicate of it: the descriptor stays the caller's, to close. Returns the listen socket, or the error
+     * as a negative errno (UV_ENOTSUP on Windows). Not under Bun. */
+    listen_fd(fd: number, backlog: number) : us_listen_socket | number;
+    /** Serves a connection that was accepted elsewhere, by its descriptor, which is the app's from then on. With duplicate
+     * (not on Windows) the app takes a duplicate of it, and the descriptor stays the caller's, to close; false when the
+     * process can have no more descriptors. ip is the address of the client in binary: without it the socket is asked.
+     * What is no connected stream socket throws a TypeError. Not under Bun. */
+    adoptSocket(fd: number, ip?: RecognizedString, duplicate?: boolean) : TemplatedApp | false;
     /** Registers an HTTP GET handler matching specified URL pattern. */
     get(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP POST handler matching specified URL pattern. */
@@ -584,6 +593,15 @@ export interface TemplatedApp {
     missingServerName(cb: (hostname: string) => void) : TemplatedApp;
     /** Attaches a "filter" function to track socket connections / disconnections */
     filter(cb: (res: HttpResponse, count: Number) => void | Promise<void>) : TemplatedApp;
+    /** How many HTTP connections are open, with a port those accepted on it; -1 stands for the unix sockets. One that became
+     * a WebSocket is not counted. Not under Bun, as the two that follow. */
+    getConnections(port?: number) : number;
+    /** Closes the HTTP connections (with a port, those accepted on it) that have all they asked for and have not begun
+     * to ask again. One that has not asked for anything yet stays open. Returns how many are left. */
+    closeIdleConnections(port?: number) : number;
+    /** Closes all HTTP connections (with a port, those accepted on it), also while they are served. The app goes on
+     * listening, and its WebSockets stay open. Returns how many are left: 0. */
+    closeAllConnections(port?: number) : number;
     /** Closes all sockets including listen sockets. This will forcefully terminate all connections. */
     close() : TemplatedApp;
     /** Returns the app descriptor for worker thread distribution. */
@@ -607,6 +625,13 @@ export function SSLApp(options: AppOptions) : TemplatedApp;
 
 /** Closes a uSockets listen socket. One that is closed already is left as it is. */
 export function us_listen_socket_close(listenSocket: us_listen_socket) : void;
+
+/** Lets the process end although the listen socket is open, as unref() of a server of Node: what keeps the process going
+ * are then its connections, while there are any. One that is closed is left as it is. */
+export function us_listen_socket_unref(listenSocket: us_listen_socket) : void;
+
+/** Has the listen socket keep the process going again, as it does from the start. */
+export function us_listen_socket_ref(listenSocket: us_listen_socket) : void;
 
 /** Gets local port of socket (or listenSocket) or -1, also for a listen socket that is closed. */
 export function us_socket_local_port(socket: us_socket | us_listen_socket) : number;

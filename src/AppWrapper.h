@@ -20,8 +20,18 @@
 #include <mutex>
 #include <unordered_set>
 #include <unordered_map>
+/* The sockets of a context are in a list only uSockets itself goes through */
+extern "C" {
+#include "internal/internal.h"
+}
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <fcntl.h>
+#else
+/* internal.h defines one for C */
+#undef alignas
+#include <afunix.h>
 #endif
 #include <v8.h>
 #include "Utilities.h"
@@ -1003,6 +1013,60 @@ void uWS_App_close(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* The HTTP connections of an app: how many there are, after closing none, the idle ones or all of them. With a port
+ * only those accepted on it. WebSockets are in contexts of their own, and stay */
+enum Closing { CLOSE_NONE, CLOSE_IDLE, CLOSE_ALL };
+
+template <typename APP, Closing CLOSING>
+void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
+    constexpr int SSL = std::is_same<APP, uWS::SSLApp>::value;
+    APP *app = (APP *) getInternalPointer(args.This());
+
+    int port = 0;
+    if (!args[0]->IsUndefined() && !args[0]->Int32Value(args.GetIsolate()->GetCurrentContext()).To(&port)) {
+        return;
+    }
+    auto counts = [onlyPort = !args[0]->IsUndefined(), port](us_socket_t *s) {
+        return !onlyPort || us_socket_local_port(SSL, s) == port;
+    };
+
+    us_socket_context_t *context = app->getHttpContext();
+    int left = 0;
+    if constexpr (CLOSING == CLOSE_ALL) {
+        /* What closing one calls may close or upgrade any other: uSockets moves context->iterator on when the socket it
+         * is at leaves the list. The sweep for timeouts goes by it too, and begins again when it is what called */
+        bool isSweeping = context->iterator;
+        context->iterator = context->head_sockets;
+        while (us_socket_t *s = context->iterator) {
+            if (counts(s)) {
+                us_socket_close(SSL, s, 0, nullptr);
+            } else {
+                context->iterator = s->next;
+            }
+        }
+        context->iterator = isSweeping ? context->head_sockets : nullptr;
+    } else {
+        std::vector<us_socket_t *> idle;
+        for (us_socket_t *s = context->head_sockets; s; s = s->next) {
+            if (!counts(s)) {
+                continue;
+            }
+            if (CLOSING == CLOSE_IDLE && ((uWS::HttpResponseData<SSL> *) us_socket_ext(SSL, s))->isIdle()) {
+                idle.push_back(s);
+            } else {
+                left++;
+            }
+        }
+        /* One closed meanwhile keeps its memory until the loop goes on, and an idle one cannot be upgraded */
+        for (us_socket_t *s : idle) {
+            if (!us_socket_is_closed(SSL, s)) {
+                us_socket_close(SSL, s, 0, nullptr);
+            }
+        }
+    }
+    args.GetReturnValue().Set(left);
+}
+
 template <typename APP>
 void uWS_App_listen_unix(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
@@ -1032,9 +1096,58 @@ void uWS_App_listen_unix(const FunctionCallbackInfo<Value> &args) {
     }
     path = h.getString();
 
-    app->listen(std::move(cb), path);
+    /* uSockets copies the path without looking at its length */
+    if (path.length() >= sizeof(sockaddr_un::sun_path)) {
+        cb((us_listen_socket_t *) nullptr);
+    } else {
+        app->listen(std::move(cb), path);
+    }
 
     args.GetReturnValue().Set(args.This());
+}
+
+/* listen_fd(fd, backlog): the app accepts the connections of a socket that is bound already, on a duplicate of its
+ * descriptor. Returns the listen socket, or the negated errno, as libuv has its errors. uSockets listens only
+ * where it has bound itself: what us_socket_context_listen does after that is done here */
+template <typename APP>
+void uWS_App_listen_fd(const FunctionCallbackInfo<Value> &args) {
+    constexpr int SSL = std::is_same<APP, uWS::SSLApp>::value;
+    APP *app = (APP *) getInternalPointer(args.This());
+
+    Isolate *isolate = args.GetIsolate();
+    int32_t fd, backlog;
+    if (!args[0]->Int32Value(isolate->GetCurrentContext()).To(&fd) || !args[1]->Int32Value(isolate->GetCurrentContext()).To(&backlog)) {
+        return;
+    }
+
+#ifdef _WIN32
+    args.GetReturnValue().Set(UV_ENOTSUP);
+#else
+    fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0 || listen(fd, backlog)) {
+        args.GetReturnValue().Set(-errno);
+        if (fd >= 0) {
+            close(fd);
+        }
+        return;
+    }
+
+    us_socket_context_t *context = app->getHttpContext();
+    us_listen_socket_t *listenSocket = (us_listen_socket_t *) us_create_poll(context->loop, 0, sizeof(us_listen_socket_t) - sizeof(us_poll_t));
+    us_poll_init((us_poll_t *) listenSocket, fd, POLL_TYPE_SEMI_SOCKET);
+    us_poll_start((us_poll_t *) listenSocket, context->loop, LIBUS_SOCKET_READABLE);
+
+    listenSocket->s.timeout = 255;
+    listenSocket->s.long_timeout = 255;
+    listenSocket->s.low_prio_state = 0;
+    us_internal_socket_context_link_listen_socket(context, listenSocket);
+
+    /* What an accepted socket has behind its us_socket_t: the fields of TLS, if any, then the ones of HttpContext */
+    size_t tls = (char *) us_socket_ext(SSL, &listenSocket->s) - (char *) us_socket_ext(0, &listenSocket->s);
+    listenSocket->socket_ext_size = (unsigned int) (tls + sizeof(uWS::HttpResponseData<SSL>));
+
+    args.GetReturnValue().Set(ListenSockets::ofThread().add(isolate, listenSocket, app));
+#endif
 }
 
 template <typename APP>
@@ -1285,6 +1398,8 @@ std::pair<uWS::SocketContextOptions, bool> readOptionsObject(const FunctionCallb
     return {options, true};
 }
 
+/* adoptSocket(fd, ip, duplicate): the app serves the connection of the descriptor, which is its own from then on, or with
+ * duplicate stays the caller's, to close. ip is the address of the client in binary; without it the socket is asked */
 template <typename APP>
 void uWS_App_adoptSocket(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
@@ -1311,7 +1426,20 @@ void uWS_App_adoptSocket(const FunctionCallbackInfo<Value> &args) {
         return;
     }
 
-    app->adoptSocket(fd, ip.getString());
+#ifndef _WIN32
+    if (args[2]->BooleanValue(isolate) && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        args.GetReturnValue().Set(false);
+        return;
+    }
+#endif
+
+    bsd_addr_t remote;
+    std::string_view address = ip.getString();
+    if (!address.length() && !bsd_remote_addr(fd, &remote)) {
+        address = {bsd_addr_get_ip(&remote), (size_t) bsd_addr_get_ip_length(&remote)};
+    }
+
+    app->adoptSocket(fd, address);
 
     args.GetReturnValue().Set(args.This());
 }
@@ -1677,7 +1805,11 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_close<APP>, args.Data(), signature));
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen_unix", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen_unix<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen_fd", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen_fd<APP>, args.Data(), signature));
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "filter", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_filter<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_NONE>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "closeIdleConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_IDLE>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "closeAllConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_ALL>, args.Data(), signature));
 
         /* load balancing */
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeChildApp<APP>, args.Data(), signature));

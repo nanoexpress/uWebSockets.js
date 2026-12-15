@@ -1,11 +1,13 @@
 /* The raw API given what it was not meant to get, and the defects it had: tryEnd() with an empty chunk, lengths
  * that are not whole numbers, line breaks in header values and statuses, the request accessors called in any
  * order, empty lines before a request line, a removed handler, the address of a WebSocket, a head with
- * Content-Length 0 that comes in two packets, and calls that ended the process. Requests are written byte for
- * byte. Run with both: node api.js, bun api.js; what Bun.serve answers otherwise is checked on Node only: empty lines
- * before a request line (400), the reason of a status (its own) and an answer to GET without a body (a length) */
+ * Content-Length 0 that comes in two packets, calls that ended the process, and what an app does with descriptors.
+ * Requests are written byte for byte. Run with both: node api.js, bun api.js; what the adapter for Bun does not
+ * have, and what Bun.serve answers otherwise, is checked on Node only: empty lines before a request line (400), the
+ * reason of a status (its own) and an answer to GET without a body (a length) */
 const uWS = require('../dist/index.js');
 const net = require('net');
+const os = require('os');
 const { spawnSync } = require('child_process');
 
 const port = 9021;
@@ -343,6 +345,110 @@ app.ws('/*', { upgrade: (res, req, context) => {
 app.listen('127.0.0.1', 0, (token) => {
     require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
 });`, 'TypeError');
+    if (!isBun) sockets();
+}
+
+/* Listening on a descriptor, connections taken over by theirs, the connections of an app, and whether a listen socket
+ * keeps the process going: what net.Server and node:cluster hand to an app. None of it is on Bun, nor the first two on Windows */
+function sockets() {
+    const start = `
+const net = require('net');
+const ask = (port) => new Promise((resolve) => require('http').get({ port, host: '127.0.0.1', agent: false }, (res) => res.on('data', (data) => resolve(String(data)))).on('error', (err) => resolve(err.code)));
+const app = uWS.App().get('/', (res) => res.end(Buffer.from(res.getRemoteAddress()).join('.'))).get('/never', (res) => { res.onAborted(() => {}); });`;
+    if (process.platform !== 'win32') {
+        inChild('app.listen_fd serves on a duplicate of the descriptor', `${start}
+const bound = net._createServerHandle('127.0.0.1', 0, 4);
+const name = {};
+bound.getsockname(name);
+const token = app.listen_fd(bound.fd, 16);
+bound.close(async () => {
+    const seen = [uWS.us_socket_local_port(token) === name.port, await ask(name.port)];
+    uWS.us_listen_socket_close(token);
+    console.log(...seen, await ask(name.port));
+});`, 'true 127.0.0.1 ECONNREFUSED');
+        inChild('app.listen_fd returns the error: no descriptor, no socket', 'console.log(uWS.App().listen_fd(9999, 16), uWS.App().listen_fd(require("fs").openSync("/dev/null", "r"), 16));',
+            `${-os.constants.errno.EBADF} ${-os.constants.errno.ENOTSOCK}`);
+        inChild('app.adoptSocket with duplicate leaves the descriptor to the caller, and finds the address', `${start}
+const server = net.createServer({ pauseOnConnect: true }, (socket) => {
+    const adopted = app.adoptSocket(socket._handle.fd, undefined, true) === app;
+    socket.destroy();
+    server.close();
+    console.log(adopted);
+}).listen(0, '127.0.0.1', async () => console.log(await ask(server.address().port)));`, '127.0.0.1');
+    }
+    inChild('app.getConnections, closeIdleConnections and closeAllConnections, of the app and of a port', `${start}
+app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, async (b) => {
+    const [first, second] = [a, b].map(uWS.us_socket_local_port);
+    const open = (port, path) => new Promise((resolve) => {
+        const socket = net.connect(port, '127.0.0.1', () => {
+            if (path) socket.write('GET ' + path + ' HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n');
+            setTimeout(resolve, 100);
+        });
+        socket.on('error', () => {}).resume();
+    });
+    await Promise.all([open(first, '/'), open(first, '/never'), open(first), open(second, '/')]);
+    const counts = [app.getConnections(), app.getConnections(first), app.closeIdleConnections(first), app.getConnections(), app.closeIdleConnections()];
+    counts.push(app.closeAllConnections(second), app.getConnections(), app.closeAllConnections(), app.getConnections());
+    console.log(...counts);
+    process.exit();
+}));`, '4 3 2 3 2 0 2 0 0');
+    inChild('app.closeAllConnections, when each connection that closes upgrades the one behind it', `${start}
+const pending = [];
+let open = 0;
+app.ws('/ws', {
+    upgrade: (res, req, context) => {
+        const key = req.getHeader('sec-websocket-key');
+        pending.unshift(res);
+        res.onAborted(() => {
+            pending.splice(pending.indexOf(res), 1);
+            if (pending.length) pending.shift().upgrade({}, key, '', '', context);
+        });
+        if (pending.length < 6) return;
+        setImmediate(() => {
+            console.log(app.getConnections(), app.closeAllConnections(), app.getConnections(), open);
+            process.exit();
+        });
+    },
+    open: () => { open++; },
+});
+app.listen('127.0.0.1', 0, (token) => {
+    for (let i = 0; i < 6; i++) net.connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
+});`, '6 0 0 3');
+    inChild('a listen socket that is unreferenced lets the process end', `${start}
+app.listen('127.0.0.1', 0, (token) => {
+    uWS.us_listen_socket_unref(token);
+    uWS.us_listen_socket_ref(token);
+    uWS.us_listen_socket_unref(token);
+    console.log('ends');
+});`, 'ends');
+    inChild('worker threads that end with an app open: the process goes on', `
+const { Worker } = require('worker_threads');
+const net = require('net');
+const addon = ${JSON.stringify(require.resolve('../dist/index.js'))};
+const upgrade = 'GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n';
+(async () => {
+    const codes = [];
+    for (const end of ['', 'process.exit(3)', 'uWS.us_listen_socket_unref(token)']) {
+        const thread = new Worker('const uWS = require(' + JSON.stringify(addon) + '); const { parentPort } = require("worker_threads"); let token;'
+            + 'uWS.App().ws("/ws", { close: () => {} }).get("/*", (res) => { res.onAborted(() => {}); }).filter(() => {}).listen("127.0.0.1", 0, (t) => { token = t; parentPort.postMessage(uWS.us_socket_local_port(t)); });'
+            + 'parentPort.once("message", () => { ' + end + ' });', { eval: true });
+        const port = await new Promise((resolve) => thread.once('message', resolve));
+        const sockets = [upgrade, 'GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n', ''].map((text) => net.connect(port, '127.0.0.1', function () { this.write(text); }).on('error', () => {}).resume());
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const ended = new Promise((resolve) => thread.once('exit', resolve));
+        if (end) thread.postMessage(''); else thread.terminate();
+        if (end.startsWith('uWS')) for (const socket of sockets) socket.destroy();
+        codes.push(await ended);
+    }
+    console.log(...codes);
+})();`, '1 3 0');
+    inChild('us_listen_socket_unref of a closed listen socket does nothing, of none throws', `
+uWS.App().listen('127.0.0.1', 0, (token) => {
+    uWS.us_listen_socket_close(token);
+    uWS.us_listen_socket_unref(token);
+    try { uWS.us_listen_socket_unref({}); console.log('none'); } catch (e) { console.log(e.constructor.name); }
+});`, 'Error');
+    inChild('app.listen_unix on a path longer than the system takes gives false', `uWS.App().listen_unix((token) => console.log(token), '/tmp/' + 'x'.repeat(5000));`, 'false');
 }
 
 async function run(routesPort) {
