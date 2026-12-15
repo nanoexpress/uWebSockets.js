@@ -3,8 +3,8 @@
 One file per area. Each says what was changed, why that is faster, how it was measured, what was tried and
 dropped, and how it was checked that behaviour stayed the same.
 
-The `combined-*` files, `json.md`, `http-protocol.md`, `tls.md`, `portability.md` and the `express-*` files describe
-the code as it is in the tree, measured together: start there.
+The `combined-*` files, `json.md`, `http-protocol.md`, `tls.md`, `portability.md`, `raw-api.md` and the `express-*`
+files describe the code as it is in the tree, measured together: start there.
 The area files are the separate explorations the combined code was made from. Each ends with an "As combined"
 section that says where the tree differs from its text.
 
@@ -23,6 +23,7 @@ section that says where the tree differs from its text.
 | [express-router.md](express-router.md) | Routing in the Express layer (`src/express/router*.js`): from `router.handle()` to the handler of a route, `next()` between layers, mounted routers, parameters | `router.handle()` on Node 26: a static route 431 → 154 ns, the last of 50 routes 3,406 → 171 ns, a pass-through middleware 118 → 41 ns, a miss 253 → 44 ns. End to end the scenario with 50 routes loses 13 % of its CPU per request; text, middleware and params stay inside the noise in CPU time and lose 3–7 % of their instructions, a 404 is unchanged. Three edge cases with a double `next()` inside a route differ from `router` 2.3.0 and are listed. |
 | [express-files.md](express-files.md) | How the Express layer answers a file: `express.static()`, `res.sendFile()`, `res.download()` (`src/express/lib/send.js`), on the new `uWS.readFile()` (`src/FileReader.h`, and `src/bun.js` for Bun) | A file of up to 64 kB is stated, read and sent in one trip to the thread pool. The layer's CPU per request on Node 26: −51 % for a 1 kB file through `express.static()`, −49 % through `res.sendFile()`, −37 % for 64 kB, −19 % for a 304; Node 22 and 24 gain about as much. Larger files are streamed as before and cost what they did. |
 | [portability.md](portability.md) | The targets of CI besides Linux x64: x64 processors without AVX2 (`build.c`, `src/ProcessorCheck.h`), `char` signedness in the parsers, a difference between gcc and clang in the PROXY parser, the UTF-8 written for lone surrogates, and what was compiled and run for each target | On x64 without AVX2, BMI2 or FMA, `require()` throws an error that says so (on macOS: one line and exit code 1) instead of `Illegal instruction`; startup unchanged. Two parser answers that differed on Linux arm64 now match x64, and the address of a short PROXY header no longer ends in bytes that nothing wrote (with clang, which CI builds with). A lone surrogate goes out as U+FFFD, as `Buffer.from` writes it: no measured cost through the encoder, up to 4.5 % for dense two-byte text where V8 writes it. Not shown here: the Windows link with Microsoft's library, and any run on macOS. |
+| [raw-api.md](raw-api.md) | The raw API of the addon given what it was not meant to get (`src/*Wrapper.h`, `uWebSockets/src`): nine reported defects, and every method called with wrong arguments, on wrong objects and in every state; checked by a new `tests/api.js` | Of 25 892 such calls, 929 ended the process on Node 26; now none does, on Node 22, 24 and 26. CR and LF in a header value no longer split a response, `getMethod()` and `getQuery(key)` no longer change the request, a WebSocket has its remote address, a request reaches no handler of another method, empty lines in front of a request are skipped, and a body is as long as its head says. Every request pays 116 more instructions (1.9 % of hello world), below what CPU time shows here; a `writeHeader()` pays about 93. |
 
 ## The areas
 
