@@ -298,6 +298,15 @@ cases.push(
 );
 notOnBun.set('bare LF', 'answers 505');
 
+/* empty lines in front of a request line */
+cases.push(
+    ['empty lines before the request line', '\r\n\r\n' + get('/echo'), '200 open'],
+    ['an empty line in a packet of its own before the request line', ['\r\n', get('/echo')], '200 open'],
+);
+
+notOnBun.set('empty lines before the request line', 'answers 400');
+notOnBun.set('an empty line in a packet of its own before the request line', 'answers 400');
+
 /* ---- sending ---- */
 
 /* What came back, and whether the connection was closed, once nothing more came for a while */
