@@ -13,26 +13,33 @@ let failures = 0;
 
 /* ---- the apps: the same for each path on both ---- */
 
-/* method, the target as it came, the path, Host and the body, as JSON */
-const echo = (m, u, p, h, b) => JSON.stringify({ m, u, p, h: h || null, b });
+/* method, the target as it came, the path, the version, Host and the body, as JSON */
+const echo = (m, u, p, v, h, b) => JSON.stringify({ m, u, p, v, h: h || null, b });
 
 function uwsApp() {
     const app = uWS.App();
     app.any('/*', (res, req) => {
         const path = req.getUrl();
-        const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.getHeader('host')];
+        const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.isAncient() ? '1.0' : '1.1', req.getHeader('host')];
         const chunks = [];
         let aborted = false;
         res.onAborted(() => { aborted = true; });
         res.onData((chunk, isLast) => {
             chunks.push(Buffer.from(chunk.slice(0)));
             if (!isLast) return;
-            const respond = () => !aborted && res.cork(() => res.end(echo(...info, Buffer.concat(chunks).toString('latin1'))));
+            const respond = () => !aborted && res.cork(() => answer(res, path, info, Buffer.concat(chunks).toString('latin1')));
             if (path.startsWith('/slow')) setTimeout(respond, 20);
             else respond();
         });
     });
     return app;
+}
+
+function answer(res, path, info, body) {
+    switch (path) {
+        case '/stream': res.write('one'); return res.end('two');
+    }
+    res.end(echo(...info, body));
 }
 
 function nodeServer() {
@@ -42,7 +49,12 @@ function nodeServer() {
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
         req.on('end', () => {
-            const respond = () => res.end(echo(req.method, url, path, req.headers.host, Buffer.concat(chunks).toString('latin1')));
+            const respond = () => {
+                switch (path) {
+                    case '/stream': res.write('one'); return res.end('two');
+                }
+                res.end(echo(req.method, url, path, req.httpVersion, req.headers.host, Buffer.concat(chunks).toString('latin1')));
+            };
             if (path.startsWith('/slow')) setTimeout(respond, 20);
             else respond();
         });
@@ -92,6 +104,28 @@ for (const name of ['3 slow ones in one packet', 'slow, then quick', 'slow ones 
     notOnBun.set(name, 'closes the connection, without an answer, when a request comes in behind one that is not answered yet');
 }
 notOnBun.set('a bad one behind a quick one', 'answers 505');
+
+/* HTTP/1.0 */
+cases.push(
+    ['1.0 without Host', 'GET /echo HTTP/1.0\r\n\r\n', '200 closed', 'the length is said, Node.js ends the body by closing'],
+    ['1.0 with Host', get('/echo', '', '1.0'), '200 closed', 'the length is said, Node.js ends the body by closing'],
+    ['1.0 keep-alive, length known', get('/echo', 'Connection: keep-alive\r\n', '1.0') + get('/echo', 'Connection: keep-alive\r\n', '1.0'), '200 200 open',
+        'uWS knows the length of what end() is given and keeps the connection; Node.js keeps it only for a length the app set'],
+    ['1.0 body of unknown length', get('/stream', '', '1.0'), '200 closed'],
+    ['1.0 keep-alive, body of unknown length', get('/stream', 'Connection: keep-alive\r\n', '1.0'), '200 closed'],
+    ['1.0 chunked request body', `POST /echo HTTP/1.0\r\n${H}Connection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n`, '200 closed',
+        'the length is said; the connection closes as with Node.js, so that nothing behind a chunked body of HTTP/1.0 is read (RFC 9112 6.1)'],
+    ['1.0 HEAD', 'HEAD /echo HTTP/1.0\r\n\r\n', '200 closed', 'the length is said'],
+    ['1.0 Expect: 100-continue', `POST /echo HTTP/1.0\r\n${H}Expect: 100-continue\r\nContent-Length: 3\r\n\r\nabc`, '200 closed',
+        'the length is said; no 100 Continue goes to HTTP/1.0 (RFC 9110 10.1.1), as with Node.js'],
+    ['1.0 with a field line without a colon', 'GET /echo HTTP/1.0\r\nHost\r\n\r\n', '400 closed'],
+    ['HTTP/1.2', get('/echo', '', '1.2'), '400 closed'],
+    ['HTTP/2.0', get('/echo', '', '2.0'), '400 closed', 'versions other than 1.0 and 1.1 are refused, as before; Node.js takes 2.0 and closes'],
+);
+notOnBun.set('1.0 keep-alive, length known', 'closes the connection after any answer to HTTP/1.0');
+notOnBun.set('1.0 chunked request body', 'answers 400');
+notOnBun.set('1.0 Expect: 100-continue', 'sends 100 Continue to HTTP/1.0');
+for (const name of ['HTTP/1.2', 'HTTP/2.0']) notOnBun.set(name, 'answers 505');
 
 /* what stays refused */
 cases.push(

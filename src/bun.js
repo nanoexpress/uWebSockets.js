@@ -533,6 +533,12 @@ class HttpRequest {
         return this._query === undefined ? url : url + '?' + this._query;
     }
 
+    /* the version is not known: Bun.serve does not tell it */
+    isAncient() {
+        this._live();
+        return false;
+    }
+
     /* what of the body is here is not known before it is read: onData reads it */
     getBody(target) {
         const empty = this._live().body === null;

@@ -220,6 +220,11 @@ function readRawHeaders(uwsReq) {
     return uwsReq.getHeaders();
 }
 
+/* Whether it is an HTTP/1.0 request: uWS is asked while it has the request, and once more at the end of that */
+function isAncient(req) {
+    return req._uwsReq === null ? req._ancient : req._uwsReq.isAncient();
+}
+
 function IncomingMessage() {}
 IncomingMessage.prototype = Object.create(Readable.prototype, { constructor: { value: IncomingMessage, writable: true, configurable: true } });
 
@@ -289,11 +294,29 @@ Object.defineProperties(IncomingMessage.prototype, {
             return this.socket;
         },
     },
+    httpVersion: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return isAncient(this) ? '1.0' : '1.1';
+        },
+        set(value) {
+            Object.defineProperty(this, 'httpVersion', { value, writable: true, enumerable: true, configurable: true });
+        },
+    },
+    httpVersionMinor: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return isAncient(this) ? 0 : 1;
+        },
+        set(value) {
+            Object.defineProperty(this, 'httpVersionMinor', { value, writable: true, enumerable: true, configurable: true });
+        },
+    },
 });
 
-IncomingMessage.prototype.httpVersion = '1.1';
 IncomingMessage.prototype.httpVersionMajor = 1;
-IncomingMessage.prototype.httpVersionMinor = 1;
 IncomingMessage.prototype.trailers = Object.freeze({});
 IncomingMessage.prototype.rawTrailers = Object.freeze([]);
 
@@ -514,6 +537,7 @@ function nodeChunked(res, lengthKnown) {
 
 /* Node's tests of the values of Connection and Transfer-Encoding */
 const CONNECTION_CLOSE = /(?:^|\W)close(?:$|\W)/i;
+const KEEP_ALIVE = /(?:^|\W)keep-alive(?:$|\W)/i;
 const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
 
 /* Whether the connection closes after the response, as Node decides it: the application said close in
@@ -742,6 +766,7 @@ function requestType(proto) {
         this.aborted = false;
         this.upgrade = false;
         this._uwsReq = uwsReq;
+        this._ancient = false;
         this._response = res;
         this._headers = null;
         this._rawHeaders = null;
@@ -1144,7 +1169,8 @@ ServerResponse.prototype.setDefaultEncoding = function setDefaultEncoding() {
 /* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
  * and some read what it says. Node's own fields follow those of the application: Date, Connection (and
  * Keep-Alive, with Node's default timeout), and the framing of the body, its Content-Length when the head
- * went with end(), chunked else */
+ * went with end(), chunked else. To HTTP/1.0 Node frames nothing, and keeps the connection only when it
+ * was asked to and the application set a Content-Length */
 function renderHead(res) {
     let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
     const headers = res._headers;
@@ -1154,12 +1180,14 @@ function renderHead(res) {
     }
     const has = (key) => headers !== null && headers[key] !== undefined;
     if (res.sendDate && !has('date')) head += `Date: ${new Date().toUTCString()}\r\n`;
+    const ancient = res.req !== undefined && isAncient(res.req);
     if (!has('connection')) {
         const asked = res.req !== undefined ? res.req.headers.connection : undefined;
-        const close = closesConnection(res) || (typeof asked === 'string' && CONNECTION_CLOSE.test(asked));
+        const close = closesConnection(res) || (typeof asked === 'string' && CONNECTION_CLOSE.test(asked)) ||
+            (ancient && !(typeof asked === 'string' && KEEP_ALIVE.test(asked) && has('content-length')));
         head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n';
     }
-    if (!has('content-length') && !has('transfer-encoding') && res._hasBody()) {
+    if (!ancient && !has('content-length') && !has('transfer-encoding') && res._hasBody()) {
         const chunk = res._endChunk;
         if (chunk === undefined) head += 'Transfer-Encoding: chunked\r\n';
         else head += `Content-Length: ${typeof chunk === 'number' ? chunk : typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length}\r\n`;
@@ -1197,6 +1225,7 @@ Object.defineProperties(ServerResponse.prototype, {
 /* Called when the uWS handler returns and the response is still open: what is still needed of the
  * uWS req is copied, and uWS is told to keep the response and the body */
 function attachLate(req, res, uwsReq) {
+    req._ancient = uwsReq.isAncient();
     req._uwsReq = null;
     if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
     if (res._uwsDone) return;
@@ -1214,6 +1243,7 @@ function attachLate(req, res, uwsReq) {
 
 /* Called when the uWS handler returns with the response sent */
 function release(req) {
+    req._ancient = req._uwsReq.isAncient();
     req._uwsReq = null;
     req.complete = true;
     /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */

@@ -331,6 +331,12 @@ export interface HttpRequest {
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
      * there is a query, in one call. */
     getFullUrl() : string;
+    /** Whether this is an HTTP/1.0 request, as proxies (nginx, unless proxy_http_version says otherwise), health
+     * checkers and ab send them. It may have no Host. There is nothing to do for its response: the body given to
+     * write() is sent without the chunked coding and ends with the connection, no 1xx is sent, and the connection is
+     * closed after the response, unless the request has Connection: keep-alive and end() or tryEnd() gives the length
+     * of the body. Always false on Bun, which does not tell. */
+    isAncient() : boolean;
     /** Returns the whole body of the request as a new ArrayBuffer when all of it came in together with the
      * request head (an empty one for a request without a body), or undefined when it is chunked or some of
      * it is still to come: read it with onData then. Whether getBody gave it or not, onData still gets the

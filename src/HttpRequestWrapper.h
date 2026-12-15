@@ -242,6 +242,15 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* Takes nothing, returns whether this is an HTTP/1.0 request */
+    template <int QUIC>
+    static void req_isAncient(const FunctionCallbackInfo<Value> &args) {
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            args.GetReturnValue().Set(req->isAncient());
+        }
+    }
+
     /* Takes nothing, returns the whole body as a new ArrayBuffer when all of it came in with the head
      * (an empty one for a request without a body), else undefined: when it is chunked or some of it
      * is still to come, onData is the way to it. Takes a TypedArray or DataView to copy the body into
@@ -431,6 +440,7 @@ struct HttpRequestWrapper {
             }, names);
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC>, External::New(isolate, names)));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>));
         }
 
