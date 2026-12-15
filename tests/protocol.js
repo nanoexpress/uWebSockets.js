@@ -171,6 +171,12 @@ for (const name of ['OPTIONS *', 'OPTIONS * in pieces']) notOnBun.set(name, 'ans
 notOnBun.set('absolute URL with < in its host', 'takes it');
 notOnBun.set('two Host', 'takes the first');
 
+/* any value of Host */
+cases.push(
+    ['Host with a URL', 'GET /echo HTTP/1.1\r\nHost: http://example.com\r\n\r\n', '200 open'],
+    ['Host with spaces and , @ ? #', 'GET /echo HTTP/1.1\r\nHost: a b,c@d?e#f\r\n\r\n', '200 open'],
+);
+
 /* what stays refused */
 cases.push(
     ['Transfer-Encoding not ending with chunked', post('/echo', 'Transfer-Encoding: chunked, gzip\r\n', 'abc'), '400 closed'],
