@@ -485,7 +485,8 @@ export interface TemplatedApp {
      * The request stops at a handler that responds (end, close, upgrade), or that attaches res.onAborted to respond later; one that attaches res.onAborted and calls req.setYield(true) lets it go on.
      * An async handler must attach res.onAborted before its first await and respond itself; otherwise, or if a handler throws, the connection is closed.
      * process.nextTick callbacks queued by these handlers, and by the route called after them, run at the end of the event loop iteration.
-     * Routes cannot be added or removed from inside a handler. Passing null removes the handlers registered for the pattern. */
+     * Routes cannot be added or removed from inside a handler. Passing null removes the handlers registered for the pattern:
+     * a request then goes to no handler of another method. */
     use(pattern: RecognizedString, handler: ((res: HttpResponse, req: HttpRequest) => void) | null) : TemplatedApp;
     /** Registers a handler matching specified URL pattern where WebSocket upgrade requests are caught. */
     ws<UserData>(pattern: RecognizedString, behavior: WebSocketBehavior<UserData>) : TemplatedApp;
