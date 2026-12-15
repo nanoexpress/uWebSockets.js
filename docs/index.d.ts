@@ -339,6 +339,7 @@ export interface HttpResponse {
 }
 
 /** An HttpRequest is stack allocated and only accessible during the callback invocation. */
+/** Its accessors leave the request as it came: each gives the same whatever was called before it, and called twice. */
 export interface HttpRequest {
     /** Returns the lowercased header value or empty string. */
     getHeader(lowerCaseKey: RecognizedString) : string;
