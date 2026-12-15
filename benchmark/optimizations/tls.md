@@ -131,6 +131,11 @@ uSockets is upstream's (`uWebSockets/uSockets`, `86097c4`) and was not changed. 
   `SSL_ERROR_ZERO_RETURN`, which lines 245–253 take as an error: the socket is closed without handing over the
   bytes read before it. Node answers such a request. A fix: take `SSL_ERROR_ZERO_RETURN` as `SSL_ERROR_WANT_READ`
   (hand over what was read), and let the `SSL_RECEIVED_SHUTDOWN` check of line 317 close.
+- **U3: a paused socket is read on** (`src/loop.c`, lines 355–365). When a read fills the 512 KiB buffer, the loop
+  reads the socket again at once, without looking whether the read callback paused it (uWS's `pause()` sets its
+  poll to no events). A client that sends faster than that is read to the end of what it sends: on loopback the rest
+  of a 10 MB body, 19 pieces, came into `onData` within 4 ms of `res.pause()` (14 ms over TLS). A fix: read again
+  only while the poll still asks for readable. Found with the Express layer (see the last section).
 - `us_internal_ssl_socket_context_find_server_name_userdata` prints `finding <name>` to stdout (line 539). It runs
   on every `domain()` and `removeServerName`.
 - `ssl_on_end` (lines 187–194) closes at once, as `on_end` does over TCP: a client that sends its last request and
@@ -277,7 +282,6 @@ Gaps of the adapter over TLS, not covered by the test on Bun:
 
 ## Not verified
 
-- The Express layer over TLS (another task).
 - macOS, Windows and arm64; uSockets built with OpenSSL in place of BoringSSL.
 - Session resumption, ALPN, a client certificate that is required (not only asked for), TLS 1.2 beyond the one run
   of the test.
@@ -287,3 +291,190 @@ Gaps of the adapter over TLS, not covered by the test on Bun:
 
 `.github/workflows/build.yml` runs `node tls.js` behind the other tests. On Linux it takes about 75 s, mostly the
 6 MB and 7 MB transfers under three ways of sending. It has not run on macOS or Windows yet.
+
+## The Express layer over TLS
+
+The Express layer serves an application from a uWS app that the caller made, so
+`app.listen(express.SSLApp({ key_file_name, cert_file_name }), port)` is the layer over TLS. It was checked with the
+205 programs of the differential harness, with large transfers and clients that misbehave, and for its cost. Two gaps
+of the layer were filled: `req.socket` over TLS has `getPeerCertificate()` and `authorized`, and its `timeout` is 0 as
+on a TLS socket of Node. What else differs is uSockets', Node's, or the design of `app.listen(uwsApp)`.
+
+### The 205 programs over TLS
+
+`node tests/express/compat/run.js --tls` runs each program over TLS without changing it. `t.listen()` serves the
+reference (Express 5 on Node) on `https.createServer({ key, cert }, app)` and the target on
+`app.listen(express.SSLApp({ key_file_name, cert_file_name }), ...)`, both with the certificate of `a.test` from
+`tests/tls/`. The harness's client speaks TLS to such a server (node:tls, without checking the certificate) and
+half-closes with `close_notify`. An entry of `known.js` with `tls: true` holds only over TLS, one with `tls: false`
+only without.
+
+The reference against itself (`--target express --tls`) gives 205 of 205 on Node 22, 24 and 26. The package, as the
+programs that behave the same plus those that behave the same only as `known.js` says:
+
+| engine | plain HTTP | over TLS |
+| --- | --- | --- |
+| Node 26 | 194 + 11 | 189 + 16 |
+| Node 24 | 194 + 11 | 189 + 16 |
+| Node 22 | 191 + 14 | 189 + 16 |
+| Bun 1.4.5 | 155 + 50 | 154 + 51 |
+
+Plain HTTP is as before. Three entries now say `tls: false`: the one on `close()` of the layer's own app (over TLS
+the app is the caller's, item 1 below), and two of Node 22, whose node:https finishes a response as the later
+versions do (item 3).
+
+Over TLS six entries show (`tls: true`), in four items:
+
+1. `close()` closes no connection, and `closeIdleConnections()` and `closeAllConnections()` close none either
+   (api/shutdown-keepalive, api/close-all-connections). The application is served from the `SSLApp` given to
+   `app.listen()`, which stays the caller's: `close()` closes the listen socket of `listen()` and nothing else. The
+   reference closes the idle connections at `close()`, and all of them at `closeAllConnections()`. To close the
+   connections, the caller closes its app (`uws.close()`). Under Bun `close()` does close the idle connections (the
+   adapter stops its `Bun.serve`); `closeAllConnections()` does not.
+2. A request that comes in the same read as the client's `close_notify` is not answered
+   (patterns/client-half-close): U2. Bun answers it.
+3. node:https finishes a response (`'finish'`, the callback of `end()`) once its TLS socket has written it out, a
+   turn of the loop later than node:http over TCP. The layer finishes it as over TCP. So the `'error'` of a second
+   `end()` comes before the callback of the first on the reference and after it on the target (patterns/end-twice),
+   and the request's `'close'` comes before the response's `'finish'` on the reference and after it on the target
+   (patterns/events-order).
+4. `server.maxRequestsPerSocket` is 0, as on `http.Server`; `https.Server` leaves it undefined, which means no limit
+   too (api/server-properties).
+
+None of them is a defect of the layer: the first is the design of `app.listen(uwsApp)`, the second is uSockets', and
+the others are where Node's TLS server differs from its TCP one, where the layer keeps to node:http. A fifth,
+`req.socket.timeout`, was the layer's: undefined until `setTimeout()`, as on node:http's socket, where a TLS socket of
+Node has 0 after its handshake (patterns/socket-properties). It is 0 now (see "`req.socket` over TLS").
+
+Two programs differed at first only in when bytes came: a body written in two writes came to the target in one
+`'data'` and to the reference in two (patterns/events-order, and `req.complete` in patterns/req-readable-flags). Raw
+uWS does the same. node:https sends its two TLS 1.3 session tickets right after the handshake, uWS sends them with
+its first answer. With Nagle's algorithm a client's second write waits until the first is acknowledged: by
+node:https at once (the ACK comes with the tickets), by uWS with the delayed ACK, up to 40 ms later. Over TLS the
+harness's client writes without Nagle's algorithm (`setNoDelay`), as HTTP clients do (Node's client and curl set
+`TCP_NODELAY`), and the difference is gone. A client that keeps Nagle's algorithm and writes a request in two pieces
+waits up to 40 ms longer for its answer from uWS than from node:https.
+
+### Large transfers and clients that misbehave
+
+The release build on Node 26, the server in a process of its own, the clients in another, on loopback. The growth of
+the server's resident memory 3 s after the clients started. Downloads: the client reads the first bytes and then
+nothing. Uploads of 100 MB: the client sends as fast as TCP lets it, and the application reads 1 MB a second of each
+(`req.pause()` after each piece, `req.resume()` when its time has come). "Stopped": the server was killed at that
+size.
+
+| case | layer, TCP | layer, TLS | Express, node:http | Express, node:https |
+| --- | --- | --- | --- | --- |
+| `res.sendFile()` of 100 MB, 1 client | 6.9 MB | 4.3 MB | 6.9 MB | 3.7 MB |
+| the same, 100 clients, per client | 912 KB | 794 KB | 841 KB | 545 KB |
+| a stream written in 64 KiB pieces, 1 client | 176 KB | 348 KB | 284 KB | 376 KB |
+| the same, 100 clients, per client | 52 KB | 122 KB | 82 KB | 240 KB |
+| `res.end()` of a `Buffer` of 100 MB, 1 client | 99 MB | 102 MB | 0 | 102 MB |
+| the same, 100 clients | over 6 GB, stopped | over 6 GB, stopped | 9 KB per client | over 6 GB, stopped |
+| an upload of 100 MB read at 1 MB/s, 1 client | 103 MB | 102 MB | 3 MB | 2 MB |
+| the same, 100 clients | over 5 GB, stopped | over 5 GB, stopped | 77 MB | 56 MB |
+
+- An answer written in pieces is bounded over TLS as over TCP, and not by its size: the layer writes a piece once uWS
+  has taken the one before. With the stream, a client that does not read costs about 70 KB more over TLS than over
+  TCP: the piece that waits stays whole in uWS's buffer (a TLS write is all or nothing, see "uWS and the addon").
+- An answer given whole (`res.end(buffer)`, `res.send(buffer)`) is copied: what the kernel does not take stays in
+  uWS's buffer, over TCP as over TLS, so a client that does not read keeps a copy of the answer. node:https does the
+  same (it encrypts all of it at once), node:http keeps a reference to the application's buffer. Over TLS the layer
+  is as node:https.
+- An upload is taken whole, however slowly the application reads it, over TCP as over TLS. The layer pauses uWS when
+  the request holds more than its high-water mark, but uSockets reads on (U3). With 100 clients the server held 5 GB
+  after 4.6 s over TCP; over TLS, where decrypting is the limit, 0.6 GB after 2.6 s and 5 GB after 12.5 s. While
+  it reads a socket on, the loop does nothing else: a timer of 250 ms ran 4.3 s late over TCP and 6 s late over
+  TLS. U3 holds for the `pause()` that stops reading only (another task) as well.
+- An upload that the application answers while it comes in breaks over TLS. `req.pipe(res)` of 1 MB to 20 MB: every
+  connection closed after 200–800 KB of the echo (the client gets `ECONNRESET` or a `protocol_version` alert). Raw
+  uWS that writes back each piece of `onData` does the same over TLS and not over TCP: U1. Over TCP the layer's echo
+  fails now and then too (2 of 5 at 20 MB), for another reason (the 16 MB cut of a body that cannot be paused, see
+  the task of `pause()`). Express on node:http and node:https: 5 of 5 echoed.
+
+Clients that go away: 500 clients, 100 at a time, that leave a `res.sendFile()` of 100 MB or a stream after 256 KiB,
+or an upload after 1 MB. No file stays open (20 descriptors before and after), and the server answers after it.
+Its memory grew by 5–74 MB after the downloads (Express: 16–62 MB) and by 80–200 MB after the uploads (Express:
+60–80 MB), over TCP as over TLS. Of that, the layer's copies of the bodies (55 MB of external memory) went at the
+next collection (2 MB after it). The programs on clients that go away (patterns/abort-download, abort-upload,
+abort-upload-json, abort-before-response, abort-during-pipeline) and on timeouts (patterns/timeouts,
+api/server-close) are the same over TLS as over TCP.
+
+`server.maxConnections`: as node:https. A connection over the limit is closed when it opens, before its handshake
+(the client gets `ECONNRESET`); one that comes after a connection closed is served. Under Bun `maxConnections` does
+nothing (the adapter has no `filter()`), over TCP as over TLS.
+
+### `req.socket` over TLS
+
+`req.socket.encrypted` is `true`, so `req.protocol` is `'https'` and `req.secure` is `true`. New: the `req.socket` of
+a request over TLS is a `TLSSocket` of the layer (`src/express/http.js`): its `timeout` is 0 until `setTimeout()`, as
+on a TLS socket of Node, and it has `authorized` and `getPeerCertificate()`, from `res.getX509Certificate()` of the
+addon. uWS asks for a client certificate when the `SSLApp` has a `ca_file_name`,
+fails the handshake when one comes that the CA did not sign, and lets a client without one in:
+
+| the client | node:https (`requestCert`, `rejectUnauthorized: false`) | the layer |
+| --- | --- | --- |
+| a certificate of the CA | `authorized` true, the certificate | the same; the same fields (`toLegacyObject()`) |
+| none | `authorized` false, `authorizationError` `UNABLE_TO_GET_ISSUER_CERT`, `{}` | `authorized` false, `{}` |
+| one the CA did not sign | `authorized` false, `authorizationError` `DEPTH_ZERO_SELF_SIGNED_CERT`, the certificate | no connection |
+
+The certificate is read while uWS has the response, as the remote address is: asked for the first time after the
+response ended, it is `{}`. Not given: the chain (`getPeerCertificate(true)` has no `issuerCertificate`),
+`authorizationError`, `getProtocol()`, `getCipher()`, `alpnProtocol`, `servername`, sessions and tickets. An
+application finds them undefined, and calling one of the methods throws a `TypeError`. On a plain `App`, `req.socket`
+has neither, as in Node. Under Bun `authorized` is false and `getPeerCertificate()` is `{}`: the adapter asks for no
+client certificate. `tests/express/uws-app.js` tests it, with and without a client certificate and on an `App`.
+`docs/index.d.ts` types `encrypted`, `authorized` and `getPeerCertificate()` on `express.Socket`, as optional members
+(undefined over TCP), the certificate as `tls.PeerCertificate` (`tests/types/extensions/tls-socket.ts`).
+
+### Cost
+
+The harness of `benchmark/express` with its method (100 keep-alive connections, 7 rounds of 1 s warm-up and 3 s
+measured, the arms interleaved, server and generator on reserved cores; median and min–max), run with a copy that
+serves each subject over TLS as well, in the same piece as over TCP: `uws` on `SSLApp`, `uws-express` on
+`app.listen(SSLApp)`, Express on `https.createServer`, and the generator built with uSockets' TLS. Node 26, release
+build. CPU is the server's user and system time per request, instructions its user-space instructions per request.
+
+| scenario | subject | CPU µs/req, TCP | CPU µs/req, TLS | Δ | instructions/req, TCP | TLS | Δ |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| text | uws | 9.75 (9.50–9.98) | 12.97 (12.87–13.58) | +3.22 | 6 948 | 14 613 | +7 665 |
+| text | uws-express | 26.49 (24.44–27.13) | 35.61 (35.00–36.33) | +9.12 | 35 613 | 42 376 | +6 763 |
+| text | Express, node:http(s) | 77.87 (76.60–80.91) | 109.35 (105.72–111.27) | +31.48 | 119 515 | 173 690 | +54 175 |
+| json | uws | 9.63 (9.56–9.79) | 15.50 (15.12–16.54) | +5.87 | 8 835 | 16 802 | +7 967 |
+| json | uws-express | 28.04 (27.05–28.66) | 35.74 (34.78–37.16) | +7.70 | 39 072 | 47 193 | +8 121 |
+| json | Express, node:http(s) | 82.02 (80.96–89.49) | 111.21 (108.37–116.37) | +29.19 | 126 136 | 181 786 | +55 650 |
+
+Every TLS range is apart from the TCP one. Requests per second, the server on one core: the layer 37 247 → 27 916
+(text, −25 %) and 35 657 → 27 978 (json, −22 %), raw uWS −25 % and −38 %, Express −29 % and −26 %.
+
+- In instructions TLS costs the layer what it costs raw uWS: +6 763 and +8 121 per request against +7 665 and
+  +7 967 (the layer's own count varies by about 2 000 between rounds). The TLS work is uSockets' and BoringSSL's;
+  the layer does nothing of its own over TLS. node:https adds about 55 000.
+- In CPU time TLS adds more to the layer (+9.1 and +7.7 µs) than to raw uWS (+3.2 and +5.9 µs), in user time (+7.2
+  and +6.4 µs against +2.9 and +4.3 µs) for about as many instructions: the same TLS code runs slower beside the
+  layer's JavaScript. Caches are the likely reason; it was not measured.
+- Over TLS the layer takes a third of the CPU per request of Express on node:https (35.6 against 109.4 µs for text,
+  35.7 against 111.2 µs for json), as over TCP (26.5 against 77.9, 28.0 against 82.0).
+
+### Bun
+
+What the adapter does differently over TLS, besides what "Bun" above lists:
+
+- The 205 programs: 154 + 51 over TLS against 155 + 50 over TCP, with the adapter of the fourth round of `bun-parity.md`
+  (135 + 70 against 136 + 69 with the adapter before it). The one is api/close-all-connections (item 1).
+  patterns/client-half-close is answered: Bun has no U2.
+- `close()` of a server on a given `SSLApp` closes the idle connections; `closeAllConnections()` closes none.
+- `maxConnections` does nothing, over TCP as over TLS.
+- No client certificate: `req.socket.authorized` is false and `getPeerCertificate()` is `{}`.
+- `res.pause()` and `res.resume()` do nothing there, so the layer cannot hold back a body at all. A 100 MB upload
+  read at 1 MB/s is taken whole (1 client: 100 MB after 2 s; 100 clients: over 5 GB), over TCP as over TLS.
+
+### Left
+
+- U1 and U3 are uSockets' and were not changed. Over TLS they make the layer unfit for large uploads that are read
+  slowly (U3, over TCP too) or answered while they come (U1).
+- An answer given whole keeps a copy per client that does not read, over TCP too (node:http keeps none). A piece
+  at a time (a stream, `res.sendFile()`) keeps it bounded.
+- Not run: macOS, Windows and arm64; client certificates under a server name with a `ca_file_name` of its own;
+  `getPeerCertificate()` asked for after the response ended.
+- Why the TLS code runs slower beside the layer was not measured.
