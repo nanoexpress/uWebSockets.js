@@ -1,8 +1,11 @@
 /* app.listen(uwsApp, ...): an application served from a uWS app the caller made, as the catch-all next to
- * the app's own routes and WebSockets, over TLS when it is an SSLApp. close() leaves the app to the caller,
- * and after the caller closed the app, it does not close the listen socket the app closed.
+ * the app's own routes and WebSockets, over TLS when it is an SSLApp, where req.socket gives the certificate of
+ * the client. close() leaves the app to the caller, and after the caller closed the app, it does not close the
+ * listen socket the app closed.
  * Run with each engine, after the build copied src to dist: node uws-app.js, bun uws-app.js */
 const express = require('../../dist/index.js');
+const { X509Certificate } = require('crypto');
+const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const path = require('path');
@@ -10,6 +13,8 @@ const WebSocket = require('ws');
 
 const misc = path.join(__dirname, '..', '..', 'uWebSockets', 'misc');
 const certificate = { key_file_name: path.join(misc, 'key.pem'), cert_file_name: path.join(misc, 'cert.pem') };
+const fixture = (name) => path.join(__dirname, '..', 'tls', `${name}.pem`);
+const isBun = typeof Bun !== 'undefined';
 const host = '127.0.0.1';
 let failures = 0;
 
@@ -22,9 +27,10 @@ function check(what, actual, expected) {
     }
 }
 
-function request(scheme, port, method, pathname, body) {
+/* client: more options of the request, as a certificate */
+function request(scheme, port, method, pathname, body, client) {
     return new Promise((resolve) => {
-        const options = { host, port, method, path: pathname, agent: false, rejectUnauthorized: false, headers: body ? { 'content-type': 'application/json' } : {} };
+        const options = { host, port, method, path: pathname, agent: false, rejectUnauthorized: false, headers: body ? { 'content-type': 'application/json' } : {}, ...client };
         const req = (scheme === 'https' ? https : http).request(options, (response) => {
             let text = '';
             response.setEncoding('utf8');
@@ -95,10 +101,30 @@ async function main() {
 
     /* a plain App */
     const plain = express.App();
-    const plainServer = express().get('/', (req, res) => res.json({ protocol: req.protocol, secure: req.secure })).listen(plain, 0, host);
+    const plainServer = express().get('/', (req, res) => res.json({ protocol: req.protocol, secure: req.secure }))
+        .get('/certificate', (req, res) => res.send(`${typeof req.socket.getPeerCertificate} ${req.socket.authorized}`)).listen(plain, 0, host);
     await listening(plainServer);
     const plainPort = plainServer.address().port;
     check('req.protocol and req.secure of an App', await request('http', plainPort, 'GET', '/'), '200 {"protocol":"http","secure":false}');
+    check('req.socket of an App has no certificate', await request('http', plainPort, 'GET', '/certificate'), '200 undefined undefined');
+
+    /* the certificate of the client, on an SSLApp with a ca_file_name: uWS asks for one, and one the CA did not
+     * sign fails the handshake. The adapter of Bun asks for none */
+    const asking = express.SSLApp({ key_file_name: fixture('a.test-key'), cert_file_name: fixture('a.test'), ca_file_name: fixture('ca') });
+    const peer = (req, res) => {
+        const { subject, issuer, fingerprint256 } = req.socket.getPeerCertificate();
+        res.json({ authorized: req.socket.authorized, subject, issuer, fingerprint256 });
+    };
+    const askingServer = express().get('/', peer).listen(asking, 0, host);
+    await listening(askingServer);
+    const askingPort = askingServer.address().port;
+    const client = { cert: fs.readFileSync(fixture('client')), key: fs.readFileSync(fixture('client-key')) };
+    const given = { authorized: true, subject: { CN: 'uWS test client' }, issuer: { CN: 'uWS test CA' }, fingerprint256: new X509Certificate(client.cert).fingerprint256 };
+    check('req.socket.authorized and getPeerCertificate() with a certificate of the CA',
+        await request('https', askingPort, 'GET', '/', undefined, client), `200 ${JSON.stringify(isBun ? { authorized: false } : given)}`);
+    check('req.socket.authorized and getPeerCertificate() without a certificate', await request('https', askingPort, 'GET', '/'), '200 {"authorized":false}');
+    await new Promise((resolve) => askingServer.close(resolve));
+    asking.close();
 
     /* the caller closes the app before the server: the listen socket went with the app, and uSockets frees it a
      * turn of the loop later, so the close() of the server after it must not close it again */

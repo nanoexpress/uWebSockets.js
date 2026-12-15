@@ -22,6 +22,8 @@ import type { IncomingMessage as NodeIncomingMessage, ServerResponse as NodeServ
 // @ts-ignore: as above
 import type { Socket as NodeSocket } from 'node:net';
 // @ts-ignore: as above
+import type { PeerCertificate as NodePeerCertificate } from 'node:tls';
+// @ts-ignore: as above
 import type { EventEmitter as NodeEventEmitter } from 'node:events';
 // @ts-ignore: as above
 import type { Buffer as NodeBuffer } from 'node:buffer';
@@ -1071,8 +1073,18 @@ export interface Request<
 export interface Response<ResBody = any, LocalsObj extends Record<string, any> = Record<string, any>> extends core.Response<ResBody, LocalsObj> {}
 
 /** The connection of a request, made when first asked for: Node's net.Socket where the program has @types/node,
- * with what the layer does not have typed never (it cannot write to the connection, nor read from it). */
-export interface Socket extends SocketBase {}
+ * with what the layer does not have typed never (it cannot write to the connection, nor read from it). Over TLS (an
+ * SSLApp given to app.listen()) it has what a TLSSocket of Node tells of the client as well. */
+export interface Socket extends SocketBase {
+    /** true over TLS, undefined over TCP. */
+    readonly encrypted?: true;
+    /** Over TLS: whether the client gave a certificate. uWS asks for one when the SSLApp has a ca_file_name, and one
+     * the CA did not sign fails the handshake, so one that came is authorized. */
+    readonly authorized?: boolean;
+    /** Over TLS: the certificate of the client, as Node's getPeerCertificate() gives it, without issuerCertificate;
+     * {} without one, or when first asked for after the response ended. */
+    getPeerCertificate?(): PeerCertificate;
+}
 
 /** What app.listen() returns: a uWS app serving the application, as Node's http.Server where the program has
  * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close'. */
@@ -1506,6 +1518,7 @@ type HasNode = keyof NodeProbe extends never ? false : true;
 type RequestBase = HasNode extends true ? NodeRequest : OwnRequest;
 type ResponseBase = HasNode extends true ? NodeResponse : OwnResponse;
 type SocketBase = HasNode extends true ? Partly<NodeSocket, SocketKeys | EmitterKeys> : OwnSocket;
+type PeerCertificate = HasNode extends true ? NodePeerCertificate : OwnPeerCertificate;
 type ServerBase = (HasNode extends true ? Partly<NodeServer, ServerKeys | EmitterKeys> : OwnServer) & ServerOfApp;
 type EmitterBase = HasNode extends true ? NodeEventEmitter : OwnEmitter;
 /* What express.raw() reads, and the verify option of the parsers is given: a Buffer */
@@ -1768,6 +1781,40 @@ interface OwnAddressInfo {
     address: string;
     family: string;
     port: number;
+}
+
+/** A certificate, as Node's tls.PeerCertificate. */
+interface OwnPeerCertificate {
+    ca: boolean;
+    raw: Uint8Array;
+    subject: OwnCertificateNames;
+    issuer: OwnCertificateNames;
+    valid_from: string;
+    valid_to: string;
+    serialNumber: string;
+    fingerprint: string;
+    fingerprint256: string;
+    fingerprint512: string;
+    ext_key_usage?: string[];
+    subjectaltname?: string;
+    infoAccess?: { [method: string]: string[] | undefined };
+    bits?: number;
+    exponent?: string;
+    modulus?: string;
+    pubkey?: Uint8Array;
+    asn1Curve?: string;
+    nistCurve?: string;
+}
+
+/** The fields of a subject or an issuer, an array where a field is there more than once. */
+interface OwnCertificateNames {
+    C?: string | string[];
+    ST?: string | string[];
+    L?: string | string[];
+    O?: string | string[];
+    OU?: string | string[];
+    CN?: string | string[];
+    [field: string]: string | string[] | undefined;
 }
 
 interface OwnServer extends OwnEmitter {

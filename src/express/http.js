@@ -258,6 +258,38 @@ class Socket extends EventEmitter {
     }
 }
 
+/* req.socket over TLS. Of what a TLSSocket knows, uWS gives the certificate of the client, which an SSLApp asks
+ * for when it has a ca_file_name: one its CA did not sign fails the handshake, so one that came is authorized.
+ * Not known: the chain, why there is none (authorizationError), the protocol, the cipher and ALPN */
+class TLSSocket extends Socket {
+    constructor(res) {
+        super(res);
+        /* as on a TLS socket of Node, whose timeout for the handshake is set back to 0 after it */
+        this.timeout = 0;
+        this._certificate = undefined;
+    }
+
+    /* The certificate in PEM, '' without one, read while uWS has the response, as the address. The adapter of
+     * Bun asks for none */
+    _readCertificate() {
+        const res = this._response;
+        if (this._certificate === undefined && !res._uwsDone) {
+            this._certificate = typeof res._uws.getX509Certificate === 'function' ? res._uws.getX509Certificate() : '';
+        }
+        return this._certificate ?? '';
+    }
+
+    get authorized() {
+        return this._readCertificate() !== '';
+    }
+
+    /* As Node's, but without issuerCertificate when detailed */
+    getPeerCertificate() {
+        const pem = this._readCertificate();
+        return pem === '' ? {} : new (require('crypto').X509Certificate)(pem).toLegacyObject();
+    }
+}
+
 function socketClosed(socket, err) {
     /* Node's server listens for the errors of its sockets: an error is no one else's but listeners' */
     if (err && socket.listenerCount('error') !== 0) socket.emit('error', err);
@@ -266,7 +298,7 @@ function socketClosed(socket, err) {
 }
 
 function socketOf(res) {
-    return res._socket ??= new Socket(res);
+    return res._socket ??= res._server !== null && res._server._ssl ? new TLSSocket(res) : new Socket(res);
 }
 
 /* uWS reads on. Its resume() gives the socket the events the last pause() of any socket found, and a write
