@@ -228,15 +228,33 @@ function requestHead(method, target, headers) {
         ...headers.map(([name, value]) => `${name}: ${value}`)].join('\r\n');
 }
 
-/* null when equal, else what differs */
+/* null when equal, else what differs. Under Bun a file that Bun sends from the kernel (respondWithFile of src/bun.js)
+ * has the length that Bun writes, in lower case, where Express on Bun's node:http sends a large one chunked: the
+ * framing of such a response is left out, and its body compared without it */
 function difference(mine, reference) {
-    const a = mine.head.join('\n');
-    const b = reference.head.join('\n');
+    const kernel = process.versions.bun !== undefined && mine.head.some((line) => line.startsWith('content-length: '));
+    const head = ({ head }) => (kernel ? head.filter((line) => !/^(?:content-length|transfer-encoding):/i.test(line)) : head).join('\n');
+    const body = ({ head, body }) => (kernel && head.includes('Transfer-Encoding: chunked') ? unchunked(body) : body);
+    const a = head(mine);
+    const b = head(reference);
     if (a !== b) return `head:\n    mine      ${a.replace(/\n/g, '\n              ')}\n    reference ${b.replace(/\n/g, '\n              ')}`;
-    if (!mine.body.equals(reference.body)) {
+    if (!body(mine).equals(body(reference))) {
         return `body (${mine.body.length} and ${reference.body.length} bytes):\n    mine      ${preview(mine.body)}\n    reference ${preview(reference.body)}`;
     }
     return null;
+}
+
+/* the data of a chunked body */
+function unchunked(body) {
+    const parts = [];
+    for (let at = 0, size; at < body.length; at += size + 2) {
+        const line = body.indexOf('\r\n', at);
+        size = parseInt(body.toString('latin1', at, line), 16);
+        if (!(size > 0)) break;
+        at = line + 2;
+        parts.push(body.subarray(at, at + size));
+    }
+    return Buffer.concat(parts);
 }
 
 function preview(body) {

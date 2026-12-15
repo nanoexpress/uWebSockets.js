@@ -76,7 +76,8 @@ function collect() {
     return { is, result };
 }
 
-/* Whether uWS has respondWithFile here, and send.js uses it */
-const KERNEL = !process.versions.bun && process.platform !== 'win32' && process.env.FILES_READFILE !== 'none';
+/* Whether uWS has respondWithFile here, and send.js uses it: under Bun for a file of a type that Bun sends without a
+ * Content-Disposition of its own, as video (src/bun.js) */
+const KERNEL = process.platform !== 'win32' && process.env.FILES_READFILE !== 'none';
 
 module.exports = { KERNEL, makeFiles, serve, collect };

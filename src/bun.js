@@ -202,6 +202,49 @@ const callback = (handler) => {
     return handler;
 };
 
+const OFFSET_INVALID = 'uWS.HttpResponse.respondWithFile: the offset must be a whole number from 0 to 2^53 - 1.';
+const LENGTH_INVALID = 'uWS.HttpResponse.respondWithFile: the length must be a whole number from 0 to 2^53 - 1.';
+const PATH_INVALID = 'uWS.HttpResponse.respondWithFile: the path must be a string.';
+const PATH_NULL_INVALID = 'uWS.HttpResponse.respondWithFile: the path must not contain null bytes.';
+const FILE_SHORT = 'uWS.HttpResponse.respondWithFile: the file ends before offset + length.';
+
+/* the error of fs.openSync for what the addon does not open, as it says it */
+const notAFile = (stat, path) => {
+    if (stat.isFile()) return;
+    const [code, text] = stat.isDirectory() ? ['EISDIR', 'illegal operation on a directory'] : ['EINVAL', 'invalid argument'];
+    throw Object.assign(new Error(`${code}: ${text}, open '${path}'`), { errno: -require('os').constants.errno[code], code, syscall: 'open', path });
+};
+
+/* The checks of the file of respondWithFile(), as the addon makes them: a regular file of end bytes or more, opened
+ * not blocking, as a FIFO put at the path would hold open(). A path that has no stat fails open() as well, which
+ * throws the error then */
+const checkFile = (path, end) => {
+    if (typeof path !== 'string') throw new TypeError(PATH_INVALID);
+    if (path.includes('\0')) throw new TypeError(PATH_NULL_INVALID);
+    const fs = require('fs');
+    let stat;
+    try {
+        stat = fs.statSync(path);
+    } catch {
+        stat = undefined;
+    }
+    if (stat !== undefined) notAFile(stat, path);
+    const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
+    const fd = fs.openSync(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    try {
+        const opened = fs.fstatSync(fd);
+        notAFile(opened, path);
+        if (opened.size < end) throw new RangeError(FILE_SHORT);
+    } finally {
+        fs.closeSync(fd);
+    }
+};
+
+/* The types of a file that Bun sends without a Content-Disposition of its own ("filename=..."), as it tells them:
+ * by these beginnings, case and all */
+const INLINE = /^[\t ]*(?:(?:text|image|audio|video|font)\/|application\/(?:json|geo\+json|wasm)(?![^\t ;]))/;
+const isDisposition = ([key]) => key.length === 19 && key.toLowerCase() === 'content-disposition';
+
 /* the status or the header lines of writeHead(), respond() and writeInterim() as Bun writes the characters
  * of a head, one byte each: a string is Latin-1 as the addon writes it, bytes are one character each */
 const BEYOND_LATIN1 = /[^\x00-\xff]/;
@@ -683,6 +726,10 @@ class HttpRequest {
         return headers;
     }
 
+    getJoinedHeaders() {
+        return this.getHeaders().join('\0');
+    }
+
     getFullUrl() {
         const url = this.getUrl();
         if (this._query === null) this._parse();
@@ -1004,6 +1051,45 @@ class HttpResponse {
         return body === undefined ? this.endWithoutBody(undefined, closeConnection) : this.end(body, closeConnection);
     }
 
+    /* The response with length bytes of the file from offset on as its body: a slice of Bun.file(), which Bun
+     * sends with sendfile() over TCP. Only where Bun sends the head as it is written: with a Content-Type, as Bun
+     * takes one from the name of a file and makes a slice without one 206; of a type to which Bun adds no
+     * Content-Disposition, or with one; and not to a Range, which Bun applies to a whole file, unless it is 206.
+     * Bun opens the path again to send it, and tells nothing of the end: the callback is told once Bun has it */
+    respondWithFile(status, lines, path, offset, length, closeConnection, cb) {
+        /* read first, as the addon reads them */
+        offset = lengthOf(offset, OFFSET_INVALID);
+        length = lengthOf(length, LENGTH_INVALID);
+        callback(cb);
+        this._open();
+        const code = status === undefined ? undefined : headText(status);
+        const pairs = headerLines(lines);
+        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        if (this._headOut() || this._headers?.some(isCoding)) return false;
+        /* the status that is sent: the first one written, or 200 once a header was */
+        const sent = this._status || (this._headers === undefined && code !== undefined ? parseInt(code, 10) : 200);
+        const head = this._headers === undefined ? pairs : [...this._headers, ...pairs];
+        const type = head.find(isType)?.[1];
+        if (!this._head && !BODILESS.has(sent) && (type === undefined || !(INLINE.test(type) || head.some(isDisposition))
+            || (sent !== 206 && this._request.headers.has('range')))) return false;
+        checkFile(path, offset + length);
+        this._writeHead(code, pairs, closeConnection);
+        if (this._head) {
+            this.endWithoutBody(length, closeConnection);
+        } else if (BODILESS.has(this._status)) {
+            this.end(undefined, closeConnection);
+        } else {
+            const response = new Response(Bun.file(path).slice(offset, offset + length), templateOf(this._status));
+            /* the type of the head alone, where it is in the head: Bun gave the body the one of its name */
+            response.headers.delete('content-type');
+            appendAll(response.headers, this._headers);
+            this._finish(closeConnection);
+            this._respond(response);
+        }
+        cb(true);
+        return true;
+    }
+
     /* respond() with the entity tag of the body as the last of the header lines; returns the tag. The head
      * is read first, then the body, as the addon reads them: undefined is no body to tag */
     respondWithETag(status, lines, body, weak, closeConnection) {
@@ -1154,8 +1240,11 @@ class HttpResponse {
     /* each chunk as it comes. The last one is known by the length, where there is none an empty one follows */
     async _readParts(body, left) {
         for await (const chunk of body) {
+            /* paused while this one was on its way */
+            if (this._paused !== null) await this._paused;
             left -= chunk.byteLength;
             this._receive(arrayBuffer(chunk), left === 0);
+            /* paused by its handler: Bun is not asked for more meanwhile */
             if (this._paused !== null) await this._paused;
         }
         if (left !== 0) this._receive(EMPTY, true);
@@ -1196,7 +1285,10 @@ class HttpResponse {
         });
     }
 
-    /* of the body: a chunk that Bun has read already still comes */
+    /* Of the body alone: no chunk comes until resume(). The end of the response ends the pause as Bun
+     * ends it: what is left of the body is dropped, and the next request read. Read on, it would let
+     * Bun read a request behind it while the response is still sent, and Bun closes the connection
+     * then (it answers no request behind one that is pending) */
     pause() {
         this._open();
         if (this._paused === null) {
@@ -1941,6 +2033,18 @@ class TemplatedApp {
         return this;
     }
 
+    /* Bun.serve closes those that have all they asked for and have not begun to ask again, as the addon. It
+     * counts no connections: what is left is told by the requests in flight, each on a connection that is */
+    closeIdleConnections(port) {
+        let left = 0;
+        for (const server of this._servers) {
+            if (port !== undefined && server.port !== port) continue;
+            server.closeIdleConnections();
+            left += server.pendingRequests;
+        }
+        return left;
+    }
+
     close() {
         for (const server of this._servers.splice(0)) {
             closedServers.add(server);
@@ -2084,6 +2188,8 @@ module.exports = {
         closedServers.add(listenSocket);
         listenSocket.stop();
     },
+    us_listen_socket_ref: (listenSocket) => listenSocket.ref(),
+    us_listen_socket_unref: (listenSocket) => listenSocket.unref(),
     us_socket_local_port: (socket) => (closedServers.has(socket) ? -1 : socket.port),
     getParts,
     LIBUS_LISTEN_EXCLUSIVE_PORT: EXCLUSIVE_PORT,

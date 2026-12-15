@@ -415,8 +415,7 @@ test('a client that uploads and never reads does not have all of it kept', async
     }));
     const client = await upload(port, '/', 64 * MB, { readsAfter: Infinity });
     client.socket.destroy();
-    /* pause() of src/bun.js does nothing: there the body piles up until the request is given up */
-    assert.ok(most < (isBun ? 24 : 4) * MB, `${(most / MB).toFixed(0)} MB are kept`);
+    assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB are kept`);
 });
 
 test('a long upload that is echoed to a client that begins to read late arrives whole', async () => {
@@ -425,7 +424,7 @@ test('a long upload that is echoed to a client that begins to read late arrives 
     await until('the end of the echo', () => client.tail.endsWith('0\r\n\r\n'));
     client.socket.destroy();
     assert.ok(client.received > 64 * MB);
-}, { bun: 'src/bun.js: pause() does nothing' });
+});
 
 test('a handler that reads slowly holds back a fast client', async () => {
     let most = 0;
@@ -438,7 +437,7 @@ test('a handler that reads slowly holds back a fast client', async () => {
     }));
     await uploadFast(port, '/', 64 * MB);
     assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
-}, { bun: 'src/bun.js: pause() does nothing' });
+});
 
 test('a body that is read slowly does not pile up once the response is out', async () => {
     let most = 0;
@@ -471,7 +470,7 @@ test('a body that the handler paused waits while a file is sent', async () => {
     await until('the end of the file', () => client.received > 32 * MB);
     client.socket.destroy();
     assert.ok(most < 4 * MB, `${(most / MB).toFixed(0)} MB wait to be read`);
-}, { bun: 'src/bun.js: pause() does nothing' });
+});
 
 test('a client that leaves while its whole body waits to be read is noticed', async () => {
     let left = false;

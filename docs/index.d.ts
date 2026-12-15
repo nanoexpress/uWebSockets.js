@@ -257,7 +257,18 @@ export interface HttpResponse {
      *
      * Returns false when this response cannot be sent so: on Windows, when its body has begun (write, beginWrite, a
      * first tryEnd, a file) or when a Transfer-Encoding was written. Nothing is written then, and the response is as it
-     * was, to be answered in another way. Under Bun the method is missing.
+     * was, to be answered in another way.
+     *
+     * Under Bun the body is a slice of Bun.file(), which Bun sends with sendfile over TCP. False is returned also where
+     * Bun would not send the head as it is written: without a Content-Type (Bun takes one from the name of the file, and
+     * makes a part of a file 206); with a type to which Bun adds a Content-Disposition of its own (all but those that
+     * begin with text/, image/, audio/, video/ or font/, and application/json, application/geo+json and
+     * application/wasm, in lower case), unless the lines have one; and to a request with a Range, unless the status is
+     * 206, as Bun applies it to a whole file. Bun writes the Content-Length, in lower case. It tells nothing of how far
+     * the file is or of its end: callback is called with true before this returns, once Bun has the response, a client
+     * that leaves later is not reported, and res cannot be used from then on, nor can close() stop the file. What is
+     * left of the body of the request is dropped (see onData). Bun opens the path again to send it, so what is at the
+     * path then is sent.
      *
      * Returns true when it has taken over the response, which needs nothing more. callback is called once when that has
      * ended, in the async context of the call (AsyncLocalStorage), and res is not to be used from then on:
@@ -330,20 +341,25 @@ export interface HttpResponse {
      * chunked or that comes twice, is answered with 400 and its connection closed, and no handler sees it. A chunked
      * body that breaks the rules of RFC 9112 (a line not ended by CRLF, a chunk without a size, a trailer that is no
      * field line) is found as it is read: then 400 is sent unless the response has begun, the connection is closed
-     * and onAborted is called. */
+     * and onAborted is called.
+     *
+     * Under Bun a body with a Content-Length of up to 1 MiB comes in one chunk once it is whole, and none of it when the
+     * client leaves before its end. What is left of a body when the response ends is dropped, as Bun.serve reads no body
+     * after its response: handler gets no more of it, and no last chunk. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpResponse;
     
     /** Holds the body of the request back: the connection is not read until resume, so that TCP makes the client wait.
      * For a body that comes faster than it is taken. Up to 512 kB that were on their way may still come to onData.
      *
      * Nothing else stops: the response goes out meanwhile, with onWritable. The end of the response ends the pause too,
-     * as nothing more can be called then: what is left of the body is read, and then the next request.
+     * as nothing more can be called then: what is left of the body is read, and then the next request (under Bun
+     * dropped, see onData).
      *
      * A paused request has no timeout, as it waits for the program: resume it, end its response or close it, whatever
      * happens. Only a client that does not take what was written for 10 seconds is disconnected, as ever. One
      * that leaves is noticed when something is written, or after resume: onAborted is called then.
      *
-     * Pausing again does nothing. Under Bun neither pause nor resume does anything. */
+     * Pausing again does nothing. */
     pause() : void;
     
     /** Reads the connection again after pause, and does nothing without one. A client that still has some of the body
@@ -499,7 +515,7 @@ export interface HttpRequest {
     /** Returns what getHeaders() returns as one string, its items joined with NUL ("\0") between them:
      * "key0\0value0\0key1\0value1...", "" when there is no header. One string where getHeaders() makes one per key and
      * one per value, for headers kept in case they are read after the handler has returned: no key or value has a NUL
-     * in it, so split("\0") gives the items back. Not on Bun. */
+     * in it, so split("\0") gives the items back. */
     getJoinedHeaders() : string;
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
      * there is a query, in one call. A request may name an absolute URL (GET http://host/path, as clients send it to
@@ -657,10 +673,11 @@ export interface TemplatedApp {
     /** Attaches a "filter" function to track socket connections / disconnections */
     filter(cb: (res: HttpResponse, count: Number) => void | Promise<void>) : TemplatedApp;
     /** How many HTTP connections are open, with a port those accepted on it; -1 stands for the unix sockets. One that became
-     * a WebSocket or a RawSocket is not counted. Not under Bun, as the two that follow. */
+     * a WebSocket or a RawSocket is not counted. Not under Bun, which counts no connections, nor is closeAllConnections. */
     getConnections(port?: number) : number;
     /** Closes the HTTP connections (with a port, those accepted on it) that have all they asked for and have not begun
-     * to ask again. One that has not asked for anything yet stays open. Returns how many are left. */
+     * to ask again. One that has not asked for anything yet stays open. Returns how many are left; under Bun how many
+     * requests are in flight, each on a connection that is left. */
     closeIdleConnections(port?: number) : number;
     /** Closes all HTTP connections (with a port, those accepted on it), also while they are served. The app goes on
      * listening, and its WebSockets and RawSockets stay open. Returns how many are left: 0. */
@@ -690,7 +707,8 @@ export function SSLApp(options: AppOptions) : TemplatedApp;
 export function us_listen_socket_close(listenSocket: us_listen_socket) : void;
 
 /** Lets the process end although the listen socket is open, as unref() of a server of Node: what keeps the process going
- * are then its connections, while there are any. One that is closed is left as it is. */
+ * are then its connections, while there are any. One that is closed is left as it is. Under Bun the connections do not
+ * keep it going either. */
 export function us_listen_socket_unref(listenSocket: us_listen_socket) : void;
 
 /** Has the listen socket keep the process going again, as it does from the start. */

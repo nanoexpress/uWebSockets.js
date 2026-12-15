@@ -161,8 +161,7 @@ const accessors = {
     getParameter: (req) => req.getParameter(0),
     getHeader: (req) => req.getHeader('x-h'),
     getHeaders: (req) => JSON.stringify(req.getHeaders()),
-    /* not on Bun */
-    getJoinedHeaders: (req) => (isBun ? '' : req.getJoinedHeaders()),
+    getJoinedHeaders: (req) => req.getJoinedHeaders(),
     forEach: (req) => {
         const each = [];
         req.forEach((key, value) => each.push(`${key}=${value}`));
@@ -310,7 +309,7 @@ function children() {
     inChild('res.respondWithETag without a body throws', inHandler('res.respondWithETag("200 OK", "");'), 'Error');
     inChild('res.end called on req throws a TypeError', inHandler('res.end.call(req, "x");'), 'TypeError');
     inChild('req.forEach(5) throws a TypeError', inHandler('req.forEach(5);'), 'TypeError');
-    if (!isBun) inChild('getJoinedHeaders taken off req throws a TypeError', inHandler('const { getJoinedHeaders } = req; getJoinedHeaders();'), 'TypeError');
+    inChild('getJoinedHeaders taken off req throws a TypeError', inHandler('const { getJoinedHeaders } = req; getJoinedHeaders();'), 'TypeError');
     inChild('a total whose valueOf throws: tryEnd throws it', inHandler('res.tryEnd("abc", { valueOf() { throw new SyntaxError(); } });'), 'SyntaxError');
     inChild('app.listen with a BigInt port throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 1n, () => {}); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('app.listen without a callback throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 0, 5); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
@@ -345,6 +344,36 @@ app.ws('/*', { upgrade: (res, req, context) => {
 app.listen('127.0.0.1', 0, (token) => {
     require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
 });`, 'TypeError');
+    /* on both engines: what is left is the connection whose answer is pending, or under Bun its request */
+    inChild('app.closeIdleConnections closes the connection that has its answer, not the one that waits', `
+const net = require('net');
+const app = uWS.App().get('/', (res) => res.end('x')).get('/late', (res) => {
+    res.onAborted(() => {});
+    setTimeout(() => res.cork(() => res.end('late')), 300);
+});
+app.listen('127.0.0.1', 0, (token) => {
+    const open = (path) => new Promise((resolve) => {
+        const socket = net.connect(uWS.us_socket_local_port(token), '127.0.0.1', () => socket.write('GET ' + path + ' HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'));
+        socket.on('close', () => { socket.gone = true; }).on('error', () => {}).resume();
+        setTimeout(() => resolve(socket), 100);
+    });
+    Promise.all([open('/'), open('/late')]).then(([idle, busy]) => {
+        const left = app.closeIdleConnections();
+        setTimeout(() => {
+            console.log(left, idle.gone === true, busy.gone === true);
+            process.exit();
+        }, 100);
+    });
+});`, '1 true false');
+    inChild('us_listen_socket_ref holds the process again, us_listen_socket_unref lets it end', `
+uWS.App().get('/', (res) => res.end('x')).listen('127.0.0.1', 0, (token) => {
+    uWS.us_listen_socket_unref(token);
+    uWS.us_listen_socket_ref(token);
+    setTimeout(() => {
+        console.log('held');
+        uWS.us_listen_socket_unref(token);
+    }, 100).unref();
+});`, 'held');
     if (!isBun) sockets();
 }
 

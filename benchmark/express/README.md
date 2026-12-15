@@ -73,7 +73,8 @@ on each (without them, the first two cpus `run.js` may use). Servers run with `N
 `scenarios.js` holds the requests (a browser's headers, plus what a scenario needs) and the headers `--check`
 compares, `data.js` the data. The floor answers the same without work the answer does not need: no ETag where the
 scenario does not show one (Express puts a weak ETag on every `res.send`), the middlewares as five calls. On Bun,
-which has no `respondWithFile`, it reads the large files too.
+where `respondWithFile` refuses a file of their type (Bun would add a `Content-Disposition`), it reads the large files
+too.
 
 | scenario | request | the application (`app.js`) | the floor (`uws.js`) |
 | --- | --- | --- | --- |

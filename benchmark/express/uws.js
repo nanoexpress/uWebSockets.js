@@ -46,9 +46,10 @@ function sendStatic(res, req, name) {
     return;
   }
   res.writeHeader('Content-Type', file.type);
-  // the kernel sends what is large (not on Bun, where it is read too)
-  if (file.length > data.WHOLE_MAX && res.respondWithFile) res.respondWithFile(undefined, undefined, file.path, file.start, file.length, false, () => {});
-  else res.end(data.readStatic(file));
+  // the kernel sends what is large where it can (not on Windows, nor on Bun for this type), else it is read
+  if (file.length <= data.WHOLE_MAX || !res.respondWithFile?.(undefined, undefined, file.path, file.start, file.length, false, () => {})) {
+    res.end(data.readStatic(file));
+  }
 }
 
 const scenarios = {

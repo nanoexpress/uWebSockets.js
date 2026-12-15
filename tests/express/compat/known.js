@@ -248,14 +248,6 @@ module.exports = [
         ],
     },
     {
-        difference: 'An upload sent back to a client that does not read yet is cut',
-        reason: 'node:http reads no more of a request whose response waits to be sent. pause() of src/bun.js does nothing, so what the '
-            + 'client sends piles up, and past 16 MB (MAX_UNPAUSED_BODY of src/express/http.js) the connection is closed',
-        engines: ['bun'],
-        scenarios: ['patterns/body-echo-read-late'],
-        lines: ['record 1 "the whole body came back": reference true | target false'],
-    },
-    {
         difference: 'An answer to HEAD without a length says Transfer-Encoding: chunked',
         reason: 'node:http writes no length the application did not set in an answer to HEAD, and no Transfer-Encoding; Bun.serve '
             + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '
@@ -480,8 +472,10 @@ module.exports = [
     },
     {
         difference: 'An upload that is aborted hands over none of its body',
-        reason: 'node:http hands over the body as it comes, until the abort. Bun.serve would too, but src/bun.js reads one declared to have '
-            + 'no more than 1 MiB whole, which costs less than the stream of the parts',
+        reason: 'node:http hands over the body as it comes, until the abort, and so does Bun.serve. src/bun.js reads a body with a '
+            + 'Content-Length of up to 1 MiB in one piece (request.arrayBuffer()), of which nothing comes when the client leaves '
+            + 'before its end: in parts a JSON POST of 200 bytes costs 67 to 86 % more CPU on the raw API and 53 % more through '
+            + 'the layer (benchmark/optimizations/bun-parity.md, fifth round). It stays until that is decided',
         engines: ['bun'],
         scenarios: ['patterns/abort-upload', 'patterns/abort-upload-json', 'software/tus-upload'],
         lines: [
@@ -494,7 +488,8 @@ module.exports = [
     },
     {
         difference: "A body sent in two pieces comes in one 'data' event",
-        reason: 'node:http emits the pieces as they come; src/bun.js reads the body whole, as for an upload that is aborted',
+        reason: 'node:http emits the pieces as they come, and Bun.serve hands them over so; src/bun.js reads a body with a '
+            + 'Content-Length of up to 1 MiB in one piece, for its cost (the difference above)',
         engines: ['bun'],
         scenarios: ['patterns/events-order'],
         lines: [/^record 1 "order": reference \["req resume","req data","req data","req end",.+ \| target \["req resume","req data","req end",/],
@@ -526,19 +521,38 @@ module.exports = [
         scenarios: ['software/http-clients-piped'],
         lines: [/^exchange 3[1-6] \(\w+ \/undici\/stream\/\S+ HTTP\/1\.1\) /, 'record 6 "undici/stream, large": reference 300000 | target 2'],
     },
+    {
+        difference: 'A large file the kernel sends has ended once Bun has it: a client that leaves is not told, destroy() does not cut it',
+        reason: 'node:http ends the response when the last of the file is written, gives the callback of sendFile() ECONNABORTED '
+            + 'when the client leaves before, and cuts the file on destroy(). Under Bun the layer hands it to Bun.serve as a slice '
+            + 'of Bun.file() (respondWithFile() of src/bun.js), which tells nothing of how far it is or of its end, and cannot be '
+            + 'stopped: the response ends, with its callback, when Bun takes it. For that a request of 1 MB costs 84 % less CPU, '
+            + 'one of 32 MB 85 %, and a client that does not read holds 15 kB of memory in place of 463 kB '
+            + '(benchmark/optimizations/bun-parity.md, fifth round). With a timeout, or while the body of the request comes, the '
+            + 'layer streams the file',
+        engines: ['bun'],
+        scenarios: ['patterns/large-files', 'software/media-player'],
+        lines: [
+            /^record \d+: reference "sent" "ECONNABORTED" \| target \(none\)$/,
+            /^record \d+ of the target: reference \(none\) \| target "sent" \{"#":"undefined"\}$/,
+            /^record \d+(: reference "\w+ on the way" \{.*\} \| target \(none\)| of the target: reference \(none\) \| target "\w+ on the way" \{"headersSent":true,"ended":true,.*\}| "\w+ on the way"\.ended: reference false \| target true)$/,
+            /^record \d+: reference "\/huge\/(leaving|destroyed|closed) callback" \{"error":"ECONNABORTED","headersSent":true,"ended":false\} \| target \(none\)$/,
+            /^record \d+ of the target: reference \(none\) \| target "\/huge\/((leaving|destroyed|closed) callback" \{"error":"none",|(destroyed|closed) finish" \{)"headersSent":true,"ended":true\}$/,
+            /^record \d+ "(\/huge\/(destroyed|closed) close"\.ended|(destroyed|closed): complete"): reference false \| target true$/,
+        ],
+    },
 
     /* Over TLS: the reference on https.createServer, the target on app.listen(express.SSLApp(...)) */
     {
-        difference: 'closeIdleConnections() and closeAllConnections() close no connection',
-        reason: `${SSL_APP}: its connections end when their clients close them, at the idle timeout of uWS (10 s), or with the close() `
-            + 'of the SSLApp, which ends its WebSockets too. node:https closes them',
+        difference: 'closeAllConnections() closes no connection',
+        reason: `${SSL_APP}: its connections end when their clients close them, at the idle timeout (10 s), or with the close() `
+            + 'of the SSLApp, which ends its WebSockets too. closeIdleConnections() closes those that are idle, with the '
+            + 'closeIdleConnections() of Bun.serve; Bun.serve has nothing that closes the others and goes on listening. '
+            + 'node:https closes them',
         engines: ['bun'],
         tls: true,
         scenarios: ['api/close-all-connections'],
-        lines: [
-            'exchange 2 value: reference true | target false',
-            'exchange 3 (GET /hang HTTP/1.1) error: reference "closed without a response" | target "no response within 500 ms"',
-        ],
+        lines: ['exchange 3 (GET /hang HTTP/1.1) error: reference "closed without a response" | target "no response within 500 ms"'],
     },
     {
         difference: 'A response closes before its request is read to the end',

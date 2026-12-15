@@ -394,10 +394,10 @@ function readRawHeaders(uwsReq) {
 }
 
 /* The headers of a request whose handler returned, for whoever asks later: one string, which the
- * list is made of when asked for (splitHeaders); on Bun, which has no getJoinedHeaders, the list */
+ * list is made of when asked for (splitHeaders); on Bun, whose getJoinedHeaders joins that list, the list */
 function keepHeaders(req, uwsReq) {
-    if (typeof uwsReq.getJoinedHeaders === 'function') req._joinedHeaders = uwsReq.getJoinedHeaders();
-    else req._rawHeaders = readRawHeaders(uwsReq);
+    if (isBun) req._rawHeaders = readRawHeaders(uwsReq);
+    else req._joinedHeaders = uwsReq.getJoinedHeaders();
 }
 
 const splitHeaders = (joined) => (joined === null || joined === '' ? [] : joined.split('\0'));
@@ -696,9 +696,8 @@ function requestSignal() {
     return controller.signal;
 }
 
-/* How much of a body may wait to be read where uWS cannot be told to hold it back: once the response is out,
- * and under Bun, where pause() does nothing, in an echo whose client does not take the answer. A body read too
- * slowly then ends as if the client had gone */
+/* How much of a body may wait to be read where uWS cannot be told to hold it back: once the response is out.
+ * A body read too slowly then ends as if the client had gone */
 const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
 
 /* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
@@ -712,7 +711,7 @@ function onBody(req, chunk, isLast) {
         req._bodyStarted = true;
         /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
         if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast) {
-            if (res._uwsDone || (isBun && !req._paused && res._stream !== null && res._stream.waiting)) {
+            if (res._uwsDone) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
             } else if (!req._paused) {
                 req._paused = true;
@@ -1568,12 +1567,15 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
 };
 
 /* Has uWS send the body from a file: length bytes of it from offset on. Returns false, with the response as it was,
- * where it cannot (under Bun, on Windows), where somebody would miss the stream (a middleware that patched write() or
- * end(), a listener of 'pipe'), when the body is not those bytes, and when the file does not open. sent() is called
- * when it is out; when the connection closes before, the response is aborted */
+ * where it cannot (on Windows; under Bun where Bun would not send the head as it is, see src/bun.js, with a timeout,
+ * as Bun tells nothing of how far it is, or before the request body is whole, which Bun drops once it has the
+ * response), where somebody would miss the stream (a middleware that patched write() or end(), a listener of 'pipe'),
+ * when the body is not those bytes, and when the file does not open. sent() is called when it is out; when the
+ * connection closes before, the response is aborted */
 ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, sent) {
     const uws = this._uws;
     if (uws.respondWithFile === undefined || process.platform === 'win32'
+        || (isBun && (this._timeout !== null || (this.req !== undefined && !this.req.complete)))
         || this.write !== ServerResponse.prototype.write || this.end !== ServerResponse.prototype.end || this.listenerCount('pipe') !== 0
         || this._uwsDone || !this._hasBody() || streamLength(this) !== length) return false;
     if (this.writeHead !== ServerResponse.prototype.writeHead) {

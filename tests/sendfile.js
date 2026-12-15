@@ -184,6 +184,11 @@ async function main(secure, dir) {
         if (!has) res.end('cannot');
     }))).response();
     missing.socket.destroy();
+    if (process.versions.bun !== undefined) {
+        check('under Bun, without a Content-Type: false, and nothing written', `${has} ${answered.body}`, 'false cannot');
+        await underBun({ check, open, route, at, big, content, fileRoute, getFile });
+        return () => {};
+    }
     if (!has) {
         check('where it cannot be had, nothing is written', answered.body.toString(), 'cannot');
         check('it cannot be had under Bun and on Windows only', process.versions.bun !== undefined || process.platform === 'win32', true);
@@ -857,6 +862,111 @@ async function differential(check, open, route, file, content) {
     }
     check(`${done} random requests (seed ${seed}) are answered as by respond()`, different, 0);
     console.log(`  ${done} random requests, ${(bytes / 1e6).toFixed(0)} MB: ${different} different`);
+}
+
+/* Under Bun the body is a slice of Bun.file() that Bun sends (src/bun.js): only where Bun sends the head as it is
+ * written, with the callback told true in the call, and Bun opens the path again to send it (docs/index.d.ts) */
+async function underBun({ check, open, route, at, big, content, fileRoute, getFile }) {
+    const TEXT = 'Content-Type: text/plain\r\n';
+    const small = at('small.txt');
+    for (const size of [0, 1, 65537, 1048576, BIG]) {
+        const { status, lines, body, calls } = await getFile({ length: size, lines: TEXT + 'X-A: b\r\n' });
+        check(`under Bun, ${size} bytes: the head`, [status, ...lines.filter((line) => !line.startsWith('Date: '))].join('|'), `HTTP/1.1 200 OK|Content-Type: text/plain|X-A: b|content-length: ${size}`);
+        check(`under Bun, ${size} bytes: the body`, body.equals(content.subarray(0, size)), true);
+        check(`under Bun, ${size} bytes: returned, told, in the call, times, aborted`, [calls[0].returned, calls[0].ended, calls[0].within, calls[0].times, calls[0].aborted].join(), 'true,true,true,1,0');
+    }
+    /* a slice is sent with 200, as the head says */
+    for (const [offset, length] of [[1, 1], [65535, 65538], [BIG - 1, 1], [BIG, 0], [12345, 20000001]]) {
+        const { status, body, announced } = await getFile({ offset, length, lines: TEXT });
+        check(`under Bun, ${length} bytes from ${offset}`, `${status} ${announced === length && body.equals(content.subarray(offset, offset + length))}`, 'HTTP/1.1 200 OK true');
+    }
+
+    /* where Bun would not send the head as it is, false, and a stream is to send it: whether it was the file, its
+     * Content-Disposition and the body */
+    const kernel = async (lines, { ask, status, offset = 0, length = 13 } = {}) => {
+        const { lines: head, body, calls } = await getFile({ file: small, offset, length, lines, status, after: (res, req, call) => call.returned || res.end('other') }, ask);
+        return `${calls[0].returned} [${head.filter((line) => /^content-disposition:/i.test(line))}] ${body}`;
+    };
+    check('under Bun, a type to which Bun adds a Content-Disposition', await kernel('Content-Type: application/octet-stream\r\n'), 'false [] other');
+    check('under Bun, that type with a Content-Disposition of the application', await kernel('Content-Type: application/octet-stream\r\nContent-Disposition: attachment\r\n'), 'true [Content-Disposition: attachment] Hello, World!');
+    check('under Bun, a type in capitals, to which Bun adds one', await kernel('Content-Type: TEXT/PLAIN\r\n'), 'false [] other');
+    check('under Bun, JSON', await kernel('Content-Type: application/json; charset=utf-8\r\n'), 'true [] Hello, World!');
+    check('under Bun, a Range answered with 200, which Bun would apply', await kernel(TEXT, { ask: { headers: 'Range: bytes=0-4\r\n' } }), 'false [] other');
+    check('under Bun, a Range answered with 206', await kernel(`${TEXT}Content-Range: bytes 7-11/13\r\n`, { ask: { headers: 'Range: bytes=7-11\r\n' }, status: '206 Partial Content', offset: 7, length: 5 }), 'true [] World');
+    const head = await getFile({ file: small, length: 13, lines: TEXT }, { method: 'HEAD' });
+    check('under Bun, HEAD', `${head.calls[0].returned} ${head.lines.find((line) => /^content-length:/i.test(line))} ${head.body.length}`, 'true content-length: 13 0');
+    const unchanged = await getFile({ file: small, length: 13, lines: TEXT, status: '304 Not Modified' });
+    check('under Bun, 304', `${unchanged.calls[0].returned} ${unchanged.status} ${unchanged.body.length}`, 'true HTTP/1.1 304 Not Modified 0');
+    const closing = await getFile({ file: small, length: 13, lines: TEXT, close: true });
+    check('under Bun, closeConnection', closing.lines.includes('Connection: close'), true);
+
+    /* what is refused, with nothing written and no descriptor left open: counted once Bun has closed those of the files
+     * it sent before, which it does on threads of its own */
+    const refuse = async (what, f, expected, sent = 'other') => {
+        let result;
+        let left = 0;
+        if (linux) await settled();
+        const client = new Client(open()).send(request(route((res) => {
+            const before = linux ? descriptors() : 0;
+            result = errorOf(() => f(res));
+            left = (linux ? descriptors() : 0) - before;
+            res.end('other');
+        })));
+        const { body } = await client.response();
+        client.socket.destroy();
+        check(`under Bun, refused: ${what}`, `${result} ${body} ${left}`, `${expected} ${sent} 0`);
+    };
+    const send = (path, offset, length, status = '200 OK', lines = TEXT) => (res) => res.respondWithFile(status, lines, path, offset, length, false, () => {});
+    await refuse('no such file', send(at('missing'), 0, 1), 'ENOENT');
+    await refuse('a directory', send(path.dirname(small), 0, 1), 'EISDIR');
+    await refuse('a path below a file', send(path.join(small, 'x'), 0, 1), 'ENOTDIR');
+    await refuse('a device', send('/dev/null', 0, 0), 'EINVAL');
+    if (spawnSync('mkfifo', [at('fifo')]).status === 0) await refuse('a FIFO', send(at('fifo'), 0, 1), 'EINVAL');
+    fs.writeFileSync(at('secret'), 'x', { mode: 0 });
+    if (!root) await refuse('a file that may not be read', send(at('secret'), 0, 1), 'EACCES');
+    await refuse('more than the file has', send(small, 0, 14), 'RangeError');
+    await refuse('an offset past its end', send(small, 14, 0), 'RangeError');
+    await refuse('offset -1', send(small, -1, 1), 'RangeError');
+    await refuse('a BigInt', send(small, 0n, 1), 'TypeError');
+    await refuse('a path that is no string', send(5, 0, 1), 'TypeError');
+    await refuse('a path with a null byte', send(small + '\0', 0, 1), 'TypeError');
+    await refuse('no callback', (res) => res.respondWithFile('200 OK', TEXT, small, 0, 1, false), 'TypeError');
+    await refuse('a status that is none', send(small, 0, 1, 'OK'), 'RangeError');
+    await refuse('header lines without an end', send(small, 0, 1, '200 OK', 'X-A: b'), 'Error');
+    await refuse('another receiver', (res) => res.respondWithFile.call({}, '200 OK', TEXT, small, 0, 1, false, () => {}), 'TypeError');
+    await refuse('after tryEnd() of a part', (res) => {
+        res.tryEnd('abc', 8);
+        return send(small, 0, 1)(res);
+    }, 'returned false', 'abcother');
+    await refuse('a Transfer-Encoding of the application', (res) => send(small, 0, 1)(res.writeHeader('Transfer-Encoding', 'chunked')), 'returned false');
+
+    /* Bun opens the path again when it sends the file: what is put there after the call is what goes */
+    const changing = at('changing.txt');
+    fs.writeFileSync(changing, 'Hello, World!');
+    const replaced = await getFile({ file: changing, length: 13, lines: TEXT, after: () => {
+        fs.writeFileSync(changing + '.new', 'Other things!');
+        fs.renameSync(changing + '.new', changing);
+    } });
+    check('under Bun, a file put at the path after the call is the one sent', replaced.body.toString(), 'Other things!');
+
+    /* a client that begins to read late gets all of it, and clients that leave leave no descriptor */
+    const { url } = fileRoute({ lines: TEXT });
+    const late = new Client(open());
+    late.socket.pause();
+    late.send(request(url));
+    await sleep(500);
+    late.socket.resume();
+    check('under Bun, a client that reads after 500 ms', (await late.response()).body.equals(content), true);
+    late.socket.destroy();
+    if (linux) {
+        const before = await settled();
+        await Promise.all(Array.from({ length: 200 }, async () => {
+            const client = new Client(open()).send(request(url));
+            await until(() => client.length > 0);
+            client.socket.destroy();
+        }));
+        check('under Bun, 200 clients that leave: descriptors left', await settled() - before, 0);
+    }
 }
 
 /* The dates in heads, which may be a second apart: the bodies are random bytes */

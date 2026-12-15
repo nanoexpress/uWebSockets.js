@@ -206,9 +206,10 @@ class Listener extends EventEmitter {
         if (this._unref) this.unref();
     }
 
-    /* uWS cannot close one connection that has no request: only all of them, when none has one */
+    /* Where the app cannot close one connection that has no request, all of them, when none has one */
     closeIdleConnections() {
-        if (this._requests === 0) this.closeAllConnections();
+        if (this._uws !== null && this._uws.closeIdleConnections !== undefined) this._uws.closeIdleConnections(this._port);
+        else if (this._requests === 0) this.closeAllConnections();
     }
 
     async [Symbol.asyncDispose]() {

@@ -240,15 +240,17 @@ async function highBytes() {
 }
 
 /* getJoinedHeaders() of every request so far, of one with no header at all (HTTP/1.0 needs no Host) and of one with
- * more than 4 kB of them. Bun has no getJoinedHeaders */
+ * more than 4 kB of them */
 async function joinedHeaders() {
     const [none] = await send(['GET /none HTTP/1.0\r\n\r\n']);
     check('getHeaders of a request with no header', JSON.stringify(none.headers), '[]');
-    if (isBun) return;
     check('getJoinedHeaders of a request with no header', none.joined, '');
     /* more than 4 kB of them, which it joins on the heap */
     const [large] = await send([head('GET', '/large', [['X-Large', 'l'.repeat(6000)], ['X-After', 'after'], ['Connection', 'close']])]);
-    check('getJoinedHeaders of more than 4 kB of headers', large.joined, ['host', 'localhost', 'x-large', 'l'.repeat(6000), 'x-after', 'after', 'connection', 'close'].join('\0'));
+    const items = [['host', 'localhost'], ['x-large', 'l'.repeat(6000)], ['x-after', 'after'], ['connection', 'close']];
+    /* Bun gives them sorted by name, as its Headers have them */
+    if (isBun) items.sort(([a], [b]) => (a < b ? -1 : 1));
+    check('getJoinedHeaders of more than 4 kB of headers', large.joined, items.flat().join('\0'));
     const differing = seen.filter((r) => r.joined !== r.headers.join('\0'));
     check(`getJoinedHeaders of ${seen.length} requests is getHeaders joined with NUL`, differing.length, 0);
     const back = seen.filter((r) => r.headers.length !== 0 && JSON.stringify(r.joined.split('\0')) !== JSON.stringify(r.headers));

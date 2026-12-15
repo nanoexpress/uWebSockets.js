@@ -201,22 +201,23 @@ async function kernel() {
     const serveStatic = require(path.join(LIB, 'serve-static.js'));
     const layer = require(path.join(LIB, '../index.js'));
     const uWS = require(path.join(LIB, '../../index.js'));
-    const { dir, contents } = makeFiles({ 'file.bin': 300000, 'index.html': 70000, 'small.txt': 1000 });
-    const content = contents['file.bin'];
+    const { dir, contents } = makeFiles({ 'file.mp4': 300000, 'index.html': 70000, 'small.txt': 1000 });
+    const content = contents['file.mp4'];
     const middleware = serveStatic(dir, { setHeaders: (res, file, stat) => res.setHeader('X-Size', stat.size) });
     const server = await serve(layer, uWS, middleware);
-    const { headers } = await server.get({ path: '/file.bin' });
+    const { headers } = await server.get({ path: '/file.mp4' });
     const other = (await server.get({ path: '/small.txt' })).headers;
     const cases = [
-        ['a file', { path: '/file.bin' }, true, 200, content],
+        ['a file', { path: '/file.mp4' }, true, 200, content],
         ['an index', { path: '/' }, true, 200, contents['index.html']],
         ['what is read whole', { path: '/small.txt' }, false, 200, contents['small.txt']],
-        ['a range', { path: '/file.bin', headers: { range: 'bytes=-200000' } }, true, 206, content.subarray(100000)],
-        ['a range of another file', { path: '/file.bin', headers: { range: 'bytes=0-9', 'if-range': other.etag } }, true, 200, content],
-        ['several ranges', { path: '/file.bin', headers: { range: 'bytes=0-9,20-29' } }, true, 200, content],
-        ['a file that changed', { path: '/file.bin', headers: { 'if-none-match': other.etag } }, true, 200, content],
-        ['a file that did not', { path: '/file.bin', headers: { 'if-none-match': headers.etag } }, false, 304, Buffer.alloc(0)],
-        ['HEAD', { method: 'HEAD', path: '/file.bin' }, false, 200, Buffer.alloc(0)],
+        ['a range', { path: '/file.mp4', headers: { range: 'bytes=-200000' } }, true, 206, content.subarray(100000)],
+        /* a whole file to a Range: Bun would apply it itself, so a stream sends it there */
+        ['a range of another file', { path: '/file.mp4', headers: { range: 'bytes=0-9', 'if-range': other.etag } }, !process.versions.bun, 200, content],
+        ['several ranges', { path: '/file.mp4', headers: { range: 'bytes=0-9,20-29' } }, !process.versions.bun, 200, content],
+        ['a file that changed', { path: '/file.mp4', headers: { 'if-none-match': other.etag } }, true, 200, content],
+        ['a file that did not', { path: '/file.mp4', headers: { 'if-none-match': headers.etag } }, false, 304, Buffer.alloc(0)],
+        ['HEAD', { method: 'HEAD', path: '/file.mp4' }, false, 200, Buffer.alloc(0)],
     ];
     for (const [what, options, byKernel, status, bytes] of cases) {
         const response = await server.get(options);
@@ -225,7 +226,7 @@ async function kernel() {
     is('what setHeaders sets', headers['x-size'], '300000');
     server.close();
     const secure = await serve(layer, uWS, middleware, true);
-    const response = await secure.get({ path: '/file.bin' });
+    const response = await secure.get({ path: '/file.mp4' });
     is('over TLS', [response.kernel, response.status, response.body.equals(content)], [KERNEL, 200, true]);
     secure.close();
     fs.rmSync(dir, { recursive: true });

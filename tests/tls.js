@@ -841,8 +841,7 @@ async function main() {
         }
         await compareLarge(`three answers of 3 MB pipelined${label}`, p, [get('/large/3000000/tryEnd') + get('/large/3000001/write') + get('/large/3000002/chunks')], { slow: true });
     }
-    /* res.pause() and res.resume() do nothing on Bun */
-    if (!isBun) report('the bodies were paused', seen.paused > 10, `  paused ${seen.paused} times`);
+    report('the bodies were paused', seen.paused > 10, `  paused ${seen.paused} times`);
     report('the answers waited for the reader', seen.writeFailed > 0, '  no write failed');
 
     /* getBody(): all of a body that came with the head, in one record or in many in one read; not when it comes later.

@@ -228,13 +228,13 @@ async function kernel() {
     const layer = require(path.join(LIB, '../index.js'));
     const uWS = require(path.join(LIB, '../../index.js'));
     const SIZE = 300000;
-    const { dir, contents } = makeFiles({ 'file.bin': SIZE, 'limit.bin': 65536, 'limit+1.bin': 65537, 'unreadable.bin': SIZE, 'huge.bin': 30e6 });
-    const content = contents['file.bin'];
+    const { dir, contents } = makeFiles({ 'file.mp4': SIZE, 'limit.mp4': 65536, 'limit+1.mp4': 65537, 'unreadable.mp4': SIZE, 'huge.mp4': 30e6 });
+    const content = contents['file.mp4'];
     const at = (name) => path.join(dir, name);
-    const pipe = (options, name = 'file.bin') => (req, res) => send(req, at(name), options).pipe(res);
+    const pipe = (options, name = 'file.mp4') => (req, res) => send(req, at(name), options).pipe(res);
     const before = (f, options) => (req, res) => {
         f(res, req);
-        send(req, at('file.bin'), options).pipe(res);
+        send(req, at('file.mp4'), options).pipe(res);
     };
     /* A middleware that has a method of the response go through f first */
     const patch = (res, name, f) => {
@@ -252,14 +252,14 @@ async function kernel() {
     const cases = [
         ['a file', pipe(), true, {}, 200, content],
         ['a range', pipe(), true, { headers: { range: 'bytes=100-200099' } }, 206, content.subarray(100, 200100)],
-        ['a byte more than is read whole', pipe({}, 'limit+1.bin'), true, {}, 200, contents['limit+1.bin']],
-        ['what is read whole', pipe({}, 'limit.bin'), false, {}, 200, contents['limit.bin']],
+        ['a byte more than is read whole', pipe({}, 'limit+1.mp4'), true, {}, 200, contents['limit+1.mp4']],
+        ['what is read whole', pipe({}, 'limit.mp4'), false, {}, 200, contents['limit.mp4']],
         ['HEAD', pipe(), false, { method: 'HEAD' }, 200, content.subarray(0, 0)],
         ['a HEAD that middleware made a GET', before((res, req) => {
             countHead(res);
             req.method = 'GET';
         }), false, { method: 'HEAD' }, 200, content.subarray(0, 0)],
-        ["a listener of 'stream'", (req, res) => send(req, at('file.bin')).on('stream', () => streams++).pipe(res), false, {}, 200, content],
+        ["a listener of 'stream'", (req, res) => send(req, at('file.mp4')).on('stream', () => streams++).pipe(res), false, {}, 200, content],
         ['an option of the stream', pipe({ highWaterMark: 1000 }), false, {}, 200, content],
         ['start and end, which are options of the stream too', pipe({ start: 10, end: 99999 }), false, {}, 200, content.subarray(10, 100000)],
         ["a listener of 'pipe'", before((res) => res.on('pipe', () => seen.pipe++)), false, {}, 200, content],
@@ -288,11 +288,11 @@ async function kernel() {
     /* A file that does not open: the error it has as a stream, and no head but the one of the error, which is the only
      * one that somebody who waits for the head (on-headers) is told of */
     if (process.platform !== 'win32' && process.getuid() !== 0) {
-        fs.chmodSync(at('unreadable.bin'), 0);
+        fs.chmodSync(at('unreadable.mp4'), 0);
         for (const heads of [[], undefined]) {
             const unreadable = await serve(layer, uWS, (req, res) => {
                 if (heads) patch(res, 'writeHead', (status) => heads.push(status));
-                send(req, at('unreadable.bin')).on('error', (err) => {
+                send(req, at('unreadable.mp4')).on('error', (err) => {
                     res.statusCode = err.status;
                     res.end(`${err.code} ${res.headersSent}`);
                 }).pipe(res);
@@ -306,7 +306,7 @@ async function kernel() {
     /* While a file is sent, by default one larger than what the system holds of a connection: whether all of it came,
      * and what the application saw, until `last`. The client reads nothing for `wait` ms, and waits 50 ms after every 2 MB */
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const meanwhile = async (f, wait, { name = 'huge.bin', after = 0, last = 'close', ...options } = {}) => {
+    const meanwhile = async (f, wait, { name = 'huge.mp4', after = 0, last = 'close', ...options } = {}) => {
         const events = [];
         const server = await serve(layer, uWS, async (req, res) => {
             for (const event of ['finish', 'close']) res.on(event, () => events.push(event));
@@ -340,7 +340,7 @@ async function kernel() {
      * once, leave the body where it is. Not so under Bun, whose server gives no more of the body of a request once
      * its response is complete, and tells nobody: the request does not end there */
     const read = process.versions.bun ? [] : ['read 8000000'];
-    for (const [name, after] of [['huge.bin', 0], ['huge.bin', 100], ['limit+1.bin', 100]]) {
+    for (const [name, after] of [['huge.mp4', 0], ['huge.mp4', 100], ['limit+1.mp4', 100]]) {
         is(`a body that is read after ${name}, sent after ${after} ms`, await meanwhile((res, req, events) => {
             let received = 0;
             req.on('data', (chunk) => { received += chunk.length; }).on('end', () => events.push(`read ${received}`));

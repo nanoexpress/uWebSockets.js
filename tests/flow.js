@@ -4,8 +4,9 @@
  * a timeout for meanwhile, and that what write() could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
  * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 17 s.
- * Run with both: node flow.js, bun flow.js. Under Bun pause() and resume() of src/bun.js do nothing, and Bun.serve
- * sends responses and takes pipelined requests its own way: there only that a body comes whole is checked */
+ * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked: src/bun.js
+ * takes all of a tryEnd() at once, and Bun.serve answers no request behind a pending one and gives no body after its
+ * response */
 const { Worker, isMainThread, parentPort } = require('worker_threads');
 const net = require('net');
 const tls = require('tls');
@@ -129,8 +130,9 @@ const within = (value, low, high) => (value >= low && value <= high ? `${low} to
 
 /* How much comes in from a client that sends as fast as it can */
 async function held({ over, on, client }) {
-    /* one read of uSockets is up to 512 KiB */
+    /* one read of uSockets is up to 512 KiB; Bun hands over what it has read in larger pieces */
     const length = 32 * MB;
+    const ahead = isBun ? 4 * MB : MB;
     let before = 0, after = 0;
     on('/hold', (res) => {
         res.onAborted(() => {});
@@ -148,7 +150,7 @@ async function held({ over, on, client }) {
     });
     let got = await client({ before: post('/hold', length), body: [length] });
     check(`a body that was paused once, ${over}`, got.said, `200 got ${length}, answered`);
-    if (!isBun) check(`what comes in of it after pause(), ${over}`, within(after - before, 0, MB), within(0, 0, MB));
+    check(`what comes in of it after pause(), ${over}`, within(after - before, 0, ahead), within(0, 0, ahead));
 
     let waiting = 0, most = 0;
     on('/slow', (res) => {
@@ -166,7 +168,22 @@ async function held({ over, on, client }) {
     });
     got = await client({ before: post('/slow', length), body: [length] });
     check(`a body that is read slowly, ${over}`, got.said, `200 got ${length}, answered`);
-    if (!isBun) check(`what waits of it, ${over}`, within(most, 0, MB), within(0, 0, MB));
+    check(`what waits of it, ${over}`, within(most, 0, ahead), within(0, 0, ahead));
+
+    /* the end of the response ends the pause: the rest of the body is read (under Bun, dropped), then the next request */
+    on('/ends', (res) => {
+        res.onAborted(() => {});
+        let first = true;
+        read(res, () => {
+            if (first) {
+                res.pause();
+                stream(res, 8 * MB);
+            }
+            first = false;
+        });
+    });
+    got = await client({ before: post('/ends', length), body: [length], after: get('/'), answers: 2, readsAfter: 100 });
+    check(`a paused body whose response ends, then a request, ${over}`, got.said, `200 ${8 * MB} bytes, 200 next, answered`);
 }
 
 /* What is sent while the body is held back */
@@ -562,7 +579,8 @@ async function main() {
         console.error(`${failures} of ${failures + passes} flow control tests failed`);
         process.exit(1);
     }
-    console.log(`All ${passes} flow control tests passed${isBun ? '. Skipped: what pause() holds back and all that goes on meanwhile, as pause() and resume() of src/bun.js do nothing' : ''}`);
+    console.log(`All ${passes} flow control tests passed${isBun ? '. Skipped: all that goes on while a body is held back, where Bun differs: '
+        + 'src/bun.js takes all of a tryEnd() at once, so its response ends there, and Bun.serve answers no request behind a pending one' : ''}`);
     process.exit(0);
 }
 
