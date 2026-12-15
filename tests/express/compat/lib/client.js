@@ -17,6 +17,7 @@ const { realNow } = require('./environment');
 const { text } = require('./serialize');
 
 const HEAD_END = Buffer.from('\r\n\r\n');
+const LAST_CHUNK = Buffer.from('\r\n0\r\n');
 const CRLF = Buffer.from('\r\n');
 const RESPONSE_TIMEOUT_MS = 3000;
 const CLOSE_TIMEOUT_MS = 1000;
@@ -74,25 +75,27 @@ function parseHead(textOfHead) {
     return { statusLine, code: match ? Number(match[1]) : 0, headers };
 }
 
-/* A chunked body from offset: { end, body, trailers }, or null while bytes are missing */
-function parseChunked(buf, offset) {
+/* A chunked body from offset: { end, body, trailers }, or null while bytes are missing. Once the
+ * server closed the connection (ended), the body is the data of the chunks that came, marked incomplete */
+function parseChunked(buf, offset, ended) {
     const parts = [];
+    const missing = () => (ended ? { end: buf.length, body: Buffer.concat(parts), trailers: [], incomplete: true } : null);
     let at = offset;
     for (;;) {
         const lineEnd = buf.indexOf(CRLF, at);
-        if (lineEnd === -1) return null;
+        if (lineEnd === -1) return missing();
         const size = parseInt(buf.toString('latin1', at, lineEnd).split(';')[0], 16);
         if (Number.isNaN(size)) return { error: `bad chunk size line ${JSON.stringify(buf.toString('latin1', at, lineEnd))}` };
         at = lineEnd + 2;
         if (size === 0) {
-            if (buf.length < at + 2) return null;
+            if (buf.length < at + 2) return missing();
             if (buf[at] === 13 && buf[at + 1] === 10) return { end: at + 2, body: Buffer.concat(parts), trailers: [] };
             const trailerEnd = buf.indexOf(HEAD_END, at);
-            if (trailerEnd === -1) return null;
+            if (trailerEnd === -1) return missing();
             const trailers = parseHead('\r\n' + buf.toString('latin1', at, trailerEnd)).headers;
             return { end: trailerEnd + 4, body: Buffer.concat(parts), trailers };
         }
-        if (buf.length < at + size + 2) return null;
+        if (buf.length < at + size + 2 && !ended) return null;
         parts.push(buf.subarray(at, at + size));
         at += size + 2;
     }
@@ -120,11 +123,11 @@ function parseResponse(buf, method, ended) {
         if (method === 'HEAD' || head.code === 204 || head.code === 304 || head.code === 101) return { end: offset, response };
         const transferEncoding = findHeader(head.headers, 'transfer-encoding');
         if (transferEncoding !== undefined && /(^|,)\s*chunked\s*$/i.test(transferEncoding)) {
-            const chunked = parseChunked(buf, offset);
-            if (chunked !== null && chunked.error) return { end: buf.length, response: { ...response, error: chunked.error } };
-            if (chunked !== null) return { end: chunked.end, response: { ...response, body: chunked.body, trailers: chunked.trailers } };
-            if (!ended) return null;
-            return { end: buf.length, response: { ...response, body: buf.subarray(offset), incomplete: true } };
+            /* thousands of small reads (over TLS, each write of the server) do not parse all chunks so far each */
+            const chunked = ended || buf.includes(LAST_CHUNK, offset - 2) ? parseChunked(buf, offset, ended) : null;
+            if (chunked === null) return null;
+            if (chunked.error) return { end: buf.length, response: { ...response, error: chunked.error } };
+            return { end: chunked.end, response: { ...response, body: chunked.body, trailers: chunked.trailers, incomplete: chunked.incomplete } };
         }
         const contentLength = findHeader(head.headers, 'content-length');
         if (contentLength !== undefined) {

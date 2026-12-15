@@ -83,8 +83,9 @@ function mapStrings(value, fn) {
 
 function replacePorts(transcript) {
     const tokens = new Map();
-    transcript.ports.server.forEach((port, i) => port !== undefined && tokens.set(port, `<server-port:${i + 1}>`));
-    transcript.ports.client.forEach((port, i) => port !== undefined && tokens.set(port, `<client-port:${i + 1}>`));
+    /* null: a server on a path, a client that never connected */
+    transcript.ports.server.forEach((port, i) => port !== null && tokens.set(port, `<server-port:${i + 1}>`));
+    transcript.ports.client.forEach((port, i) => port !== null && tokens.set(port, `<client-port:${i + 1}>`));
     if (tokens.size === 0) return (value) => value;
     const pattern = new RegExp(`(?<![0-9])(${[...tokens.keys()].join('|')})(?![0-9])`, 'g');
     const inString = (string) => string.replace(pattern, (port) => tokens.get(Number(port)));

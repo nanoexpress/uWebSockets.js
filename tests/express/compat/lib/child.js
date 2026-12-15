@@ -89,6 +89,8 @@ function overrideExpress() {
 }
 
 const dir = process.env.COMPAT_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'compat-'));
+/* where libraries put temporary files: random names are seeded, so two processes choose the same */
+process.env.TMPDIR = dir;
 process.chdir(dir);
 overrideExpress();
 

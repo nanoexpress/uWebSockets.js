@@ -9,6 +9,7 @@
  * Timers are left alone. Installed in a child before anything else is loaded */
 
 const crypto = require('crypto');
+const { syncBuiltinESMExports } = require('module');
 
 const EPOCH = Date.UTC(2026, 0, 2, 3, 4, 5);
 const RealDate = Date;
@@ -117,6 +118,8 @@ function install() {
         getRandomValues: (view) => fill(view),
     });
     replace(globalThis.crypto, { getRandomValues: (view) => fill(view), randomUUID });
+    /* for import { randomBytes } from 'node:crypto' */
+    syncBuiltinESMExports();
     Object.defineProperty(process, 'pid', { configurable: true, enumerable: true, value: 4242 });
 }
 

@@ -83,6 +83,14 @@ module.exports = [
 
     /* The layer, as the bindings of uWS let it be */
     {
+        difference: 'http-terminator does not have the answers it waits for say Connection: close',
+        reason: "It asks it of the sockets whose server (socket.server) is an instance of node:http's Server: the sockets of the layer name no "
+            + "server, and on Bun the server is none of node:http's. They are closed once the answers are out, and at its timeout, all the same",
+        engines: ['node', 'bun'],
+        scenarios: ['software/http-terminator'],
+        lines: ['exchange 2 (GET /slow HTTP/1.1) header connection: reference "close" | target (absent)'],
+    },
+    {
         difference: 'One socket object per request, not per connection',
         reason: 'The bindings of uWS give no object for a connection, only for a request; filter() tells that one opened or closed, '
             + "with nothing to know it by again. req.socket is made for each request, and the server's 'connection' event emitted with "
@@ -90,8 +98,11 @@ module.exports = [
             + 'the address and port of the client, two calls into uWS and a lookup for each request that reads req.socket, and the body '
             + 'parsers read it for each request (onFinished.isFinished)',
         engines: ['node', 'bun'],
-        scenarios: ['patterns/keepalive-requests'],
-        lines: [/^record \d+ "[A-Z]+ \/\w+: same socket object as the previous request": reference true \| target false$/],
+        scenarios: ['api/server-connections', 'patterns/keepalive-requests'],
+        lines: [
+            /^record \d+ "[A-Z]+ \/\w+: same socket object as the previous request": reference true \| target false$/,
+            `record 11 "'connection' events of two requests on one": reference 1 | target 2`,
+        ],
     },
     {
         difference: 'close() closes a busy connection after its answer',
@@ -213,12 +224,17 @@ module.exports = [
             + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '
             + `promises no length. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/head-method-changed', 'patterns/head-requests'],
+        scenarios: ['patterns/head-method-changed', 'patterns/head-requests', 'software/angular-ssr', 'software/fetch-apps-mounted',
+            'software/react-router', 'software/tus-upload'],
         lines: [
             'exchange 3 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 5 (HEAD /explicit HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 5 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 9 (HEAD /end HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            'exchange 11 (HEAD / HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            'exchange 12 (HEAD /items/1 HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
+            /^exchange [358] \(HEAD \/files\/upload-1 HTTP\/1\.1\) header transfer-encoding: reference \(absent\) \| target "chunked"$/,
+            /^exchange \d+ \(HEAD \/(h3|h3-1|hono)\/hello\/ada HTTP\/1\.1\) header transfer-encoding: reference \(absent\) \| target "chunked"$/,
         ],
     },
     {
@@ -240,30 +256,53 @@ module.exports = [
         scenarios: ['middleware/express-fileupload', 'middleware/on-headers-order', 'middleware/passport-callback', 'middleware/proxy-events-errors',
             'patterns/body-chunked-trailers', 'patterns/content-length-mismatch', 'patterns/end-twice', 'patterns/events-order', 'patterns/head-method-changed',
             'patterns/headers-non-ascii',
-            'patterns/response-internals', 'patterns/response-trailers', 'patterns/send-body-types', 'patterns/write-encodings', 'patterns/writehead-forms'],
-        lines: [/^exchange \d+ \(.*\) header content-type: reference \(absent\) \| target "(text\/plain;charset=utf-8|application\/octet-stream)"$/],
+            'patterns/response-internals', 'patterns/response-trailers', 'patterns/send-body-types', 'patterns/write-encodings', 'patterns/writehead-forms',
+            'software/connect-mounted', 'software/graphql-http', 'software/http-proxy', 'software/koa-mounted', 'software/mcp-sse',
+            'software/passport-tokens', 'software/rate-limiter-flexible', 'software/request-ids', 'software/session-stores', 'software/static-servers',
+            'software/swagger-stats', 'software/webhook-receivers'],
+        lines: [
+            /^exchange \d+ \(.*\) header content-type: reference \(absent\) \| target "(text\/plain;charset=utf-8|application\/octet-stream)"$/,
+            'exchange 15 (GET /dev/.hidden HTTP/1.1) header content-type: reference "" | target ["","application/octet-stream"]',
+        ],
+    },
+    {
+        difference: "The Content-Type of a Web Response is the engine's",
+        reason: "Koa, @tus/server, React Router, h3 and Hono answer with a Response: Node's gives a body of text text/plain;charset=UTF-8 and Response.json() "
+            + "application/json, Bun's says nothing of a text (Bun.serve then adds a type of its own, or none to an empty body) and spells the "
+            + 'charset of json() without a space. With Express itself on Bun it is the same',
+        engines: ['bun'],
+        scenarios: ['software/fetch-apps-mounted', 'software/koa-mounted', 'software/react-router', 'software/tus-upload'],
+        lines: [
+            /^exchange \d+ \(.*\) header content-type: reference "text\/plain; ?charset=UTF-8" \| target (\(absent\)|"application\/octet-stream"|"text\/plain; charset=UTF-8")$/,
+            'exchange 16 (PUT /echo HTTP/1.1) header content-type: reference "application/json; charset=utf-8" | target "application/json;charset=utf-8"',
+        ],
     },
     {
         difference: "The status line has Bun's reason phrase, not the application's",
         reason: 'node:http sends the statusMessage set, or its own phrase ("unknown" for a code it has none for); Bun.serve its '
             + `own phrase, "HM" for a code it has none for. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['api/response-helpers', 'api/statuses-forms', 'middleware/cors-dynamic', 'middleware/on-headers', 'patterns/writehead-forms'],
+        scenarios: ['api/response-helpers', 'api/statuses-forms', 'middleware/cors-dynamic', 'middleware/on-headers', 'patterns/writehead-forms',
+            'software/fetch-apps-mounted', 'software/react-router', 'software/tus-upload'],
         lines: [/^exchange \d+ \(.*\) status: reference "HTTP\/1\.1 (\d{3}) [^"]*" \| target "HTTP\/1\.1 \1 [^"]*"$/],
     },
     {
         difference: 'The values of a response field set more than once are joined into one',
         reason: `node:http writes each value in a field line of its own; Bun.serve joins them with ", " (Set-Cookie aside). ${BUN}`,
         engines: ['bun'],
-        scenarios: ['api/response-helpers', 'api/route-chaining', 'patterns/set-cookie-forms', 'patterns/writehead-forms'],
-        lines: [/^exchange \d+ \(.*\) header x-[a-z]+: reference \["[^"]*"(,"[^"]*")+\] \| target "[^"]*(, [^"]*)+"$/],
+        scenarios: ['api/response-helpers', 'api/route-chaining', 'patterns/set-cookie-forms', 'patterns/writehead-forms', 'software/passport-tokens'],
+        lines: [
+            /^exchange \d+ \(.*\) header x-[a-z]+: reference \["[^"]*"(,"[^"]*")+\] \| target "[^"]*(, [^"]*)+"$/,
+            /^exchange 23 \(GET \/any HTTP\/1\.1\) header www-authenticate: reference \["Bearer .*","Basic .*"\] \| target "Bearer .*, Basic .*"$/,
+        ],
     },
     {
         difference: 'A connection the application destroys is reset',
         reason: 'node:http closes it (the client sees the end of the connection, without or within an answer); under Bun it is reset '
             + `(ECONNRESET). ${BUN}`,
         engines: ['bun'],
-        scenarios: ['middleware/errorhandler', 'middleware/finalhandler', 'patterns/destroy-forms', 'patterns/timeouts', 'patterns/errors-in-streams'],
+        scenarios: ['middleware/errorhandler', 'middleware/finalhandler', 'patterns/destroy-forms', 'patterns/timeouts', 'patterns/errors-in-streams',
+            'software/koa-mounted'],
         lines: [
             /^exchange \d+ \(.*\) error: reference "closed without a response" \| target "connection error ECONNRESET"$/,
             'exchange 5 (GET /next-after-flush HTTP/1.1) error: reference (none) | target "connection error ECONNRESET"',
@@ -272,11 +311,22 @@ module.exports = [
     },
     {
         difference: "The messages of JavaScriptCore's errors are not V8's",
-        reason: 'A JSON syntax error, and calling what is not a function, are worded by the engine: the body parser and the '
-            + 'application send the message, and with it the length and ETag of the body change',
+        reason: 'A JSON syntax error, calling what is not a function, a property of undefined or without a setter, and a module that is missing '
+            + 'are worded by the engine: the body parser and the application send the message, and with it the length and ETag of the body change',
         engines: ['bun'],
-        scenarios: ['api/builtin-parsers', 'middleware/typical-stack', 'patterns/keepalive-after-errors', 'patterns/write-encodings'],
+        scenarios: ['api/builtin-parsers', 'middleware/typical-stack', 'patterns/keepalive-after-errors', 'patterns/write-encodings',
+            'software/apollo-server', 'software/connect-rpc', 'software/feathers', 'software/openapi-backend', 'software/routing-controllers',
+            'software/sanitizers', 'software/view-consolidate-mustache', 'software/view-eta-liquid'],
         lines: [
+            body(4, 'POST /talk.Talk/Say '),
+            body(8, 'POST /graphql '),
+            body(13, 'POST /messages '),
+            'record 3 "error": reference "Expected property name or \'}\' in JSON at position 1 (line 1 column 2)" | target "JSON Parse error: Expected \'}\'"',
+            body(11, 'POST /pets '),
+            body(16, 'POST /users '),
+            body(1, 'POST /strict'),
+            body(9, 'GET /no-engine '),
+            body(3, 'GET /eta/fails '),
             body(2, 'POST /json '),
             body(4, 'POST /json '),
             body(6, 'POST /json '),
@@ -291,8 +341,9 @@ module.exports = [
         reason: 'node:http hands the target over as received; Bun.serve resolves dot segments, cuts the absolute form to its path, '
             + `and percent-encodes a byte beyond ASCII or a quote (where node:http refuses the raw byte with 400). ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/url-forms', 'patterns/path-raw-bytes', 'patterns/path-forms'],
+        scenarios: ['patterns/url-forms', 'patterns/path-raw-bytes', 'patterns/path-forms', 'software/static-servers'],
         lines: [
+            body(16, 'GET /dev/../secret '),
             body(2, 'GET /a/./b/../c '),
             body(3, 'GET /../../etc/passwd '),
             body(10, 'GET /%2e%2e/encoded-dots '),
@@ -354,10 +405,15 @@ module.exports = [
     },
     {
         difference: "The application's Content-Length: 0 on a 204 is not sent",
-        reason: `cors answers a preflight 204 with Content-Length: 0; node:http sends the field as set, Bun.serve does not. ${BUN}`,
+        reason: 'cors answers a preflight 204 with Content-Length: 0, and a proxy passes one on; node:http sends the field as set, Bun.serve '
+            + `does not. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['middleware/cors-options', 'middleware/cors-simple', 'middleware/typical-stack'],
-        lines: [/^exchange \d+ \(OPTIONS \S+ HTTP\/1\.1\) header content-length: reference "0" \| target \(absent\)$/],
+        scenarios: ['middleware/cors-options', 'middleware/cors-simple', 'middleware/typical-stack', 'software/apollo-server', 'software/graphql-yoga',
+            'software/http-proxy', 'software/json-server'],
+        lines: [
+            /^exchange \d+ \(OPTIONS \S+ HTTP\/1\.1\) header content-length: reference "0" \| target \(absent\)$/,
+            'exchange 4 (GET /api/empty HTTP/1.1) header content-length: reference "0" | target (absent)',
+        ],
     },
     {
         difference: 'Content-Length and Transfer-Encoding set on a 204 are not sent',
@@ -387,10 +443,12 @@ module.exports = [
     },
     {
         difference: 'An upload that is aborted hands over none of its body',
-        reason: `node:http hands over the body as it comes, until the abort; under Bun none of it arrives before the abort. ${BUN}`,
+        reason: 'node:http hands over the body as it comes, until the abort. Bun.serve would too, but src/bun.js reads one declared to have '
+            + 'no more than 1 MiB whole, which costs less than the stream of the parts',
         engines: ['bun'],
-        scenarios: ['patterns/abort-upload', 'patterns/abort-upload-json'],
+        scenarios: ['patterns/abort-upload', 'patterns/abort-upload-json', 'software/tus-upload'],
         lines: [
+            'exchange 5 (HEAD /files/upload-1 HTTP/1.1) header upload-offset: reference "180000" | target "100000"',
             'record 1: reference "got the first half" | target (none)',
             'record 1 of the target: reference (none) | target "waitFor timed out" "got the first half"',
             'record 5 "req close".received: reference 500 | target 0',
@@ -399,10 +457,37 @@ module.exports = [
     },
     {
         difference: "A body sent in two pieces comes in one 'data' event",
-        reason: `node:http emits the pieces as they come; Bun.serve hands over the body in one. ${BUN}`,
+        reason: 'node:http emits the pieces as they come; src/bun.js reads the body whole, as for an upload that is aborted',
         engines: ['bun'],
         scenarios: ['patterns/events-order'],
         lines: [/^record 1 "order": reference \["req resume","req data","req data","req end",.+ \| target \["req resume","req data","req end",/],
+    },
+    {
+        difference: 'graphql-yoga and h3 set no Content-Length on Bun',
+        reason: "They answer with the Response of the engine: their own for Node.js has a Content-Length, Bun's none, so the body written in "
+            + 'parts goes chunked. With Express itself on Bun it is the same',
+        engines: ['bun'],
+        scenarios: ['software/fetch-apps-mounted', 'software/graphql-yoga'],
+        lines: [
+            /^exchange [1-9] \(.*\) header content-length: reference "\d+" \| target \(absent\)$/,
+            /^exchange [1-9] \(.*\) header transfer-encoding: reference \(absent\) \| target "chunked"$/,
+        ],
+    },
+    {
+        difference: 'serverless-http does not run on Bun',
+        reason: "It gives node:http's ServerResponse a socket of its own making, without once(), which Bun's ServerResponse calls and Node's does "
+            + 'not: with Express itself on Bun it is the same',
+        engines: ['bun'],
+        scenarios: ['software/serverless'],
+        lines: [/^scenario error: reference \(none\) \| target "socket\.once is not a function/, /^record \d+: reference "(serverless-|finish" ).* \| target \(none\)$/],
+    },
+    {
+        difference: 'undici.stream() is not there on Bun',
+        reason: 'Bun has an undici of its own in place of the one installed, whose stream() throws "This function is not yet implemented in '
+            + 'Bun": with Express itself on Bun it is the same',
+        engines: ['bun'],
+        scenarios: ['software/http-clients-piped'],
+        lines: [/^exchange 3[1-6] \(\w+ \/undici\/stream\/\S+ HTTP\/1\.1\) /, 'record 6 "undici/stream, large": reference 300000 | target 2'],
     },
 
     /* Over TLS: the reference on https.createServer, the target on app.listen(express.SSLApp(...)) */
@@ -417,6 +502,14 @@ module.exports = [
             'exchange 2 value: reference true | target false',
             'exchange 3 (GET /hang HTTP/1.1) error: reference "closed without a response" | target "no response within 500 ms"',
         ],
+    },
+    {
+        difference: 'A response closes before its request is read to the end',
+        reason: `${TLS_FINISH}: of a request refused without its body, the body comes after the 'close' of the response`,
+        engines: ['node', 'bun'],
+        tls: true,
+        scenarios: ['software/mcp-raw-body'],
+        lines: [/^record [56] "closed"\.complete: reference true \| target false$/],
     },
     {
         difference: "A request followed by the client's close_notify is not answered",
