@@ -40,6 +40,7 @@ using namespace v8;
 #include "Multipart.h"
 #include "Json.h"
 #include "FileReader.h"
+#include "ProcessorCheck.h"
 
 /* This function is somewhat of a simplifying wrapper that does not follow the C++ library.
  * It takes a POST:ed body and contentType, and returns an array of parts if

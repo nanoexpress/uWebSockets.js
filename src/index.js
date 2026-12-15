@@ -23,6 +23,10 @@ const uWS = (() => {
 	try {
 		return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node');
 	} catch (e) {
+		/* What dlopen of glibc says where the processor lacks what the addon is linked to need (build.c) */
+		if (e.message.includes('CPU ISA level')) {
+			throw new Error('uWebSockets.js cannot run here: on x64 it needs a processor with AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator), which this one or the virtual machine lacks.\n\n' + e.toString());
+		}
 		throw new Error('This version of uWS.js (v20.70.0) supports only Node.js versions 22, 24 and 26 on (glibc) Linux, macOS and Windows, on Tier 1 platforms (https://github.com/nodejs/node/blob/master/BUILDING.md#platform-list).\n\n' + e.toString());
 	}
 })();
