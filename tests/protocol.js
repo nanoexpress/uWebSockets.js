@@ -21,6 +21,7 @@ function uwsApp(served) {
     app.any('/*', (res, req) => {
         served.count++;
         const path = req.getUrl();
+        if (path === '/early') return res.end('early');
         const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.isAncient() ? '1.0' : '1.1', req.getHeader('host')];
         const chunks = [];
         let aborted = false;
@@ -57,6 +58,7 @@ function nodeServer() {
         /* the path of an absolute URL is behind its host, and / when empty */
         const target = url.split('?')[0];
         const path = target[0] === '/' || target === '*' ? target : target.slice(target.indexOf('/', target.indexOf('://') + 3) >>> 0) || '/';
+        if (path === '/early') return res.end('early');
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
         req.on('end', () => {
@@ -249,6 +251,42 @@ checks.push(['answers that are not read are not kept', async ({ uwsPort, served 
     socket.destroy();
     return served.count < requests / 4 ? '' : `  ${served.count} of ${requests} served`;
 }]);
+
+/* the framing of requests, checked before a handler sees the request */
+cases.push(
+    ['Content-Length: 5a', post('/early', 'Content-Length: 5a\r\n', 'hello'), '400 closed'],
+    ['Content-Length: +5', post('/early', 'Content-Length: +5\r\n', 'hello'), '400 closed'],
+    ['Content-Length: 5,5', post('/early', 'Content-Length: 5,5\r\n', 'hello'), '400 closed'],
+    ['two different Content-Length', post('/early', 'Content-Length: 5\r\nContent-Length: 6\r\n', 'hello!'), '400 closed'],
+    ['Content-Length and Transfer-Encoding', post('/echo', 'Content-Length: 3\r\nTransfer-Encoding: chunked\r\n', '0\r\n\r\n'), '400 closed'],
+    ['Transfer-Encoding: xchunked', post('/early', 'Transfer-Encoding: xchunked\r\n', '5\r\nhello\r\n0\r\n\r\n'), '400 closed',
+        'refused before a handler sees it (RFC 9112 6.3); Node.js answers from the handler, then refuses the body'],
+    ['Transfer-Encoding: chunked, chunked', post('/early', 'Transfer-Encoding: chunked, chunked\r\n', '5\r\nhello\r\n0\r\n\r\n'), '400 closed',
+        'chunked is applied once (RFC 9112 6.1); Node.js takes it'],
+    ['Transfer-Encoding: chunked, identity', post('/early', 'Transfer-Encoding: chunked, identity\r\n', '5\r\nhello\r\n0\r\n\r\n'), '400 closed',
+        'refused before a handler sees it (RFC 9112 6.3); Node.js answers from the handler, then refuses the body'],
+    ['two Transfer-Encoding', post('/early', 'Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n', '5\r\nhello\r\n0\r\n\r\n'), '400 closed',
+        'refused before a handler sees it (RFC 9112 6.3); Node.js answers from the handler, then refuses the body'],
+    ['Transfer-Encoding: gzip, CHUNKED', post('/echo', 'Transfer-Encoding: gzip, CHUNKED\r\n', '5\r\nhello\r\n0\r\n\r\n'), '200 open'],
+    ['Transfer-Encoding: gzip', post('/echo', 'Transfer-Encoding: gzip\r\n', 'abc'), '400 closed'],
+    ['a LF alone behind a chunk size', chunked('5\nhello\r\n0\r\n\r\n'), '400 closed'],
+    ['a LF alone behind a chunk', chunked('5\r\nhello\n0\r\n\r\n'), '400 closed'],
+    ['a LF alone behind the last chunk', chunked('0\n\n'), '400 closed'],
+    ['a chunk without a size', chunked('\r\n\r\n'), '400 closed'],
+    ['a chunk extension without a size', chunked(';a=b\r\n\r\n'), '400 closed'],
+    ['a chunk size in hexadecimal letters', chunked('A\r\n0123456789\r\n0\r\n\r\n'), '200 open'],
+    ['a chunk size that is no number', chunked('g\r\nhello\r\n0\r\n\r\n'), '400 closed'],
+    ['a chunk extension', chunked('5;name="va;lue"\r\nhello\r\n0\r\n\r\n'), '200 open'],
+    ['a trailer without a colon', chunked('0\r\nno colon\r\n\r\n'), '400 closed'],
+    ['a trailer with a space in its name', chunked('0\r\na b: c\r\n\r\n'), '400 closed'],
+    ['a trailer with a NUL', chunked('0\r\na: \0\r\n\r\n'), '400 closed'],
+    ['a trailer folded', chunked('0\r\na: b\r\n c\r\n\r\n'), '400 closed'],
+    ['a CR alone in a value', `GET /echo HTTP/1.1\r\n${H}X: a\rb\r\n\r\n`, '400 closed'],
+);
+for (const name of ['a trailer without a colon', 'a trailer with a space in its name', 'a trailer with a NUL', 'a trailer folded']) {
+    notOnBun.set(name, 'answers the request before it reads the trailers, then refuses them');
+}
+notOnBun.set('Transfer-Encoding: gzip, CHUNKED', 'answers 400');
 
 /* what stays refused */
 cases.push(

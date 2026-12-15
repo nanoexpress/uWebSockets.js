@@ -250,7 +250,14 @@ export interface HttpResponse {
 
     /** Handler for reading HTTP request body data.
      * Must be attached before performing any asynchronous operation, otherwise data may be lost.
-     * You MUST copy the data of chunk if isLast is not true. We Neuter ArrayBuffers on return, making them zero length. */
+     * You MUST copy the data of chunk if isLast is not true. We Neuter ArrayBuffers on return, making them zero length.
+     *
+     * The framing of the body is checked before the handler of the request is called: a request with a Content-Length
+     * that is no number or that a second one contradicts, or with a Transfer-Encoding that does not end in a single
+     * chunked or that comes twice, is answered with 400 and its connection closed, and no handler sees it. A chunked
+     * body that breaks the rules of RFC 9112 (a line not ended by CRLF, a chunk without a size, a trailer that is no
+     * field line) is found as it is read: then 400 is sent unless the response has begun, the connection is closed
+     * and onAborted is called. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpResponse;
     
     /** Pause HTTP request body streaming (throttle).
