@@ -156,7 +156,10 @@ export interface WebSocket<UserData> {
     sendLastFragment(message: RecognizedString, compress?: boolean) : number;
 }
 
-/** An HttpResponse is valid until either onAborted callback or any of the .end/.tryEnd calls succeed. You may attach user data to this object. */
+/** An HttpResponse is valid until either onAborted callback or any of the .end/.tryEnd calls succeed. You may attach user data to this object.
+ *
+ * Requests that a client sends one behind the other on a connection (pipelining) are handled one at a time and
+ * answered in order, as Node.js does: the handler of the next one is called once this response has ended. */
 export interface HttpResponse {
     /** Writes the HTTP status message such as "200 OK".
      * This has to be called first in any response, otherwise

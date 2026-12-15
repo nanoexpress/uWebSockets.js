@@ -22,10 +22,14 @@ function uwsApp() {
         const path = req.getUrl();
         const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.getHeader('host')];
         const chunks = [];
-        res.onAborted(() => {});
+        let aborted = false;
+        res.onAborted(() => { aborted = true; });
         res.onData((chunk, isLast) => {
             chunks.push(Buffer.from(chunk.slice(0)));
-            if (isLast) res.end(echo(...info, Buffer.concat(chunks).toString('latin1')));
+            if (!isLast) return;
+            const respond = () => !aborted && res.cork(() => res.end(echo(...info, Buffer.concat(chunks).toString('latin1'))));
+            if (path.startsWith('/slow')) setTimeout(respond, 20);
+            else respond();
         });
     });
     return app;
@@ -37,7 +41,11 @@ function nodeServer() {
         const path = url.split('?')[0];
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
-        req.on('end', () => res.end(echo(req.method, url, path, req.headers.host, Buffer.concat(chunks).toString('latin1'))));
+        req.on('end', () => {
+            const respond = () => res.end(echo(req.method, url, path, req.headers.host, Buffer.concat(chunks).toString('latin1')));
+            if (path.startsWith('/slow')) setTimeout(respond, 20);
+            else respond();
+        });
     });
 }
 
@@ -63,6 +71,27 @@ cases.push(
         'nothing behind Connection: close is read (RFC 9112 9.6); Node.js answers 400 to it in place of the responses in front'],
 );
 notOnBun.set('a chunked body with a trailer', 'reads the trailer as the next request, and answers 400 to it');
+
+/* pipelining */
+cases.push(
+    ['3 in one packet', get('/echo?1') + get('/echo?2') + get('/echo?3'), '200*3 open'],
+    ['3 slow ones in one packet', get('/slow?1') + get('/slow?2') + get('/slow?3'), '200*3 open'],
+    ['slow, then quick', get('/slow') + get('/echo') + get('/slow') + get('/echo'), '200*4 open'],
+    ['slow ones with bodies', post('/slow', 'Content-Length: 3\r\n', 'abc') + chunked('3\r\ndef\r\n0\r\nX-Trailer: 1\r\n\r\n', '/slow') + get('/echo'), '200*3 open'],
+    ['slow, then Connection: close, then one more', get('/slow') + get('/echo', 'Connection: close\r\n') + get('/echo'), '200 200 closed',
+        'nothing behind Connection: close is read (RFC 9112 9.6); Node.js answers 400 to it in place of the responses in front'],
+    ['a head split behind a slow one', [get('/slow') + 'GET /echo HT', 'TP/1.1\r\nHost: x\r\n\r\n'], '200 200 open'],
+    ['a bad one behind a quick one', get('/echo') + 'GET /a b HTTP/1.1\r\n\r\n', '200 400 closed',
+        'the request in front is answered first; Node.js answers 400 alone while the response in front has not begun'],
+    ['a bad one behind a slow one', get('/slow') + 'GET /a b HTTP/1.1\r\n\r\n', '200 400 closed',
+        'the request in front is answered first; Node.js answers 400 alone while the response in front has not begun'],
+    ['100 behind a slow one', get('/slow') + get('/echo').repeat(100), '200*101 open'],
+);
+for (const name of ['3 slow ones in one packet', 'slow, then quick', 'slow ones with bodies', 'slow, then Connection: close, then one more',
+    'a head split behind a slow one', 'a bad one behind a slow one', '100 behind a slow one']) {
+    notOnBun.set(name, 'closes the connection, without an answer, when a request comes in behind one that is not answered yet');
+}
+notOnBun.set('a bad one behind a quick one', 'answers 505');
 
 /* what stays refused */
 cases.push(
