@@ -1175,11 +1175,25 @@ export interface Socket extends SocketBase {
  * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close'. */
 export interface Server extends ServerBase {}
 
-/** The address app.listen() takes as an object: a port and a host, or the path of a unix socket. */
+/** What app.listen() takes as an object: a port and a host, the path of a unix socket, or the descriptor of a socket that
+ * is bound already, and the options of Node's server.listen(), with what they mean there. On Bun only port and host
+ * count, on Windows path as well. */
 export interface ListenAddress {
     port?: number | string | undefined;
     host?: string | undefined;
     path?: string | undefined;
+    fd?: number | undefined;
+    backlog?: number | undefined;
+    /** In a worker of node:cluster: the worker listens itself, and shares the port with no other. */
+    exclusive?: boolean | undefined;
+    /** Several sockets listen on the port, and the system distributes the connections (Node 22.12 and later). */
+    reusePort?: boolean | undefined;
+    ipv6Only?: boolean | undefined;
+    /** Of a unix socket: all users can read it; with writableAll, write to it. */
+    readableAll?: boolean | undefined;
+    writableAll?: boolean | undefined;
+    /** Closes the server when aborted. */
+    signal?: GlobalAbortSignal | undefined;
 }
 
 /** An application, as core.Application, with what declare module 'express' { interface Application { ... } } adds. */
@@ -1520,9 +1534,11 @@ export namespace core {
         render(name: string, options?: object, callback?: (err: Error, html: string) => void): void;
         render(name: string, callback: (err: Error, html: string) => void): void;
         /** Serves the application on uWS, with the arguments of Node's server.listen(); callback(err) once listening
-         * or failed. A port as a string of digits is a port, another string the path of a unix socket; the backlog
-         * is not used. Where the addon does not load, this is Express's: http.createServer(app).listen(...), and
-         * the first one in the process emits a warning (code UWS_NO_ADDON) saying why. */
+         * or failed. A port as a string of digits is a port, another string the path of a unix socket. In a worker
+         * of node:cluster it listens through the primary, as a server of Node does. On Bun and on Windows the
+         * backlog is not used, and the workers of a cluster listen each for itself. Where the addon does not load,
+         * this is Express's: http.createServer(app).listen(...), and the first one in the process emits a warning
+         * (code UWS_NO_ADDON) saying why. */
         listen(port: number | string, hostname: string, backlog: number, callback?: (error?: Error) => void): Server;
         listen(port: number | string, hostname: string, callback?: (error?: Error) => void): Server;
         listen(port: number | string, callback?: (error?: Error) => void): Server;
@@ -1532,7 +1548,8 @@ export namespace core {
         /** Serves the application from a uWS app the caller made, uWS.App() or uWS.SSLApp(options): the application
          * is the app's catch-all route (any "/*"), after the routes and WebSockets the app has; an SSLApp serves over
          * TLS (req.protocol "https", req.secure true). The rest are the arguments above. The app stays the caller's:
-         * the server's close() closes the listen socket of this listen() only. */
+         * the server's close() closes the listen socket of this listen() and the HTTP connections to its port, not the
+         * WebSockets nor what else the app listens on. */
         listen(app: TemplatedApp, port: number | string, hostname: string, backlog: number, callback?: (error?: Error) => void): Server;
         listen(app: TemplatedApp, port: number | string, hostname: string, callback?: (error?: Error) => void): Server;
         listen(app: TemplatedApp, port: number | string, callback?: (error?: Error) => void): Server;
@@ -1623,7 +1640,7 @@ type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localAddres
     | 'writable' | 'destroyed' | 'address' | 'destroy' | 'pause' | 'resume' | 'timeout' | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref'
     | 'unref';
 type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'timeout' | 'setTimeout'
-    | 'maxConnections' | 'getConnections' | 'ref' | 'unref';
+    | 'maxConnections' | 'getConnections' | 'ref' | 'unref' | (typeof Symbol extends { readonly asyncDispose: infer S } ? S : never);
 
 interface NodeRequest extends NodeIncomingMessage {
     socket: express.Socket;
@@ -1918,14 +1935,17 @@ interface OwnServer extends OwnEmitter {
     readonly listening: boolean;
     /** { address, family, port }, the path of a unix socket, or null when not listening. */
     address(): OwnAddressInfo | string | null;
-    /** Stops listening; the connections are closed once the requests in flight are answered, then 'close'.
-     * From a uWS app the caller gave, only the listen socket of listen() closes: the app keeps its routes (the
-     * application among them), its other listen sockets, its connections and WebSockets until its own close().
-     * When the caller closed the app first, the listen socket went with it, and close() only stops the server. */
+    /** Stops listening and closes the idle connections. The others are closed with the answer to their next request, which
+     * says Connection: close, or when they were idle for 5 s; 'close' comes after the last one. Of a uWS app the
+     * caller gave this concerns the HTTP connections to the port of listen(): the app keeps its routes (the application
+     * among them), its other listen sockets and its WebSockets until its own close(). When the caller closed the app
+     * first, the listen socket went with it, and close() only stops the server. On Bun and on Windows all connections
+     * are closed once no request is in flight, and an app the caller gave keeps its connections. */
     close(callback?: (err?: Error) => void): this;
-    /** Closes the App listen() made, its connections and listen socket with it; does nothing to an app the caller gave. */
+    /** Closes all connections, also while they are served. On Bun and on Windows not those of an app the caller gave. */
     closeAllConnections(): void;
-    /** closeAllConnections() when no request is in flight. */
+    /** Closes the connections that have all they asked for and have not begun to ask again. On Bun and on Windows:
+     * closeAllConnections() when no request is in flight. */
     closeIdleConnections(): void;
     /** After how many milliseconds with nothing sent or received a connection times out (see Socket.setTimeout); 0, the
      * default, never. */
@@ -1933,9 +1953,12 @@ interface OwnServer extends OwnEmitter {
     setTimeout(msecs?: number, callback?: (socket: express.Socket) => void): this;
     /** Connections over it are closed at once. */
     maxConnections?: number;
-    /** The connections open; on Bun, the requests in flight. */
+    /** The HTTP connections open, without the WebSockets of an app the caller gave; on Bun, the requests in flight. */
     getConnections(callback: (error: Error | null, count: number) => void): this;
+    /** Has the server keep the process going while it listens, as it does from the start. */
     ref(): this;
+    /** Lets the process end although the server listens, once no connection is open (on Bun also before). Also holds for a
+     * listen() that follows. */
     unref(): this;
     on(event: 'listening' | 'close', listener: () => void): this;
     on(event: 'error', listener: (err: Error) => void): this;

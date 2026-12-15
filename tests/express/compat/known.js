@@ -102,15 +102,6 @@ module.exports = [
         lines: [/^record \d+ "[A-Z]+ \/\w+: same socket object as the previous request": reference true \| target false$/],
     },
     {
-        difference: 'close() closes the idle connections only once no request is in flight, and then all of them',
-        reason: 'node:http closes an idle keep-alive connection at once, and leaves a busy one open after its answer; uWS can close all '
-            + 'the connections of an app, not one: none while a request is in flight, all after it',
-        engines: ['node'],
-        tls: false,
-        scenarios: ['api/shutdown-keepalive'],
-        lines: ['exchange 2 value: reference true | target false', 'exchange 4 value: reference false | target true'],
-    },
-    {
         difference: 'close() closes a busy connection after its answer',
         reason: 'Under Bun, Bun.serve closes the idle connection at once, as node:http does; the busy one is closed after its answer, '
             + 'where node:http leaves it open',
@@ -427,22 +418,13 @@ module.exports = [
         difference: 'closeIdleConnections() and closeAllConnections() close no connection',
         reason: `${SSL_APP}: its connections end when their clients close them, at the idle timeout of uWS (10 s), or with the close() `
             + 'of the SSLApp, which ends its WebSockets too. node:https closes them',
-        engines: ['node', 'bun'],
+        engines: ['bun'],
         tls: true,
         scenarios: ['api/close-all-connections'],
         lines: [
             'exchange 2 value: reference true | target false',
             'exchange 3 (GET /hang HTTP/1.1) error: reference "closed without a response" | target "no response within 500 ms"',
         ],
-    },
-    {
-        difference: 'close() closes no connection',
-        reason: `${SSL_APP}: close() stops listening and emits 'close' once the requests in flight are answered, and leaves the `
-            + 'connections open; node:https closes the idle ones at once',
-        engines: ['node'],
-        tls: true,
-        scenarios: ['api/shutdown-keepalive'],
-        lines: ['exchange 2 value: reference true | target false'],
     },
     {
         difference: "A request followed by the client's close_notify is not answered",

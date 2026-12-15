@@ -118,7 +118,7 @@ async function observe(spec) {
             resolve(this === listening ? listening : null);
         });
     });
-    seen.server = server && { nodeHttp: server instanceof http.Server, answers: await answers(server.address().port) };
+    seen.server = server && { nodeHttp: server.constructor === http.Server, answers: await answers(server.address().port) };
     seen.warningsAfterListen = warnings.slice();
     /* on a port in use, the callback is given the error, as with Express */
     if (withoutAddon) seen.portInUse = await new Promise((resolve) => app.listen(server.address().port, host, (error) => resolve(error ? error.code : 'listening')));
@@ -128,7 +128,7 @@ async function observe(spec) {
         const copyServer = await new Promise((resolve) => {
             const listening = require(spec.secondCopy)().listen(0, host, () => resolve(listening));
         });
-        seen.secondCopy = copyServer instanceof http.Server;
+        seen.secondCopy = copyServer.constructor === http.Server;
         copyServer.close();
     }
     seen.warnings = warnings;

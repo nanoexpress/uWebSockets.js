@@ -9,6 +9,10 @@ app.listen(3001, '127.0.0.1', () => console.log('listening on 127.0.0.1:3001'));
 app.listen(3002, '0.0.0.0', 511, () => {});
 app.listen(0);
 app.listen('/tmp/app.sock', () => {});
+app.listen({ fd: 3 });
+app.listen({ port: 3003, host: '::', ipv6Only: true, backlog: 64, exclusive: true }, () => {});
+app.listen({ port: 3004, reusePort: true });
+app.listen({ path: '/tmp/all.sock', readableAll: true, writableAll: true });
 app.listen((err?: Error) => {
     if (err) console.error('could not listen', err);
 });

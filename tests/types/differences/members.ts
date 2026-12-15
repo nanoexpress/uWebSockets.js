@@ -11,7 +11,7 @@ app.get('/', (req, res) => {
 });
 
 console.log(app._router); // differs: Express 5 has no app._router; app.router is the router
-app.listen({ fd: 3 }); // differs: listen() takes a port, a host, a path or { port, host, path }, not a handle or a file descriptor
+app.listen({ _handle: {} }); // differs: listen() takes a port, a host, a path or an object with these, a descriptor and Node's options; a handle of Node is not typed
 
 app.use((req, res, next) => {
     console.log(req.path, res.statusCode);

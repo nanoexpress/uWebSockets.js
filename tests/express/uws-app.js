@@ -8,6 +8,7 @@ const { X509Certificate } = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 const WebSocket = require('ws');
 
@@ -42,9 +43,9 @@ function request(scheme, port, method, pathname, body, client) {
     });
 }
 
-function openWebSocket(port) {
+function openWebSocket(port, scheme = 'wss') {
     return new Promise((resolve, reject) => {
-        const ws = new WebSocket(`wss://${host}:${port}/chat`, { rejectUnauthorized: false });
+        const ws = new WebSocket(`${scheme}://${host}:${port}/chat`, { rejectUnauthorized: false });
         ws.on('open', () => resolve(ws));
         ws.on('error', reject);
     });
@@ -125,6 +126,36 @@ async function main() {
     check('req.socket.authorized and getPeerCertificate() without a certificate', await request('https', askingPort, 'GET', '/'), '200 {"authorized":false}');
     await new Promise((resolve) => askingServer.close(resolve));
     asking.close();
+
+    /* WebSockets are the app's: the server does not count them, nor wait for them */
+    const chat = express.App().ws('/chat', {});
+    const chatServer = express().get('/', (req, res) => res.send('answer')).listen(chat, 0, host);
+    chatServer.maxConnections = 2;
+    chatServer.keepAliveTimeout = 100;
+    await listening(chatServer);
+    const chatPort = chatServer.address().port;
+    for (let i = 0; i < 3; i++) await openWebSocket(chatPort, 'ws');
+    check('getConnections() without the WebSockets', await new Promise((resolve) => chatServer.getConnections((err, count) => resolve(count))), 0);
+    check('maxConnections leaves room for requests beside the WebSockets', await request('http', chatPort, 'GET', '/'), '200 answer');
+    /* Bun.serve does not count its connections, and closes those that wait when it stops listening */
+    if (process.versions.bun === undefined) {
+        const [first, late, over] = [net.connect(chatPort, host), net.connect(chatPort, host), net.connect(chatPort, host)];
+        const overClosed = await new Promise((resolve) => {
+            over.on('error', () => {}).on('close', () => resolve(true)).resume();
+            setTimeout(resolve, 500, false);
+        });
+        check('maxConnections: one over it is closed, and not the others', [overClosed, first.destroyed, late.destroyed], [true, false, false]);
+        first.destroy();
+        over.destroy();
+        const chatClosed = new Promise((resolve) => {
+            chatServer.close(() => resolve('close'));
+            setTimeout(resolve, 3000, 'no close').unref();
+        });
+        late.write('GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+        const upgraded = await new Promise((resolve) => late.once('data', (data) => resolve(String(data).split('\r\n')[0])));
+        check("close(): a connection that becomes a WebSocket after it does not hold back 'close'", [upgraded, await chatClosed], ['HTTP/1.1 101 Switching Protocols', 'close']);
+    }
+    chat.close();
 
     /* the caller closes the app before the server: the listen socket went with the app, and uSockets frees it a
      * turn of the loop later, so the close() of the server after it must not close it again */
