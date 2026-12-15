@@ -28,7 +28,10 @@ import type { EventEmitter as NodeEventEmitter } from 'node:events';
 // @ts-ignore: as above
 import type { Buffer as NodeBuffer } from 'node:buffer';
 
-/** Makes an Express application, which app.listen() serves on uWS. The uWS API, App() and the others, is next to it. */
+/** Makes an Express application, which app.listen() serves on uWS. The uWS API, App() and the others, is next to it.
+ * Where the addon does not load (musl libc, a Node.js or a platform it has no binary for, an x64 processor without
+ * AVX2), the package still loads: app.listen() serves on node:http, as Express does, and what of the uWS API needs
+ * the addon throws when used. */
 declare function express(): express.core.Express;
 
 declare namespace express {
@@ -585,6 +588,8 @@ export interface TemplatedApp {
 
 /** Constructs a non-SSL app. An app is your starting point where you attach behavior to URL routes.
  * This is also where you listen and run your app, set any SSL options (in case of SSLApp) and the like.
+ * Where the addon does not load, this throws why, as do SSLApp() and the other functions of uWS that need it;
+ * etag(), getParts(), readFile(), the JSON functions and the constants work without it.
  */
 export function App(options?: AppOptions) : TemplatedApp;
 
@@ -1482,7 +1487,8 @@ export namespace core {
         render(name: string, callback: (err: Error, html: string) => void): void;
         /** Serves the application on uWS, with the arguments of Node's server.listen(); callback(err) once listening
          * or failed. A port as a string of digits is a port, another string the path of a unix socket; the backlog
-         * is not used. */
+         * is not used. Where the addon does not load, this is Express's: http.createServer(app).listen(...), and
+         * the first one in the process emits a warning (code UWS_NO_ADDON) saying why. */
         listen(port: number | string, hostname: string, backlog: number, callback?: (error?: Error) => void): Server;
         listen(port: number | string, hostname: string, callback?: (error?: Error) => void): Server;
         listen(port: number | string, callback?: (error?: Error) => void): Server;

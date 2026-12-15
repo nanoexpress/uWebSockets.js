@@ -15,14 +15,22 @@
 'use strict';
 
 /* uWS.json. Under Node.js the functions of the addon (src/Json.h), json.get taking JSON.parse for a text shorter than
- * SMALL bytes, where a call into the addon costs more than it saves. Under Bun, which does not load the addon, the
- * same functions in JavaScript, built on JSON.parse, with the same results. A text is a string, read as it is (a lone
- * surrogate as U+FFFD, as the addon reads it), or bytes, read as strict UTF-8 */
+ * SMALL bytes, where a call into the addon costs more than it saves. Under Bun, which does not load the addon, and
+ * where the addon does not load (index.js), the same functions in JavaScript, built on JSON.parse, with the same
+ * results. A text is a string, read as it is (a lone surrogate as U+FFFD, as the addon reads it), or bytes, read as
+ * strict UTF-8 */
 
 const { isAnyArrayBuffer, isSharedArrayBuffer } = require('util').types;
 const { isUtf8 } = require('buffer');
 
-const addon = process.versions.bun ? undefined : require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node').json;
+const addon = (() => {
+  if (process.versions.bun) return undefined;
+  try {
+    return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node').json;
+  } catch {
+    return undefined;
+  }
+})();
 const SMALL = 1024;
 
 /* As in the addon: a validation fails past MAX_DEPTH values validated inside one another, and past a number of steps

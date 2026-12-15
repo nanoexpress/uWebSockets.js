@@ -23,13 +23,70 @@ const uWS = (() => {
 	try {
 		return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node');
 	} catch (e) {
-		/* What dlopen of glibc says where the processor lacks what the addon is linked to need (build.c) */
-		if (e.message.includes('CPU ISA level')) {
-			throw new Error('uWebSockets.js cannot run here: on x64 it needs a processor with AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator), which this one or the virtual machine lacks.\n\n' + e.toString());
-		}
-		throw new Error('This version of uWS.js (v20.70.0) supports only Node.js versions 22, 24 and 26 on (glibc) Linux, macOS and Windows, on Tier 1 platforms (https://github.com/nodejs/node/blob/master/BUILDING.md#platform-list).\n\n' + e.toString());
+		return withoutAddon(e);
 	}
 })();
+
+/* Where the addon does not load (musl libc, a Node.js or a platform it is not built for, an x64 processor without
+ * AVX2), the package is still Express: app.listen() serves with node:http, as Express's does, and tells the process
+ * why the first time (application.js takes its server from here). Of the uWS API, what needs the addon throws when
+ * used, saying why; etag, getParts and readFile work (the last two of bun.js, loaded when first called), as do the
+ * JSON functions (json.js) and the constants */
+function withoutAddon(cause) {
+	/* What dlopen of glibc says where the processor lacks what the addon is linked to need (build.c) */
+	const noAvx2 = cause.message.includes('CPU ISA level');
+	const message = (noAvx2
+		? 'uWebSockets.js cannot run here: on x64 it needs a processor with AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator), which this one or the virtual machine lacks.'
+		: 'This version of uWS.js (v20.70.0) supports only Node.js versions 22, 24 and 26 on (glibc) Linux, macOS and Windows, on Tier 1 platforms (https://github.com/nodejs/node/blob/master/BUILDING.md#platform-list).')
+		+ ' Its Express API works without the addon, served by node:http.\n\n' + cause.toString();
+	/* why, in a few words. The loader of musl, given the binary for glibc: "Error loading shared library ld-linux-..." */
+	const reason = noAvx2 ? 'this processor lacks AVX2'
+		: cause.code === 'MODULE_NOT_FOUND' ? `it has no binary for Node.js ${process.versions.node} on ${process.platform} ${process.arch}`
+		: cause.message.startsWith('Error loading shared library ') ? 'it has no binary for musl libc'
+		: `its binary for ${process.platform} ${process.arch} does not load here`;
+	const unavailable = () => {
+		throw new Error(message);
+	};
+	let crypto;
+	/* the warning comes once in the process, whatever copies of the package it loads */
+	const warned = Symbol.for('uWS.noAddonWarning');
+	const api = {
+		/* the entity tag of the addon (bun.js makes it on Bun.SHA1) */
+		etag(entity, weak) {
+			const data = entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? new Uint8Array(entity) : entity;
+			if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+			const length = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
+			return `${weak ? 'W/' : ''}"${length.toString(16)}-${(crypto ??= require('crypto')).hash('sha1', data, 'base64').slice(0, 27)}"`;
+		},
+		getParts: (body, contentType) => require('./bun.js').getParts(body, contentType),
+		readFile: (path, maxSize, callback) => require('./bun.js').readFile(path, maxSize, callback),
+		DISABLED: 0, SHARED_COMPRESSOR: 1, SHARED_DECOMPRESSOR: 256, DEDICATED_COMPRESSOR: 248, DEDICATED_DECOMPRESSOR: 3840,
+		DEDICATED_COMPRESSOR_3KB: 145, DEDICATED_COMPRESSOR_4KB: 146, DEDICATED_COMPRESSOR_8KB: 163, DEDICATED_COMPRESSOR_16KB: 180,
+		DEDICATED_COMPRESSOR_32KB: 197, DEDICATED_COMPRESSOR_64KB: 214, DEDICATED_COMPRESSOR_128KB: 231, DEDICATED_COMPRESSOR_256KB: 248,
+		DEDICATED_DECOMPRESSOR_512B: 2304, DEDICATED_DECOMPRESSOR_1KB: 2560, DEDICATED_DECOMPRESSOR_2KB: 2816, DEDICATED_DECOMPRESSOR_4KB: 3072,
+		DEDICATED_DECOMPRESSOR_8KB: 3328, DEDICATED_DECOMPRESSOR_16KB: 3584, DEDICATED_DECOMPRESSOR_32KB: 3840,
+		LIBUS_LISTEN_EXCLUSIVE_PORT: 1,
+		/* the server app.listen(...args) serves an application with: http.createServer(app). app.listen(uwsApp, ...) throws */
+		[Symbol.for('uWS.nodeHttpServer')](app, args) {
+			const first = args[0];
+			if (first !== null && typeof first === 'object' && typeof first.any === 'function' && typeof first.ws === 'function') throw new Error(message);
+			if (process[warned] === undefined) {
+				process[warned] = true;
+				process.emitWarning(`uWebSockets.js does not serve with uWS: ${reason}. app.listen() serves with node:http instead.`, {
+					code: 'UWS_NO_ADDON',
+					detail: cause.toString().split('\n')[0],
+				});
+			}
+			return require('http').createServer(app);
+		},
+	};
+	for (const name of ['App', 'SSLApp', 'H3App', 'us_listen_socket_close', 'us_socket_local_port', 'getString', 'setString', 'getInteger',
+		'setInteger', 'incInteger', 'getIntegerKeys', 'getStringKeys', 'deleteString', 'deleteInteger', 'deleteStringCollection',
+		'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout', 'arm', '_cfg']) {
+		api[name] = unavailable;
+	}
+	return api;
+}
 
 /* The package is Express 5 as well: express() makes an application, and the exports of Express are
  * next to those of uWS, so an application runs unchanged when 'express' resolves to this package.

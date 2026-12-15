@@ -211,11 +211,12 @@ app.render = function render(name, options, callback) {
     tryRender(view, renderOptions, done);
 };
 
-/* Serves the application on uWS: listen() as net.Server takes it, a server as node:http returns it */
+/* Serves the application on uWS: listen() as net.Server takes it, a server as node:http returns it. Where the
+ * addon does not load, the server is node:http's, as with Express (index.js makes it) */
 app.listen = function listen(...args) {
-    /* the server is loaded by the first listen() */
-    const Server = require('./server');
-    const server = new Server(this);
+    const nodeHttpServer = require('../index.js')[Symbol.for('uWS.nodeHttpServer')];
+    /* the server of the layer is loaded by the first listen() */
+    const server = nodeHttpServer === undefined ? new (require('./server'))(this) : nodeHttpServer(this, args);
     const last = args.length - 1;
     if (typeof args[last] === 'function') {
         const callback = args[last];

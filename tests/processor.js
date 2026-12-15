@@ -1,6 +1,7 @@
 /* What require() does on an x64 processor without AVX2, BMI2 or FMA, which the addon is compiled for: it says so,
- * and does not end the process with "Illegal instruction". Copies of the addon find such a processor anywhere:
- * one asks for a level that no processor has, others have an invalid instruction in the place of one that
+ * and does not end the process with "Illegal instruction". Where dlopen refuses the addon for it, the package loads
+ * without it, as anywhere else its addon does not load (index.js). Copies of the addon find such a processor
+ * anywhere: one asks for a level that no processor has, others have an invalid instruction in the place of one that
  * src/ProcessorCheck.h tries. On Windows and on arm64 the addon runs on every processor */
 const fs = require('fs');
 const os = require('os');
@@ -62,11 +63,16 @@ for (const [missing, replaced] of [['AVX2', AVX2], ['BMI2', BMI2], ['FMA', FMA],
         `1 uWebSockets.js cannot run here: the processor or the virtual machine lacks ${missing}. On x64 it needs AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator).\n`);
 }
 
-/* On Linux the addon names the level it needs, for dlopen (GNU_PROPERTY_X86_ISA_1_NEEDED, 4 is x86-64-v3). LLD, which
- * build.c does not link with, writes none */
+/* On Linux the addon names the level it needs, for dlopen (GNU_PROPERTY_X86_ISA_1_NEEDED, 4 is x86-64-v3), which
+ * refuses it on a processor that lacks it. The package loads without the addon then: what needs it says why when it
+ * is called, and the Express API serves with node:http (tests/express/no-addon.js). LLD, which build.c does not
+ * link with, writes none */
 if (process.platform === 'linux' && !addon.includes('Linker: LLD')) {
-    check('a level this processor lacks: an error to catch', run(CATCH, { '028000c00400000004000000': '028000c00400000000800000' }),
-        '0 uWebSockets.js cannot run here: on x64 it needs a processor with AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator), which this one or the virtual machine lacks.\n');
+    const refused = { '028000c00400000004000000': '028000c00400000000800000' };
+    check('a level this processor lacks: the package loads', run(CATCH, refused), '0 loaded\n');
+    check('a level this processor lacks: App() says why', run('try { load().App(); console.log("an app"); } catch (e) { console.log(e.message.split("\\n")[0]); }', refused),
+        '0 uWebSockets.js cannot run here: on x64 it needs a processor with AVX2, BMI2 and FMA (x86-64-v3: Intel since Haswell, AMD since Excavator), which this one or the virtual machine lacks. '
+        + 'Its Express API works without the addon, served by node:http.\n');
 }
 
 if (failures) {
