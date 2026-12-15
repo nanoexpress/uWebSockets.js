@@ -8,8 +8,6 @@ const application = require('./application');
 const request = require('./request');
 const response = require('./response');
 const Router = require('./router');
-const bodyParser = require('./lib/body-parser');
-const serveStatic = require('./lib/serve-static');
 
 /* The own properties of source onto destination, as merge-descriptors does, keeping those it has */
 function mixin(destination, source) {
@@ -37,8 +35,12 @@ module.exports.request = request;
 module.exports.response = response;
 module.exports.Route = Router.Route;
 module.exports.Router = Router;
-module.exports.json = bodyParser.json;
-module.exports.raw = bodyParser.raw;
-module.exports.static = serveStatic;
-module.exports.text = bodyParser.text;
-module.exports.urlencoded = bodyParser.urlencoded;
+
+/* the body parsers and express.static are loaded when first read */
+for (const name of ['json', 'raw', 'static', 'text', 'urlencoded']) {
+    Object.defineProperty(module.exports, name, {
+        configurable: true,
+        enumerable: true,
+        get: () => (name === 'static' ? require('./lib/serve-static') : require('./lib/body-parser')[name]),
+    });
+}

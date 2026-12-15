@@ -3,21 +3,22 @@
 /* The prototype of responses: what lib/response.js of Express defines, over http.js */
 
 const path = require('path');
-const contentDisposition = require('./lib/content-disposition');
-const createError = require('./lib/http-errors');
-const deprecate = require('./lib/depd')('express');
 const encodeUrl = require('./lib/encodeurl');
 const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');
 const mime = require('./lib/mime-types');
 const statuses = require('./lib/statuses');
-const { sign } = require('./lib/cookie-signature');
-const cookie = require('./lib/cookie');
-const send = require('./lib/send');
 const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { ServerResponse } = require('./http');
+
+/* What few responses use is loaded on first use: send for files, the cookie modules and the deprecations of
+ * res.redirect() here, content-disposition and http-errors where they are called */
+let send;
+let cookie;
+let cookieSignature;
+let deprecate;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
 const plainEnd = ServerResponse.prototype.end;
@@ -261,7 +262,7 @@ res.sendFile = function sendFile(filePath, options, callback) {
     if (!opts.root && !path.isAbsolute(filePath)) throw new TypeError('path must be absolute or specify root to res.sendFile');
     const pathname = encodeURI(filePath);
     opts.etag = this.app.enabled('etag');
-    const file = send(req, pathname, opts);
+    const file = (send ??= require('./lib/send'))(req, pathname, opts);
     sendfile(this, file, opts, (err) => {
         if (done) return done(err);
         if (err && err.code === 'EISDIR') return next();
@@ -287,7 +288,7 @@ res.download = function download(filePath, filename, options, callback) {
         name = null;
         opts = filename;
     }
-    const headers = { 'Content-Disposition': contentDisposition.create(path.basename(name || filePath)) };
+    const headers = { 'Content-Disposition': require('./lib/content-disposition').create(path.basename(name || filePath)) };
     if (opts && opts.headers) {
         for (const key of Object.keys(opts.headers)) {
             if (key.toLowerCase() !== 'content-disposition') headers[key] = opts.headers[key];
@@ -316,7 +317,7 @@ res.format = function (obj) {
     } else if (obj.default) {
         obj.default(req, this, next);
     } else {
-        next(createError(406, { types: normalizeTypes(keys).map((o) => o.value) }));
+        next(require('./lib/http-errors')(406, { types: normalizeTypes(keys).map((o) => o.value) }));
     }
     return this;
 };
@@ -324,7 +325,7 @@ res.format = function (obj) {
 res.attachment = function attachment(filename) {
     const name = filename !== undefined ? path.basename(filename) : undefined;
     if (name) this.type(path.extname(name));
-    this.set('Content-Disposition', contentDisposition.create(name));
+    this.set('Content-Disposition', require('./lib/content-disposition').create(name));
     return this;
 };
 
@@ -368,7 +369,7 @@ res.cookie = function (name, value, options) {
     const signed = opts.signed;
     if (signed && !secret) throw new Error('cookieParser("secret") required for signed cookies');
     let val = typeof value === 'object' ? 'j:' + JSON.stringify(value) : String(value);
-    if (signed) val = 's:' + sign(val, secret);
+    if (signed) val = 's:' + (cookieSignature ??= require('./lib/cookie-signature')).sign(val, secret);
     if (opts.maxAge != null) {
         const maxAge = opts.maxAge - 0;
         if (!isNaN(maxAge)) {
@@ -377,7 +378,7 @@ res.cookie = function (name, value, options) {
         }
     }
     if (opts.path == null) opts.path = '/';
-    this.append('Set-Cookie', cookie.serialize(name, String(val), opts));
+    this.append('Set-Cookie', (cookie ??= require('./lib/cookie')).serialize(name, String(val), opts));
     return this;
 };
 
@@ -393,6 +394,7 @@ res.redirect = function redirect(url) {
         status = arguments[0];
         address = arguments[1];
     }
+    if (!address || typeof address !== 'string' || typeof status !== 'number') deprecate ??= require('./lib/depd')('express');
     if (!address) deprecate('Provide a url argument');
     if (typeof address !== 'string') deprecate('Url must be a string');
     if (typeof status !== 'number') deprecate('Status must be a number');

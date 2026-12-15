@@ -7,7 +7,6 @@ const { resolve } = require('path');
 const finalhandler = require('./finalhandler');
 const Router = require('./router');
 const View = require('./view');
-const Server = require('./server');
 const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
 
 const app = module.exports = {};
@@ -212,6 +211,8 @@ app.render = function render(name, options, callback) {
 
 /* Serves the application on uWS: listen() as net.Server takes it, a server as node:http returns it */
 app.listen = function listen(...args) {
+    /* the server is loaded by the first listen() */
+    const Server = require('./server');
     const server = new Server(this);
     const last = args.length - 1;
     if (typeof args[last] === 'function') {

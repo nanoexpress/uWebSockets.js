@@ -9,7 +9,6 @@ const url = require('url');
 const encodeUrl = require('./encodeurl');
 const escapeHtml = require('./escape-html');
 const parseUrl = require('./parseurl');
-const send = require('./send');
 
 function serveStatic(root, options) {
     if (!root) throw new TypeError('root path required');
@@ -25,6 +24,8 @@ function serveStatic(root, options) {
     opts.maxage = opts.maxage || opts.maxAge || 0;
     opts.root = resolve(root);
     const onDirectory = opts.redirect !== false ? redirectDirectory : notFoundDirectory;
+    /* loaded by the first middleware made, not with the module */
+    const send = require('./send');
 
     return function serveStatic(req, res, next) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {

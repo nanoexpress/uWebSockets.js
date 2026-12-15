@@ -3,7 +3,9 @@
 /* A layer of a router or of a route: a path, how it matches, and the handler it calls, as in router 2 */
 
 const { compile } = require('./router-path');
-const deprecate = require('./lib/depd')('router');
+
+/* depd, loaded by the first deprecation */
+let deprecate;
 
 const TRAILING_SLASHES = /\/+$/;
 
@@ -13,7 +15,7 @@ const loosen = (path) => (path instanceof RegExp || path === '/' ? path : String
 function isPromise(value) {
     if (value instanceof Promise) return true;
     if (!value || (typeof value !== 'object' && typeof value !== 'function') || typeof value.then !== 'function') return false;
-    deprecate('handlers that are Promise-like are deprecated, use a native Promise instead');
+    (deprecate ??= require('./lib/depd')('router'))('handlers that are Promise-like are deprecated, use a native Promise instead');
     return true;
 }
 

@@ -2,14 +2,17 @@
 
 /* The prototype of requests: what lib/request.js of Express defines, over http.js */
 
-const { isIP } = require('net');
-const accepts = require('./lib/accepts');
 const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
-const parseRange = require('./lib/range-parser');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
 const { IncomingMessage } = require('./http');
+
+/* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
+let accepts;
+let parseRange;
+
+const negotiation = (req) => (accepts ??= require('./lib/accepts'))(req);
 
 const req = Object.create(IncomingMessage.prototype);
 
@@ -28,27 +31,25 @@ req.get = req.header = function header(name) {
 };
 
 req.accepts = function (...types) {
-    const accept = accepts(this);
-    return accept.types(...types);
+    return negotiation(this).types(...types);
 };
 
 req.acceptsEncodings = function (...encodings) {
-    const accept = accepts(this);
-    return accept.encodings(...encodings);
+    return negotiation(this).encodings(...encodings);
 };
 
 req.acceptsCharsets = function (...charsets) {
-    return accepts(this).charsets(...charsets);
+    return negotiation(this).charsets(...charsets);
 };
 
 req.acceptsLanguages = function (...languages) {
-    return accepts(this).languages(...languages);
+    return negotiation(this).languages(...languages);
 };
 
 req.range = function range(size, options) {
     const value = this.get('Range');
     if (!value) return undefined;
-    return parseRange(size, value, options);
+    return (parseRange ??= require('./lib/range-parser'))(size, value, options);
 };
 
 /* Parsed on every read, as in Express */
@@ -91,7 +92,7 @@ defineGetter('subdomains', function subdomains() {
     const hostname = this.hostname;
     if (!hostname) return [];
     const offset = this.app.get('subdomain offset');
-    const parts = !isIP(hostname) ? hostname.split('.').reverse() : [hostname];
+    const parts = !require('net').isIP(hostname) ? hostname.split('.').reverse() : [hostname];
     return parts.slice(offset);
 });
 

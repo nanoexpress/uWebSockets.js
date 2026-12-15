@@ -8,7 +8,6 @@ const contentType = require('./lib/content-type');
 const etag = require('./lib/etag');
 const mime = require('./lib/mime-types');
 const proxyaddr = require('./lib/proxy-addr');
-const qs = require('./lib/qs');
 
 /* http.METHODS, the same on Node 22, 24, 26 and Bun, lowercased */
 exports.methods = ['acl', 'bind', 'checkout', 'connect', 'copy', 'delete', 'get', 'head', 'link', 'lock', 'm-search', 'merge',
@@ -65,8 +64,6 @@ exports.compileETag = function compileETag(val) {
     }
 };
 
-const parseExtendedQueryString = (str) => qs.parse(str, { allowPrototypes: true });
-
 exports.compileQueryParser = function compileQueryParser(val) {
     if (typeof val === 'function') return val;
     switch (val) {
@@ -75,8 +72,13 @@ exports.compileQueryParser = function compileQueryParser(val) {
             return querystring.parse;
         case false:
             return undefined;
-        case 'extended':
-            return parseExtendedQueryString;
+        case 'extended': {
+            /* qs is loaded when a setting asks for it */
+            const qs = require('./lib/qs');
+            return function parseExtendedQueryString(str) {
+                return qs.parse(str, { allowPrototypes: true });
+            };
+        }
         default:
             throw new TypeError('unknown value for query parser function: ' + val);
     }

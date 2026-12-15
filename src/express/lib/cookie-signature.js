@@ -2,10 +2,11 @@
 
 /* cookie-signature@1.2.2: "value.signature", the signature an HMAC-SHA256 of the value in base64 without padding */
 
-const crypto = require('crypto');
+/* node:crypto, loaded on first use */
+let crypto;
 
 /* 32 bytes are 43 base64 characters and one '=' */
-const mac = (value, secret) => crypto.createHmac('sha256', secret).update(value).digest('base64').slice(0, 43);
+const mac = (value, secret) => (crypto ??= require('crypto')).createHmac('sha256', secret).update(value).digest('base64').slice(0, 43);
 
 exports.sign = function (val, secret) {
     if (typeof val !== 'string') throw new TypeError('Cookie value must be provided as a string.');

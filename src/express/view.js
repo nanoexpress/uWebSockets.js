@@ -3,11 +3,10 @@
 /* A template found under the "views" setting and the engine that renders it, as in Express */
 
 const path = require('path');
-const fs = require('fs');
 
 function tryStat(file) {
     try {
-        return fs.statSync(file);
+        return require('fs').statSync(file);
     } catch (e) {
         return undefined;
     }

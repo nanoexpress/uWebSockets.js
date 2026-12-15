@@ -41,6 +41,13 @@ module.exports = Object.assign(function express() {
   return loadLayer()();
 }, uWS);
 
+/* An SSLApp is marked, for app.listen(sslApp, ...) of Express to serve it as TLS: on Bun an App and an
+ * SSLApp are of one class */
+const sslAppMark = Symbol.for('uWS.SSLApp');
+module.exports.SSLApp = function SSLApp(options) {
+  return Object.defineProperty(uWS.SSLApp(options), sslAppMark, { value: true });
+};
+
 for (const name of ['application', 'request', 'response', 'Route', 'Router', 'json', 'raw', 'static', 'text', 'urlencoded']) {
   const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
   Object.defineProperty(module.exports, name, {

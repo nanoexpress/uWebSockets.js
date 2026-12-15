@@ -10,18 +10,19 @@
 'use strict';
 
 const { AsyncResource } = require('node:async_hooks');
-const zlib = require('node:zlib');
-const bytes = require('./bytes');
 const contentType = require('./content-type');
-const createError = require('./http-errors');
 const onFinished = require('./on-finished');
-const qs = require('./qs');
 const typeis = require('./type-is');
+
+/* Loaded on first use, not with the module: http-errors and bytes when the first parser is made, qs when the first
+ * urlencoded parser is, node:zlib with the first compressed body */
+let createError;
+let bytes;
+let zlib;
 
 /* Content-Type values and charset names remembered; past this many a map starts over, so that a client sending
  * ever new ones cannot grow it */
 const KEPT = 64;
-const zstd = 'createZstdDecompress' in zlib;
 const noop = () => {};
 
 const stripBom = (text) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
@@ -277,11 +278,12 @@ const unsupportedCharset = (charset) => createError(415, `unsupported charset "$
 });
 
 function createInflater(contentEncoding) {
+    zlib ??= require('node:zlib');
     switch (contentEncoding) {
         case 'deflate': return zlib.createInflate();
         case 'gzip': return zlib.createGunzip();
         case 'br': return zlib.createBrotliDecompress();
-        case 'zstd': if (zstd) return zlib.createZstdDecompress();
+        case 'zstd': if ('createZstdDecompress' in zlib) return zlib.createZstdDecompress();
     }
     throw createError(415, `unsupported content encoding "${contentEncoding}"`, {
         encoding: contentEncoding,
@@ -306,6 +308,7 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     const stream = inflater === null ? req : inflater;
     if (inflater !== null) req.pipe(inflater);
     let chunks = [];
+    let small = 0;
     let received = 0;
     let complete = false;
 
@@ -368,6 +371,12 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
             finish(createError(413, 'request entity too large', { limit, received, type: 'entity.too.large' }));
         } else {
             chunks.push(chunk);
+            /* a Buffer weighs a hundred times a chunk of one byte: small ones in a row become one */
+            small = chunk.length < 1024 ? small + 1 : 0;
+            if (small === 128) {
+                chunks.push(Buffer.concat(chunks.splice(-128)));
+                small = 0;
+            }
         }
     };
     const onEnd = (error) => {
@@ -422,7 +431,8 @@ function deliverTaken(body, scope, callback) {
 class BodyParser {
     /* validCharset: null for a body without a charset (raw), else whether a charset is taken; parse(text, charset) */
     constructor(options, defaultType, validCharset, parse) {
-        const limit = options?.limit == null ? 102400 : bytes.parse(options.limit);
+        createError ??= require('./http-errors');
+        const limit = options?.limit == null ? 102400 : (bytes ??= require('./bytes')).parse(options.limit);
         const type = options?.type || defaultType;
         const verify = options?.verify || false;
         if (limit === null) throw new TypeError(`option limit "${String(options.limit)}" is invalid`);
@@ -601,6 +611,7 @@ function parameterCount(text, limit) {
 }
 
 function urlencoded(options) {
+    const qs = require('./qs');
     const extended = Boolean(options?.extended);
     let parameterLimit = options?.parameterLimit !== undefined ? options.parameterLimit : 1000;
     const depth = extended ? (options?.depth !== undefined ? options.depth : 32) : 0;

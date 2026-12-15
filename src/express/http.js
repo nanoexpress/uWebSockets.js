@@ -10,10 +10,12 @@
  * response still open (attachLate). A response keeps its headers here and writes status, headers and
  * body in one cork when it ends.
  *
- * req and res are a Readable and a Writable for instanceof and pipe, but the state of a Readable is
- * only made when the body is read; a response does not use the Writable machinery at all */
+ * Once a server listens, req and res inherit from node:http's IncomingMessage and ServerResponse
+ * (node:http is loaded then, not with the layer): instanceof holds, and the methods of Node that are
+ * not overridden here work on them (tests/express/node-prototypes.js says which is which). The state
+ * of a Readable is only made when the body is read; a response does not use Node's writing at all */
 
-const { Readable, Writable } = require('stream');
+const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
 
@@ -24,9 +26,14 @@ let current = null;
 
 /* ---- errors as node:http raises them ---- */
 
+/* The first line of the stack names the code, as with Node's errors: "TypeError [ERR_...]: message" */
 function nodeError(Base, code, message) {
     const err = new Base(message);
     err.code = code;
+    err.name = `${Base.name} [${code}]`;
+    /* the stack is rendered when first read, with the name it has then */
+    err.stack;
+    delete err.name;
     return err;
 }
 
@@ -96,18 +103,23 @@ function formatAddress(text) {
     return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLength).join(':')}`;
 }
 
-/* What req.socket and res.socket are: one per request, made when asked for */
+const isLoopback = (address) => address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.');
+
+/* What req.socket and res.socket are: one per request, made when asked for. uWS gives JavaScript
+ * neither the connection nor its local address: this is what the request knows of them */
 class Socket extends EventEmitter {
     constructor(res) {
         super();
         this._response = res;
         this._remoteAddress = undefined;
         this._remotePort = undefined;
+        this._paused = false;
         /* true on TLS sockets only, as in Node; Express reads it for req.protocol */
         this.encrypted = res._server !== null && res._server._ssl ? true : undefined;
-        this.readable = true;
-        this.writable = true;
-        this.destroyed = false;
+        /* it may be asked for after the client has gone */
+        this.readable = !res._aborted;
+        this.writable = !res._aborted;
+        this.destroyed = res._aborted;
     }
 
     _readAddress() {
@@ -134,14 +146,78 @@ class Socket extends EventEmitter {
         return address.indexOf(':') === -1 ? 'IPv4' : 'IPv6';
     }
 
+    /* The address listened on. Of a wildcard, uWS does not say which address the client reached: the
+     * loopback address a client on one came from */
+    get localAddress() {
+        const server = this._response._server;
+        if (server === null || server._path !== undefined) return undefined;
+        const host = server._host;
+        if (host !== undefined && host !== '::' && host !== '0.0.0.0' && require('net').isIP(host) !== 0) return host;
+        const remote = this.remoteAddress;
+        return remote !== undefined && isLoopback(remote) ? remote : undefined;
+    }
+
+    get localFamily() {
+        const address = this.localAddress;
+        if (address === undefined) return undefined;
+        return address.indexOf(':') === -1 ? 'IPv4' : 'IPv6';
+    }
+
     get localPort() {
         const server = this._response._server;
         return server === null ? undefined : server._port;
     }
 
+    /* The bytes of the body of the request: uWS does not count those of the head. A body taken whole came
+     * with it, all of its Content-Length */
+    get bytesRead() {
+        const req = this._response.req;
+        if (req === undefined) return 0;
+        return req._taken === NOT_TAKEN ? req._received : Number(req.headers['content-length']);
+    }
+
     address() {
-        const server = this._response._server;
-        return server === null ? {} : server.address();
+        const address = this.localAddress;
+        return address === undefined ? {} : { address, family: this.localFamily, port: this.localPort };
+    }
+
+    /* uWS writes no raw bytes on a connection: what is written goes into the response */
+    write(chunk, encoding, callback) {
+        return this._response.write(chunk, encoding, callback);
+    }
+
+    /* Closes the connection, after what is given */
+    end(chunk, encoding, callback) {
+        if (typeof chunk === 'function') {
+            callback = chunk;
+            chunk = undefined;
+        } else if (typeof encoding === 'function') {
+            callback = encoding;
+            encoding = undefined;
+        }
+        if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+        if (typeof callback === 'function') this.once('close', () => callback());
+        return this.destroy();
+    }
+
+    /* The body of the request stops coming, until resume(). uWS stops sending too meanwhile */
+    pause() {
+        const res = this._response;
+        if (!this._paused && !res._uwsDone) {
+            this._paused = true;
+            res._uws.pause();
+        }
+        return this;
+    }
+
+    resume() {
+        const res = this._response;
+        if (this._paused) {
+            this._paused = false;
+            /* unless the request holds it back until its reader asks for more */
+            if (!res._uwsDone && (res.req === undefined || !res.req._paused)) resumeUws(res);
+        }
+        return this;
     }
 
     destroy(err) {
@@ -160,6 +236,8 @@ class Socket extends EventEmitter {
 
     setTimeout(msecs, callback) {
         if (callback) this.once('timeout', callback);
+        this.timeout = msecs;
+        setIdleTimeout(this._response, msecs);
         return this;
     }
 
@@ -181,13 +259,45 @@ class Socket extends EventEmitter {
 }
 
 function socketClosed(socket, err) {
-    if (err) socket.emit('error', err);
+    /* Node's server listens for the errors of its sockets: an error is no one else's but listeners' */
+    if (err && socket.listenerCount('error') !== 0) socket.emit('error', err);
     socket.emit('close', Boolean(err));
     aborted(socket._response);
 }
 
 function socketOf(res) {
     return res._socket ??= new Socket(res);
+}
+
+/* uWS reads on. Its resume() gives the socket the events the last pause() of any socket found, and a write
+ * that failed may have changed them since: the pause() right before finds this one's */
+function resumeUws(res) {
+    res._uws.pause();
+    res._uws.resume();
+}
+
+/* As net.Socket.setTimeout: after msecs with nothing sent or received, timedOut. One timer per
+ * response, for socket.setTimeout, req.setTimeout, res.setTimeout and the timeout of the server */
+function setIdleTimeout(res, msecs) {
+    if (res._timeout !== null) clearTimeout(res._timeout);
+    res._timeout = null;
+    if (msecs > 0 && !res._settled) {
+        res._timeout = setTimeout(timedOut, msecs, res);
+        res._timeout.unref?.();
+    }
+}
+
+/* What Node's server does with a connection that timed out: the request (while it is received), the
+ * response and the server are told, and when none of them listens, the connection is closed */
+function timedOut(res) {
+    res._timeout = null;
+    const socket = socketOf(res);
+    const req = res.req;
+    const reqTimeout = req !== undefined && !req.complete && req.emit('timeout', socket);
+    const resTimeout = res.emit('timeout', socket);
+    const serverTimeout = res._server !== null && res._server.emit('timeout', socket);
+    if (!reqTimeout && !resTimeout && !serverTimeout) socket.destroy();
+    socket.emit('timeout');
 }
 
 /* ---- the request ---- */
@@ -203,13 +313,16 @@ function headersOf(rawHeaders, lowercase) {
     for (let i = 0; i < rawHeaders.length; i += 2) {
         const key = lowercase ? rawHeaders[i].toLowerCase() : rawHeaders[i];
         const value = rawHeaders[i + 1];
+        /* "constructor" is found in every object, but is no string */
         const previous = headers[key];
-        if (previous === undefined) {
-            headers[key] = key === 'set-cookie' ? [value] : value;
-        } else if (key === 'set-cookie') {
+        if (typeof previous === 'string') {
+            if (!SINGLE_HEADERS.has(key)) headers[key] = previous + (key === 'cookie' ? '; ' : ', ') + value;
+        } else if (key !== 'set-cookie') {
+            headers[key] = value;
+        } else if (previous === undefined) {
+            headers[key] = [value];
+        } else {
             previous.push(value);
-        } else if (!SINGLE_HEADERS.has(key)) {
-            headers[key] = previous + (key === 'cookie' ? '; ' : ', ') + value;
         }
     }
     return headers;
@@ -230,6 +343,11 @@ IncomingMessage.prototype = Object.create(Readable.prototype, { constructor: { v
 
 const readableGetter = Object.getOwnPropertyDescriptor(Readable.prototype, 'readable');
 
+/* What an accessor stores when it is set, or keeps once it made it: an own property in its place */
+function ownProperty(target, name, value) {
+    Object.defineProperty(target, name, { value, writable: true, configurable: true });
+}
+
 Object.defineProperties(IncomingMessage.prototype, {
     /* The state of the Readable is made the first time a method of Readable asks for it */
     _readableState: {
@@ -239,13 +357,17 @@ Object.defineProperties(IncomingMessage.prototype, {
             return this._readableState;
         },
         set(value) {
-            Object.defineProperty(this, '_readableState', { value, writable: true, configurable: true });
+            ownProperty(this, '_readableState', value);
         },
     },
+    /* Of a request that was never read: until its response is out, when Node's server reads it to its end.
+     * A body taken whole was read */
     readable: {
         configurable: true,
         get() {
-            return this._streaming ? readableGetter.get.call(this) : !this.complete;
+            if (this._streaming) return readableGetter.get.call(this);
+            const res = this._response;
+            return this._taken === NOT_TAKEN && !res._finished && !res._aborted;
         },
         set(value) {
             readableGetter.set.call(this, value);
@@ -265,6 +387,23 @@ Object.defineProperties(IncomingMessage.prototype, {
         },
         set(value) {
             this._headers = value;
+        },
+    },
+    headersDistinct: {
+        configurable: true,
+        get() {
+            const distinct = { __proto__: null };
+            const raw = this.rawHeaders;
+            for (let i = 0; i < raw.length; i += 2) {
+                const key = raw[i].toLowerCase();
+                if (distinct[key] === undefined) distinct[key] = [raw[i + 1]];
+                else distinct[key].push(raw[i + 1]);
+            }
+            ownProperty(this, 'headersDistinct', distinct);
+            return distinct;
+        },
+        set(value) {
+            ownProperty(this, 'headersDistinct', value);
         },
     },
     rawHeaders: {
@@ -293,6 +432,9 @@ Object.defineProperties(IncomingMessage.prototype, {
         get() {
             return this.socket;
         },
+        set(value) {
+            this.socket = value;
+        },
     },
     httpVersion: {
         configurable: true,
@@ -319,16 +461,38 @@ Object.defineProperties(IncomingMessage.prototype, {
 IncomingMessage.prototype.httpVersionMajor = 1;
 IncomingMessage.prototype.trailers = Object.freeze({});
 IncomingMessage.prototype.rawTrailers = Object.freeze([]);
+/* of the response Node's client receives: null on a request */
+IncomingMessage.prototype.statusCode = null;
+IncomingMessage.prototype.statusMessage = null;
+/* set on each request: in front of the accessor of Bun's IncomingMessage, which the constructor would call */
+IncomingMessage.prototype.aborted = false;
+/* the bytes of the body received, for socket.bytesRead */
+IncomingMessage.prototype._received = 0;
 
 function startReadable(req) {
     req._streaming = true;
     Readable.call(req);
+    /* the client left before anyone looked */
+    if (req.aborted) req._readableState.destroyed = true;
     if (req._taken !== NOT_TAKEN) {
         endTaken(req);
+    } else if (req._response._finished) {
+        /* made after the response: Node's server read the request to its end then (dump()), unread */
+        if (req.complete) endDumped(req._readableState);
+        else req.resume();
     } else if (req.complete && !req._bodyStarted) {
         /* the body ended before anyone read it */
         req.push(null);
     }
+}
+
+/* The state of a stream that ended and closed with no one listening */
+function endDumped(state) {
+    state.ended = true;
+    state.endEmitted = true;
+    state.destroyed = true;
+    state.closed = true;
+    state.closeEmitted = true;
 }
 
 /* A body is taken whole by _takeBody, else it is read as a stream */
@@ -416,34 +580,72 @@ function deliverTaken(req, body, deliver, a, b) {
 }
 
 IncomingMessage.prototype._read = function _read() {
-    if (this._paused) {
-        this._paused = false;
-        const res = this._response;
-        if (!res._uwsDone) res._uws.resume();
-    }
+    /* someone reads: Node's server leaves the rest of the body to them when the response is out */
+    this._consuming = true;
+    readOn(this);
 };
 
+/* uWS reads the body on, which onBody paused, unless the socket is paused */
+function readOn(req) {
+    if (req._paused) {
+        req._paused = false;
+        const res = req._response;
+        if (!res._uwsDone && (res._socket === null || !res._socket._paused)) resumeUws(res);
+    }
+}
+
+/* As Node's: a request that did not end is aborted, and the connection closed */
 IncomingMessage.prototype._destroy = function _destroy(err, callback) {
     if (!this.readableEnded || !this.complete) {
         this.aborted = true;
         this.emit('aborted');
+        const socket = this.socket;
+        if (!socket.destroyed) socket.destroy(err);
     }
-    /* as in Node, an error is only passed on to listeners there are */
-    process.nextTick(() => callback(this.listenerCount('error') === 0 ? null : err));
+    if (err == null && !this.aborted) {
+        callback();
+    } else {
+        /* as in Node, an error is only passed on to listeners there are */
+        process.nextTick(() => callback(this.listenerCount('error') === 0 ? null : err));
+    }
 };
 
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
-    this.socket.setTimeout(msecs, callback);
+    if (callback) this.on('timeout', callback);
+    this.socket.setTimeout(msecs);
     return this;
 };
 
+/* req.signal of Node 24 and later: aborted when the client goes away before the response is out */
+function requestSignal() {
+    const controller = new AbortController();
+    const res = this._response;
+    if (res._aborted) controller.abort();
+    else if (!res._finished) socketOf(res).once('close', () => !res._finished && controller.abort());
+    ownProperty(this, 'signal', controller.signal);
+    return controller.signal;
+}
+
+/* How much of a body may wait to be read where uWS cannot be paused: well over what the system
+ * holds of a connection, as uWS takes all of that at once */
+const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
+
 /* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
 function onBody(req, chunk, isLast) {
-    if (chunk.byteLength !== 0) {
+    const res = req._response;
+    if (res._timeout !== null) res._timeout.refresh();
+    const late = res._ended || res._uwsDone;
+    /* as in Node, what arrives after the response is dropped when nobody reads the body */
+    if (chunk.byteLength !== 0 && !(late && (req.readableFlowing === null || req.destroyed))) {
+        req._received += chunk.byteLength;
         req._bodyStarted = true;
-        if (!req.push(Buffer.from(chunk.slice(0))) && !isLast && !req._paused) {
-            const res = req._response;
-            if (!res._uwsDone) {
+        /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
+        if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast && !req._paused) {
+            /* no pause() once the response has ended, and none while uWS waits to send more of it, as
+             * that would end the wait. A body read too slowly then ends as if the client had gone */
+            if (late || (res._stream !== null && res._stream.waiting)) {
+                if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
+            } else {
                 req._paused = true;
                 res._uws.pause();
             }
@@ -466,8 +668,9 @@ function hasBody(rawHeaders) {
 
 /* ---- the response ---- */
 
+/* A Stream, as Node's OutgoingMessage is, not a Writable */
 function ServerResponse() {}
-ServerResponse.prototype = Object.create(Writable.prototype, { constructor: { value: ServerResponse, writable: true, configurable: true } });
+ServerResponse.prototype = Object.create(Stream.prototype, { constructor: { value: ServerResponse, writable: true, configurable: true } });
 
 const STATUS_LINES = Object.create(null);
 
@@ -477,7 +680,12 @@ function statusLine(res) {
     if (message === undefined || message === statuses.message[code]) {
         return STATUS_LINES[code] ??= `${code} ${statuses.message[code] || 'unknown'}`;
     }
-    return `${code} ${message}`;
+    const line = `${code} ${message}`;
+    /* writeHead checked the message, but either may have been set since */
+    if (INVALID_HEADER_CHAR.test(line)) {
+        throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
+    }
+    return line;
 }
 
 /* The fields of the application as the header lines of uws.respond() and uws.writeHead(), which write
@@ -584,7 +792,7 @@ function corked(res, fn, chunk, encoding) {
 function writeEnd(res, chunk, encoding) {
     const uws = res._uws;
     const code = res.statusCode;
-    if (code === 204 || code === 304 || code < 200 || (res.req !== undefined && res.req.method === 'HEAD')) {
+    if (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res))) {
         respond(res, uws, undefined);
     } else if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) {
         /* chunked, even when empty; uWS writes the Transfer-Encoding */
@@ -597,6 +805,12 @@ function writeEnd(res, chunk, encoding) {
     }
     /* only now: a response that failed half way is still closed by socket.destroy() */
     res._uwsDone = true;
+}
+
+/* A GET that middleware made HEAD: Express's send() ends it without the body, and node:http sends the length
+ * it set as set. uWS, which goes by the method that came, would write the length of no body */
+function headLength(res) {
+    return res.req !== undefined && res.req.method === 'HEAD' && res._headers !== null && res._headers['content-length'] !== undefined;
 }
 
 /* Status, headers and body in one call to uWS, which corks it. Without a body (undefined) uWS writes
@@ -648,6 +862,8 @@ function sendRaw(res, data) {
     const stream = res._stream;
     if (stream.offset + data.byteLength > stream.length) data = data.subarray(0, stream.length - stream.offset);
     const start = stream.offset;
+    /* this may end the response, and uWS could not be told to read on then: as in end() */
+    if (start + data.byteLength === stream.length && res.req !== undefined) readOn(res.req);
     const [ok, done] = uws.tryEnd(data, stream.length);
     if (done) {
         stream.offset = stream.length;
@@ -665,8 +881,10 @@ function sendRaw(res, data) {
 function endParts(res, chunk, encoding) {
     const stream = res._stream;
     if (stream.length < 0) {
+        /* throws on an encoding there is not, and then the response is still open */
+        const body = chunk ? bodyOf(chunk, encoding) : undefined;
         res._uwsDone = true;
-        res._uws.end(chunk ? bodyOf(chunk, encoding) : undefined);
+        res._uws.end(body);
         return true;
     }
     if (chunk && !res._uwsDone && !sendRaw(res, typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : chunk)) {
@@ -714,7 +932,7 @@ function onWritable(res) {
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
 function responseType(proto) {
-    function Response(uws, server) {
+    function Response(uws, server, forHead) {
         this._events = undefined;
         this._eventsCount = 0;
         this._maxListeners = undefined;
@@ -725,11 +943,14 @@ function responseType(proto) {
         this.sendDate = true;
         this._uws = uws;
         this._server = server;
+        /* no body for a HEAD request: node:http decides when the request comes in, req.method may change */
+        this._forHead = forHead;
         this._headers = null;
         this._headerNames = null;
         this._headerSent = false;
         this._ended = false;
         this._finished = false;
+        this._closed = false;
         this._settled = false;
         this._uwsDone = false;
         this._aborted = false;
@@ -749,11 +970,11 @@ function responseType(proto) {
 
 /* The constructor of requests with the prototype given (an application's). All fields, in one order */
 function requestType(proto) {
-    function Request(uwsReq, res, url) {
+    function Request(uwsReq, res, method, url) {
         this._events = undefined;
         this._eventsCount = 0;
         this._maxListeners = undefined;
-        this.method = uwsReq.getCaseSensitiveMethod();
+        this.method = method;
         this.url = url;
         this.originalUrl = undefined;
         this.baseUrl = undefined;
@@ -785,7 +1006,7 @@ function requestType(proto) {
 ServerResponse.prototype._hasBody = function _hasBody() {
     const code = this.statusCode;
     if (code === 204 || code === 304 || (code >= 100 && code <= 199)) return false;
-    return !(this.req !== undefined && this.req.method === 'HEAD');
+    return !this._forHead;
 };
 
 /* Header names known to be valid, and their keys: an application sets the same few names on every
@@ -869,6 +1090,97 @@ ServerResponse.prototype.getHeaderNames = function getHeaderNames() {
 ServerResponse.prototype.getRawHeaderNames = function getRawHeaderNames() {
     return this._headerNames === null ? [] : Object.values(this._headerNames);
 };
+
+/* Node's setHeader asks this before it checks a value: strictly, as uWS does */
+ServerResponse.prototype._isLenientHeaderValidation = function _isLenientHeaderValidation() {
+    return false;
+};
+
+/* The header methods of node:http (the cookies module calls http.OutgoingMessage.prototype.setHeader
+ * on a response) keep the headers under Node's symbol kOutHeaders, as { lowercased name: [name, value] }.
+ * Reading that symbol on a response gives a view of its own headers: an entry is [name, value] over
+ * them, so that Node's appendHeader can turn the value into a list and push onto it */
+class OutHeader {
+    constructor(res, key) {
+        this.res = res;
+        this.key = key;
+    }
+
+    get 0() {
+        return this.res._headerNames[this.key];
+    }
+
+    get 1() {
+        return this.res._headers[this.key];
+    }
+
+    set 1(value) {
+        this.res._headers[this.key] = value;
+    }
+}
+
+/* The handler of the view; its target is the response */
+const outHeaders = {
+    get(res, key) {
+        return res._headers !== null && typeof key === 'string' && res._headers[key] !== undefined ? new OutHeader(res, key) : undefined;
+    },
+    set(res, key, entry) {
+        if (res._headers === null) {
+            res._headers = Object.create(null);
+            res._headerNames = Object.create(null);
+        }
+        res._headers[key] = entry[1];
+        res._headerNames[key] = entry[0];
+        return true;
+    },
+    deleteProperty(res, key) {
+        if (res._headers !== null) {
+            delete res._headers[key];
+            delete res._headerNames[key];
+        }
+        return true;
+    },
+    ownKeys(res) {
+        return res._headers === null ? [] : Object.keys(res._headers);
+    },
+    getOwnPropertyDescriptor(res, key) {
+        const value = outHeaders.get(res, key);
+        return value === undefined ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    },
+};
+
+/* node:http is loaded when the first server listens, not with the layer. Requests and responses then
+ * inherit from its IncomingMessage and ServerResponse, and have what only some versions of Node have */
+let linked = false;
+
+/* node:http leaves its prototypes in dictionary mode, which optimized code does not look through: each store in the
+ * constructors below them would be a call. V8 makes a prototype fast when an IC first walks up to it, but walks
+ * from our objects stop at our prototypes, fast already; one from a new object made on node:http's does not */
+function makeFast(prototype) {
+    Object.create(prototype).fast = true;
+}
+
+function linkNodeHttp() {
+    if (linked) return;
+    linked = true;
+    const http = require('http');
+    Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
+    Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
+    makeFast(http.IncomingMessage.prototype);
+    makeFast(http.ServerResponse.prototype);
+    if ('signal' in http.IncomingMessage.prototype) {
+        Object.defineProperty(IncomingMessage.prototype, 'signal', { configurable: true, get: requestSignal });
+    }
+    if ('writeHeader' in http.ServerResponse.prototype) ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
+    const kOutHeaders = Object.getOwnPropertySymbols(new http.OutgoingMessage()).find((symbol) => symbol.description === 'kOutHeaders');
+    if (kOutHeaders === undefined) return;
+    Object.defineProperty(ServerResponse.prototype, kOutHeaders, {
+        configurable: true,
+        get() {
+            return new Proxy(this, outHeaders);
+        },
+    });
+}
 
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
     if (this._headerSent) throw headersSentError('write');
@@ -1012,7 +1324,8 @@ function writeAfterEnd(res, callback) {
     const err = nodeError(Error, 'ERR_STREAM_WRITE_AFTER_END', 'write after end');
     process.nextTick(() => {
         if (typeof callback === 'function') callback(err);
-        res.emit('error', err);
+        /* as in Node, no error event once the response is closed: the client decides when that is */
+        if (!res.destroyed) res.emit('error', err);
     });
 }
 
@@ -1026,7 +1339,9 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
         writeAfterEnd(this, callback);
         return false;
     }
-    if (!this._headerSent) this._implicitHeader();
+    /* as Node, which writes nothing once the connection is gone */
+    if (!this._headerSent && !this.destroyed) this._implicitHeader();
+    if (this._timeout !== null) this._timeout.refresh();
     if (this._utf8Head === undefined && this._hasBody()) {
         this._utf8Head = typeof chunk === 'string' && (!encoding || encoding === 'utf8') && (chunk.length === 0 || !nodeChunked(this, false));
     }
@@ -1076,13 +1391,15 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         this._utf8Head = typeof chunk === 'string' && chunk.length !== 0 && (!encoding || encoding === 'utf8')
             && this._hasBody() && !nodeChunked(this, !this._headerSent);
     }
-    if (!this._headerSent) {
+    if (!this._headerSent && !this.destroyed) {
         this._endChunk = typeof chunk === 'string' && encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk || 0;
         this._implicitHeader();
     }
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
     if (this._aborted) return this;
+    /* the rest of a paused body is taken off the connection, see onBody */
+    if (this.req !== undefined) readOn(this.req);
     const stream = this._stream;
     if (stream === null) {
         if (!this._uwsDone) corked(this, writeEnd, chunk, encoding);
@@ -1100,38 +1417,72 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     return this;
 };
 
-/* The response is out: 'finish', then 'close' */
+/* The response that ended in the uWS handler that is running, when no one listened to it yet */
+let deferred = null;
+
+/* The response is out: 'prefinish' now, as Node's end() emits it. If it ended in the uWS handler that
+ * is running and no one listens, the rest when the handler returns, for what listens by then */
 function finished(res) {
     settle(res);
-    if (res._timeout !== null) clearTimeout(res._timeout);
-    if (res._events === undefined) res._finished = true;
-    else process.nextTick(emitFinish, res);
+    const events = res._events;
+    if (events === undefined) {
+        if (current === res) deferred = res;
+        else finish(res);
+        return;
+    }
+    if (events.prefinish !== undefined) res.emit('prefinish');
+    finish(res);
+}
+
+/* 'finish', then 'close' on a later tick, as Node's server emits them, after it dropped what the
+ * application did not read of the request. With no one listening, all at once */
+function finish(res) {
+    if (res._events === undefined) {
+        res._finished = true;
+        res._closed = true;
+        dump(res.req);
+    } else {
+        process.nextTick(emitFinish, res);
+    }
 }
 
 function emitFinish(res) {
+    if (res._closed) return;
     res._finished = true;
+    dump(res.req);
+    process.nextTick(emitClose, res);
     res.emit('finish');
+}
+
+function emitClose(res) {
+    if (res._closed) return;
+    res._closed = true;
     res.emit('close');
+}
+
+/* The rest of the body is read and dropped, and the request ends. One that was never read has nothing
+ * to drop and no one to tell, one whose body was taken was read */
+function dump(req) {
+    if (req !== undefined && req._streaming && !req._consuming && req._taken === NOT_TAKEN && !req._readableState.resumeScheduled) req._dump();
 }
 
 /* The request no longer counts as in flight for Server.close() */
 function settle(res) {
     if (res._settled) return;
     res._settled = true;
+    if (res._timeout !== null) {
+        clearTimeout(res._timeout);
+        res._timeout = null;
+    }
     if (res._server !== null) res._server._requestDone();
 }
 
 /* The client went away before the response was out */
 function aborted(res) {
-    if (res._aborted || res._finished) return;
+    if (res._aborted || res._closed) return;
     res._aborted = true;
     res._uwsDone = true;
     settle(res);
-    const req = res.req;
-    if (req !== undefined && req._response === res) {
-        req.aborted = true;
-        if (req._streaming && !req.destroyed) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
-    }
     const socket = res._socket;
     if (socket !== null && !socket.destroyed) {
         socket.destroyed = true;
@@ -1139,6 +1490,15 @@ function aborted(res) {
         socket.writable = false;
         socket.emit('close', true);
     }
+    const req = res.req;
+    if (req !== undefined && req._response === res) {
+        if (req._streaming) {
+            if (!req.destroyed) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
+        } else {
+            req.aborted = true;
+        }
+    }
+    res._closed = true;
     if (res._events !== undefined) res.emit('close');
 }
 
@@ -1149,22 +1509,32 @@ ServerResponse.prototype.destroy = function destroy(err) {
 
 ServerResponse.prototype.setTimeout = function setTimeout(msecs, callback) {
     if (callback) this.on('timeout', callback);
-    if (this._timeout !== null) clearTimeout(this._timeout);
-    this._timeout = msecs > 0 ? setTimeoutTimer(() => {
-        this._timeout = null;
-        if (!this.emit('timeout')) socketOf(this).destroy();
-    }, msecs) : null;
-    if (this._timeout !== null) this._timeout.unref?.();
+    socketOf(this).setTimeout(msecs);
     return this;
 };
-
-const setTimeoutTimer = setTimeout;
 
 ServerResponse.prototype.cork = function cork() {};
 ServerResponse.prototype.uncork = function uncork() {};
-ServerResponse.prototype.setDefaultEncoding = function setDefaultEncoding() {
-    return this;
+
+/* As Node's, which hands its socket to a trace first */
+ServerResponse.prototype._finish = function _finish() {
+    this.emit('prefinish');
 };
+
+/* node:http's own writing, which the layer does with uWS */
+for (const name of ['_send', '_writeRaw', '_storeHeader', '_flush', '_flushOutput', 'assignSocket', 'detachSocket']) {
+    ServerResponse.prototype[name] = function () {
+        throw nodeError(Error, 'ERR_METHOD_NOT_IMPLEMENTED', `The ${name}() method is not implemented`);
+    };
+}
+
+/* Node's, the same for every response here */
+ServerResponse.prototype.writable = true;
+ServerResponse.prototype.useChunkedEncodingByDefault = true;
+ServerResponse.prototype.strictContentLength = false;
+/* set on each response: in front of the accessors of Node 22 and Bun, which the constructor would call */
+ServerResponse.prototype._headers = null;
+ServerResponse.prototype._headerNames = null;
 
 /* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
  * and some read what it says. Node's own fields follow those of the application: Date, Connection (and
@@ -1201,15 +1571,36 @@ Object.defineProperties(ServerResponse.prototype, {
     finished: { configurable: true, get() { return this._ended; } },
     writableEnded: { configurable: true, get() { return this._ended; } },
     writableFinished: { configurable: true, get() { return this._finished; } },
-    writable: { configurable: true, get() { return !this._ended && !this._aborted; } },
     writableNeedDrain: { configurable: true, get() { return this._needDrain; } },
     writableLength: { configurable: true, get() { return 0; } },
     writableHighWaterMark: { configurable: true, get() { return 16384; } },
     writableObjectMode: { configurable: true, get() { return false; } },
     writableCorked: { configurable: true, get() { return 0; } },
-    destroyed: { configurable: true, get() { return this._aborted || (this._socket !== null && this._socket.destroyed); } },
-    closed: { configurable: true, get() { return this._finished || this._aborted; } },
+    destroyed: { configurable: true, get() { return this._closed || (this._socket !== null && this._socket.destroyed); } },
+    closed: { configurable: true, get() { return this._closed; } },
     errored: { configurable: true, get() { return null; } },
+    /* a body written in parts with no length, or one the application set a Transfer-Encoding for */
+    chunkedEncoding: {
+        configurable: true,
+        get() {
+            if (this._stream !== null) return this._stream.length < 0;
+            return this._ended && this._hasBody() && this._headers !== null && this._headers['transfer-encoding'] !== undefined;
+        },
+        set(value) {
+            ownProperty(this, 'chunkedEncoding', value);
+        },
+    },
+    /* uWS closes the connection after the response when the request asked for it */
+    shouldKeepAlive: {
+        configurable: true,
+        get() {
+            const connection = this.req === undefined ? undefined : this.req.headers.connection;
+            return typeof connection !== 'string' || !CONNECTION_CLOSE.test(connection);
+        },
+        set(value) {
+            ownProperty(this, 'shouldKeepAlive', value);
+        },
+    },
     socket: {
         configurable: true,
         get() {
@@ -1219,7 +1610,15 @@ Object.defineProperties(ServerResponse.prototype, {
             this._socket = value;
         },
     },
-    connection: { configurable: true, get() { return socketOf(this); } },
+    connection: {
+        configurable: true,
+        get() {
+            return socketOf(this);
+        },
+        set(value) {
+            this._socket = value;
+        },
+    },
 });
 
 /* Called when the uWS handler returns and the response is still open: what is still needed of the
@@ -1241,13 +1640,28 @@ function attachLate(req, res, uwsReq) {
     }
 }
 
-/* Called when the uWS handler returns with the response sent */
+/* Called when the uWS handler returns with the response sent, which it is if it ended there */
 function release(req) {
     req._ancient = req._uwsReq.isAncient();
     req._uwsReq = null;
     req.complete = true;
     /* a body taken is not delivered: a stream's would never have come, without onData for a sent response */
     if (req._taken === TAKEN) req._taken = NOT_TAKEN;
+    const res = deferred;
+    deferred = null;
+    /* _serve inlines this: what most responses need is here, the rest is not called */
+    if (req._streaming || (res !== null && res._events !== undefined)) {
+        releaseRest(req, res);
+    } else if (res !== null) {
+        res._finished = true;
+        res._closed = true;
+    }
+}
+
+/* The stream of the request ends with what came, and the response that ended in the handler finishes */
+function releaseRest(req, res) {
+    if (req._streaming) req.push(null);
+    if (res !== null) finish(res);
 }
 
 function setCurrent(res) {
@@ -1262,4 +1676,6 @@ module.exports = {
     attachLate,
     release,
     setCurrent,
+    setIdleTimeout,
+    linkNodeHttp,
 };
