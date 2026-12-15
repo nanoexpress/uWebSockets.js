@@ -7,6 +7,25 @@
 const HyperExpress = require('hyper-express');
 const data = require('./data');
 
+// a file of the static folder as express.static() and res.sendFile() answer it
+function sendStatic(request, response, name) {
+  const file = data.staticFile(data.staticDir, name, request.headers['if-none-match']);
+  if (file === null) {
+    notFound(request, response);
+    return;
+  }
+  response.header('Accept-Ranges', 'bytes');
+  response.header('Cache-Control', 'public, max-age=0');
+  response.header('Last-Modified', file.lastModified);
+  response.header('ETag', file.etag);
+  if (file.body === null) {
+    response.status(304).send();
+  } else {
+    response.header('Content-Type', file.type);
+    response.send(file.body);
+  }
+}
+
 const scenarios = {
   text(server) {
     server.get('/text', (request, response) => {
@@ -91,21 +110,25 @@ const scenarios = {
 
   static(server) {
     server.get('/static/*', (request, response) => {
-      const file = data.staticFile(data.staticDir, request.path.slice('/static/'.length), request.headers['if-none-match']);
-      if (file === null) {
-        notFound(request, response);
-        return;
-      }
-      response.header('Accept-Ranges', 'bytes');
-      response.header('Cache-Control', 'public, max-age=0');
-      response.header('Last-Modified', file.lastModified);
-      response.header('ETag', file.etag);
-      if (file.body === null) {
-        response.status(304).send();
-      } else {
-        response.header('Content-Type', file.type);
-        response.send(file.body);
-      }
+      sendStatic(request, response, request.path.slice('/static/'.length));
+    });
+  },
+
+  'static-304'(server) {
+    scenarios.static(server);
+  },
+
+  'static-64k'(server) {
+    scenarios.static(server);
+  },
+
+  'static-1m'(server) {
+    scenarios.static(server);
+  },
+
+  sendfile(server) {
+    server.get('/sendfile', (request, response) => {
+      sendStatic(request, response, data.staticName);
     });
   },
 

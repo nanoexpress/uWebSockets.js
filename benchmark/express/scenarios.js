@@ -50,6 +50,32 @@ const scenarios = [
     path: `/static/${data.staticName}`,
     compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
   },
+  {
+    name: 'static-304',
+    what: 'the 1 kB file through express.static() with a matching If-None-Match, answered 304',
+    path: `/static/${data.staticName}`,
+    headers: [`If-None-Match: ${data.staticTag}`],
+    status: 304,
+    compare: ['etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
+  {
+    name: 'static-64k',
+    what: 'a 64 kB file through express.static()',
+    path: '/static/file-64k.bin',
+    compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
+  {
+    name: 'static-1m',
+    what: 'a 1 MB file through express.static()',
+    path: '/static/file-1m.bin',
+    compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
+  {
+    name: 'sendfile',
+    what: 'the 1 kB file through res.sendFile()',
+    path: '/sendfile',
+    compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
   { name: 'buffer', what: 'res.send() of an 8 kB Buffer', path: '/buffer', compare: ['content-type'] },
   {
     name: 'conditional',

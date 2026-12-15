@@ -85,13 +85,17 @@ scenario does not show one (Express puts a weak ETag on every `res.send`), the m
 | cookies | GET /cookies, with three cookies | cookie-parser, two cookies read, one set with `res.cookie()` | `indexOf` on the header |
 | post-json | POST /echo, 200 bytes of JSON | `express.json()`, one field echoed | `collectBody`, `JSON.parse` |
 | static | GET /static/style.css | `express.static()` of a 1 kB file | `stat` and read per request, serve-static's headers |
+| static-304 | GET /static/style.css, with a matching If-None-Match | `express.static()`, answered 304 | `stat`, the weak ETag, 304 |
+| static-64k | GET /static/file-64k.bin | `express.static()` of a 64 kB file, the largest it reads whole | `stat` and read per request |
+| static-1m | GET /static/file-1m.bin | `express.static()` of a 1 MB file, streamed | `stat` and read per request |
+| sendfile | GET /sendfile | `res.sendFile()` of the 1 kB file | as static |
 | buffer | GET /buffer | `res.send()` of an 8 kB Buffer | `end(buffer)` |
 | conditional | GET /conditional, with a matching If-None-Match | `res.json()`, answered 304 | `JSON.stringify`, the weak ETag, 304 |
 | not-found | GET /missing/page | four routes, none matches: 404 of the final handler | `any('/*')`, the final handler's page |
 | write | GET /write | four `res.write()` and `res.end()`: chunked | four `write`, `end` |
 | json-100k | GET /catalog | `res.json()` of 100 kB | `JSON.stringify` |
 
-The static file is written to `<tmpdir>/uws-express-bench-public/` with a fixed mtime.
+The static files are written to `<tmpdir>/uws-express-bench-public/` with a fixed mtime.
 
 ## Reading the tables
 

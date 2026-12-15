@@ -4,19 +4,38 @@
  *                           express@5.3.0 with its send (and serve-static) replaced by these
  *   differential            seeded random requests to send() over node:http, this module against the
  *                           reference: status, headers but Date, body bytes and the events; then
- *                           clients that leave mid-download, which must leave no descriptor open
- * FILES_DIFF_REQUESTS (default 2000) and FILES_DIFF_SEED (default 1) set the differential. */
+ *                           clients that leave mid-download, which must leave no descriptor open. The same
+ *                           again over the layer (src/express): both piped into its response
+ * FILES_DIFF_REQUESTS (default 2000, for each server) and FILES_DIFF_SEED (default 1) set the differential.
+ * send.js reads a file of up to 64 kB with its stat in one call of uWS.readFile, which it takes from the package's
+ * index.js: under Node the addon built in dist/ (src/ has none), under Bun src/bun.js. It does so for a response of
+ * the layer only: over node:http it states files with fs.stat and streams them, as the reference does.
+ * FILES_READFILE=none checks it without uWS.readFile, where it does so over the layer as well. */
 
 'use strict';
 
 const fs = require('fs');
 const http = require('http');
+const Module = require('module');
 const path = require('path');
 const { check } = require('./files/check');
 const { TESTS, fetchSuite, resolveAround, runMocha } = require('./files/suite');
 const diff = require('./files/differential');
 
 const LIB = path.join(__dirname, '../../../src/express/lib');
+
+/* What require('../../index.js') gives send.js and the layer (see above) */
+(() => {
+    const none = process.env.FILES_READFILE === 'none';
+    if (process.versions.bun && !none) return;
+    const index = path.join(LIB, '../../index.js');
+    const module = new Module(index);
+    module.filename = index;
+    module.loaded = true;
+    const uWS = require(path.join(LIB, '../../../dist/index.js'));
+    module.exports = none ? Object.create(uWS, { readFile: { value: undefined } }) : uWS;
+    require.cache[index] = module;
+})();
 const EXPRESS = require.resolve('express', { paths: [TESTS] });
 const REFERENCE = require.resolve('send', { paths: [EXPRESS] });
 const VERSION = require(path.join(path.dirname(REFERENCE), 'package.json')).version;
@@ -90,8 +109,9 @@ function describeError(err) {
     });
 }
 
-function server(send, cases, tree, logs) {
-    return http.createServer((req, res) => {
+/* The request handler: send() of a case, its listeners logging what they get */
+function handler(send, cases, tree, logs) {
+    return (req, res) => {
         const c = cases[Number(req.headers['x-case']) || 0];
         const log = [];
         if (req.headers['x-id'] !== undefined) logs[Number(req.headers['x-id'])] = log;
@@ -140,6 +160,19 @@ function server(send, cases, tree, logs) {
             stream.on('end', () => log.push('end'));
         }
         stream.pipe(res);
+    };
+}
+
+/* A server of node:http, or of the layer with the handler as its one middleware; resolves to its port */
+function listen(host, send, cases, tree, logs) {
+    if (host === 'node:http') {
+        const server = http.createServer(handler(send, cases, tree, logs));
+        return diff.listen(server).then((port) => ({ port, close: () => server.close() }));
+    }
+    const app = require(path.join(LIB, '../index.js'))();
+    app.use(handler(send, cases, tree, logs));
+    return new Promise((resolve) => {
+        const server = app.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, close: () => server.close() }));
     });
 }
 
@@ -151,22 +184,39 @@ async function differential() {
     process.on('unhandledRejection', (err) => errors.push(`unhandled rejection: ${err && err.stack}`));
     const rand = diff.random(seed);
     const tree = diff.makeTree(rand);
+    /* files of 1 byte, of 1 MB and around the 64 kB that send.js reads whole */
+    for (const [name, size] of [['one.txt', 1], ['limit-1.bin', 65535], ['limit.bin', 65536], ['limit+1.bin', 65537], ['onemb.bin', 1048576]]) {
+        const file = path.join(tree.root, name);
+        const bytes = Buffer.alloc(size);
+        for (let i = 0; i < size; i++) bytes[i] = (i * 31 + size) & 0xff;
+        fs.writeFileSync(file, bytes);
+        tree.entries.push({ name, file, dir: false, stat: fs.statSync(file) });
+    }
     const cases = [{ options: { root: tree.root }, mode: 'root', preset: [], status: 200 }];
     while (cases.length < 300) cases.push(randomCase(rand, tree));
-    const logs = [[], []];
-    const servers = [require(path.join(LIB, 'send.js')), require(REFERENCE)].map((send, i) => server(send, cases, tree, logs[i]));
-    const ports = await Promise.all(servers.map(diff.listen));
-    const result = await diff.compareServers(ports, requests, 8, (i) =>
-        diff.randomRequest(rand, tree, '', [['X-Case', rand.int(cases.length)], ['X-Id', i]]));
-    for (let i = 0; i < requests; i++) {
-        const [mine, reference] = [JSON.stringify(logs[0][i]), JSON.stringify(logs[1][i])];
-        if (mine !== reference && ++result.failed <= 20) result.differences.push(`#${i} events:\n    mine      ${mine}\n    reference ${reference}`);
-    }
     const rounds = 10;
-    const leak = await diff.abortDownloads(ports, '/video.mp4', rounds);
-    for (const s of servers) s.close();
+    const total = { seed, requests: 0, statuses: {}, failed: 0, differences: [], aborts: 0, leak: null, errors };
+    for (const host of ['node:http', 'layer']) {
+        const logs = [[], []];
+        const servers = await Promise.all([require(path.join(LIB, 'send.js')), require(REFERENCE)].map((send, i) => listen(host, send, cases, tree, logs[i])));
+        const ports = servers.map((s) => s.port);
+        const result = await diff.compareServers(ports, requests, 8, (i) =>
+            diff.randomRequest(rand, tree, '', [['X-Case', rand.int(cases.length)], ['X-Id', i]]));
+        for (let i = 0; i < requests; i++) {
+            const [mine, reference] = [JSON.stringify(logs[0][i]), JSON.stringify(logs[1][i])];
+            if (mine !== reference && ++result.failed <= 20) result.differences.push(`#${i} events:\n    mine      ${mine}\n    reference ${reference}`);
+        }
+        const leak = await diff.abortDownloads(ports, '/video.mp4', rounds);
+        for (const s of servers) s.close();
+        total.requests += requests;
+        for (const [status, n] of Object.entries(result.statuses)) total.statuses[status] = (total.statuses[status] || 0) + n;
+        total.failed += result.failed;
+        total.differences.push(...result.differences.map((d) => `${host} ${d}`));
+        total.aborts += rounds * 3 * ports.length;
+        if (leak) total.leak = `${total.leak ? total.leak + '; ' : ''}${host}: ${leak}`;
+    }
     diff.removeTree(tree);
-    return { seed, requests, statuses: result.statuses, failed: result.failed, differences: result.differences, aborts: rounds * 3 * ports.length, leak, errors };
+    return total;
 }
 
 check('send', __filename, {

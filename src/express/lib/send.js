@@ -5,7 +5,7 @@
 'use strict';
 
 const fs = require('fs');
-const { extname, join, normalize, resolve, sep } = require('path');
+const { extname, join, normalize, resolve, sep, toNamespacedPath } = require('path');
 const Stream = require('stream');
 const createError = require('./http-errors');
 const encodeUrl = require('./encodeurl');
@@ -39,6 +39,136 @@ const DURATION_UNITS = {
 /* a ".." segment, between either separator */
 const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 const BYTES_RANGE = /^ *bytes=/;
+
+/* uWS.readFile of the addon (of src/bun.js under Bun): the stat of a file and, up to a size, its bytes, in one trip
+ * to the thread pool. Not there under Node when this file is loaded from src/, where no addon is built next to
+ * index.js: there files are stated and streamed */
+const readFile = (() => {
+    try {
+        return require('../../index.js').readFile;
+    } catch {
+        return undefined;
+    }
+})();
+
+/* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is streamed */
+const WHOLE_MAX = 64 * 1024;
+
+/* fs.Stats as this engine makes them, from the numbers of uWS.readFile (dev, mode, nlink, uid, gid, rdev, blksize,
+ * ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within their
+ * second): the prototype of fs.Stats and the own fields, set in the order the engine sets them. Node has them in
+ * the order of the numbers, Node 26 the nanoseconds after them under four symbols of its own; Bun starts dev, ino,
+ * mode. null on an engine whose stats are made otherwise, where files are stated with fs.stat and streamed */
+const StatsPrototype = fs.Stats.prototype;
+let atimeNs, mtimeNs, ctimeNs, birthtimeNs;
+
+function nodeStats(values) {
+    const stat = Object.create(StatsPrototype);
+    stat.dev = values[0];
+    stat.mode = values[1];
+    stat.nlink = values[2];
+    stat.uid = values[3];
+    stat.gid = values[4];
+    stat.rdev = values[5];
+    stat.blksize = values[6];
+    stat.ino = values[7];
+    stat.size = values[8];
+    stat.blocks = values[9];
+    stat.atimeMs = values[10];
+    stat.mtimeMs = values[11];
+    stat.ctimeMs = values[12];
+    stat.birthtimeMs = values[13];
+    if (atimeNs !== undefined) {
+        stat[atimeNs] = values[14];
+        stat[mtimeNs] = values[15];
+        stat[ctimeNs] = values[16];
+        stat[birthtimeNs] = values[17];
+    }
+    return stat;
+}
+
+function bunStats(values) {
+    const stat = Object.create(StatsPrototype);
+    stat.dev = values[0];
+    stat.ino = values[7];
+    stat.mode = values[1];
+    stat.nlink = values[2];
+    stat.uid = values[3];
+    stat.gid = values[4];
+    stat.rdev = values[5];
+    stat.size = values[8];
+    stat.blksize = values[6];
+    stat.blocks = values[9];
+    stat.atimeMs = values[10];
+    stat.mtimeMs = values[11];
+    stat.ctimeMs = values[12];
+    stat.birthtimeMs = values[13];
+    return stat;
+}
+
+const statsOf = (() => {
+    const model = fs.statSync(__dirname);
+    const fields = Object.keys(model).join();
+    const symbols = Object.getOwnPropertySymbols(model);
+    if (fields === 'dev,ino,mode,nlink,uid,gid,rdev,size,blksize,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') {
+        return symbols.length === 0 ? bunStats : null;
+    }
+    if (fields !== 'dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') return null;
+    if (symbols.length === 0) return nodeStats;
+    const times = ['atime', 'mtime', 'ctime', 'birthtime'];
+    if (symbols.length !== 4 || symbols.some((symbol, i) => !String(symbol.description).toLowerCase().includes(times[i] + 'ns'))) return null;
+    [atimeNs, mtimeNs, ctimeNs, birthtimeNs] = symbols;
+    return nodeStats;
+})();
+
+/* The time value of the Date stat.mtime is, from stat.mtimeMs, without the getter, which keeps the Date it makes on
+ * the stat at a cost: Node rounds the milliseconds, Bun leaves out their fraction (a Date's time value is NaN beyond
+ * 8.64e15 ms, and never -0). null where the getter is neither, which is used then */
+const mtimeOf = (() => {
+    const rounded = (ms) => {
+        const time = Math.round(Number(ms));
+        return Math.abs(time) <= 8.64e15 ? time + 0 : NaN;
+    };
+    const truncated = (ms) => {
+        const time = Number(ms);
+        return Math.abs(time) <= 8.64e15 ? Math.trunc(time) + 0 : NaN;
+    };
+    const samples = [0, -0, 0.5, 1.5, -0.5, -1.5, -0.4, 1000.4999, 1767225600000.5, 1797295521294.835, -8.64e15, 8.64e15, 8.64e15 + 1,
+        -8.64e15 - 1, 8.64e15 - 0.5, Infinity, -Infinity, NaN];
+    const getter = (ms) => {
+        const stat = Object.create(StatsPrototype);
+        stat.mtimeMs = ms;
+        return stat.mtime.getTime();
+    };
+    for (const candidate of [rounded, truncated]) {
+        if (samples.every((ms) => Object.is(candidate(ms), getter(ms)))) return candidate;
+    }
+    return null;
+})();
+
+/* Last-Modified, and the time in the ETag, of each time value seen: what toUTCString() and toString(16) make of it,
+ * which cost more than the rest of the headers of a file. TIMES_MAX of them at most, forgotten all at once */
+const TIMES_MAX = 256;
+const timeTexts = new Map();
+
+function timeText(time) {
+    let text = timeTexts.get(time);
+    if (text === undefined) {
+        if (timeTexts.size >= TIMES_MAX) timeTexts.clear();
+        text = { utc: new Date(time).toUTCString(), hex: time.toString(16) };
+        timeTexts.set(time, text);
+    }
+    return text;
+}
+
+/* Options a read stream takes from send's options, which change what it reads or sends, or that it may throw on:
+ * with any of them, own or inherited, the file is streamed as the reference streams it */
+function hasStreamOptions(options) {
+    return 'start' in options || 'end' in options || 'encoding' in options || 'fd' in options || 'fs' in options
+        || 'flags' in options || 'mode' in options || 'signal' in options || 'highWaterMark' in options
+        || 'objectMode' in options || 'autoClose' in options || 'emitClose' in options || 'autoDestroy' in options
+        || 'read' in options || 'construct' in options || 'destroy' in options;
+}
 
 function send(req, path, options) {
     return new SendStream(req, path, options);
@@ -93,6 +223,14 @@ class SendStream extends Stream {
         this.req = req;
         this.res = undefined;
         this.settings = new Settings(this.options);
+        /* the file found: its path, its stat as uWS.readFile gives it, and its bytes when they were read with it (a
+         * Buffer), or why they could not be (the error of open or read) */
+        this.foundPath = undefined;
+        this.statValues = undefined;
+        this.content = undefined;
+        this.contentError = null;
+        /* true from where the reference emits 'stream': res.sendFile() tells an aborted request by it */
+        this.streaming = false;
     }
 
     /* Emits the error when there are listeners, else answers with a page of the status */
@@ -219,19 +357,39 @@ class SendStream extends Stream {
             res.end();
             return;
         }
-        /* the read stream gets the options too, own and inherited, as the reference passes them on */
+        /* a 'stream' listener gets the read stream there is then. A 'file' listener may have send() send another path */
+        if (this.listenerCount('stream') === 0 && path === this.foundPath) {
+            if (this.content !== undefined) {
+                this.sendContent(offset, len);
+                return;
+            }
+            if (this.contentError !== null) {
+                this.onStatError(this.contentError);
+                return;
+            }
+            if (this.statValues !== undefined && fitsWhole(this.statValues)) {
+                this.readAndSend(path, offset, len);
+                return;
+            }
+        }
+        this.stream(path, this.readOptions(offset, len));
+    }
+
+    /* The read stream gets the options too, own and inherited, as the reference passes them on */
+    readOptions(offset, len) {
+        const options = this.options;
         const readOptions = {};
         for (const name in options) readOptions[name] = options[name];
         readOptions.start = offset;
         readOptions.end = Math.max(offset, offset + len - 1);
-        this.stream(path, readOptions);
+        return readOptions;
     }
 
     /* Sends `path`, or the first of path.<extension> that is a file when `path` does not exist */
     sendFile(path) {
-        fs.stat(path, (err, stat) => {
+        this.lookup(path, (err, stat) => {
             const endsWithSep = path[path.length - 1] === sep;
-            if (err !== null) {
+            if (stat === undefined) {
                 if (err.code === 'ENOENT' && this.settings.extensions.length !== 0 && !extname(path) && !endsWithSep) {
                     this.sendWithExtension(path, 0, err);
                 } else {
@@ -257,8 +415,8 @@ class SendStream extends Stream {
             return;
         }
         const file = path + '.' + extensions[i];
-        fs.stat(file, (err, stat) => {
-            if (err !== null) {
+        this.lookup(file, (err, stat) => {
+            if (stat === undefined) {
                 this.sendWithExtension(path, i + 1, err);
             } else if (stat.isDirectory()) {
                 this.sendWithExtension(path, i + 1, null);
@@ -278,8 +436,8 @@ class SendStream extends Stream {
             return;
         }
         const file = join(path, index[i]);
-        fs.stat(file, (err, stat) => {
-            if (err !== null) {
+        this.lookup(file, (err, stat) => {
+            if (stat === undefined) {
                 this.sendIndex(path, i + 1, err);
             } else if (stat.isDirectory()) {
                 this.sendIndex(path, i + 1, null);
@@ -290,11 +448,73 @@ class SendStream extends Stream {
         });
     }
 
+    /* Stats `path`: found(err, stat), stat undefined when the stat failed. A file that may go in one piece is read in
+     * the same trip to the thread pool, into this.content (this.contentError when it could not be opened or read),
+     * but for a request that mostly sends none of it (wholeMax), and with options for the read stream that change what
+     * it sends (hasStreamOptions). Only for a response of the layer (_uws, set when it is made): one of Node's own,
+     * where an application is a server of Node's, is answered as the reference answers it, the file stated and
+     * streamed. A path with a null byte makes fs.stat throw, as it does for the reference */
+    lookup(path, found) {
+        if (readFile === undefined || statsOf === null || this.res._uws === undefined || path.indexOf('\0') !== -1 || hasStreamOptions(this.options)) {
+            fs.stat(path, (err, stat) => found(err, stat));
+            return;
+        }
+        readFile(toNamespacedPath(path), this.wholeMax(), (err, data, values) => {
+            if (values === undefined) {
+                found(err, undefined);
+                return;
+            }
+            this.foundPath = path;
+            this.statValues = values;
+            this.content = data === undefined ? undefined : Buffer.from(data);
+            this.contentError = err;
+            found(null, statsOf(values));
+        });
+    }
+
+    /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
+     * validators, which mostly is answered 304 Not Modified: when it is not, the file is read then (readAndSend) */
+    wholeMax() {
+        const req = this.req;
+        if (req.method === 'HEAD') return 0;
+        const headers = req.headers;
+        return headers['if-none-match'] || headers['if-modified-since'] ? 0 : WHOLE_MAX;
+    }
+
+    /* The file was stated without being read: read it now, and send it when it is the file the head was made of (the
+     * same stat), else stream it as the reference does */
+    readAndSend(path, offset, len) {
+        const values = this.statValues;
+        readFile(toNamespacedPath(path), WHOLE_MAX, (err, data, now) => {
+            if (data !== undefined && sameFile(values, now)) {
+                this.content = Buffer.from(data);
+                this.sendContent(offset, len);
+            } else {
+                this.stream(path, this.readOptions(offset, len));
+            }
+        });
+    }
+
+    /* The bytes read, from offset on, with the head. As a read stream is destroyed when the response already
+     * closed (stream() below), nothing is sent then and there is no 'end' */
+    sendContent(offset, len) {
+        const res = this.res;
+        if (res.destroyed) {
+            this.streaming = true;
+            return;
+        }
+        const content = this.content;
+        const start = Math.min(offset, content.length);
+        res.end(content.subarray(start, Math.min(start + len, content.length)));
+        this.emit('end');
+    }
+
     /* The file as the body, read by fs.createReadStream(path, options): the one place that reads a file.
      * The read stream is destroyed when the response closes, finished or with the client gone, which
      * may have happened while the file was looked up. */
     stream(path, options) {
         const res = this.res;
+        this.streaming = true;
         const file = fs.createReadStream(path, options);
         this.emit('stream', file);
         file.pipe(res);
@@ -347,11 +567,14 @@ class SendStream extends Stream {
             const cacheControl = 'public, max-age=' + Math.floor(settings.maxAge / 1000);
             res.setHeader('Cache-Control', settings.immutable ? cacheControl + ', immutable' : cacheControl);
         }
+        /* the time of stat.mtime, which a 'headers' listener may have read or set: the reference's way then */
+        const time = mtimeOf === null || Object.hasOwn(stat, 'mtime') ? undefined : mtimeOf(stat.mtimeMs);
         if (settings.lastModified && !res.getHeader('Last-Modified')) {
-            res.setHeader('Last-Modified', stat.mtime.toUTCString());
+            res.setHeader('Last-Modified', time === undefined ? stat.mtime.toUTCString() : timeText(time).utc);
         }
         if (settings.etag && !res.getHeader('ETag')) {
-            res.setHeader('ETag', etag(stat));
+            /* the weak tag etag() gives fs.Stats */
+            res.setHeader('ETag', time === undefined ? etag(stat) : 'W/"' + stat.size.toString(16) + '-' + timeText(time).hex + '"');
         }
     }
 
@@ -405,6 +628,16 @@ class SendStream extends Stream {
         res.statusCode = 304;
         res.end();
     }
+}
+
+/* A regular file of at most WHOLE_MAX bytes, by the numbers of its stat */
+function fitsWhole(values) {
+    return (values[1] & fs.constants.S_IFMT) === fs.constants.S_IFREG && values[8] <= WHOLE_MAX;
+}
+
+/* The same file, unchanged, as far as two stats tell: device, inode, size, and modification and change times */
+function sameFile(a, b) {
+    return a[0] === b[0] && a[7] === b[7] && a[8] === b[8] && a[11] === b[11] && a[12] === b[12] && a[15] === b[15] && a[16] === b[16];
 }
 
 function httpError(status, err) {

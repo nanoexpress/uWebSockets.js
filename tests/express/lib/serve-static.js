@@ -5,18 +5,38 @@
  *   differential            seeded random requests over node:http to the middleware, mounted in Express
  *                           and called bare, this module against the reference: status, headers but
  *                           Date, body bytes; then clients that leave mid-download, which must leave no
- *                           descriptor open
- * FILES_DIFF_REQUESTS (default 2000) and FILES_DIFF_SEED (default 1) set the differential. */
+ *                           descriptor open. The same again over the layer (src/express), mounted in
+ *                           applications of the layer
+ * FILES_DIFF_REQUESTS (default 2000, for each server) and FILES_DIFF_SEED (default 1) set the differential.
+ * send.js reads a file of up to 64 kB with its stat in one call of uWS.readFile, which it takes from the package's
+ * index.js: under Node the addon built in dist/ (src/ has none), under Bun src/bun.js. It does so for a response of
+ * the layer only: over node:http it states files with fs.stat and streams them, as the reference does.
+ * FILES_READFILE=none checks it without uWS.readFile, where it does so over the layer as well. */
 
 'use strict';
 
+const fs = require('fs');
 const http = require('http');
+const Module = require('module');
 const path = require('path');
 const { check } = require('./files/check');
 const { TESTS, fetchSuite, resolveAround, runMocha } = require('./files/suite');
 const diff = require('./files/differential');
 
 const LIB = path.join(__dirname, '../../../src/express/lib');
+
+/* What require('../../index.js') gives send.js and the layer (see above) */
+(() => {
+    const none = process.env.FILES_READFILE === 'none';
+    if (process.versions.bun && !none) return;
+    const index = path.join(LIB, '../../index.js');
+    const module = new Module(index);
+    module.filename = index;
+    module.loaded = true;
+    const uWS = require(path.join(LIB, '../../../dist/index.js'));
+    module.exports = none ? Object.create(uWS, { readFile: { value: undefined } }) : uWS;
+    require.cache[index] = module;
+})();
 const EXPRESS = require.resolve('express', { paths: [TESTS] });
 const REFERENCE = require.resolve('serve-static', { paths: [EXPRESS] });
 const VERSION = require(path.join(path.dirname(REFERENCE), 'package.json')).version;
@@ -124,23 +144,54 @@ async function differential() {
     process.on('unhandledRejection', (err) => errors.push(`unhandled rejection: ${err && err.stack}`));
     const rand = diff.random(seed);
     const tree = diff.makeTree(rand);
+    /* files of 1 byte, of 1 MB and around the 64 kB that send.js reads whole */
+    for (const [name, size] of [['one.txt', 1], ['limit-1.bin', 65535], ['limit.bin', 65536], ['limit+1.bin', 65537], ['onemb.bin', 1048576]]) {
+        const file = path.join(tree.root, name);
+        const bytes = Buffer.alloc(size);
+        for (let i = 0; i < size; i++) bytes[i] = (i * 31 + size) & 0xff;
+        fs.writeFileSync(file, bytes);
+        tree.entries.push({ name, file, dir: false, stat: fs.statSync(file) });
+    }
     const cases = [{ root: tree.root, options: {}, mount: '', host: 'express' }];
     while (cases.length < 120) cases.push(randomCase(rand, tree));
-    const express = require(EXPRESS);
-    const servers = [require(path.join(LIB, 'serve-static.js')), require(REFERENCE)].map((serveStatic) => {
-        const handlers = cases.map((c) => handler(serveStatic, express, c));
-        return http.createServer((req, res) => handlers[Number(req.headers['x-case']) || 0](req, res));
-    });
-    const ports = await Promise.all(servers.map(diff.listen));
-    const result = await diff.compareServers(ports, requests, 8, () => {
-        const i = rand.int(cases.length);
-        return diff.randomRequest(rand, tree, cases[i].mount, [['X-Case', i]]);
-    });
     const rounds = 10;
-    const leak = await diff.abortDownloads(ports, '/video.mp4', rounds);
-    for (const s of servers) s.close();
+    const total = { seed, requests: 0, statuses: {}, failed: 0, differences: [], aborts: 0, leak: null, errors };
+    for (const host of ['node:http', 'layer']) {
+        const servers = await Promise.all([require(path.join(LIB, 'serve-static.js')), require(REFERENCE)].map((serveStatic) => listen(host, serveStatic, cases)));
+        const ports = servers.map((s) => s.port);
+        const result = await diff.compareServers(ports, requests, 8, () => {
+            const i = rand.int(cases.length);
+            return diff.randomRequest(rand, tree, cases[i].mount, [['X-Case', i]]);
+        });
+        const leak = await diff.abortDownloads(ports, '/video.mp4', rounds);
+        for (const s of servers) s.close();
+        total.requests += requests;
+        for (const [status, n] of Object.entries(result.statuses)) total.statuses[status] = (total.statuses[status] || 0) + n;
+        total.failed += result.failed;
+        total.differences.push(...result.differences.map((d) => `${host} ${d}`));
+        total.aborts += rounds * 3 * ports.length;
+        if (leak) total.leak = `${total.leak ? total.leak + '; ' : ''}${host}: ${leak}`;
+    }
     diff.removeTree(tree);
-    return { seed, requests, statuses: result.statuses, failed: result.failed, differences: result.differences, aborts: rounds * 3 * ports.length, leak, errors };
+    return total;
+}
+
+/* The cases behind one server of node:http, Express applications for those in Express; or of the layer, applications
+ * of the layer for them, all behind one of the layer. Resolves to its port */
+function listen(host, serveStatic, cases) {
+    if (host === 'node:http') {
+        const express = require(EXPRESS);
+        const handlers = cases.map((c) => handler(serveStatic, express, c));
+        const server = http.createServer((req, res) => handlers[Number(req.headers['x-case']) || 0](req, res));
+        return diff.listen(server).then((port) => ({ port, close: () => server.close() }));
+    }
+    const express = require(path.join(LIB, '../index.js'));
+    const handlers = cases.map((c) => handler(serveStatic, express, c));
+    const app = express();
+    app.use((req, res, next) => handlers[Number(req.headers['x-case']) || 0](req, res, next));
+    return new Promise((resolve) => {
+        const server = app.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, close: () => server.close() }));
+    });
 }
 
 check('serve-static', __filename, {

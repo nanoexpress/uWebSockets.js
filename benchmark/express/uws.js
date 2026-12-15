@@ -28,6 +28,22 @@ function notFound(res, req) {
     .end(data.notFoundPage(req.getCaseSensitiveMethod(), req.getUrl()));
 }
 
+// a file of the static folder as express.static() and res.sendFile() answer it
+function sendStatic(res, req, name) {
+  const file = data.staticFile(data.staticDir, name, req.getHeader('if-none-match'));
+  if (file === null) {
+    notFound(res, req);
+    return;
+  }
+  if (file.body === null) res.writeStatus('304 Not Modified');
+  res.writeHeader('Accept-Ranges', 'bytes')
+    .writeHeader('Cache-Control', 'public, max-age=0')
+    .writeHeader('Last-Modified', file.lastModified)
+    .writeHeader('ETag', file.etag);
+  if (file.body === null) res.endWithoutBody();
+  else res.writeHeader('Content-Type', file.type).end(file.body);
+}
+
 const scenarios = {
   text(app) {
     app.get('/text', (res) => {
@@ -124,18 +140,25 @@ const scenarios = {
 
   static(app) {
     app.get('/static/*', (res, req) => {
-      const file = data.staticFile(data.staticDir, req.getUrl().slice('/static/'.length), req.getHeader('if-none-match'));
-      if (file === null) {
-        notFound(res, req);
-        return;
-      }
-      if (file.body === null) res.writeStatus('304 Not Modified');
-      res.writeHeader('Accept-Ranges', 'bytes')
-        .writeHeader('Cache-Control', 'public, max-age=0')
-        .writeHeader('Last-Modified', file.lastModified)
-        .writeHeader('ETag', file.etag);
-      if (file.body === null) res.endWithoutBody();
-      else res.writeHeader('Content-Type', file.type).end(file.body);
+      sendStatic(res, req, req.getUrl().slice('/static/'.length));
+    });
+  },
+
+  'static-304'(app) {
+    scenarios.static(app);
+  },
+
+  'static-64k'(app) {
+    scenarios.static(app);
+  },
+
+  'static-1m'(app) {
+    scenarios.static(app);
+  },
+
+  sendfile(app) {
+    app.get('/sendfile', (res, req) => {
+      sendStatic(res, req, data.staticName);
     });
   },
 

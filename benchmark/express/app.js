@@ -94,6 +94,24 @@ const scenarios = {
     app.use('/static', express.static(data.staticDir));
   },
 
+  'static-304'(app) {
+    app.use('/static', express.static(data.staticDir));
+  },
+
+  'static-64k'(app) {
+    app.use('/static', express.static(data.staticDir));
+  },
+
+  'static-1m'(app) {
+    app.use('/static', express.static(data.staticDir));
+  },
+
+  sendfile(app) {
+    app.get('/sendfile', (req, res) => {
+      res.sendFile(data.staticName, { root: data.staticDir });
+    });
+  },
+
   buffer(app) {
     app.get('/buffer', (req, res) => {
       res.send(data.buffer8k);

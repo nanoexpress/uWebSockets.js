@@ -43,12 +43,28 @@ const staticContent = (() => {
   return css.slice(0, 1023) + '\n';
 })();
 const staticTime = new Date('2026-01-01T00:00:00Z');
+// the weak ETag express.static gives it, as a client that has it sends it back in If-None-Match
+const staticTag = `W/"${Buffer.byteLength(staticContent).toString(16)}-${staticTime.getTime().toString(16)}"`;
+
+// larger files beside it: the largest that express.static reads whole with its stat (64 kB), and one it streams
+const sizedFiles = { 'file-64k.bin': 64 * 1024, 'file-1m.bin': 1024 * 1024 };
+
+function sizedContent(size) {
+  const bytes = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) bytes[i] = (i * 31 + 7) & 0xff;
+  return bytes;
+}
 
 function writeStaticFile() {
   const file = path.join(staticDir, staticName);
   fs.mkdirSync(staticDir, { recursive: true });
   if (!fs.existsSync(file) || fs.readFileSync(file, 'latin1') !== staticContent) fs.writeFileSync(file, staticContent);
   fs.utimesSync(file, staticTime, staticTime);
+  for (const [name, size] of Object.entries(sizedFiles)) {
+    const sized = path.join(staticDir, name);
+    if (!fs.existsSync(sized) || !fs.readFileSync(sized).equals(sizedContent(size))) fs.writeFileSync(sized, sizedContent(size));
+    fs.utimesSync(sized, staticTime, staticTime);
+  }
 }
 
 // the ETag Express puts on what res.send sends (etag, weak)
@@ -86,4 +102,4 @@ function staticFile(root, name, ifNoneMatch) {
   };
 }
 
-module.exports = { user, catalog, postBody, buffer8k, chunks, staticDir, staticName, writeStaticFile, weakEtag, notFoundPage, staticFile };
+module.exports = { user, catalog, postBody, buffer8k, chunks, staticDir, staticName, staticTag, writeStaticFile, weakEtag, notFoundPage, staticFile };

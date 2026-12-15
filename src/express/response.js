@@ -201,10 +201,13 @@ res.sendStatus = function sendStatus(statusCode) {
     return this.send(body);
 };
 
-/* Pipes the file stream of send into the response; callback(err) once, with ECONNABORTED or EISDIR as Express sets them */
+/* Pipes the file stream of send into the response; callback(err) once, with ECONNABORTED or EISDIR as Express sets them.
+ * The response finishing before the end of the file is an abort, but where send found the file and sent no stream
+ * (HEAD, 304, a file read whole). Express tells them apart by send's 'stream' event; this asks send (streaming), as
+ * send reads a file whole only where nobody listens to 'stream' */
 function sendfile(response, file, options, callback) {
     let done = false;
-    let streaming;
+    let found = false;
 
     const finish = (err) => {
         if (done) return;
@@ -222,17 +225,14 @@ function sendfile(response, file, options, callback) {
     file.on('end', () => finish());
     file.on('error', finish);
     file.on('file', () => {
-        streaming = false;
-    });
-    file.on('stream', () => {
-        streaming = true;
+        found = true;
     });
     onFinished(response, (err) => {
         if (err && err.code === 'ECONNRESET') return onaborted();
         if (err) return finish(err);
         if (done) return;
         setImmediate(() => {
-            if (streaming !== false && !done) {
+            if ((!found || file.streaming) && !done) {
                 onaborted();
                 return;
             }
