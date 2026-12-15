@@ -178,6 +178,14 @@ export interface HttpResponse {
     writeStatus(status: RecognizedString) : HttpResponse;
     /** Writes key and value to HTTP response.
      * See writeStatus and corking.
+     *
+     * With Content-Length or Transfer-Encoding the app frames the body itself, and uWS writes neither of them:
+     * what write, tryEnd and end give is sent as it is after a Content-Length, in chunks after a Transfer-Encoding
+     * (which is left out for an HTTP/1.0 request, see HttpRequest.isAncient).
+     *
+     * A response to HEAD, or with status 1xx, 204 or 304, has no body: what is given for it is not sent. end and tryEnd
+     * write the length of what they are given for HEAD, as the same response to GET would have it, unless write
+     * came first; for a status without a body they write none.
     */
     writeHeader(key: RecognizedString, value: RecognizedString) : HttpResponse;
     /** Enters or continues chunked encoding mode. Writes part of the response. End with zero length write. Returns true if no backpressure was added. */

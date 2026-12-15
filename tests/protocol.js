@@ -38,6 +38,13 @@ function uwsApp() {
 function answer(res, path, info, body) {
     switch (path) {
         case '/stream': res.write('one'); return res.end('two');
+        case '/te': res.writeHeader('Transfer-Encoding', 'chunked'); return res.end('hello');
+        case '/cl': res.writeHeader('Content-Length', '5'); return res.end('hello');
+        case '/cl-write': res.writeHeader('Content-Length', '5'); res.write('he'); return res.end('llo');
+        case '/204': res.writeStatus('204 No Content'); return res.end('ignored');
+        case '/304': res.writeStatus('304 Not Modified'); return res.end('ignored');
+        case '/304-length': res.writeStatus('304 Not Modified'); return res.endWithoutBody(1234);
+        case '/head-write': res.write('he'); return res.end('llo');
     }
     res.end(echo(...info, body));
 }
@@ -54,6 +61,13 @@ function nodeServer() {
             const respond = () => {
                 switch (path) {
                     case '/stream': res.write('one'); return res.end('two');
+                    case '/te': res.setHeader('Transfer-Encoding', 'chunked'); return res.end('hello');
+                    case '/cl': res.setHeader('Content-Length', '5'); return res.end('hello');
+                    case '/cl-write': res.setHeader('Content-Length', '5'); res.write('he'); return res.end('llo');
+                    case '/204': res.statusCode = 204; return res.end('ignored');
+                    case '/304': res.statusCode = 304; return res.end('ignored');
+                    case '/304-length': res.statusCode = 304; res.setHeader('Content-Length', '1234'); return res.end();
+                    case '/head-write': res.write('he'); return res.end('llo');
                 }
                 res.end(echo(req.method, url, path, req.httpVersion, req.headers.host, Buffer.concat(chunks).toString('latin1')));
             };
@@ -176,6 +190,23 @@ cases.push(
     ['Host with a URL', 'GET /echo HTTP/1.1\r\nHost: http://example.com\r\n\r\n', '200 open'],
     ['Host with spaces and , @ ? #', 'GET /echo HTTP/1.1\r\nHost: a b,c@d?e#f\r\n\r\n', '200 open'],
 );
+
+/* the framing of responses */
+cases.push(
+    ['Transfer-Encoding of the app', get('/te'), '200 open'],
+    ['Content-Length of the app', get('/cl'), '200 open'],
+    ['Content-Length of the app, then write', get('/cl-write'), '200 open'],
+    ['204 with a body', get('/204') + get('/echo'), '204 200 open'],
+    ['304 with a body', get('/304') + get('/echo'), '304 200 open'],
+    ['304 with the length of the 200', get('/304-length'), '304 open'],
+    ['HEAD', 'HEAD /echo HTTP/1.1\r\nHost: x\r\n\r\n' + get('/echo'), '200 200 open', 'the length of the body is said, as for GET (RFC 9110 9.3.2)'],
+    ['HEAD, written in parts', 'HEAD /head-write HTTP/1.1\r\nHost: x\r\n\r\n' + get('/echo'), '200 200 open'],
+    ['HEAD, Transfer-Encoding of the app', 'HEAD /te HTTP/1.1\r\nHost: x\r\n\r\n' + get('/echo'), '200 200 open'],
+    ['1.0 keep-alive, length set', get('/cl', 'Connection: keep-alive\r\n', '1.0'), '200 open'],
+    ['1.0 Transfer-Encoding of the app', get('/te', 'Connection: keep-alive\r\n', '1.0'), '200 open',
+        'HTTP/1.0 has no chunked coding: the header of the app is left out and the length is said; Node.js sends chunks'],
+);
+for (const name of ['1.0 keep-alive, length set', '1.0 Transfer-Encoding of the app']) notOnBun.set(name, 'closes the connection after any answer to HTTP/1.0');
 
 /* what stays refused */
 cases.push(
