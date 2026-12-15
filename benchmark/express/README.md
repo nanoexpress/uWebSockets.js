@@ -56,7 +56,8 @@ on each (without them, the first two cpus `run.js` may use). Servers run with `N
 
 ## Method
 
-- 100 keep-alive connections (`--connections`), one request in flight on each, no pipelining.
+- 100 keep-alive connections (`--connections`), one request in flight on each, no pipelining; at most 8 for
+  `static-32m`.
 - Every server first gets 3 s of load. Then 7 rounds (`--rounds`): in each, every subject gets 1 s of warm-up and
   3 s measured (`--warmup`, `--window`), the order of the subjects turning by one from a round to the next.
 - The generator parses every response (Content-Length, chunked, 304 without a body). Another status than the
@@ -71,7 +72,8 @@ on each (without them, the first two cpus `run.js` may use). Servers run with `N
 
 `scenarios.js` holds the requests (a browser's headers, plus what a scenario needs) and the headers `--check`
 compares, `data.js` the data. The floor answers the same without work the answer does not need: no ETag where the
-scenario does not show one (Express puts a weak ETag on every `res.send`), the middlewares as five calls.
+scenario does not show one (Express puts a weak ETag on every `res.send`), the middlewares as five calls. On Bun,
+which has no `respondWithFile`, it reads the large files too.
 
 | scenario | request | the application (`app.js`) | the floor (`uws.js`) |
 | --- | --- | --- | --- |
@@ -87,7 +89,9 @@ scenario does not show one (Express puts a weak ETag on every `res.send`), the m
 | static | GET /static/style.css | `express.static()` of a 1 kB file | `stat` and read per request, serve-static's headers |
 | static-304 | GET /static/style.css, with a matching If-None-Match | `express.static()`, answered 304 | `stat`, the weak ETag, 304 |
 | static-64k | GET /static/file-64k.bin | `express.static()` of a 64 kB file, the largest it reads whole | `stat` and read per request |
-| static-1m | GET /static/file-1m.bin | `express.static()` of a 1 MB file, streamed | `stat` and read per request |
+| static-1m | GET /static/file-1m.bin | `express.static()` of a 1 MB file, sent by the kernel | `stat`, `respondWithFile` |
+| static-32m | GET /static/file-32m.bin | `express.static()` of a 32 MB file, sent by the kernel | `stat`, `respondWithFile` |
+| static-range | GET /static/file-32m.bin, with a Range of 1 MB | `express.static()`, answered 206 | `stat`, `respondWithFile` |
 | sendfile | GET /sendfile | `res.sendFile()` of the 1 kB file | as static |
 | buffer | GET /buffer | `res.send()` of an 8 kB Buffer | `end(buffer)` |
 | conditional | GET /conditional, with a matching If-None-Match | `res.json()`, answered 304 | `JSON.stringify`, the weak ETag, 304 |

@@ -46,8 +46,11 @@ const staticTime = new Date('2026-01-01T00:00:00Z');
 // the weak ETag express.static gives it, as a client that has it sends it back in If-None-Match
 const staticTag = `W/"${Buffer.byteLength(staticContent).toString(16)}-${staticTime.getTime().toString(16)}"`;
 
-// larger files beside it: the largest that express.static reads whole with its stat (64 kB), and one it streams
-const sizedFiles = { 'file-64k.bin': 64 * 1024, 'file-1m.bin': 1024 * 1024 };
+// larger files beside it: the largest that express.static reads whole with its stat (64 kB), and two above that
+const WHOLE_MAX = 64 * 1024;
+const sizedFiles = { 'file-64k.bin': WHOLE_MAX, 'file-1m.bin': 1024 * 1024, 'file-32m.bin': 32 * 1024 * 1024 };
+// what is asked of the last one by the scenario with a range: a megabyte out of the middle
+const range = { start: 16e6, end: 16e6 + 1024 * 1024 - 1 };
 
 function sizedContent(size) {
   const bytes = Buffer.alloc(size);
@@ -85,21 +88,36 @@ function notFoundPage(method, url) {
 
 const staticTypes = { '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8' };
 
-// a file under root as express.static answers it: null where it answers 404, or the headers it sets and the body
-// (none when the request's validators match)
-function staticFile(root, name, ifNoneMatch) {
+// a file under root as express.static answers it: null where it answers 404, or the headers it sets and which bytes of
+// the file are the body (none of it when the request's validators match, which is fresh)
+function staticFile(root, name, ifNoneMatch, rangeHeader) {
   if (name.includes('..') || name.startsWith('.') || name.includes('/.')) return null;
   const file = path.join(root, decodeURIComponent(name));
   const stat = fs.statSync(file, { throwIfNoEntry: false });
   if (!stat || !stat.isFile()) return null;
   const mtime = stat.mtime;
   const etag = `W/"${stat.size.toString(16)}-${mtime.getTime().toString(16)}"`;
+  const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader) ?? [null, 0, stat.size - 1];
   return {
     etag,
     lastModified: mtime.toUTCString(),
     type: staticTypes[path.extname(file)] ?? 'application/octet-stream',
-    body: ifNoneMatch === etag ? null : fs.readFileSync(file),
+    fresh: ifNoneMatch === etag,
+    range: rangeHeader ? `bytes ${start}-${end}/${stat.size}` : null,
+    path: file,
+    start: Number(start),
+    length: end - start + 1,
   };
 }
 
-module.exports = { user, catalog, postBody, buffer8k, chunks, staticDir, staticName, staticTag, writeStaticFile, weakEtag, notFoundPage, staticFile };
+// those bytes, read at once
+function readStatic(file) {
+  if (file.range === null) return fs.readFileSync(file.path);
+  const bytes = Buffer.allocUnsafe(file.length);
+  const fd = fs.openSync(file.path);
+  fs.readSync(fd, bytes, 0, file.length, file.start);
+  fs.closeSync(fd);
+  return bytes;
+}
+
+module.exports = { user, catalog, postBody, buffer8k, chunks, staticDir, staticName, staticTag, WHOLE_MAX, range, writeStaticFile, weakEtag, notFoundPage, staticFile, readStatic };

@@ -18,6 +18,10 @@ that finds the end, close), a read stream and a pipe. A larger file, a HEAD requ
 get their stat from the same one trip and are then answered as before: streamed, or without a body. A response
 of Node's own, when the application is handed to `http.createServer()`, is answered exactly as before.
 
+Since then the kernel sends the larger files, where nobody looks at the stream:
+[express-sendfile.md](express-sendfile.md). What this file says of them, and its numbers for more than 64 kB, are of
+the stream, which still sends them on Windows and under Bun.
+
 On Node 26 a 1 kB file through `express.static()` takes 88.45 µs of CPU per request instead of 180.45, and
 through `res.sendFile()` 101.45 instead of 200.19; a 64 kB file 144.74 instead of 229.69; a 304 64.90 instead of
 80.43. Node 24 and 22 gain about as much. Files over 64 kB cost what they did.
@@ -283,7 +287,8 @@ Reading 1 MB whole nearly doubles the throughput and halves the CPU, and the ser
 with the number of responses in flight, which the application does not control. The slow clients' megabytes
 mostly sit in the kernel's socket buffers, which is why that column moves less.
 
-The limit stays at 64 kB; a larger one is the owner's choice.
+The limit stays at 64 kB; a larger one was the owner's choice, and is no gain any more where the kernel sends what is
+above it.
 
 ## Large files: the stream stays
 
@@ -433,8 +438,8 @@ after; Node 26, CPU µs per request (median, min–max), static 1 kB unless said
 - **Files over 64 kB** are streamed as before: a trip per 64 kB, a read stream, `write()` per chunk. The pump
   above, with the descriptor closed when the response closes, is about 10 % at 1 MB; one below the layer's
   `write()`, on uWS's `tryEnd()` and `onWritable()`, may be more. Reading them whole is about half the CPU (see
-  the size table) for memory per response; sending them from the addon (`sendfile(2)` or reads into the
-  socket's buffer, the head from send's headers) would keep both low. Not built.
+  the size table) for memory per response. Sending them with `sendfile(2)` keeps both low, and is built since:
+  [express-sendfile.md](express-sendfile.md).
 - **Bun** has the same steps as before in its fs, a trip each; there only the answer in one piece is new.
   Not measured.
 

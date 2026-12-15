@@ -9,7 +9,7 @@ const data = require('./data');
 
 // a file of the static folder as express.static() and res.sendFile() answer it
 function sendStatic(request, response, name) {
-  const file = data.staticFile(data.staticDir, name, request.headers['if-none-match']);
+  const file = data.staticFile(data.staticDir, name, request.headers['if-none-match'], request.headers.range);
   if (file === null) {
     notFound(request, response);
     return;
@@ -18,11 +18,12 @@ function sendStatic(request, response, name) {
   response.header('Cache-Control', 'public, max-age=0');
   response.header('Last-Modified', file.lastModified);
   response.header('ETag', file.etag);
-  if (file.body === null) {
+  if (file.fresh) {
     response.status(304).send();
   } else {
+    if (file.range !== null) response.status(206).header('Content-Range', file.range);
     response.header('Content-Type', file.type);
-    response.send(file.body);
+    response.send(data.readStatic(file));
   }
 }
 
@@ -123,6 +124,14 @@ const scenarios = {
   },
 
   'static-1m'(server) {
+    scenarios.static(server);
+  },
+
+  'static-32m'(server) {
+    scenarios.static(server);
+  },
+
+  'static-range'(server) {
     scenarios.static(server);
   },
 

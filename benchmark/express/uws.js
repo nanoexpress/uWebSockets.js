@@ -30,18 +30,25 @@ function notFound(res, req) {
 
 // a file of the static folder as express.static() and res.sendFile() answer it
 function sendStatic(res, req, name) {
-  const file = data.staticFile(data.staticDir, name, req.getHeader('if-none-match'));
+  const file = data.staticFile(data.staticDir, name, req.getHeader('if-none-match'), req.getHeader('range'));
   if (file === null) {
     notFound(res, req);
     return;
   }
-  if (file.body === null) res.writeStatus('304 Not Modified');
+  if (file.fresh) res.writeStatus('304 Not Modified');
+  else if (file.range !== null) res.writeStatus('206 Partial Content').writeHeader('Content-Range', file.range);
   res.writeHeader('Accept-Ranges', 'bytes')
     .writeHeader('Cache-Control', 'public, max-age=0')
     .writeHeader('Last-Modified', file.lastModified)
     .writeHeader('ETag', file.etag);
-  if (file.body === null) res.endWithoutBody();
-  else res.writeHeader('Content-Type', file.type).end(file.body);
+  if (file.fresh) {
+    res.endWithoutBody();
+    return;
+  }
+  res.writeHeader('Content-Type', file.type);
+  // the kernel sends what is large (not on Bun, where it is read too)
+  if (file.length > data.WHOLE_MAX && res.respondWithFile) res.respondWithFile(undefined, undefined, file.path, file.start, file.length, false, () => {});
+  else res.end(data.readStatic(file));
 }
 
 const scenarios = {
@@ -153,6 +160,14 @@ const scenarios = {
   },
 
   'static-1m'(app) {
+    scenarios.static(app);
+  },
+
+  'static-32m'(app) {
+    scenarios.static(app);
+  },
+
+  'static-range'(app) {
     scenarios.static(app);
   },
 

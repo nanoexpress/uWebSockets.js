@@ -1,7 +1,8 @@
 'use strict';
 
 // The scenarios: the request each one sends, the status it is answered with, and the response headers that have
-// to be the same for every subject, with the status and the body. The routes are in app.js, uws.js and hyper.js.
+// to be the same for every subject, with the status and the body. connections is the most of them that ask at the
+// same time, where the 100 of run.js are too many. The routes are in app.js, uws.js and hyper.js.
 
 const data = require('./data');
 
@@ -69,6 +70,21 @@ const scenarios = [
     what: 'a 1 MB file through express.static()',
     path: '/static/file-1m.bin',
     compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
+  {
+    name: 'static-32m',
+    what: 'a 32 MB file through express.static(), 8 connections',
+    path: '/static/file-32m.bin',
+    connections: 8,
+    compare: ['content-type', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
+  },
+  {
+    name: 'static-range',
+    what: '1 MB out of the middle of the 32 MB file through express.static()',
+    path: '/static/file-32m.bin',
+    headers: [`Range: bytes=${data.range.start}-${data.range.end}`],
+    status: 206,
+    compare: ['content-type', 'content-range', 'etag', 'last-modified', 'cache-control', 'accept-ranges'],
   },
   {
     name: 'sendfile',

@@ -219,6 +219,8 @@ async function startServer(o, subject, scenario, { cpu, control = false } = {}) 
   };
 }
 
+const connectionsOf = (o, scenario) => Math.min(o.connections, scenario.connections ?? o.connections);
+
 function requestFile(o, scenario) {
   fs.mkdirSync(o.dir, { recursive: true });
   const file = path.join(o.dir, `${scenario.name}.http`);
@@ -230,7 +232,7 @@ function requestFile(o, scenario) {
 // window starts
 function load(o, server, scenario, { file, client, warmup = o.warmup, window = o.window, onWindow }) {
   return new Promise((resolve, reject) => {
-    const args = [o.connections, HOST, server.port, file, scenario.status, Math.round(warmup * 1000), Math.round(window * 1000), server.pid, client.join(',')].map(String);
+    const args = [connectionsOf(o, scenario), HOST, server.port, file, scenario.status, Math.round(warmup * 1000), Math.round(window * 1000), server.pid, client.join(',')].map(String);
     const child = spawn('taskset', ['-c', client.join(','), GENERATOR, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     children.add(child);
     let output = '';
@@ -416,7 +418,7 @@ async function piece(o, scenario, arms, file) {
       target: o.target,
       targetHash: targetHash(o),
       date: new Date().toISOString(),
-      connections: o.connections,
+      connections: connectionsOf(o, scenario),
       warmup: o.warmup,
       window: o.window,
       rounds: o.rounds,
@@ -618,7 +620,7 @@ async function profilePiece(o, scenario, dir) {
   data.writeStaticFile();
   const request = requestFile(o, scenario);
   fs.mkdirSync(dir, { recursive: true });
-  const summary = { scenario: scenario.name, engine: o.engineName, target: o.target, targetHash: targetHash(o), date: new Date().toISOString(), connections: o.connections, subjects: {} };
+  const summary = { scenario: scenario.name, engine: o.engineName, target: o.target, targetHash: targetHash(o), date: new Date().toISOString(), connections: connectionsOf(o, scenario), subjects: {} };
   for (const subject of o.subjects) {
     const server = await startServer(o, subject, scenario, { cpu: layout.server, control: true });
     try {

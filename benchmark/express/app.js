@@ -106,6 +106,14 @@ const scenarios = {
     app.use('/static', express.static(data.staticDir));
   },
 
+  'static-32m'(app) {
+    app.use('/static', express.static(data.staticDir));
+  },
+
+  'static-range'(app) {
+    app.use('/static', express.static(data.staticDir));
+  },
+
   sendfile(app) {
     app.get('/sendfile', (req, res) => {
       res.sendFile(data.staticName, { root: data.staticDir });
