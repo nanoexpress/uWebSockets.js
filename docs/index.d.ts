@@ -89,6 +89,8 @@ export interface WebSocket<UserData> {
     /** Gracefully closes this WebSocket. Immediately calls the close handler.
      * A WebSocket close message is sent with code and shortMessage, and
      * messages already passed to send() are delivered before the close.
+     *
+     * A code that a close frame may not carry (below 1000, 1004 to 1006, 1015 to 2999, 5000 and above) is left out: the frame then has none.
      */
     end(code?: number, shortMessage?: RecognizedString) : void;
 
@@ -196,10 +198,12 @@ export interface HttpResponse {
     beginWrite() : HttpResponse;
     /** Ends this response by copying the contents of body. */
     end(body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
-    /** Ends this response without a body. An undefined reportedContentLength writes no Content-Length. */
+    /** Ends this response without a body. An undefined reportedContentLength writes no Content-Length; any other that is no
+     * whole number from 0 to 2^53 - 1 throws a RangeError. */
     endWithoutBody(reportedContentLength?: number, closeConnection?: boolean) : HttpResponse;
     /** Ends this response, or tries to, by streaming appropriately sized chunks of body. Use in conjunction with onWritable. Returns tuple [ok, hasResponded].
-     * An empty chunk ends nothing. */
+     * totalSize is a whole number from 0 to 2^53 - 1, anything else throws a RangeError. Undefined or 0 makes the chunk the
+     * whole body. An empty chunk ends nothing. */
     tryEnd(fullBodyOrChunk: RecognizedString, totalSize: number) : [boolean, boolean];
 
     /** Writes the whole response in one call, corked: the status ("200 OK" when undefined), the header lines
@@ -271,7 +275,8 @@ export interface HttpResponse {
     /** collectBody is a helper function making optimal use of the new onDataV2.
      * It allows efficient and easy collection of smallish HTTP request body data into RAM.
      * It accumulates all data chunks and calls handler with the complete body as an ArrayBuffer once all data has arrived.
-     * If the total body size exceeds maxSize bytes, handler is called with null instead. */
+     * If the total body size exceeds maxSize bytes, handler is called with null instead. A maxSize below 0, or NaN,
+     * throws a RangeError; Infinity is no limit. */
     collectBody(maxSize: number, handler: (fullBody: ArrayBuffer | null) => void) : HttpResponse;
 
     /** Handler for reading HTTP request body data. V2.
@@ -381,7 +386,7 @@ export interface WebSocketBehavior<UserData> {
     /** Maximum number of minutes a WebSocket may be connected before being closed by the server. 0 disables the feature. Valid values are 0 and 1-239. */
     maxLifetime?: number;
     /** Maximum amount of seconds that may pass without sending or getting a message. Connection is closed if this timeout passes. Resolution (granularity) for timeouts are typically 4 seconds, rounded to closest.
-     * Disable by using 0. Defaults to 120.
+     * Disable by using 0. Defaults to 120. Valid values are 0 and 8 to 960; others throw a RangeError.
      */
     idleTimeout?: number;
     /** What permessage-deflate compression to use. uWS.DISABLED, uWS.SHARED_COMPRESSOR or any of the uWS.DEDICATED_COMPRESSOR_xxxKB. Defaults to uWS.DISABLED. */

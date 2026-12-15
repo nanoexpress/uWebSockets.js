@@ -121,9 +121,18 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_collectBody(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
+        /* Infinity is no limit. Read first: a valueOf may end the response */
+        double maxSizeNumber;
+        if (!args[0]->NumberValue(isolate->GetCurrentContext()).To(&maxSizeNumber)) {
+            return;
+        }
+        if (!(maxSizeNumber >= 0)) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, "uWS.HttpResponse.collectBody: the maximum size must be a number from 0 up.", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        size_t maxSize = maxSizeNumber < (double) SIZE_MAX ? (size_t) maxSizeNumber : SIZE_MAX;
         auto *res = getHttpResponse<SSL>(args);
         if (res) {
-            size_t maxSize = (size_t) args[0]->NumberValue(isolate->GetCurrentContext()).ToChecked();
 
             /* This thing perfectly fits in with unique_function, and will Reset on destructor */
             NoexceptPersistent<Function> p(isolate, Local<Function>::Cast(args[1]));
@@ -387,13 +396,17 @@ struct HttpResponseWrapper {
     /* Takes number, bool. An undefined length is none, so that a response without a body can still close */
     template <int SSL>
     static void res_endWithoutBody(const FunctionCallbackInfo<Value> &args) {
+        /* Read first: a valueOf may end the response */
+        std::optional<size_t> reportedContentLength;
+        if (!args[0]->IsUndefined()) {
+            uint64_t length;
+            if (!toLength(args, args[0], length, "uWS.HttpResponse.endWithoutBody: the reported content length must be a whole number from 0 to 2^53 - 1.")) {
+                return;
+            }
+            reportedContentLength = length;
+        }
         auto *res = getHttpResponse<SSL>(args);
         if (res) {
-            std::optional<size_t> reportedContentLength;
-            if (args.Length() >= 1 && !args[0]->IsUndefined()) {
-                reportedContentLength = (size_t) args[0]->NumberValue(args.GetIsolate()->GetCurrentContext()).ToChecked();
-            }
-
             bool closeConnection = false;
             if (args.Length() >= 2) {
                 closeConnection = args[1]->BooleanValue(args.GetIsolate());
@@ -644,16 +657,17 @@ struct HttpResponseWrapper {
     template <int PROTOCOL>
     static void res_tryEnd(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
+        /* None (undefined, as when left out) is 0: this chunk is all of the body. Read first: a valueOf
+         * may end the response, or change the buffer of the data */
+        uint64_t totalSize = 0;
+        if (!args[1]->IsUndefined() && !toLength(args, args[1], totalSize, "uWS.HttpResponse.tryEnd: the total size must be a whole number from 0 to 2^53 - 1.")) {
+            return;
+        }
         auto *res = getHttpResponse<PROTOCOL>(args);
         if (res) {
             NativeString<true> data(args.GetIsolate(), args[0]);
             if (data.isInvalid(args)) {
                 return;
-            }
-
-            size_t totalSize = 0;
-            if (args.Length() > 1) {
-                totalSize = (size_t) args[1]->NumberValue(isolate->GetCurrentContext()).ToChecked();
             }
 
             assumeCorked();

@@ -161,7 +161,10 @@ void uWS_arm(const FunctionCallbackInfo<Value> &args) {
 
     /* integer */
 
-    uint32_t ms = Local<Integer>::Cast(args[0])->Value();
+    uint32_t ms;
+    if (!args[0]->Uint32Value(args.GetIsolate()->GetCurrentContext()).To(&ms)) {
+        return;
+    }
 
 
     //unsigned int timer = setTimeout_(nullptr, 1000);
@@ -182,7 +185,10 @@ void uWS_clearTimeout(const FunctionCallbackInfo<Value> &args) {
 
     /* Integer */
 
-    uint32_t timer = Local<Integer>::Cast(args[0])->Value();
+    uint32_t timer;
+    if (!args[0]->Uint32Value(args.GetIsolate()->GetCurrentContext()).To(&timer)) {
+        return;
+    }
 
     //clearTimeout_(timer);
 
@@ -295,12 +301,16 @@ void uWS_getInteger(const FunctionCallbackInfo<Value> &args) {
 }
 
 void uWS_setInteger(const FunctionCallbackInfo<Value> &args) {
+    /* Read before the key is taken: a valueOf may change the buffer it is a view of */
+    uint32_t value;
+    if (!args[1]->Uint32Value(args.GetIsolate()->GetCurrentContext()).To(&value)) {
+        return;
+    }
+
     NativeString key(args.GetIsolate(), args[0]);
     if (key.isInvalid(args)) {
         return;
     }
-
-    uint32_t value = Local<Integer>::Cast(args[1])->Value();
 
     NativeString collection(args.GetIsolate(), args[2]);
     if (collection.isInvalid(args)) {
@@ -311,12 +321,16 @@ void uWS_setInteger(const FunctionCallbackInfo<Value> &args) {
 }
 
 void uWS_incInteger(const FunctionCallbackInfo<Value> &args) {
+    /* Read before the key is taken: a valueOf may change the buffer it is a view of */
+    uint32_t change;
+    if (!args[1]->Uint32Value(args.GetIsolate()->GetCurrentContext()).To(&change)) {
+        return;
+    }
+
     NativeString key(args.GetIsolate(), args[0]);
     if (key.isInvalid(args)) {
         return;
     }
-
-    uint32_t change = Local<Integer>::Cast(args[1])->Value();
 
     NativeString collection(args.GetIsolate(), args[2]);
     if (collection.isInvalid(args)) {

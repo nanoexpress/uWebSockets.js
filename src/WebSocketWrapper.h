@@ -121,12 +121,18 @@ struct WebSocketWrapper {
     template <bool SSL>
     static void uWS_WebSocket_end(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
+        /* Read first: a valueOf may close the WebSocket */
+        uint32_t code = 0;
+        if (args.Length() >= 1 && !args[0]->Uint32Value(isolate->GetCurrentContext()).To(&code)) {
+            return;
+        }
+        /* RFC 6455 7.4: a code that may not be sent (below 1000, 1004 to 1006, 1015 to 2999, from 5000) is left
+         * out, as uWS leaves out 1005 and 1006: the close frame then has none */
+        if (code < 1000 || (code >= 1004 && code <= 1006) || (code >= 1015 && code <= 2999) || code >= 5000) {
+            code = 0;
+        }
         auto *ws = getWebSocket<SSL>(args);
         if (ws) {
-            int code = 0;
-            if (args.Length() >= 1) {
-                code = args[0]->Uint32Value(isolate->GetCurrentContext()).ToChecked();
-            }
 
             NativeString<true> message(args.GetIsolate(), args[1]);
             if (message.isInvalid(args)) {

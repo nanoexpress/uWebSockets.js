@@ -221,6 +221,22 @@ static inline bool missingArguments(int length, const FunctionCallbackInfo<Value
     return false;
 }
 
+/* A length, an offset or a count: a number, or what converts to one, that is whole and from 0 to 2^53 - 1.
+ * Anything else throws a RangeError; what does not convert (a BigInt, a Symbol) throws its TypeError.
+ * Returns false when it threw */
+static inline bool toLength(const FunctionCallbackInfo<Value> &args, Local<Value> value, uint64_t &length, const char *message) {
+    double number;
+    if (!value->NumberValue(args.GetIsolate()->GetCurrentContext()).To(&number)) {
+        return false;
+    }
+    if (!(number >= 0 && number <= 9007199254740991.0 && number == (double) (uint64_t) number)) {
+        args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(args.GetIsolate(), message, NewStringType::kNormal).ToLocalChecked())));
+        return false;
+    }
+    length = (uint64_t) number;
+    return true;
+}
+
 struct Callback {
     bool invalid = false;
     NoexceptPersistent<Function> f;

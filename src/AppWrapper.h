@@ -322,6 +322,23 @@ void uWS_App_use(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* Reads a number of the behavior of ws() as an int32, unless it is undefined. False when its getter or its
+ * conversion threw: ws() then throws that, with nothing registered */
+static inline bool readBehaviorNumber(Isolate *isolate, MaybeLocal<Value> maybeValue, std::optional<int32_t> &number) {
+    Local<Value> value;
+    if (!maybeValue.ToLocal(&value)) {
+        return false;
+    }
+    if (!value->IsUndefined()) {
+        int32_t converted;
+        if (!value->Int32Value(isolate->GetCurrentContext()).To(&converted)) {
+            return false;
+        }
+        number = converted;
+    }
+    return true;
+}
+
 /* uWS.App.ws('/pattern', behavior) */
 template <typename APP>
 void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
@@ -357,48 +374,82 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     /* Get the behavior object */
     if (args.Length() == 2) {
         Local<Object> behaviorObject = Local<Object>::Cast(args[1]);
+        std::optional<int32_t> number;
 
         /* maxPayloadLength or default */
         MaybeLocal<Value> maybeMaxPayloadLength = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "maxPayloadLength", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeMaxPayloadLength.IsEmpty() && !maybeMaxPayloadLength.ToLocalChecked()->IsUndefined()) {
-            behavior.maxPayloadLength = maybeMaxPayloadLength.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeMaxPayloadLength, number)) {
+            return;
+        }
+        if (number) {
+            behavior.maxPayloadLength = *number;
+            number.reset();
         }
 
         /* idleTimeout or default */
         MaybeLocal<Value> maybeIdleTimeout = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "idleTimeout", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeIdleTimeout.IsEmpty() && !maybeIdleTimeout.ToLocalChecked()->IsUndefined()) {
-            behavior.idleTimeout = maybeIdleTimeout.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeIdleTimeout, number)) {
+            return;
+        }
+        if (number) {
+            /* uWS ends the process on any other */
+            if (*number && (*number < 8 || *number > 960)) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, "uWS.App.ws: idleTimeout must be 0, or from 8 to 960 seconds.", NewStringType::kNormal).ToLocalChecked())));
+                return;
+            }
+            behavior.idleTimeout = *number;
+            number.reset();
         }
 
         /* maxLifetime or default */
         MaybeLocal<Value> maybeMaxLifetime = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "maxLifetime", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeMaxLifetime.IsEmpty() && !maybeMaxLifetime.ToLocalChecked()->IsUndefined()) {
+        if (!readBehaviorNumber(isolate, maybeMaxLifetime, number)) {
+            return;
+        }
+        if (number) {
             /* Cap at 239 to avoid modulo wraparound in uSockets (240 % 240 == 0 == current timestamp, causing immediate timeout), and ensure non-negative */
-            behavior.maxLifetime = std::max(0, std::min<int>(maybeMaxLifetime.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked(), 239));
+            behavior.maxLifetime = std::max(0, std::min<int>(*number, 239));
+            number.reset();
         }
 
         /* closeOnBackpressureLimit or default */
         MaybeLocal<Value> maybeCloseOnBackpressureLimit = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "closeOnBackpressureLimit", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeCloseOnBackpressureLimit.IsEmpty() && !maybeCloseOnBackpressureLimit.ToLocalChecked()->IsUndefined()) {
-            behavior.closeOnBackpressureLimit = maybeCloseOnBackpressureLimit.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeCloseOnBackpressureLimit, number)) {
+            return;
+        }
+        if (number) {
+            behavior.closeOnBackpressureLimit = *number;
+            number.reset();
         }
 
         /* sendPingsAutomatically or default */
         MaybeLocal<Value> maybeSendPingsAutomatically = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "sendPingsAutomatically", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeSendPingsAutomatically.IsEmpty() && !maybeSendPingsAutomatically.ToLocalChecked()->IsUndefined()) {
-            behavior.sendPingsAutomatically = maybeSendPingsAutomatically.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeSendPingsAutomatically, number)) {
+            return;
+        }
+        if (number) {
+            behavior.sendPingsAutomatically = *number;
+            number.reset();
         }
 
         /* Compression or default, map from 0, 1, 2 to disabled, shared, dedicated. This is actually the enum */
         MaybeLocal<Value> maybeCompression = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "compression", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeCompression.IsEmpty() && !maybeCompression.ToLocalChecked()->IsUndefined()) {
-            behavior.compression = (uWS::CompressOptions) maybeCompression.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeCompression, number)) {
+            return;
+        }
+        if (number) {
+            behavior.compression = (uWS::CompressOptions) *number;
+            number.reset();
         }
 
         /* maxBackpressure or default */
         MaybeLocal<Value> maybeMaxBackpressure = behaviorObject->Get(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "maxBackpressure", NewStringType::kNormal).ToLocalChecked());
-        if (!maybeMaxBackpressure.IsEmpty() && !maybeMaxBackpressure.ToLocalChecked()->IsUndefined()) {
-            behavior.maxBackpressure = maybeMaxBackpressure.ToLocalChecked()->Int32Value(isolate->GetCurrentContext()).ToChecked();
+        if (!readBehaviorNumber(isolate, maybeMaxBackpressure, number)) {
+            return;
+        }
+        if (number) {
+            behavior.maxBackpressure = *number;
+            number.reset();
         }
 
         /* Upgrade */
@@ -903,7 +954,11 @@ void uWS_App_listen(const FunctionCallbackInfo<Value> &args) {
     /* Port, options are in the middle, if present */
     std::vector<int> numbers;
     for (int i = firstNumber; i < args.Length() - 1; i++) {
-        numbers.push_back(args[i]->Uint32Value(args.GetIsolate()->GetCurrentContext()).ToChecked());
+        uint32_t number;
+        if (!args[i]->Uint32Value(args.GetIsolate()->GetCurrentContext()).To(&number)) {
+            return;
+        }
+        numbers.push_back(number);
     }
 
     /* We only use the most complete overload */

@@ -303,11 +303,13 @@ struct HttpRequestWrapper {
             /* Either an integer index or string name */
             std::string_view parameter;
             if (args[0]->IsUint32()) {
-                /* The usual index is read without the conversion a number in general needs */
-                parameter = req->getParameter((int) Local<Uint32>::Cast(args[0])->Value());
+                /* The usual index is read without the conversion a number in general needs. One past what
+                 * getParameter(unsigned short) takes has none, where it would wrap around */
+                uint32_t index = Local<Uint32>::Cast(args[0])->Value();
+                parameter = index <= 0xffff ? req->getParameter((unsigned short) index) : std::string_view();
             } else if (args[0]->IsNumber()) {
-                int index = args[0]->Uint32Value(isolate->GetCurrentContext()).ToChecked();
-                parameter = req->getParameter(index);
+                uint32_t index = args[0]->Uint32Value(isolate->GetCurrentContext()).FromMaybe(0);
+                parameter = index <= 0xffff ? req->getParameter((unsigned short) index) : std::string_view();
             } else {
                 if (!withKey(args, [&](std::string_view name) {
                     parameter = req->getParameter(name);
