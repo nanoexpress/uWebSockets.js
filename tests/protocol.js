@@ -67,6 +67,8 @@ const H = 'Host: x\r\n';
 const get = (path, more = '', version = '1.1') => `GET ${path} HTTP/${version}\r\n${H}${more}\r\n`;
 const post = (path, more, body) => `POST ${path} HTTP/1.1\r\n${H}${more}\r\n${body}`;
 const chunked = (body, path = '/echo') => post(path, 'Transfer-Encoding: chunked\r\n', body);
+const headers = (n) => Array.from({ length: n }, (_, i) => `x${i}: ${i}\r\n`).join('');
+const sized = (total) => { const start = `GET /echo HTTP/1.1\r\n${H}X: `; return start + 'v'.repeat(total - start.length - 4) + '\r\n\r\n'; };
 
 /* The cases: [name, the request (or its parts, sent one by one), what is answered: the status codes ("200*3" for three) and
  * "open" or "closed", and why, where uWS differs from Node.js on purpose] */
@@ -126,6 +128,21 @@ notOnBun.set('1.0 keep-alive, length known', 'closes the connection after any an
 notOnBun.set('1.0 chunked request body', 'answers 400');
 notOnBun.set('1.0 Expect: 100-continue', 'sends 100 Continue to HTTP/1.0');
 for (const name of ['HTTP/1.2', 'HTTP/2.0']) notOnBun.set(name, 'answers 505');
+
+/* the size of the head */
+cases.push(
+    ['head of 16384 bytes', sized(16384), '200 open'],
+    ['head of 16400 bytes', sized(16400), '431 closed', 'uWS counts every byte of the head, Node.js only the URL, the names and the values'],
+    ['head of 16420 bytes', sized(16420), '431 closed'],
+    ['head of 70000 bytes', sized(70000), '431 closed'],
+    ['URL of 16000 bytes', get('/' + 'u'.repeat(16000)), '200 open'],
+    ['URL of 17000 bytes', get('/' + 'u'.repeat(17000)), '431 closed'],
+    ['1000 headers', get('/echo', headers(999)), '200 open'],
+    ['1001 headers', get('/echo', headers(1000)), '431 closed'],
+    ['Host behind 900 headers', `GET /echo HTTP/1.1\r\n${headers(900)}${H}\r\n`, '200 open'],
+    ['head over the limit in pieces', [`GET /echo HTTP/1.1\r\n${H}X: `, 'v'.repeat(9000), 'v'.repeat(9000), '\r\n\r\n'], '431 closed'],
+);
+for (const name of ['1000 headers', 'Host behind 900 headers']) notOnBun.set(name, 'answers 431');
 
 /* what stays refused */
 cases.push(

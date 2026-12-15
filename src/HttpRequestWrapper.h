@@ -222,13 +222,23 @@ struct HttpRequestWrapper {
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
             HeaderNames *names = (HeaderNames *) Local<External>::Cast(args.Data())->Value();
-            Local<Value> elements[2 * UWS_HTTP_MAX_HEADERS_COUNT];
-            size_t length = 0;
-            for (auto p : *req) {
-                elements[length++] = names->get(isolate, p.first);
-                elements[length++] = String::NewFromOneByte(isolate, (const uint8_t *) p.second.data(), NewStringType::kNormal, (int) p.second.length()).ToLocalChecked();
+            auto newValue = [isolate](std::string_view value) {
+                return String::NewFromOneByte(isolate, (const uint8_t *) value.data(), NewStringType::kNormal, (int) value.length()).ToLocalChecked();
+            };
+            /* Room for what requests have: the headers of a rare one with more are added one by one */
+            Local<Value> elements[200];
+            uint32_t length = 0;
+            auto header = req->begin();
+            for (; length < 200 && header != req->end(); ++header) {
+                elements[length++] = names->get(isolate, (*header).first);
+                elements[length++] = newValue((*header).second);
             }
-            args.GetReturnValue().Set(Array::New(isolate, elements, length));
+            Local<Array> headers = Array::New(isolate, elements, length);
+            for (Local<Context> context = isolate->GetCurrentContext(); header != req->end(); ++header) {
+                headers->Set(context, length++, names->get(isolate, (*header).first)).Check();
+                headers->Set(context, length++, newValue((*header).second)).Check();
+            }
+            args.GetReturnValue().Set(headers);
         }
     }
 

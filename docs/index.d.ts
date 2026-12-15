@@ -645,9 +645,14 @@ export var DEDICATED_DECOMPRESSOR: CompressOptions;
  * These can be set in the process environment before starting the server.
  */
 export namespace EnvironmentVariables {
-    /** Maximum total byte size of HTTP request headers. This is a runtime env variable. Default: 4096. */
+    /** Maximum size in bytes of the head of an HTTP request: the request line and the headers, all bytes of them. A
+     * larger one is answered with 431 and the connection closed. A connection holds no more than this of a head that
+     * is still coming in. This is a runtime env variable. Default: 16384, which is that of Node.js (--max-http-header-size,
+     * which counts only the URL and the names and values of the headers). */
     const UWS_HTTP_MAX_HEADERS_SIZE: string | undefined;
-    /** Maximum number of HTTP request headers. This is a compile-time define, not a runtime env variable. Default: 100. */
+    /** Maximum number of HTTP request headers. A request with more is answered with 431 and the connection closed. This is
+     * a compile-time define, not a runtime env variable. Default: 1000, which is what Node.js takes (its
+     * server.maxHeadersCount of 2000 counts names and values). */
     const UWS_HTTP_MAX_HEADERS_COUNT: string | undefined;
 }
 
