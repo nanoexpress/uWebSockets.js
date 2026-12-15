@@ -213,6 +213,73 @@ function checkTags() {
     }
 }
 
+/* respondWithETag(): the bytes of respond() with the line of the tag that etag() makes, the last of the
+ * lines, in every case the new rules of the core tell apart (no body to HEAD, 204, 304, HTTP/1.0 with and
+ * without keep-alive, a length or chunked among the lines, a request behind it), and the tag returned */
+const TAGGED_HEADS = [['200 OK', ''], ['201 Created', 'Content-Type: text/plain\r\nX-A: 1\r\n'], ['204 No Content', ''],
+    ['304 Not Modified', 'X-B: 2\r\n'], ['200 OK', 'Content-Length: 5\r\n'], ['200 OK', 'Transfer-Encoding: chunked\r\n'],
+    ['200 OK', 'Connection: close\r\n']];
+const TAGGED_BODIES = ['', BODY, 'café ☃', 'x'.repeat(70000), Buffer.from('bytes'), new Uint8Array([1, 2, 3])];
+let taggedMissing = false;
+let taggedReturned = true;
+app.any('/tagged', (res, req) => {
+    const [kind, head, body, weak, close] = req.getQuery().split(',').map(Number);
+    const [status, lines] = TAGGED_HEADS[head];
+    const data = TAGGED_BODIES[body];
+    const tag = uWS.etag(data, weak === 1);
+    if (kind === 1 && typeof res.respondWithETag === 'function') {
+        if (res.respondWithETag(status, lines, data, weak === 1, close === 1) !== tag) taggedReturned = false;
+    } else {
+        if (kind === 1) taggedMissing = true;
+        res.respond(status, lines + 'ETag: ' + tag + '\r\n', data, close === 1);
+    }
+});
+app.get('/after', (res) => {
+    res.end('after');
+});
+
+/* The bytes of a request on its own connection, with a request that closes it behind */
+function exchange(text) {
+    return new Promise((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => socket.end(text + 'GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'));
+        const chunks = [];
+        const timer = setTimeout(() => socket.destroy(), 3000);
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('close', () => {
+            clearTimeout(timer);
+            resolve(Buffer.concat(chunks).toString('latin1').replace(/\r\nDate: [^\r]*/g, ''));
+        });
+        socket.on('error', reject);
+    });
+}
+
+async function checkTagged() {
+    let cases = 0;
+    let differences = 0;
+    for (const method of ['GET', 'HEAD']) {
+        for (const [version, fields] of [['HTTP/1.1', ''], ['HTTP/1.0', ''], ['HTTP/1.0', 'Connection: keep-alive\r\n']]) {
+            for (let head = 0; head < TAGGED_HEADS.length; head++) {
+                for (let body = 0; body < TAGGED_BODIES.length; body++) {
+                    for (const weak of [0, 1]) {
+                        for (const close of [0, 1]) {
+                            const query = `${head},${body},${weak},${close}`;
+                            const [one, two] = await Promise.all([1, 2].map((kind) =>
+                                exchange(`${method} /tagged?${kind},${query} ${version}\r\nHost: localhost\r\n${fields}\r\n`)));
+                            cases++;
+                            if (one !== two && ++differences <= 5) {
+                                console.error(`respondWithETag ${method} ${version} ${JSON.stringify(fields)} ${query}:\n  ${JSON.stringify(one.slice(0, 300))}\n  ${JSON.stringify(two.slice(0, 300))}`);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!bun) check('respondWithETag is there', taggedMissing, false);
+    check(`respondWithETag: the bytes of respond() with the tag, ${cases} cases`, differences, 0);
+    check('respondWithETag: returns the tag of etag()', taggedReturned, true);
+}
+
 app.listen(port, async (token) => {
     if (!token) {
         console.error('Test failed: cannot listen');
@@ -322,6 +389,8 @@ app.listen(port, async (token) => {
         check('endWithoutBody without a length, closing: Connection: close', r.field('connection').join(','), 'close');
         check('endWithoutBody without a length, closing: closed', r.closed, true);
     }
+
+    await checkTagged();
 
     uWS.us_listen_socket_close(token);
     if (failures) {

@@ -23,6 +23,11 @@ using namespace v8;
 
 thread_local int insideCorkCallback = 0;
 
+/* The entity tag Express gives a body, as uWS.etag returns it (addon.cpp), into tag, which has room for
+ * ENTITY_TAG_MAX bytes. Returns its length */
+static constexpr size_t ENTITY_TAG_MAX = 2 + 1 + 16 + 1 + 29;
+size_t entityTag(std::string_view data, bool weak, char *tag);
+
 /* PROTOCOL is 0 = TCP, 1 = TLS, 2 = QUIC, 3 = CACHE */
 
 #include <unordered_set>
@@ -602,6 +607,21 @@ struct HttpResponseWrapper {
             return {bytes.data() + statusLength, linesLength};
         }
 
+        /* Adds the line "<name>: <value>\r\n" behind the lines read */
+        void appendLine(std::string_view name, std::string_view value) {
+            size_t end = statusLength + linesLength;
+            size_t length = name.length() + 2 + value.length() + 2;
+            if (end + length > bytes.size()) {
+                bytes.resize(std::max(bytes.size() * 2, end + length));
+            }
+            char *line = bytes.data() + end;
+            memcpy(line, name.data(), name.length());
+            memcpy(line + name.length(), ": ", 2);
+            memcpy(line + name.length() + 2, value.data(), value.length());
+            memcpy(line + length - 2, "\r\n", 2);
+            linesLength += length;
+        }
+
         /* Writes what read() read. When the connection is to close after the response it says so with
          * Connection: close, unless the lines have a Connection field already: uWS does not say it when the
          * request asked for the close, which is said then too, as Node.js does (RFC 9112 9.6) */
@@ -697,13 +717,21 @@ struct HttpResponseWrapper {
         bool closeConnection = args.Length() > 3 && args[3]->BooleanValue(isolate);
 
         invalidateResObject(args);
+        writeResponse<SSL>(res, head, hasBody, body.getString(), closeConnection);
+
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* What respond() and respondWithETag() write, corked: the head read, then the body, or none */
+    template <int SSL>
+    static void writeResponse(uWS::HttpResponse<SSL != 0> *res, Head *head, bool hasBody, std::string_view body, bool closeConnection) {
         struct Response {
             uWS::HttpResponse<SSL != 0> *res;
             Head *head;
             bool hasBody;
             std::string_view body;
             bool closeConnection;
-        } response = {res, head, hasBody, body.getString(), closeConnection};
+        } response = {res, head, hasBody, body, closeConnection};
         res->cork([r = &response]() {
             r->head->write(r->res, r->closeConnection);
             if (r->hasBody) {
@@ -712,8 +740,34 @@ struct HttpResponseWrapper {
                 r->res->endWithoutBody(std::nullopt, r->closeConnection);
             }
         });
+    }
 
-        args.GetReturnValue().Set(args.This());
+    /* Takes status, header lines, body, weak and closeConnection: respond() with the ETag of the body, as
+     * uWS.etag(body, weak) makes it, as the last of the header lines. The body is read once, for the tag and
+     * for the response. Returns the tag */
+    template <int SSL>
+    static void res_respondWithETag(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+
+        /* NativeString takes undefined for nothing, which is no body to tag */
+        NativeString<true> body(isolate, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2]);
+        if (body.isInvalid(args)) {
+            return;
+        }
+        char tag[ENTITY_TAG_MAX];
+        size_t tagLength = entityTag(body.getString(), args[3]->BooleanValue(isolate), tag);
+        head->appendLine("ETag", {tag, tagLength});
+        bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
+
+        invalidateResObject(args);
+        writeResponse<SSL>(res, head, true, body.getString(), closeConnection);
+
+        args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
     }
 
     /* Takes status, header lines and closeConnection; the status and the lines may be undefined. Writes
@@ -1022,6 +1076,7 @@ struct HttpResponseWrapper {
             /* QUIC has a lot of functions unimplemented */
             if constexpr (SSL != 2) {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithETag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithETag<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitDate", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitDate<SSL>, Local<Value>(), signature));

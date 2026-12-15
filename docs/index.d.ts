@@ -238,6 +238,11 @@ export interface HttpResponse {
      * the head is written.
     */
     respond(status?: RecognizedString, headerLines?: RecognizedString, body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
+    /** respond with the entity tag of the body, as etag(body, weak) makes it, written as the last of the header lines
+     * ("ETag: <tag>\r\n"), and returns that tag. The body is read once, for the tag and for the response, where etag
+     * and respond read it twice. See respond.
+    */
+    respondWithETag(status: RecognizedString | undefined, headerLines: RecognizedString | undefined, body: RecognizedString, weak?: boolean, closeConnection?: boolean) : string;
     /** Writes the status and the header lines of a response whose body follows by write, tryEnd or end, as respond
      * writes them. With closeConnection, the connection is closed once that body is sent, whatever ends it.
      * See writeStatus and corking.

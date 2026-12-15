@@ -208,6 +208,12 @@ const sequences = [
     ['write, writeHeader, end', 'ab', (res) => { res.write('a'); res.writeHeader('x-late', 'y'); res.end('b'); }],
     ['write, writeHead, end', 'ab', (res) => { res.write('a'); res.writeHead('404 Not Found', 'x-late: y\r\n'); res.end('b'); }],
     ['write, respond', 'ab', (res) => { res.write('a'); res.respond('404 Not Found', 'x-late: y\r\n', 'b'); }],
+    /* the adapter for Bun has no respondWithETag yet */
+    ['write, respondWithETag', 'ab', (res) => {
+        res.write('a');
+        if (typeof res.respondWithETag === 'function') res.respondWithETag('404 Not Found', 'x-late: y\r\n', 'b', true);
+        else res.end('b');
+    }],
     ['tryEnd("ab", 10), write, end', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.write('cdefghij'); res.end(); }],
     ['tryEnd("ab", 10), writeHeader, tryEnd', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.writeHeader('x-late', 'y'); res.tryEnd('cdefghij', 10); }],
     ['tryEnd("ab", 10), end of 8', 'abcdefghij', (res) => { res.tryEnd('ab', 10); res.end('cdefghij'); }],
@@ -301,6 +307,8 @@ function children() {
     inChild('res.collectBody(1024, 5) throws a TypeError', inHandler('res.collectBody(1024, 5);'), 'TypeError');
     inChild('res.cork(5) throws a TypeError', inHandler('res.cork(5);'), 'TypeError');
     inChild('end taken off res throws a TypeError', inHandler('const { end } = res; end("x");'), 'TypeError');
+    inChild('respondWithETag taken off res throws a TypeError', inHandler('const { respondWithETag } = res; respondWithETag("200 OK", "", "x");'), 'TypeError');
+    inChild('res.respondWithETag without a body throws', inHandler('res.respondWithETag("200 OK", "");'), 'Error');
     inChild('res.end called on req throws a TypeError', inHandler('res.end.call(req, "x");'), 'TypeError');
     inChild('req.forEach(5) throws a TypeError', inHandler('req.forEach(5);'), 'TypeError');
     inChild('a total whose valueOf throws: tryEnd throws it', inHandler('res.tryEnd("abc", { valueOf() { throw new SyntaxError(); } });'), 'SyntaxError');
