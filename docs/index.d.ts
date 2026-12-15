@@ -31,8 +31,8 @@ declare function express(): express.core.Express;
 
 declare namespace express {
 
-/** Native type representing a raw uSockets struct us_listen_socket_t.
- * Careful with this one, it is entirely unchecked and native so invalid usage will blow up.
+/** Native type standing for a raw uSockets struct us_listen_socket_t, as listen gives it. Once the listen socket
+ * is closed, by us_listen_socket_close or by app.close(), it stands for none: closing it again does nothing.
  */
 export interface us_listen_socket {
 
@@ -495,10 +495,10 @@ export function App(options?: AppOptions) : TemplatedApp;
 /** Constructs an SSL app. See App. */
 export function SSLApp(options: AppOptions) : TemplatedApp;
 
-/** Closes a uSockets listen socket. */
+/** Closes a uSockets listen socket. One that is closed already is left as it is. */
 export function us_listen_socket_close(listenSocket: us_listen_socket) : void;
 
-/** Gets local port of socket (or listenSocket) or -1. */
+/** Gets local port of socket (or listenSocket) or -1, also for a listen socket that is closed. */
 export function us_socket_local_port(socket: us_socket | us_listen_socket) : number;
 
 export interface MultipartField {

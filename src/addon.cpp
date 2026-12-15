@@ -216,7 +216,11 @@ void uWS_us_listen_socket_close(const FunctionCallbackInfo<Value> &args) {
     if (invalidSocket(args, "us_listen_socket_close must be passed the listen socket given by listen.")) {
         return;
     }
-    us_listen_socket_close(0, (struct us_listen_socket_t *) External::Cast(*args[0])->Value());
+    /* One that is closed already is let be */
+    if (us_listen_socket_t *listenSocket = ListenSockets::ofThread().find(args[0])) {
+        ListenSockets::ofThread().remove(args[0]);
+        us_listen_socket_close(0, listenSocket);
+    }
 }
 
 void uWS_us_socket_local_port(const FunctionCallbackInfo<Value> &args) {
@@ -224,8 +228,8 @@ void uWS_us_socket_local_port(const FunctionCallbackInfo<Value> &args) {
     if (invalidSocket(args, "us_socket_local_port must be passed a socket or listen socket.")) {
         return;
     }
-    int port = us_socket_local_port(0, (struct us_socket_t *) External::Cast(*args[0])->Value());
-    args.GetReturnValue().Set(port);
+    us_listen_socket_t *listenSocket = ListenSockets::ofThread().find(args[0]);
+    args.GetReturnValue().Set(listenSocket ? us_socket_local_port(0, (struct us_socket_t *) listenSocket) : -1);
 }
 
 /* Temporary KV store (doesn't belong here) */

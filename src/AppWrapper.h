@@ -17,6 +17,7 @@
 
 #include "App.h"
 #include <tuple>
+#include <unordered_map>
 #include <v8.h>
 #include "Utilities.h"
 using namespace v8;
@@ -787,11 +788,50 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* The listen sockets that JavaScript has, by a number given to each instead of their address: one that is closed,
+ * by us_listen_socket_close or by app.close(), is taken out, so that its number does nothing once the socket is
+ * freed, also when another socket gets its memory then */
+struct ListenSockets {
+    struct Open {
+        us_listen_socket_t *socket;
+        void *app;
+    };
+    std::unordered_map<uintptr_t, Open> open;
+    uintptr_t last = 0;
+
+    static ListenSockets &ofThread() {
+        static thread_local ListenSockets listenSockets;
+        return listenSockets;
+    }
+
+    Local<Value> add(Isolate *isolate, us_listen_socket_t *socket, void *app) {
+        open[++last] = {socket, app};
+        return External::New(isolate, (void *) last);
+    }
+
+    /* The socket of a value from add, or nullptr when it is closed */
+    us_listen_socket_t *find(Local<Value> value) {
+        auto it = open.find((uintptr_t) Local<External>::Cast(value)->Value());
+        return it == open.end() ? nullptr : it->second.socket;
+    }
+
+    void remove(Local<Value> value) {
+        open.erase((uintptr_t) Local<External>::Cast(value)->Value());
+    }
+
+    void removeOf(void *app) {
+        for (auto it = open.begin(); it != open.end(); ) {
+            it = it->second.app == app ? open.erase(it) : std::next(it);
+        }
+    }
+};
+
 template <typename APP>
 void uWS_App_close(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
     app->close();
+    ListenSockets::ofThread().removeOf(app);
     args.GetReturnValue().Set(args.This());
 }
 
@@ -809,9 +849,9 @@ void uWS_App_listen_unix(const FunctionCallbackInfo<Value> &args) {
     /* integer options is first (not implemented) */
 
     /* Callback is first */
-    auto cb = [&args, isolate](auto *token) {
+    auto cb = [&args, isolate, app](auto *token) {
         /* Return a false boolean if listen failed */
-        Local<Value> argv[] = {token ? Local<Value>::Cast(External::New(isolate, token)) : Local<Value>::Cast(Boolean::New(isolate, false))};
+        Local<Value> argv[] = {token ? ListenSockets::ofThread().add(isolate, token, app) : Local<Value>::Cast(Boolean::New(isolate, false))};
         /* Immediate call cannot be CallJS */
         Local<Function>::Cast(args[0])->Call(isolate->GetCurrentContext(), isolate->GetCurrentContext()->Global(), 1, argv).IsEmpty();
     };
@@ -841,9 +881,9 @@ void uWS_App_listen(const FunctionCallbackInfo<Value> &args) {
     }
 
     /* Callback is last */
-    auto cb = [&args, isolate](auto *token) {
+    auto cb = [&args, isolate, app](auto *token) {
         /* Return a false boolean if listen failed */
-        Local<Value> argv[] = {token ? Local<Value>::Cast(External::New(isolate, token)) : Local<Value>::Cast(Boolean::New(isolate, false))};
+        Local<Value> argv[] = {token ? ListenSockets::ofThread().add(isolate, token, app) : Local<Value>::Cast(Boolean::New(isolate, false))};
         /* Immediate call cannot be CallJS */
         Local<Function>::Cast(args[args.Length() - 1])->Call(isolate->GetCurrentContext(), isolate->GetCurrentContext()->Global(), 1, argv).IsEmpty();
     };

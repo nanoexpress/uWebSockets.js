@@ -91,6 +91,8 @@ const sized = (total) => { const start = `GET /echo HTTP/1.1\r\n${H}X: `; return
 const cases = [];
 /* What Bun.serve answers otherwise, for the cases that do not hold there */
 const notOnBun = new Map();
+/* Checks of what is not a request: [name, a function of the uWS app that gives what failed] */
+const checks = [];
 
 /* the end of a request */
 cases.push(
@@ -208,6 +210,30 @@ cases.push(
 );
 for (const name of ['1.0 keep-alive, length set', '1.0 Transfer-Encoding of the app']) notOnBun.set(name, 'closes the connection after any answer to HTTP/1.0');
 
+/* the raw API: a listen socket closed twice, after a turn of the loop, and after its app was closed; an HTTP/3 app
+ * without the options it does not need */
+checks.push(['a listen socket closed twice', ({ app }) => new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => {
+    uWS.us_listen_socket_close(token);
+    uWS.us_listen_socket_close(token);
+    setImmediate(() => {
+        uWS.us_listen_socket_close(token);
+        resolve(uWS.us_socket_local_port(token) === -1 ? '' : '  it still has a port');
+    });
+}))]);
+notOnBun.set('a listen socket closed twice', 'src/bun.js gives the port of a server that was stopped');
+checks.push(['a listen socket closed after its app', () => {
+    const app = uWS.App();
+    return new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => {
+        app.close();
+        setImmediate(() => {
+            uWS.us_listen_socket_close(token);
+            resolve('');
+        });
+    }));
+}]);
+checks.push(['an HTTP/3 app without the options it does not need', () => (typeof uWS.H3App() === 'object' ? '' : '  no app')]);
+notOnBun.set('an HTTP/3 app without the options it does not need', 'src/bun.js has no H3App');
+
 /* what stays refused */
 cases.push(
     ['Transfer-Encoding not ending with chunked', post('/echo', 'Transfer-Encoding: chunked, gzip\r\n', 'abc'), '400 closed'],
@@ -287,6 +313,13 @@ async function main() {
             if (ok) same++;
             report(name, ok, `  node:http ${JSON.stringify(tidy(n.data).slice(0, 400))} ${n.closed ? 'closed' : 'open'}\n  uWS       ${JSON.stringify(tidy(u.data).slice(0, 400))} ${u.closed ? 'closed' : 'open'}`);
         }));
+    }
+
+    for (const [name, check] of checks) {
+        if (isBun && notOnBun.has(name)) continue;
+        const failed = await check({ app });
+        checked++;
+        report(name, !failed, failed);
     }
 
     app.close();
