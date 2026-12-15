@@ -3,8 +3,8 @@
 One file per area. Each says what was changed, why that is faster, how it was measured, what was tried and
 dropped, and how it was checked that behaviour stayed the same.
 
-The `combined-*` files, `json.md` and the `express-*` files describe the code as it is in the tree, measured
-together: start there.
+The `combined-*` files, `json.md`, `http-protocol.md` and the `express-*` files describe the code as it is in the
+tree, measured together: start there.
 The area files are the separate explorations the combined code was made from. Each ends with an "As combined"
 section that says where the tree differs from its text.
 
@@ -16,6 +16,7 @@ section that says where the tree differs from its text.
 | [combined-addon.md](combined-addon.md) | The V8 bindings of the Node addon (`src/*.h`) on Node 22, 24 and 26 | Server CPU per request: −4 % to −11 % for hello world, −27 % to −30 % when all headers are read into an object, −26 % for a non-ASCII JSON response on Node 26. Lists the three cases that got slower. |
 | [combined-bun.md](combined-bun.md) | The Bun adapter (`src/bun.js`) | Server CPU per request on Bun 1.4.5: −9 % for a realistic application, −19 % for a matched parameter route, −17 % for `getQuery(key)`, −30 % for the remote address. Also lists every difference between the adapter and the addon. |
 | [json.md](json.md) | `json.validate`, `json.compile`, `json.get` (`src/Json.h` on stage 1 of simdjson, `src/json.js` for Bun) | `validate` is 1.5 to 10.8 times as fast as `JSON.parse` of the same bytes. Says when each function pays and when `JSON.parse` stays faster, and why no serializer ships. |
+| [http-protocol.md](http-protocol.md) | The HTTP/1.1 core against Node's HTTP server (`uWebSockets/src`), in ten items | HTTP/1.0, heads up to 16 KiB and 1000 headers, pipelining, absolute URLs and any Host are answered as Node answers them. Requests are framed as Node frames them and checked before the handler, and answers a client does not read no longer pile up. 169–170 of 202 compatibility scenarios pass (164–165 before). A pipelined GET costs 0.5 % (clang) to 1.6 % (gcc) more instructions; server CPU stays within noise. |
 | [express-request-path.md](express-request-path.md) | How the Express layer (`src/express/`) takes a request in: `req.getHeaders()`, `req.getFullUrl()`, `req.getBody()` in the addon and the Bun adapter, and the layer on top of them | Instructions per request of the layer on Node 26: −6.6 % for hello world, −11.2 % with seven browser headers of which three are read, −22.5 % for a JSON POST through `express.json()`. Raw uWS requests cost the same. Header values are Latin-1, as `node:http` gives them. |
 | [express-response-path.md](express-response-path.md) | How a response of the Express layer reaches uWS: `res.respond()`, `res.writeHead()`, `res.writeInterim()`, `res.omitDate()`, `uWS.etag()` | The layer's CPU per request on Node 26: −24 % for a text response, −29 % for JSON, −37 % for a 404. 45 of 52 response heads are the bytes Express sends, line for line (none before). Static files and 100 kB of JSON did not change. |
 | [express-router.md](express-router.md) | Routing in the Express layer (`src/express/router*.js`): from `router.handle()` to the handler of a route, `next()` between layers, mounted routers, parameters | `router.handle()` on Node 26: a static route 431 → 154 ns, the last of 50 routes 3,406 → 171 ns, a pass-through middleware 118 → 41 ns, a miss 253 → 44 ns. End to end the scenario with 50 routes loses 13 % of its CPU per request; text, middleware and params stay inside the noise in CPU time and lose 3–7 % of their instructions, a 404 is unchanged. Three edge cases with a double `next()` inside a route differ from `router` 2.3.0 and are listed. |
