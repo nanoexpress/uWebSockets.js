@@ -218,6 +218,11 @@ class Listener extends EventEmitter {
     /* Called for each connection that closes after close(): 'close' waits for the requests here, not for connections */
     _emitCloseIfDrained() {}
 
+    /* 'request' when the application is not its one listener */
+    _emitRequest(req, res) {
+        this.emit('request', req, res);
+    }
+
     _closeConnections() {
         this._closing = false;
         /* a turn of the loop, for uWS to send what it holds */

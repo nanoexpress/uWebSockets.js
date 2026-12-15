@@ -29,6 +29,10 @@ class Server extends Listener {
     constructor(app) {
         super();
         this._app = app;
+        /* the application is a listener of 'request', as of node:http's server, and nearly always the only one: then
+         * it is called without the cost of emit(), see _serve(). Null while the server closes */
+        this._direct = app;
+        this.on('request', app);
         /* the last app the application was added to as the catch-all route */
         this._routed = null;
         this._requests = 0;
@@ -129,9 +133,10 @@ class Server extends Listener {
         try {
             if (!get && method !== 'HEAD' && unexpected(req)) {
                 this._expectation(req, res);
-            } else {
+            } else if (this._events.request === this._direct) {
                 app(req, res);
-                if (this._events.request !== undefined) this.emit('request', req, res);
+            } else {
+                this._emitRequest(req, res);
             }
         } finally {
             setCurrent(null);

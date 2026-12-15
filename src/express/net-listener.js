@@ -128,11 +128,8 @@ class Listener extends net.Server {
         if (this._handle !== null) {
             this._closing = true;
             this._left = 0;
-            const app = this._app;
-            this._app = Object.setPrototypeOf((req, res) => {
-                res.setHeader('Connection', 'close');
-                app(req, res);
-            }, app);
+            /* each request goes through _emitRequest() from now on */
+            this._direct = null;
             this._closeConnections();
         }
         return super.close(callback);
@@ -141,8 +138,15 @@ class Listener extends net.Server {
     _stopClosing() {
         if (!this._closing) return;
         this._closing = false;
-        this._app = Object.getPrototypeOf(this._app);
+        this._direct = this._app;
         clearInterval(this._sweep);
+    }
+
+    /* 'request' when the application is not its one listener, and while the server closes: what is answered then
+     * says that it is the last on its connection, as node:http's does */
+    _emitRequest(req, res) {
+        if (this._closing) res.setHeader('Connection', 'close');
+        this.emit('request', req, res);
     }
 
     /* Nothing is in flight: the connections are idle from now on */
