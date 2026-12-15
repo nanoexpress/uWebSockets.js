@@ -133,7 +133,9 @@ export interface WebSocket<UserData> {
      */
     getRemoteAddress() : ArrayBuffer;
 
-    /** Returns the remote IP address as text. See RecognizedString. */
+    /** Returns the remote IP address as text. See RecognizedString. From open on, it is the one res has in upgrade.
+     * IPv6 is written in full, eight groups of four hex digits; an IPv4 client of a listen on both IPv4 and IPv6 as its
+     * IPv4-mapped IPv6 address (0000:0000:0000:0000:0000:ffff:7f00:0001 for 127.0.0.1). */
     getRemoteAddressAsText() : ArrayBuffer;
 
     /** Returns the remote port number. */
@@ -298,7 +300,7 @@ export interface HttpResponse {
     /** Returns the remote IP address in binary format (4 or 16 bytes). */
     getRemoteAddress() : ArrayBuffer;
 
-    /** Returns the remote IP address as text. */
+    /** Returns the remote IP address as text, written as WebSocket.getRemoteAddressAsText writes it. */
     getRemoteAddressAsText() : ArrayBuffer;
 
     /** Returns the remote port number. */
