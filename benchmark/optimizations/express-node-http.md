@@ -7,6 +7,9 @@ responses of the layer are uWS's, so an application given to a server of Node th
 application's call (`docs/index.d.ts`); `tests/express/node-server.js`, the switch `--node-http` of
 `tests/express/run.js` and of `tests/express/compat/run.js`, two type tests.
 
+Since then the package serves this way by itself where its addon does not load: see "Where the addon does not load"
+(`src/index.js`, `src/json.js`, `tests/express/no-addon.js` and the switch `--no-addon`).
+
 Engines: Node 26.15, 24.23 and 22.23; Bun 1.4.5 for behaviour. Performance measured on `c1aa8cc5` (submodule
 `1ebb4ea`) with this change, release build, Node 26; the checks ran on the tree as it is here.
 
@@ -120,6 +123,67 @@ Node 26, 100 connections, 7 interleaved rounds:
 Through node:http the package is Express's API on Node's server, about 15 % faster than Express there, because the
 router and the response code are the layer's. The server is the larger part of the cost: `app.listen()` serves the
 same application at about 2.4 times the requests per second, with 40 % of the CPU time per request.
+
+## Where the addon does not load
+
+The addon is built for Node.js 22, 24 and 26, on Linux with glibc, macOS and Windows, and on x64 for a processor with
+AVX2. Anywhere else `require()` of the package threw. An application whose `express` is this package did not start
+then: not on Alpine, whose libc is musl, not on Node.js 23 or 25, not on an older processor. Now the package loads
+there, and is Express on node:http: `app.listen()` is `http.createServer(app).listen(...)`, as Express's is, and
+returns that server. Its requests are served as this file says, at the speed of the table above and not at uWS's.
+
+The loader of `src/index.js` no longer throws. What it exports without the addon:
+
+- the Express API, unchanged;
+- a method under `Symbol.for('uWS.nodeHttpServer')`, from which `app.listen()` takes its server when it is there: one
+  property read for each `listen()`, nothing for a request;
+- the uWS API under its names. What needs the addon throws when it is called, with the text `require()` threw before
+  and "Its Express API works without the addon, served by node:http.": `App()`, `SSLApp()`, `H3App()`,
+  `us_listen_socket_close()`, the store of the addon and its timers, and `app.listen(uwsApp, ...)`. The rest works:
+  `etag()` (on `node:crypto`, the same tags as the addon's), `getParts()` and `readFile()` (those of `src/bun.js`,
+  loaded when first called, as loading them costs 55 to 100 ms), the JSON functions (`src/json.js`, in JavaScript as
+  under Bun), `DeclarativeResponse` and the constants.
+
+The first `app.listen()` of a process emits one warning, with the code `UWS_NO_ADDON` and the reason, read from what
+the loader said: no binary for this Node.js, platform and architecture; musl libc; a processor without AVX2; or a
+binary that does not load. `node --disable-warning=UWS_NO_ADDON` silences it. It comes once in a process, whatever
+copies of the package it loads (an override of `express` beside a dependency on the package gives two).
+
+A processor without AVX2 is found by `dlopen`, with glibc 2.33 and later, which refuses the addon: that is the case
+above, and x64 containers on Apple's processors are such machines. Where `dlopen` does not look (an older glibc that
+still loads the addon, macOS on x64), the addon's own check ends the process with one line that says what is missing,
+as before: its code is compiled for AVX2, and cannot go on (`tests/processor.js` has both).
+
+Checked with `--no-addon` of `tests/express/run.js` and `tests/express/compat/run.js`, which makes `process.dlopen`
+throw in the processes of the tests, as on a system without a binary, and with `tests/express/no-addon.js`, which has
+what those do not see, each case in a process of its own: with the addon; a loader that fails as on musl (and a
+second copy of the package), as on a processor without AVX2, as on an older glibc (through ESM); no binary at all;
+the warning disabled.
+
+| | Node 26 | Node 24 | Node 22 |
+| --- | --- | --- | --- |
+| Express's tests (`run.js --no-addon`) | 1261 / 1261 | 1261 / 1261 | 1261 / 1261 |
+| The harness (`compat/run.js --no-addon`), `known.js` not applied | 207 / 207 | 207 / 207 | 207 / 207 |
+| The same over TLS (`--no-addon --tls`) | 207 / 207 | | |
+| `tests/express/no-addon.js`: 152 checks | pass | pass | pass |
+
+On musl itself, with the loader and the libraries of Alpine 3.25 and the builds of Node.js 22.23, 24.23 and 26.15 for
+musl: Express's tests pass 1261 of 1261 through node:http and the harness finds no difference in its scenarios, with
+and without TLS, on all three. Of the versions of Node.js that have no binary, 25.9 serves with all of Express's tests
+and all scenarios passing, and 23.11 serves with all of Express's tests passing (the harness itself does not run
+there). On Node.js 20.20, 117 of Express's tests fail, all with files: the layer needs Node.js 22.
+
+Where the addon loads, nothing was measured. `require()` takes 4.14 ms (3.50–4.98) before and 4.16 (3.77–5.12) with
+the change on Node 26, 3.10 and 3.14 on Node 22, medians of 41 interleaved rounds; the first response and the requests
+per second differ within the spread too. Without the addon `require()` takes 1.4 ms.
+
+**gcompat.** On Alpine with gcompat installed, which lends musl the names of glibc, the binary for glibc is loaded
+and the process dies with SIGSEGV inside `dlopen`, on Node.js 22, 24 and 26, before this change and with it. No
+JavaScript can catch that. Without gcompat the package serves as above. A binary for musl, or a look for musl before
+the binary is loaded (0.08 to 0.3 ms at the first `require()`), would end it. Neither is built.
+
+Not checked: macOS, Windows and arm64; a real processor without AVX2 and a real older glibc, both simulated with the
+message glibc gives; an Alpine container, as Alpine's loader and libraries ran on this machine's kernel.
 
 ## Tried and dropped
 
