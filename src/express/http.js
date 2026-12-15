@@ -817,11 +817,61 @@ function headLength(res) {
  * no Content-Length, and the fields of the application go as it set them; with one, uWS writes its
  * length. The connection closes as for writeHead() */
 function respond(res, uws, body) {
-    if (res._utf8Head === true) {
+    if (tagging !== NOT_TAGGING) {
+        respondTagged(res, uws, body);
+    } else if (res._utf8Head === true) {
         uws.respond(utf8(statusLine(res)), utf8(headerLines(res, uws, body !== undefined)), body, closesConnection(res));
     } else {
         uws.respond(statusLine(res), headerLines(res, uws, body !== undefined), body, closesConnection(res));
     }
+}
+
+/* res.send() can leave the ETag of Express to uWS, which makes it of the body as it writes it, in the call that
+ * sends the response: the body is written once, whatever its length. Only for a response of uWS that goes out
+ * whole, in one respond() with a body, and that nothing sees go: end() and writeHead() as they are, and no
+ * conditional request, whose freshness needs the tag before the status is chosen. Bun has no respondWithETag */
+const NOT_TAGGING = 0;
+const WEAK_TAG = 1;
+const STRONG_TAG = 2;
+let tagging = NOT_TAGGING;
+
+function sendsTagged(res) {
+    const uws = res._uws;
+    const req = res.req;
+    const code = res.statusCode;
+    if (uws === undefined || typeof uws.respondWithETag !== 'function' || res._aborted || res._uwsDone) return false;
+    if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead) return false;
+    if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
+    if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) return false;
+    /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
+    if (req === undefined || res._forHead || req.method === 'HEAD') return false;
+    /* req.fresh reads the request's fields for GET (or HEAD) with 2xx only, false else */
+    if (req.method !== 'GET' || code > 299) return true;
+    const headers = req.headers;
+    return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
+}
+
+/* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
+function endTagged(res, chunk, encoding, weak) {
+    if (!sendsTagged(res)) return false;
+    tagging = weak ? WEAK_TAG : STRONG_TAG;
+    try {
+        res.end(chunk, encoding);
+    } finally {
+        tagging = NOT_TAGGING;
+    }
+    return true;
+}
+
+/* The tag is the last of the fields, as res.set() would have put it */
+function respondTagged(res, uws, body) {
+    const weak = tagging === WEAK_TAG;
+    tagging = NOT_TAGGING;
+    const tag = res._utf8Head === true
+        ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res))
+        : uws.respondWithETag(statusLine(res), headerLines(res, uws, true), body, weak, closesConnection(res));
+    res._headers.etag = tag;
+    res._headerNames.etag = 'ETag';
 }
 
 /* The length of the body as the application declared it, -1 for none. A Transfer-Encoding from the
@@ -1682,4 +1732,5 @@ module.exports = {
     setCurrent,
     setIdleTimeout,
     linkNodeHttp,
+    endTagged,
 };

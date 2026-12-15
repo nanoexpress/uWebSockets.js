@@ -11,7 +11,7 @@ const statuses = require('./lib/statuses');
 const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
-const { ServerResponse } = require('./http');
+const { ServerResponse, endTagged } = require('./http');
 
 /* What few responses use is loaded on first use: send for files, the cookie modules and the deprecations of
  * res.redirect() here, content-disposition and http-errors where they are called */
@@ -129,6 +129,9 @@ res.send = function send(body) {
         /* Content-Length and Transfer-Encoding do not go together */
         if (!this.get('Transfer-Encoding')) this.set('Content-Length', len);
     }
+
+    /* or uWS makes it as it sends the body, where nothing can tell (see endTagged) */
+    if (builtInETag && len !== undefined && endTagged(this, chunk, encoding, etagFn === weakETag)) return this;
 
     if (generateETag && len !== undefined) {
         const tag = builtInETag ? etag(chunk, etagFn === weakETag ? WEAK : STRONG) : etagFn(chunk, encoding);

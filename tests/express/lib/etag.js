@@ -65,4 +65,62 @@ for (let i = 0; i < rounds; i++) {
     }
 }
 
-check.done();
+/* res.send() leaves the tag of a body to the addon, which makes it as it sends the body: res.respondWithETag,
+ * whose tag is checked on the wire and as it returns it. It is given a body as res.send() gives it: a string
+ * with a lone surrogate as the Buffer Express makes of it, the addon writes a string as end() does. When dist/
+ * is built; Bun until its adapter has it */
+const tagged = async () => {
+    const net = require('net');
+    const uWS = require(DIST);
+    const entities = ['beep boop', '论', '', '\ud800', 'a\udc00b', '😀', '\u0000', 'é'.repeat(1000), 'x'.repeat(1 << 20), buf5kb, buf5kb.toString(),
+        Buffer.alloc(1 << 20, 7), new Uint8Array(3)];
+    for (let i = 0; i < 2000 * VOLUME; i++) {
+        if (next.chance(0.5)) {
+            let s = '';
+            for (let n = next.int(30); n > 0; n--) s += next.pick(PIECES);
+            entities.push(s);
+        } else {
+            entities.push(randomBuffer(next.chance(0.9) ? next.int(200) : next.int(70000)));
+        }
+    }
+    const returned = [];
+    let missing = false;
+    const app = uWS.App().get('/*', (res, req) => {
+        const [i, weak] = req.getQuery().split(',').map(Number);
+        if (typeof res.respondWithETag !== 'function') {
+            missing = true;
+            res.end();
+        } else {
+            const entity = entities[i];
+            const body = typeof entity === 'string' && !entity.isWellFormed() ? Buffer.from(entity) : entity;
+            returned[i * 2 + weak] = res.respondWithETag('200 OK', '', body, weak === 1, true);
+        }
+    });
+    const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+    const onWire = (i, weak) => new Promise((resolve) => {
+        const chunks = [];
+        const socket = net.connect(port, '127.0.0.1', () => socket.end(`GET /?${i},${weak} HTTP/1.1\r\nHost: x\r\n\r\n`));
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('error', () => {});
+        socket.on('close', () => {
+            const match = /\r\nETag: ([^\r]*)\r\n/i.exec(Buffer.concat(chunks).toString('latin1'));
+            resolve(match && match[1]);
+        });
+    });
+    for (let i = 0; i < entities.length; i++) {
+        for (const weak of [0, 1]) {
+            const wire = await onWire(i, weak);
+            if (missing) break;
+            const label = 'respondWithETag(' + show(entities[i]) + ', ' + (weak === 1) + ')';
+            /* etag takes the bytes of a typed array as a Buffer */
+            const entity = ArrayBuffer.isView(entities[i]) && !Buffer.isBuffer(entities[i]) ? Buffer.from(entities[i]) : entities[i];
+            check.compare(label + ' on the wire', () => ref(entity, { weak: weak === 1 }), () => wire);
+            check.compare(label + ' returned', () => ref(entity, { weak: weak === 1 }), () => returned[i * 2 + weak]);
+        }
+        if (missing) break;
+    }
+    check.ok('respondWithETag is there', !missing || process.versions.bun !== undefined);
+    app.close();
+};
+
+(built !== null ? tagged() : Promise.resolve()).then(() => check.done());
