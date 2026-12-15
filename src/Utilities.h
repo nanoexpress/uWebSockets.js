@@ -136,12 +136,15 @@ struct PerSocketData {
 
 struct PerContextData {
     Isolate *isolate;
-    NoexceptPersistent<Object> reqTemplate[2]; // 0 = non-SSL/SSL, 1 = Http3
+    NoexceptPersistent<Object> reqTemplate[3]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> resTemplate[4]; // 0 = non-SSL, 1 = SSL, 2 = Http3
+    NoexceptPersistent<Object> bodyTemplate[2]; // 0 = non-SSL, 1 = SSL
     NoexceptPersistent<Object> wsTemplate[2];
-    /* The internal pointer the template object above has now, which its clones start with.
-     * Only compared, never dereferenced */
-    void *reqTemplatePointer[2] = {};
+    NoexceptPersistent<Object> rawTemplate[2]; // 0 = non-SSL, 1 = SSL
+    /* The internal pointer the template object above has now, which its clones start with. Only compared,
+     * but for the one of res while a route handler runs: that is the response of its request, which
+     * req.onData() has from here, also when the response is sent. Null where the request has none */
+    void *reqTemplatePointer[3] = {};
     void *resTemplatePointer[4] = {};
 
     /* Looked up once and not per request: the global object every handler is called on, and where

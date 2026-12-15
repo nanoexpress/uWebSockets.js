@@ -1,7 +1,8 @@
 /* Flow control on the raw API. res.pause() holds the body of the request back, so that TCP holds the client back, and
  * nothing else: what the response waits to send is sent, tryEnd() and onWritable() go on. It holds through whatever is
- * written, until res.resume() or the end of the response; the requests behind it wait. Also here: what the client has
- * a timeout for meanwhile, and that what write() could not send at once is sent.
+ * written, until res.resume() or the end of the response; the requests behind it wait. After the response, what
+ * req.onData() returns holds the rest of the body back. Also here: what the client has a timeout for meanwhile, and
+ * that what write() could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
  * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 17 s.
  * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked: src/bun.js
@@ -88,10 +89,11 @@ function talk({ port, secure, before, body = [], after = '', answers = 1, readsA
 const post = (url, length) => `POST ${url} HTTP/1.1\r\nHost: x\r\nContent-Length: ${length}\r\n\r\n`;
 const get = (url, more = '') => `GET ${url} HTTP/1.1\r\nHost: x\r\n${more}\r\n`;
 
-/* Reads the body and calls each(isLast, length) with every part; says in the end whether it was whole */
-function read(res, each) {
+/* Reads the body with onData() of res or req, and calls each(isLast, length) with every part; says in the end whether
+ * it was whole. flow is what onData() returned */
+function read(from, each) {
     const body = { length: 0, isBody: true, text: () => (body.isBody ? `got ${body.length}` : 'got a broken body') };
-    res.onData((chunk, isLast) => {
+    body.flow = from.onData((chunk, isLast) => {
         const bytes = Buffer.from(chunk);
         body.isBody = body.isBody && isBody(bytes, body.length);
         body.length += bytes.length;
@@ -340,6 +342,148 @@ async function states({ over, on, client }) {
     check(`pause() and resume() after end(), ${over}`, thrown.join(), 'Error,Error');
 }
 
+/* The body of a request that is answered before it has come: req.onData() takes its handler also when the response is
+ * sent, and what it returns holds the body back as res does until then */
+async function answered({ over, on, client }) {
+    /* resolves with what came of the body: handler(res, req, done) calls done */
+    const received = (url, handler) => {
+        let timer;
+        return Promise.race([
+            new Promise((resolve) => on(url, (res, req) => handler(res, req, resolve))),
+            new Promise((resolve) => { timer = setTimeout(resolve, 15000, 'the body did not come whole'); }),
+        ]).finally(() => clearTimeout(timer));
+    };
+    const exchange = async (what, url, length, parts, handler) => {
+        const body = received(url, handler);
+        /* the next request comes 30 ms after the body */
+        const got = await client({ before: post(url, length), body: [...parts, 0], after: get('/'), answers: 2 });
+        check(`${what}, ${over}`, `${got.said}; ${await body}`, `200 ok, 200 next, answered; got ${length}`);
+    };
+
+    const ways = {
+        'req.onData() before the response': (res, req, each) => {
+            const body = read(req, each);
+            res.end('ok');
+            return body;
+        },
+        'req.onData() after the response': (res, req, each) => {
+            res.end('ok');
+            return read(req, each);
+        },
+        'req.onData() after a response in parts': (res, req, each) => {
+            res.writeHeader('Content-Length', '2').write('o');
+            res.end('k');
+            return read(req, each);
+        },
+        'req.onData() and a later response': (res, req, each) => {
+            res.onAborted(() => {});
+            setTimeout(() => end(res, 'ok'), 10);
+            return read(req, each);
+        },
+        'res.onData() before the response': (res, req, each) => {
+            const body = read(res, each);
+            res.end('ok');
+            return body;
+        },
+    };
+    const all = [];
+    for (const [i, [what, way]] of Object.entries(ways).entries()) {
+        for (const [length, parts] of [[0, []], [100, [100]], [300000, [100000, 200000]], [8 * MB, [8 * MB]]]) {
+            all.push(exchange(`${what}, ${length} bytes`, `/answered/${i}/${length}`, length, parts, (res, req, done) => {
+                const body = way(res, req, (isLast) => isLast && done(body.text()));
+            }));
+        }
+    }
+
+    /* pause() and resume() as in states(), here of what req.onData() returned */
+    const orders = ['pause', 'resume', 'pause pause', 'pause resume', 'resume pause', 'pause resume pause'];
+    const times = ['before the response', 'after the response', 'at the first chunk', 'between two chunks', 'at the last chunk', 'after the body'];
+    for (const [i, time] of times.entries()) {
+        for (const [j, order] of orders.entries()) {
+            all.push(exchange(`${order} ${time}, of the body`, `/answered/state/${i}/${j}`, 300000, [100000, 200000], (res, req, done) => {
+                let returned = true, first = true;
+                const call = (at) => {
+                    if (time !== at) return;
+                    for (const name of order.split(' ')) returned = returned && body.flow[name]() === body.flow;
+                    /* the end of the response ends a pause, and so does the last chunk after it */
+                    if (order.endsWith('pause') && at !== 'before the response' && at !== 'at the last chunk' && at !== 'after the body') setTimeout(() => body.flow.resume(), 60);
+                };
+                const body = read(req, (isLast) => {
+                    if (first) {
+                        first = false;
+                        call('at the first chunk');
+                        setTimeout(call, 10, 'between two chunks');
+                    }
+                    if (!isLast) return;
+                    call('at the last chunk');
+                    setTimeout(() => {
+                        call('after the body');
+                        done(returned ? body.text() : 'not itself returned');
+                    }, 10);
+                });
+                call('before the response');
+                res.end('ok');
+                call('after the response');
+            }));
+        }
+    }
+    await Promise.all(all);
+
+    /* one that is read slower than it is sent */
+    const length = 32 * MB;
+    let waiting = 0, most = 0;
+    await exchange('a body that is read slowly after the response', '/answered/slow', length, [length], (res, req, done) => {
+        res.end('ok');
+        const body = read(req, (isLast, size) => {
+            waiting += size;
+            most = Math.max(most, waiting);
+            body.flow.pause();
+            setTimeout(() => {
+                waiting -= size;
+                if (isLast) done(body.text());
+                else if (waiting === 0) body.flow.resume();
+            }, 5);
+        });
+    });
+    check(`what waits of it, ${over}`, within(most, 0, MB), within(0, 0, MB));
+
+    /* a client that leaves, and a connection that is closed: there is nothing to pause any more, nor to come */
+    let left;
+    on('/answered/left', (res, req) => {
+        res.end('ok');
+        left = req.onData(() => left.pause());
+    });
+    await client({ before: post('/answered/left', 8 * MB), body: [100000] });
+    await sleep(50);
+    check(`pause() and resume() once the client has left, ${over}`, left.resume().pause().resume() === left, true);
+    let came = 'nothing came';
+    on('/answered/closed', (res, req) => {
+        res.close();
+        const body = req.onData(() => { came = 'something came'; });
+        if (body.pause().resume() !== body) came = 'not itself returned';
+    });
+    check(`a connection that close() closed, ${over}`, (await client({ before: post('/answered/closed', 100), body: [100] })).said, 'closed');
+    check(`req.onData() after close(), ${over}`, came, 'nothing came');
+
+    const thrown = [];
+    const tryOnData = (req, ...args) => {
+        try {
+            req.onData(...args);
+        } catch (e) {
+            thrown.push(e.constructor.name);
+        }
+    };
+    on('/answered/wrong', (res, req) => {
+        tryOnData(req);
+        tryOnData(req, {});
+        res.end('ok');
+        setTimeout(tryOnData, 0, req, () => {});
+    });
+    await client({ before: get('/answered/wrong') });
+    await sleep(20);
+    check(`req.onData() without a function, and after the handler returned, ${over}`, thrown.join(), 'TypeError,TypeError,Error');
+}
+
 /* The requests behind one whose body is held back */
 async function pipelined({ over, on, client }) {
     const length = 4 * MB;
@@ -394,11 +538,27 @@ async function connections(uWS) {
         upgrade: (res, req, context) => {
             res.pause();
             res.upgrade({}, req.getHeader('sec-websocket-key'), req.getHeader('sec-websocket-protocol'), req.getHeader('sec-websocket-extensions'), context);
+            /* the connection is a WebSocket now, elsewhere in memory */
+            req.onData(() => check('a WebSocket has no body', true, false)).pause().resume();
         },
         message: (ws, message) => ws.send(message),
     });
+    /* a handler that yielded hands its req on; the req of a route that caches has no body */
+    let bodies = [];
+    app.post('/yields', (res, req) => req.setYield(true));
+    app.post('/*', (res, req) => {
+        res.end('ok');
+        const body = read(req, (isLast) => isLast && bodies.push(body.text()));
+    });
+    app.get('/cached', (res, req) => {
+        req.onData(() => bodies.push('of the cached route')).pause().resume();
+        res.end('next');
+    }, { lowerExpiry: 1, upperExpiry: 2 });
     app.get('/*', (res) => res.end('next'));
     const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+
+    const yielded = await talk({ port, before: post('/yields', 300000), body: [100000, 200000], after: get('/cached') + get('/'), answers: 3 });
+    check('req.onData() after a handler that yielded, and on a route that caches', `${yielded.said}; ${bodies}`, '200 ok, 200 next, 200 next, answered; got 300000');
 
     const echoed = await new Promise((resolve) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}`);
@@ -474,6 +634,17 @@ async function timeouts({ over, on, client }) {
             });
             const got = await client(on_('/paused'));
             check(`a body held back for 13.5 s, ${over}`, `${await ended}: ${got.said}`, 'answered: 200 late, answered');
+        })(),
+        (async () => {
+            /* after the response, where the limit is 60 s */
+            on('/paused-after', (res, req) => {
+                res.end('ok');
+                const body = req.onData(() => {});
+                body.pause();
+                setTimeout(() => body.resume(), 13500);
+            });
+            const got = await client({ ...on_('/paused-after'), after: get('/'), answers: 2 });
+            check(`a body held back for 13.5 s after the response, ${over}`, got.said, '200 ok, 200 next, answered');
         })(),
         (async () => {
             const ended = until('/not-taken', (res) => {
@@ -567,6 +738,7 @@ async function main() {
         if (isBun) continue;
         await sent(server);
         await states(server);
+        await answered(server);
         await pipelined(server);
         await goneAway(server);
     }

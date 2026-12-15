@@ -90,7 +90,7 @@ static inline std::tuple<Local<Object>, Local<Object>, bool> getResReqObjects(Pe
     }
 
     Local<Object> resObject = cloneWithPointer(isolate, perContextData->resTemplate[getAppTypeIndex<APP>()], perContextData->resTemplatePointer[getAppTypeIndex<APP>()], res);
-    Local<Object> reqObject = cloneWithPointer(isolate, perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value], perContextData->reqTemplatePointer[std::is_same<APP, uWS::H3App>::value], req);
+    Local<Object> reqObject = cloneWithPointer(isolate, perContextData->reqTemplate[getAppTypeIndex<APP>()], perContextData->reqTemplatePointer[getAppTypeIndex<APP>()], req);
 
     return {resObject, reqObject, false};
 }
@@ -1741,8 +1741,10 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
                     Local<Object> resObject = perContextData->resTemplate[/*getAppTypeIndex<APP>()*/3].Get(isolate)->Clone();
                     //resObject->SetAlignedPointerInInternalField(0, res);
                     setInternalPointer(resObject, res);
+                    /* Its req.onData() has no response to get a body from */
+                    perContextData->resTemplatePointer[getAppTypeIndex<APP>()] = nullptr;
 
-                    Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
+                    Local<Object> reqObject = perContextData->reqTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
                     //reqObject->SetAlignedPointerInInternalField(0, req);
                     setInternalPointer(reqObject, req);
 

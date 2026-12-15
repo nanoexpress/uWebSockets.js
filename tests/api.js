@@ -310,6 +310,12 @@ function children() {
     inChild('res.end called on req throws a TypeError', inHandler('res.end.call(req, "x");'), 'TypeError');
     inChild('req.forEach(5) throws a TypeError', inHandler('req.forEach(5);'), 'TypeError');
     inChild('getJoinedHeaders taken off req throws a TypeError', inHandler('const { getJoinedHeaders } = req; getJoinedHeaders();'), 'TypeError');
+    if (!isBun) {
+        inChild('req.onData(5) throws a TypeError', inHandler('req.onData(5);'), 'TypeError');
+        inChild('onData taken off req throws a TypeError', inHandler('const { onData } = req; onData(() => {});'), 'TypeError');
+        inChild('pause taken off what req.onData gave throws a TypeError', inHandler('const { pause } = req.onData(() => {}); pause();'), 'TypeError');
+        inChild('req.onData after the handler of the request throws', inHandler('setImmediate(() => { try { req.onData(() => {}); } catch { console.log("thrown"); } });'), 'thrown');
+    }
     inChild('a total whose valueOf throws: tryEnd throws it', inHandler('res.tryEnd("abc", { valueOf() { throw new SyntaxError(); } });'), 'SyntaxError');
     inChild('app.listen with a BigInt port throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 1n, () => {}); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('app.listen without a callback throws a TypeError', 'try { uWS.App().listen("127.0.0.1", 0, 5); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');

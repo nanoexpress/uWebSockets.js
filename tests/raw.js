@@ -212,6 +212,26 @@ async function run(secure) {
         res.end('still a response');
         refused.push(thrownBy(() => res.upgradeRaw(IDLE)).slice(0, 46));
     });
+    /* req.onData() and an upgrade in one handler: the upgrade takes the body, one that was refused leaves it */
+    let taken;
+    app.post('/taken', (res, req) => {
+        res.upgradeRaw(behavior);
+        let parts = 0;
+        const body = req.onData(() => parts++);
+        taken = () => [parts, body.pause() === body].join();
+    });
+    app.post('/kept', (res, req) => {
+        res.onAborted(() => {});
+        res.writeStatus('200 OK');
+        const refusal = thrownBy(() => res.upgradeRaw(IDLE)).slice(0, 5);
+        let length = 0;
+        req.onData((chunk, isLast) => {
+            length += chunk.byteLength;
+            if (isLast) {
+                res.end(`${refusal} ${length}`);
+            }
+        });
+    });
 
     const port = await portOf(app);
     const connect = () => connectTo(port, secure);
@@ -550,6 +570,27 @@ async function run(secure) {
             'Error: uWS.HttpResponse.upgradeRaw must be called before anything of a response is written, while its connection is open.',
             'Error: uWS.HttpResponse must not be accessed af'
         ].join('\n').slice(0, -1));
+        client.destroy();
+    }
+
+    {
+        /* The body of a request that was upgraded is the raw socket's: req.onData() has no response to get it from */
+        behavior = echo([]);
+        const client = connect();
+        client.write('POST /taken HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nearly');
+        check(`${name}: the body of a request that is upgraded goes to open`, (await receive(client, ANSWER.length + 5)).toString(), ANSWER + 'early');
+        check(`${name}: req.onData() behind the upgrade gets none of it`, taken(), '0,true');
+        client.write('later');
+        check(`${name}: and what it returned does not pause the raw socket`, (await Promise.race([receive(client, 5), sleep(2000).then(() => 'nothing')])).toString(), 'later');
+        client.end();
+        await once(client, 'close');
+    }
+
+    {
+        const client = connect();
+        client.write('POST /kept HTTP/1.1\r\nHost: localhost\r\nContent-Length: 70000\r\n\r\n');
+        client.write(pattern(70000));
+        check(`${name}: req.onData() behind an upgrade that was refused gets the body`, (await receive(client, 1)).toString().split('\r\n\r\n')[1], 'Error 70000');
         client.destroy();
     }
 

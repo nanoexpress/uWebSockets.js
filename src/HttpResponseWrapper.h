@@ -1048,6 +1048,11 @@ struct HttpResponseWrapper {
             auto *context = (struct us_socket_context_t *) Local<External>::Cast(args[4])->Value();
 
             invalidateResObject(args);
+            /* The socket moves: req.onData() must not find it where it was */
+            void *&current = ((PerContextData *) Local<External>::Cast(args.Data())->Value())->resTemplatePointer[SSL];
+            if (current == res) {
+                current = nullptr;
+            }
 
             /* This releases on return */
             NoexceptPersistent<Object> userData;
@@ -1076,19 +1081,29 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_upgradeRaw(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
+        PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
         /* First: a getter of the behavior may end the response */
         Local<Object> rawSocketObject;
-        if (!RawSocketWrapper::create(isolate, args.Data().As<Object>(), args[0]).ToLocal(&rawSocketObject)) {
+        if (!RawSocketWrapper::create(isolate, perContextData->rawTemplate[SSL].Get(isolate), args[0]).ToLocal(&rawSocketObject)) {
             return;
         }
         auto *res = getHttpResponse<SSL>(args);
         if (res) {
             /* It may call the open handler right away */
             invalidateResObject(args);
+            /* The socket moves: req.onData() must not find it where it was */
+            void *&current = perContextData->resTemplatePointer[SSL];
+            bool wasCurrent = current == res;
+            if (wasCurrent) {
+                current = nullptr;
+            }
             auto *userData = new NoexceptPersistent<Object>(isolate, rawSocketObject);
             if (!res->upgradeRaw(userData)) {
                 delete userData;
                 setInternalPointer(args.This(), res);
+                if (wasCurrent) {
+                    current = res;
+                }
                 args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "uWS.HttpResponse.upgradeRaw must be called before anything of a response is written, while its connection is open.", NewStringType::kNormal).ToLocalChecked())));
             }
         }
@@ -1096,7 +1111,7 @@ struct HttpResponseWrapper {
 
     /* 0 = TCP, 1 = TLS, 2 = QUIC, 3 = CACHE */
     template <int SSL>
-    static Local<Object> init(Isolate *isolate) {
+    static Local<Object> init(Isolate *isolate, Local<External> perContextData) {
         Local<FunctionTemplate> resTemplateLocal = FunctionTemplate::New(isolate);
         if (SSL == 1) {
             resTemplateLocal->SetClassName(String::NewFromUtf8(isolate, "uWS.SSLHttpResponse", NewStringType::kNormal).ToLocalChecked());
@@ -1144,8 +1159,8 @@ struct HttpResponseWrapper {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getRemoteAddress", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getRemoteAddress<SSL>, Local<Value>(), signature));
                 //resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "cork", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_cork<SSL>));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collect", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_cork<SSL>, Local<Value>(), signature));
-                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "upgrade", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_upgrade<SSL>, Local<Value>(), signature));
-                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "upgradeRaw", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_upgradeRaw<SSL>, RawSocketWrapper::init<SSL>(isolate), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "upgrade", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_upgrade<SSL>, perContextData, signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "upgradeRaw", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_upgradeRaw<SSL>, perContextData, signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getRemoteAddressAsText", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getRemoteAddressAsText<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getRemotePort", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getRemotePort<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getProxiedRemoteAddress", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getProxiedRemoteAddress<SSL>, Local<Value>(), signature));

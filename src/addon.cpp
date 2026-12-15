@@ -479,14 +479,23 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     /* Init the template objects, SSL and non-SSL, store it in per context data */
     PerContextData *perContextData = new PerContextData;
     perContextData->isolate = isolate;
-    perContextData->reqTemplate[0].Reset(isolate, HttpRequestWrapper::init<false>(isolate));
-    perContextData->reqTemplate[1].Reset(isolate, HttpRequestWrapper::init<true>(isolate));
-    perContextData->resTemplate[0].Reset(isolate, HttpResponseWrapper::init<0>(isolate));
-    perContextData->resTemplate[1].Reset(isolate, HttpResponseWrapper::init<1>(isolate));
-    perContextData->resTemplate[2].Reset(isolate, HttpResponseWrapper::init<2>(isolate));
-    perContextData->resTemplate[3].Reset(isolate, HttpResponseWrapper::init<3>(isolate));
+
+    /* Refer to per context data via External */
+    Local<External> externalPerContextData = External::New(isolate, perContextData);
+
+    perContextData->reqTemplate[0].Reset(isolate, HttpRequestWrapper::init<0>(isolate, externalPerContextData));
+    perContextData->reqTemplate[1].Reset(isolate, HttpRequestWrapper::init<1>(isolate, externalPerContextData));
+    perContextData->reqTemplate[2].Reset(isolate, HttpRequestWrapper::init<2>(isolate, externalPerContextData));
+    perContextData->bodyTemplate[0].Reset(isolate, HttpRequestWrapper::initBody<0>(isolate));
+    perContextData->bodyTemplate[1].Reset(isolate, HttpRequestWrapper::initBody<1>(isolate));
+    perContextData->resTemplate[0].Reset(isolate, HttpResponseWrapper::init<0>(isolate, externalPerContextData));
+    perContextData->resTemplate[1].Reset(isolate, HttpResponseWrapper::init<1>(isolate, externalPerContextData));
+    perContextData->resTemplate[2].Reset(isolate, HttpResponseWrapper::init<2>(isolate, externalPerContextData));
+    perContextData->resTemplate[3].Reset(isolate, HttpResponseWrapper::init<3>(isolate, externalPerContextData));
     perContextData->wsTemplate[0].Reset(isolate, WebSocketWrapper::init<0>(isolate));
     perContextData->wsTemplate[1].Reset(isolate, WebSocketWrapper::init<1>(isolate));
+    perContextData->rawTemplate[0].Reset(isolate, RawSocketWrapper::init<false>(isolate));
+    perContextData->rawTemplate[1].Reset(isolate, RawSocketWrapper::init<true>(isolate));
 
     perContextData->global.Reset(isolate, isolate->GetCurrentContext()->Global());
     perContextData->insideCork = &insideCorkCallback;
@@ -509,9 +518,6 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
             RunPendingTicks(perContextData->isolate);
         }
     });
-
-    /* Refer to per context data via External */
-    Local<External> externalPerContextData = External::New(isolate, perContextData);
 
     /* uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "App", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App<uWS::App>, externalPerContextData)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();

@@ -343,6 +343,9 @@ export interface HttpResponse {
      * field line) is found as it is read: then 400 is sent unless the response has begun, the connection is closed
      * and onAborted is called.
      *
+     * The body comes also when the response ends before it, once the handler of the request has returned:
+     * HttpRequest.onData is for that.
+     *
      * Under Bun a body with a Content-Length of up to 1 MiB comes in one chunk once it is whole, and none of it when the
      * client leaves before its end. What is left of a body when the response ends is dropped, as Bun.serve reads no body
      * after its response: handler gets no more of it, and no last chunk. */
@@ -352,14 +355,14 @@ export interface HttpResponse {
      * For a body that comes faster than it is taken. Up to 512 kB that were on their way may still come to onData.
      *
      * Nothing else stops: the response goes out meanwhile, with onWritable. The end of the response ends the pause too,
-     * as nothing more can be called then: what is left of the body is read, and then the next request (under Bun
-     * dropped, see onData).
+     * as nothing more can be called then: what is left of the body is read (what HttpRequest.onData returned can hold
+     * it back again), and then the next request. Under Bun it is dropped, see onData.
      *
      * A paused request has no timeout, as it waits for the program: resume it, end its response or close it, whatever
      * happens. Only a client that does not take what was written for 10 seconds is disconnected, as ever. One
      * that leaves is noticed when something is written, or after resume: onAborted is called then.
      *
-     * Pausing again does nothing. */
+     * Pausing again does nothing. Under Bun a body that comes in one chunk (see onData) comes in spite of a pause. */
     pause() : void;
     
     /** Reads the connection again after pause, and does nothing without one. A client that still has some of the body
@@ -537,10 +540,26 @@ export interface HttpRequest {
      * with nothing copied, when it is not all here or does not fit into target. Cheaper than a new
      * ArrayBuffer for a small body, e.g. into Buffer.allocUnsafe(contentLength) on Node.js. */
     getBody(target: ArrayBufferView) : number | undefined;
+    /** Gives the body to handler as HttpResponse.onData does, whose place it takes: the last of the two calls counts.
+     * This one can be made until the handler of the request returns, also when the response has ended, and what it
+     * returns holds the body back, also then: for an upload that is accepted before it has come. Without any onData
+     * what is left of the body after the response is read and dropped. Not on Bun, where nothing of a body comes after
+     * the response. */
+    onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpRequestBody;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
      * The next matching handler of this request (a WebSocket upgrade handler included) is called with the same res and req objects, so properties set on them are passed on.
      * Must be called before the handler returns: a handler cannot yield after an await. */
     setYield(_yield: boolean) : HttpRequest;
+}
+
+/** The body of a request that HttpRequest.onData gives to its handler, to hold it back with. It stays valid: once the last chunk has
+ * come, or the connection is gone, its methods do nothing. */
+export interface HttpRequestBody {
+    /** As HttpResponse.pause. After the response it holds the rest of the body back for 60 seconds at most: the
+     * connection is closed when it is not resumed by then, as nobody else would find out that the client has left. */
+    pause() : HttpRequestBody;
+    /** As HttpResponse.resume. */
+    resume() : HttpRequestBody;
 }
 
 /** A structure holding settings and handlers for a WebSocket URL route handler. */

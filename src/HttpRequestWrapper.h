@@ -21,7 +21,7 @@
 #include <v8.h>
 using namespace v8;
 
-/* This one is the same for SSL and non-SSL */
+/* This one is the same for SSL and non-SSL, but for onData */
 struct HttpRequestWrapper {
 
     /* No byte above 127 */
@@ -335,6 +335,74 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* What req.onData() has uWS call: gives the parts to the handler in internal field 1 of the object req.onData()
+     * returned, and takes the response out of its field 0 when there is no more to come, or the connection is gone.
+     * 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
+    struct BodyReceiver {
+        NoexceptPersistent<Object> bodyObject;
+        Isolate *isolate;
+
+        BodyReceiver(Isolate *isolate, Local<Object> bodyObject) : bodyObject(isolate, bodyObject), isolate(isolate) {}
+        BodyReceiver(BodyReceiver &&) noexcept = default;
+        ~BodyReceiver() {
+            if (!bodyObject.IsEmpty()) {
+                HandleScope hs(isolate);
+                setInternalPointer(bodyObject.Get(isolate), nullptr);
+            }
+        }
+
+        void operator()(std::string_view data, uint64_t maxRemainingBodyLength) {
+            HandleScope hs(isolate);
+
+            Local<ArrayBuffer> dataArrayBuffer = ArrayBuffer_New(isolate, (void *) data.data(), data.length());
+
+            Local<Value> argv[] = {dataArrayBuffer, Boolean::New(isolate, maxRemainingBodyLength == 0)};
+            CallJS(isolate, bodyObject.Get(isolate)->GetInternalField(1).As<Value>().As<Function>(), 2, argv);
+
+            dataArrayBuffer->Detach();
+        }
+    };
+
+    /* Takes function of data and isLast, which gets the body as with res.onData, also when the response is sent
+     * already. Returns an object to pause and resume the body with, which the end of the response does not
+     * invalidate. No part comes to the handler when the connection is closed or was upgraded */
+    template <int SSL>
+    static void req_onData(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        if (!getHttpRequest<false>(args) || notAFunction(args, 0)) {
+            return;
+        }
+        PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+        Local<Object> bodyObject = perContextData->bodyTemplate[SSL].Get(isolate)->Clone();
+        auto *res = (uWS::HttpResponse<SSL> *) perContextData->resTemplatePointer[SSL];
+        if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
+            setInternalPointer(bodyObject, res);
+            bodyObject->SetInternalField(1, args[0]);
+            res->onDataV2(BodyReceiver(isolate, bodyObject));
+        }
+        args.GetReturnValue().Set(bodyObject);
+    }
+
+    /* Takes nothing, returns this. Does nothing when the last part has come or the connection is gone */
+    template <int SSL>
+    static void body_pause(const FunctionCallbackInfo<Value> &args) {
+        auto *res = (uWS::HttpResponse<SSL> *) getInternalPointer(args.This());
+        if (res) {
+            res->pause();
+        }
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* As body_pause */
+    template <int SSL>
+    static void body_resume(const FunctionCallbackInfo<Value> &args) {
+        auto *res = (uWS::HttpResponse<SSL> *) getInternalPointer(args.This());
+        if (res) {
+            res->resume();
+        }
+        args.GetReturnValue().Set(args.This());
+    }
+
     /* Takes int or string, returns string (must be in bounds) */
     template <int QUIC>
     static void req_getParameter(const FunctionCallbackInfo<Value> &args) {
@@ -477,9 +545,25 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* Returns a clonable object wrapping an HttpRequest */
-    template <int QUIC>
-    static Local<Object> init(Isolate *isolate) {
+    /* Returns a clonable object for req.onData() to return, without a response */
+    template <int SSL>
+    static Local<Object> initBody(Isolate *isolate) {
+        Local<FunctionTemplate> bodyTemplateLocal = FunctionTemplate::New(isolate);
+        bodyTemplateLocal->SetClassName(String::NewFromUtf8(isolate, SSL ? "uWS.SSLHttpRequestBody" : "uWS.HttpRequestBody", NewStringType::kNormal).ToLocalChecked());
+        /* Field 0 is the response, field 1 the handler */
+        bodyTemplateLocal->InstanceTemplate()->SetInternalFieldCount(2);
+        Local<Signature> signature = Signature::New(isolate, bodyTemplateLocal);
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "pause", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_pause<SSL>, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_resume<SSL>, Local<Value>(), signature));
+        Local<Object> bodyObjectLocal = bodyTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
+        setInternalPointer(bodyObjectLocal, nullptr);
+        return bodyObjectLocal;
+    }
+
+    /* Returns a clonable object wrapping an HttpRequest. PROTOCOL is 0 = TCP, 1 = TLS, 2 = QUIC */
+    template <int PROTOCOL>
+    static Local<Object> init(Isolate *isolate, Local<External> perContextData) {
+        static constexpr bool QUIC = PROTOCOL == 2;
         /* We do clone every request object, we could share them, they are illegal to use outside the function anyways */
         Local<FunctionTemplate> reqTemplateLocal = FunctionTemplate::New(isolate);
         reqTemplateLocal->SetClassName(String::NewFromUtf8(isolate, QUIC ? "uWS.Http3Request" : "uWS.HttpRequest", NewStringType::kNormal).ToLocalChecked());
@@ -519,6 +603,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_onData<PROTOCOL>, perContextData, signature));
         }
 
 
