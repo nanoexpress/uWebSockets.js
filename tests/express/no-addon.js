@@ -4,8 +4,9 @@
  * load, the rest works as with the addon. Each case runs in a process of its own (this file, given the case): one
  * where loading a .node file fails as on musl (with a second copy of the package, which does not warn again), one as
  * on a processor without AVX2, one as on a glibc older than the addon's (through ESM), one with no binary next to
- * index.js (a copy of dist without them, as for a Node.js without one), and one with the addon, for what must not
- * change. Express's suite and the harness see the rest (run.js --no-addon, compat/run.js --no-addon).
+ * index.js (a copy of dist without them, as for a Node.js without one), one as on musl libc (where the package asks
+ * for the binary for musl, none in that copy), and one with the addon, for what must not change. Express's suite
+ * and the harness see the rest (run.js --no-addon, compat/run.js --no-addon).
  * Run under Node, after the build copied src to dist: node tests/express/no-addon.js */
 'use strict';
 
@@ -18,6 +19,9 @@ const { pathToFileURL } = require('url');
 
 const DIST = path.join(__dirname, '..', '..', 'dist');
 const host = '127.0.0.1';
+/* musl libc has a binary of its own, which index.js tells by the Node.js built for it: one without RTLD_DEEPBIND */
+const MUSL = process.platform === 'linux' && !('RTLD_DEEPBIND' in os.constants.dlopen);
+const BINARY = `uws_${process.platform}_${process.arch}${MUSL ? '_musl' : ''}_${process.versions.modules}.node`;
 
 /* What dlopen says for the file it loads: on musl, on an x64 processor without AVX2, on a glibc older than the addon's */
 const DLOPEN_ERRORS = {
@@ -92,7 +96,7 @@ async function observe(spec) {
     seen.withoutAddon = withoutAddon;
     seen.kinds = kinds(express);
     if (spec.main === path.join(DIST, 'index.js') && !withoutAddon) {
-        const addon = require(path.join(DIST, `uws_${process.platform}_${process.arch}_${process.versions.modules}.node`));
+        const addon = require(path.join(DIST, BINARY));
         seen.needsAddon = Object.keys(addon).filter((key) => typeof addon[key] === 'function' && !['etag', 'getParts', 'readFile'].includes(key));
     }
     seen.thrown = Object.fromEntries(spec.needsAddon.map((name) => [name, thrownBy(() => express[name]())]));
@@ -182,7 +186,7 @@ function checkWithoutAddon(name, { seen, stderr }, withAddon, message, reason, d
 
 function main() {
     const main = path.join(DIST, 'index.js');
-    const addonFile = path.join(DIST, `uws_${process.platform}_${process.arch}_${process.versions.modules}.node`);
+    const addonFile = path.join(DIST, BINARY);
 
     const withAddon = run({ name: 'with the addon', main, needsAddon: [] });
     const { needsAddon } = withAddon.seen;
@@ -207,9 +211,19 @@ function main() {
 
         const noBinary = run({ name: 'no binary', main: path.join(copy, 'index.js'), needsAddon });
         const thrown = noBinary.seen.thrown.App;
-        const missing = `Error: Cannot find module './uws_${process.platform}_${process.arch}_${process.versions.modules}.node'`;
+        const missing = `Error: Cannot find module './${BINARY}'`;
         check('no binary: the error starts as the general one, with the cause', thrown.startsWith(`${GENERAL}${WORKS}\n\n${missing}`), true);
-        checkWithoutAddon('no binary', noBinary, withAddon.seen, thrown, `it has no binary for Node.js ${process.versions.node} on ${process.platform} ${process.arch}`, missing);
+        checkWithoutAddon('no binary', noBinary, withAddon.seen, thrown, `it has no binary for Node.js ${process.versions.node} on ${process.platform} ${process.arch}${MUSL ? ' musl' : ''}`, missing);
+
+        /* as on musl libc, where the binary for glibc crashes inside dlopen if gcompat is installed: the package asks
+         * for the binary for musl, and not for that one */
+        if (process.platform === 'linux' && !MUSL) {
+            const muslLibc = run({ name: 'musl libc', main: path.join(copy, 'index.js'), needsAddon, musl: true });
+            const forMusl = `Error: Cannot find module './uws_linux_${process.arch}_musl_${process.versions.modules}.node'`;
+            check('musl libc: require() asks for the binary for musl', muslLibc.seen.thrown.App.startsWith(`${GENERAL}${WORKS}\n\n${forMusl}`), true);
+            checkWithoutAddon('musl libc, no binary for it', muslLibc, withAddon.seen, muslLibc.seen.thrown.App,
+                `it has no binary for Node.js ${process.versions.node} on linux ${process.arch} musl`, forMusl);
+        }
     } finally {
         fs.rmSync(copy, { recursive: true, force: true });
     }
@@ -236,6 +250,11 @@ function main() {
 if (process.argv.length > 2) {
     setTimeout(() => process.exit(2), 30000).unref();
     const spec = JSON.parse(process.argv[2]);
+    if (spec.musl) {
+        /* what index.js finds in a Node.js built for musl */
+        const { RTLD_DEEPBIND, ...dlopen } = os.constants.dlopen;
+        os.constants.dlopen = dlopen;
+    }
     if (spec.dlopen) {
         process.dlopen = (module, file) => {
             throw new Error(DLOPEN_ERRORS[spec.dlopen](file));

@@ -9,8 +9,10 @@
  * for the rest. There is no serializer to compare with fast-json-stringify: none ships, as none measured faster than
  * JSON.stringify and fast-json-stringify on realistic objects (benchmark/optimizations/json.md). */
 const path = require('path');
-/* the json of the addon itself, taken before index.js sets uWS.json on the same exports */
-const native = typeof Bun === 'undefined' ? require(`../dist/uws_${process.platform}_${process.arch}_${process.versions.modules}.node`).json : null;
+/* the json of the addon itself, taken before index.js sets uWS.json on the same exports. musl libc has a binary of
+ * its own, which index.js tells by the Node.js built for it */
+const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
+const native = typeof Bun === 'undefined' ? require(`../dist/uws_${process.platform}_${process.arch}${libc}_${process.versions.modules}.node`).json : null;
 const uWS = require('../dist/index.js');
 
 /* JSON_ADDON=<a .node>: the json of that addon instead, e.g. src/Json.h built with ASan and UBSan, run with CASES=50000 */

@@ -14,7 +14,9 @@ if (process.arch !== 'x64' || process.platform === 'win32') {
 }
 
 const dist = path.join(__dirname, '../dist');
-const name = `uws_${process.platform}_x64_${process.versions.modules}.node`;
+/* musl libc (Alpine) has an addon of its own, which index.js tells by the Node.js built for it */
+const musl = process.platform === 'linux' && !('RTLD_DEEPBIND' in os.constants.dlopen);
+const name = `uws_${process.platform}_x64${musl ? '_musl' : ''}_${process.versions.modules}.node`;
 const addon = fs.readFileSync(path.join(dist, name));
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'uws-'));
 process.on('exit', () => fs.rmSync(folder, { recursive: true }));
@@ -66,8 +68,8 @@ for (const [missing, replaced] of [['AVX2', AVX2], ['BMI2', BMI2], ['FMA', FMA],
 /* On Linux the addon names the level it needs, for dlopen (GNU_PROPERTY_X86_ISA_1_NEEDED, 4 is x86-64-v3), which
  * refuses it on a processor that lacks it. The package loads without the addon then: what needs it says why when it
  * is called, and the Express API serves with node:http (tests/express/no-addon.js). LLD, which build.c does not
- * link with, writes none */
-if (process.platform === 'linux' && !addon.includes('Linker: LLD')) {
+ * link with, writes none, and the dlopen of musl reads none: there the checks above are all */
+if (process.platform === 'linux' && !musl && !addon.includes('Linker: LLD')) {
     const refused = { '028000c00400000004000000': '028000c00400000000800000' };
     check('a level this processor lacks: the package loads', run(CATCH, refused), '0 loaded\n');
     check('a level this processor lacks: App() says why', run('try { load().App(); console.log("an app"); } catch (e) { console.log(e.message.split("\\n")[0]); }', refused),

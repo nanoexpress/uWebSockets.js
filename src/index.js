@@ -20,10 +20,13 @@ const uWS = (() => {
 	if (process.versions.bun) {
 		return require('./bun.js');
 	}
+	/* Linux has a binary for glibc and one for musl libc (Alpine), and musl must never be given the one for glibc: with
+	 * gcompat it loads it and dies inside dlopen. A Node.js built for musl has no RTLD_DEEPBIND, which only glibc has */
+	const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
 	try {
-		return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node');
+		return require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
 	} catch (e) {
-		return withoutAddon(e);
+		return withoutAddon(e, libc);
 	}
 })();
 
@@ -32,7 +35,7 @@ const uWS = (() => {
  * why the first time (application.js takes its server from here). Of the uWS API, what needs the addon throws when
  * used, saying why; etag, getParts and readFile work (the last two of bun.js, loaded when first called), as do the
  * JSON functions (json.js) and the constants */
-function withoutAddon(cause) {
+function withoutAddon(cause, libc) {
 	/* What dlopen of glibc says where the processor lacks what the addon is linked to need (build.c) */
 	const noAvx2 = cause.message.includes('CPU ISA level');
 	const message = (noAvx2
@@ -41,7 +44,7 @@ function withoutAddon(cause) {
 		+ ' Its Express API works without the addon, served by node:http.\n\n' + cause.toString();
 	/* why, in a few words. The loader of musl, given the binary for glibc: "Error loading shared library ld-linux-..." */
 	const reason = noAvx2 ? 'this processor lacks AVX2'
-		: cause.code === 'MODULE_NOT_FOUND' ? `it has no binary for Node.js ${process.versions.node} on ${process.platform} ${process.arch}`
+		: cause.code === 'MODULE_NOT_FOUND' ? `it has no binary for Node.js ${process.versions.node} on ${process.platform} ${process.arch}${libc && ' musl'}`
 		: cause.message.startsWith('Error loading shared library ') ? 'it has no binary for musl libc'
 		: `its binary for ${process.platform} ${process.arch} does not load here`;
 	const unavailable = () => {
