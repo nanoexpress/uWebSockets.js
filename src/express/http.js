@@ -169,6 +169,11 @@ class Socket extends EventEmitter {
         return server === null ? undefined : server._port;
     }
 
+    /* What ends a server by its connections has the answer they wait for say Connection: close */
+    get _httpMessage() {
+        return this._response;
+    }
+
     /* The bytes of the body of the request: uWS does not count those of the head. A body taken whole came
      * with it, all of its Content-Length */
     get bytesRead() {
@@ -230,9 +235,21 @@ class Socket extends EventEmitter {
         if (!res._uwsDone) {
             res._uwsDone = true;
             res._uws.close();
+        } else if (res._server !== null) {
+            /* the response is out, and from there uWS has no way to its connection */
+            res._server._endIdle();
         }
         process.nextTick(socketClosed, this, err);
         return this;
+    }
+
+    /* The end of this object alone: its connection may go on with the next request */
+    _gone() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.readable = false;
+        this.writable = false;
+        process.nextTick(socketClosed, this);
     }
 
     setTimeout(msecs, callback) {

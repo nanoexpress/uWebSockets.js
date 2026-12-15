@@ -83,20 +83,12 @@ module.exports = [
 
     /* The layer, as the bindings of uWS let it be */
     {
-        difference: "The server emits no 'connection' event",
-        reason: 'The bindings of uWS give no object for a connection, only for a request; filter() tells that one opened or closed, '
-            + "with nothing to know it by again, and a socket given to 'connection' would be one whose 'close' never comes. They "
-            + 'would need an object or an id per connection, valid until it closes, given by filter() and by each request',
-        engines: ['node', 'bun'],
-        scenarios: ['api/server-events'],
-        lines: ['record 1: reference "connection event" {"remoteAddress":"::ffff:127.0.0.1","destroy":"function"} | target (none)'],
-    },
-    {
         difference: 'One socket object per request, not per connection',
-        reason: "As for the 'connection' event: req.socket is made for each request, so the requests of one keep-alive connection "
-            + 'have one each. One per connection would have to find the connection by the address and port of the client, two '
-            + 'calls into uWS and a lookup for each request that reads req.socket, and the body parsers read it for each request '
-            + '(onFinished.isFinished)',
+        reason: 'The bindings of uWS give no object for a connection, only for a request; filter() tells that one opened or closed, '
+            + "with nothing to know it by again. req.socket is made for each request, and the server's 'connection' event emitted with "
+            + 'it, so the requests of one keep-alive connection have one each. One per connection would have to find the connection by '
+            + 'the address and port of the client, two calls into uWS and a lookup for each request that reads req.socket, and the body '
+            + 'parsers read it for each request (onFinished.isFinished)',
         engines: ['node', 'bun'],
         scenarios: ['patterns/keepalive-requests'],
         lines: [/^record \d+ "[A-Z]+ \/\w+: same socket object as the previous request": reference true \| target false$/],

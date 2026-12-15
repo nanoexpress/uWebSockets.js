@@ -31,6 +31,7 @@ server.getConnections((err, count) => {
     if (err) throw err;
     console.log(count, 'connections open');
 });
+server.on('connection', (socket) => console.log(socket.remoteAddress, socket.remotePort));
 server.on('request', (req, res) => console.log(req.method, req.url, res.statusCode));
 server.on('checkExpectation', (req, res) => {
     res.writeHead(417);

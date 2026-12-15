@@ -2,8 +2,8 @@
 
 /* What app.listen() returns: a uWS app serving the application, with the surface of a node:http
  * server that applications and tests use (listen, address, close, the timeouts, getConnections, the
- * listening, request, timeout, error and close events). It serves from an App of its own, or from the app
- * of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the caller's.
+ * listening, connection, request, timeout, error and close events). It serves from an App of its own, or from
+ * the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the caller's.
  * This is how it serves; how it listens and closes is in the class it extends */
 
 const Listener = process.versions.bun !== undefined || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
@@ -38,6 +38,12 @@ class Server extends Listener {
         this._requests = 0;
         /* the connections open, as filter() of uWS counts them, see _connections */
         this._counted = 0;
+        /* whether 'connection' was listened for: noted then, as a look into the listeners at each request costs
+         * about 130 instructions */
+        this._connects = false;
+        this.on('newListener', (name) => {
+            if (name === 'connection') this._connects = true;
+        });
         /* the constructors of requests and responses, for the prototypes of the application */
         this._requestProto = null;
         this._responseProto = null;
@@ -131,6 +137,7 @@ class Server extends Listener {
         if (this.timeout > 0) setIdleTimeout(res, this.timeout);
         setCurrent(res);
         try {
+            if (this._connects && !this._connect(req, res)) return;
             if (!get && method !== 'HEAD' && unexpected(req)) {
                 this._expectation(req, res);
             } else if (this._events.request === this._direct) {
@@ -143,6 +150,16 @@ class Server extends Listener {
             if (res._uwsDone) release(req);
             else attachLate(req, res, uwsReq);
         }
+    }
+
+    /* 'connection', where it is listened for, one per request: uWS gives JavaScript no object for the connection
+     * itself. It closes with the response, so that what ends a server by its connections (stoppable,
+     * http-terminator) holds those in flight alone. False when a listener closed it */
+    _connect(req, res) {
+        const socket = req.socket;
+        res.once('close', () => socket._gone());
+        this.emit('connection', socket);
+        return !socket.destroyed;
     }
 
     /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for */

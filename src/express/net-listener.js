@@ -61,6 +61,7 @@ class Listener extends net.Server {
         /* of an app the caller gave, see _emitCloseIfDrained(): the connections there were when they were counted */
         this._left = 0;
         this._countsSoon = false;
+        this._endsIdle = false;
     }
 
     /* net.Server puts the handle here that it has bound, or node:cluster got from the primary, and then has it
@@ -152,14 +153,26 @@ class Listener extends net.Server {
     /* Nothing is in flight: the connections are idle from now on */
     _closeConnections() {
         clearInterval(this._sweep);
-        if (this.keepAliveTimeout > 0) {
-            this._sweep = setInterval(() => {
-                this.closeIdleConnections();
-                /* one that became a WebSocket has left, which uWS does not tell */
-                this._left = 0;
-                if (!this._ownApp) this._emitCloseIfDrained();
-            }, this.keepAliveTimeout).unref();
-        }
+        if (this.keepAliveTimeout > 0) this._sweep = setInterval(() => this._sweepIdle(), this.keepAliveTimeout).unref();
+    }
+
+    _sweepIdle() {
+        this.closeIdleConnections();
+        /* one that became a WebSocket has left, which uWS does not tell */
+        this._left = 0;
+        if (!this._ownApp) this._emitCloseIfDrained();
+    }
+
+    /* The socket of a request that is answered was ended, as stoppable, http-terminator and others do to the
+     * connections of a server they end. uWS has no way from such a request to its connection, but of a server that
+     * closes it is one of the idle ones, which are not to stay: they are closed on the next turn of the loop */
+    _endIdle() {
+        if (!this._closing || this._endsIdle) return;
+        this._endsIdle = true;
+        setImmediate(() => {
+            this._endsIdle = false;
+            if (this._closing) this._sweepIdle();
+        });
     }
 
     /* Called by close(), and for each connection that closes after it. An app the caller gave counts more than the

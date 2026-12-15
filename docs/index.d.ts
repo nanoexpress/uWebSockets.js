@@ -1172,7 +1172,8 @@ export interface Socket extends SocketBase {
 }
 
 /** What app.listen() returns: a uWS app serving the application, as Node's http.Server where the program has
- * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close'. */
+ * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close', and 'connection'
+ * with the socket of each request, ahead of the request: uWS has no object for the connection itself. */
 export interface Server extends ServerBase {}
 
 /** What app.listen() takes as an object: a port and a host, the path of a unix socket, or the descriptor of a socket that
@@ -1963,12 +1964,12 @@ interface OwnServer extends OwnEmitter {
     on(event: 'listening' | 'close', listener: () => void): this;
     on(event: 'error', listener: (err: Error) => void): this;
     on(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
-    on(event: 'timeout', listener: (socket: express.Socket) => void): this;
+    on(event: 'connection' | 'timeout', listener: (socket: express.Socket) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     once(event: 'listening' | 'close', listener: () => void): this;
     once(event: 'error', listener: (err: Error) => void): this;
     once(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
-    once(event: 'timeout', listener: (socket: express.Socket) => void): this;
+    once(event: 'connection' | 'timeout', listener: (socket: express.Socket) => void): this;
     once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
