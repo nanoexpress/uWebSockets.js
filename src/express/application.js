@@ -66,6 +66,8 @@ app.defaultConfiguration = function defaultConfiguration() {
 };
 
 app.handle = function handle(req, res, callback) {
+    /* the request and response of another server, as of http.createServer(app): a response of the layer has _uws */
+    if (res._uws === undefined) require('./node-http');
     const done = callback || finalhandler(req, res, this);
     if (this.enabled('x-powered-by')) res.setHeader('X-Powered-By', 'Express');
     req.res = res;

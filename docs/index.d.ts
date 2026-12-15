@@ -1410,10 +1410,12 @@ export namespace core {
         req: Request;
     }
 
-    /** An application: a router, and a handler to mount in another application or to serve with app.listen(). */
+    /** An application: a router, and a handler to mount in another application, to serve with app.listen(), or to
+     * give a server of node:http (http.createServer(app)). */
     export interface Application<LocalsObj extends Record<string, any> = Record<string, any>> extends EmitterBase, IRouter, GlobalApplication {
-        /** Handles a request of this layer (what app.listen() and a parent application do). */
-        (req: Request, res: Response, next?: NextFunction): void;
+        /** Handles a request of this layer (what app.listen() and a parent application do), or one of node:http
+         * (http.createServer(app), supertest(app)): those are answered by Node's own methods, as with Express. */
+        (req: Request | NodeHttpRequest, res: Response | NodeHttpResponse, next?: NextFunction): void;
         init(): void;
         defaultConfiguration(): void;
         /** The view engine of a file extension. */
@@ -1523,6 +1525,9 @@ type ServerBase = (HasNode extends true ? Partly<NodeServer, ServerKeys | Emitte
 type EmitterBase = HasNode extends true ? NodeEventEmitter : OwnEmitter;
 /* What express.raw() reads, and the verify option of the parsers is given: a Buffer */
 type BodyBuffer = HasNode extends true ? NodeBuffer : Uint8Array;
+/* What a server of node:http hands an application it serves, as http.createServer(app) does */
+type NodeHttpRequest = HasNode extends true ? NodeIncomingMessage : never;
+type NodeHttpResponse = HasNode extends true ? NodeServerResponse : never;
 
 /* The members of T in K, the others typed never */
 type Partly<T, K> = { [P in keyof T]: P extends K ? T[P] : never };
