@@ -7,7 +7,6 @@ import express from 'express';
 
 const app = express();
 app.get('/', (req, res) => {
-    res.json(req.headersDistinct.accept); // differs: requests have no headersDistinct
     res.writeEarlyHints({ link: '</style.css>; rel=preload; as=style' }); // differs: uWS sends no 103 Early Hints
     req.socket.write('raw bytes'); // differs: req.socket is not a net.Socket; it cannot write to the connection
     res.send('ok');
@@ -18,5 +17,4 @@ void request(app).get('/'); // differs: supertest would serve the application wi
 
 const server = app.listen(0);
 server.keepAliveTimeout = 5000; // differs: the server of app.listen() is uWS and has no keep-alive timeout
-server.setTimeout(1000); // differs: nor socket timeouts
 void request(server).get('/').expect(200);

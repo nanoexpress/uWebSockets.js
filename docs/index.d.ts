@@ -535,7 +535,7 @@ export interface TemplatedApp {
  */
 export function App(options?: AppOptions) : TemplatedApp;
 
-/** Constructs an SSL app. See App. */
+/** Constructs an SSL app. See App. app.listen(sslApp, ...) of Express serves an application over TLS. */
 export function SSLApp(options: AppOptions) : TemplatedApp;
 
 /** Closes a uSockets listen socket. One that is closed already is left as it is. */
@@ -1253,7 +1253,8 @@ export var static: (root: string, options?: ServeStaticOptions) => RequestHandle
 export namespace core {
     /** A request: Node's http.IncomingMessage (where the program has @types/node, else the part the layer has) and
      * what Express adds. Its headers are read from uWS when first asked for; the names in rawHeaders are lower case.
-     * The body is a readable stream, that body parsers read into req.body. */
+     * The body is a readable stream, that body parsers read into req.body. Once a server listens, requests are
+     * instances of http.IncomingMessage. */
     export interface Request<
         P = ParamsDictionary,
         ResBody = any,
@@ -1330,7 +1331,8 @@ export namespace core {
 
     /** A response: Node's http.ServerResponse (where the program has @types/node, else the part the layer has) and
      * what Express adds. The status, the headers and a body given whole go to uWS in one piece; a body written in
-     * parts is sent chunked, or as it comes when a Content-Length is set. uWS writes the Date header. */
+     * parts is sent chunked, or as it comes when a Content-Length is set. uWS writes the Date header. Once a server
+     * listens, responses are instances of http.ServerResponse. */
     export interface Response<
         ResBody = any,
         LocalsObj extends Record<string, any> = Record<string, any>,
@@ -1422,6 +1424,15 @@ export namespace core {
         listen(callback?: (error?: Error) => void): Server;
         listen(path: string, callback?: (error?: Error) => void): Server;
         listen(options: ListenAddress, callback?: (error?: Error) => void): Server;
+        /** Serves the application from a uWS app the caller made, uWS.App() or uWS.SSLApp(options): the application
+         * is the app's catch-all route (any "/*"), after the routes and WebSockets the app has; an SSLApp serves over
+         * TLS (req.protocol "https", req.secure true). The rest are the arguments above. The app stays the caller's:
+         * the server's close() closes the listen socket of this listen() only. */
+        listen(app: TemplatedApp, port: number | string, hostname: string, backlog: number, callback?: (error?: Error) => void): Server;
+        listen(app: TemplatedApp, port: number | string, hostname: string, callback?: (error?: Error) => void): Server;
+        listen(app: TemplatedApp, port: number | string, callback?: (error?: Error) => void): Server;
+        listen(app: TemplatedApp, callback?: (error?: Error) => void): Server;
+        listen(app: TemplatedApp, options: ListenAddress, callback?: (error?: Error) => void): Server;
         /** The router of the application, made when first used. */
         router: Router;
         settings: any;
@@ -1490,7 +1501,7 @@ type HasNode = keyof NodeProbe extends never ? false : true;
 type RequestBase = HasNode extends true ? NodeRequest : OwnRequest;
 type ResponseBase = HasNode extends true ? NodeResponse : OwnResponse;
 type SocketBase = HasNode extends true ? Partly<NodeSocket, SocketKeys | EmitterKeys> : OwnSocket;
-type ServerBase = HasNode extends true ? Partly<NodeServer, ServerKeys | EmitterKeys> : OwnServer;
+type ServerBase = (HasNode extends true ? Partly<NodeServer, ServerKeys | EmitterKeys> : OwnServer) & ServerOfApp;
 type EmitterBase = HasNode extends true ? NodeEventEmitter : OwnEmitter;
 /* What express.raw() reads, and the verify option of the parsers is given: a Buffer */
 type BodyBuffer = HasNode extends true ? NodeBuffer : Uint8Array;
@@ -1499,17 +1510,15 @@ type BodyBuffer = HasNode extends true ? NodeBuffer : Uint8Array;
 type Partly<T, K> = { [P in keyof T]: P extends K ? T[P] : never };
 type EmitterKeys = 'addListener' | 'on' | 'once' | 'off' | 'removeListener' | 'removeAllListeners' | 'setMaxListeners' | 'getMaxListeners'
     | 'listeners' | 'rawListeners' | 'emit' | 'listenerCount' | 'prependListener' | 'prependOnceListener' | 'eventNames';
-type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localPort' | 'readable' | 'writable' | 'destroyed' | 'address' | 'destroy'
-    | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref' | 'unref';
-type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'ref' | 'unref';
+type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localAddress' | 'localFamily' | 'localPort' | 'bytesRead' | 'readable'
+    | 'writable' | 'destroyed' | 'address' | 'destroy' | 'pause' | 'resume' | 'timeout' | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref'
+    | 'unref';
+type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'timeout' | 'setTimeout'
+    | 'maxConnections' | 'getConnections' | 'ref' | 'unref';
 
 interface NodeRequest extends NodeIncomingMessage {
     socket: express.Socket;
     connection: express.Socket;
-    /* not in the layer */
-    headersDistinct: never;
-    trailersDistinct: never;
-    signal: never;
 }
 
 interface NodeResponse extends NodeServerResponse {
@@ -1518,8 +1527,6 @@ interface NodeResponse extends NodeServerResponse {
     connection: express.Socket;
     /* not in the layer: uWS writes the head */
     strictContentLength: never;
-    chunkedEncoding: never;
-    shouldKeepAlive: never;
     useChunkedEncodingByDefault: never;
     writableAborted: never;
     assignSocket: never;
@@ -1528,7 +1535,6 @@ interface NodeResponse extends NodeServerResponse {
     writeEarlyHints: never;
     writeInformation: never;
     writeProcessing: never;
-    setHeaders: never;
     addTrailers: never;
 }
 
@@ -1642,10 +1648,18 @@ interface OwnRequest extends OwnEmitter {
     headers: OwnIncomingHeaders;
     /** Names and values, one after the other; the names in lower case. */
     rawHeaders: string[];
+    /** Every value of each header, repeated ones not joined. */
+    headersDistinct: { [name: string]: string[] | undefined };
     trailers: { [key: string]: string | undefined };
     rawTrailers: string[];
     method?: string | undefined;
     url?: string | undefined;
+    /** Of a response, as Node has them: null on a request. */
+    statusCode: null;
+    statusMessage: null;
+    /** Aborted when the client goes away before the response finished (Node 24 and later, and Bun); an AbortSignal
+     * where the program has its type (lib "dom"), else never. */
+    readonly signal: GlobalAbortSignal;
     setTimeout(msecs: number, callback?: () => void): this;
     readable: boolean;
     readonly readableEnded: boolean;
@@ -1679,6 +1693,10 @@ interface OwnResponse extends OwnEmitter {
     readonly destroyed: boolean;
     readonly closed: boolean;
     readonly errored: Error | null;
+    /** Whether the body goes chunked. */
+    chunkedEncoding: boolean;
+    /** Whether the connection stays open after the response. */
+    shouldKeepAlive: boolean;
     socket: express.Socket;
     connection: express.Socket;
     setHeader(name: string, value: number | string | readonly string[]): this;
@@ -1699,9 +1717,14 @@ interface OwnResponse extends OwnEmitter {
     end(chunk: any, encoding: string, callback?: () => void): this;
     cork(): void;
     uncork(): void;
-    setDefaultEncoding(encoding: string): this;
     setTimeout(msecs: number, callback?: () => void): this;
     destroy(error?: Error): this;
+    on(event: 'prefinish' | 'finish' | 'close' | 'drain', listener: () => void): this;
+    on(event: 'timeout', listener: (socket: express.Socket) => void): this;
+    on(event: string | symbol, listener: (...args: any[]) => void): this;
+    once(event: 'prefinish' | 'finish' | 'close' | 'drain', listener: () => void): this;
+    once(event: 'timeout', listener: (socket: express.Socket) => void): this;
+    once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
 interface OwnSocket extends OwnEmitter {
@@ -1709,14 +1732,26 @@ interface OwnSocket extends OwnEmitter {
     readonly remotePort: number | undefined;
     /** "IPv4" or "IPv6". */
     readonly remoteFamily: string | undefined;
+    /** The address listened on; of a wildcard, which uWS does not resolve, the loopback address of a client on one,
+     * else undefined. */
+    readonly localAddress: string | undefined;
+    readonly localFamily: string | undefined;
     readonly localPort: number | undefined;
+    /** The bytes of the request body received so far; uWS does not count those of the head. */
+    readonly bytesRead: number;
     readable: boolean;
     writable: boolean;
     destroyed: boolean;
-    /** The address the server listens at. */
+    timeout?: number;
+    /** { address, family, port } of the local end; {} when localAddress is not known. */
     address(): OwnAddressInfo | {};
     /** Closes the connection. */
     destroy(error?: Error): this;
+    /** The request body stops coming until resume(); uWS stops sending meanwhile too. */
+    pause(): this;
+    resume(): this;
+    /** After msecs with nothing sent or received: 'timeout' on the request (while its body comes), the response and the
+     * server; the connection is closed if none listens. 0 turns it off. */
     setTimeout(msecs: number, callback?: () => void): this;
     setNoDelay(noDelay?: boolean): this;
     setKeepAlive(enable?: boolean, initialDelay?: number): this;
@@ -1740,18 +1775,47 @@ interface OwnServer extends OwnEmitter {
     readonly listening: boolean;
     /** { address, family, port }, the path of a unix socket, or null when not listening. */
     address(): OwnAddressInfo | string | null;
-    /** Stops listening; the connections are closed once the requests in flight are answered, then 'close'. */
+    /** Stops listening; the connections are closed once the requests in flight are answered, then 'close'.
+     * From a uWS app the caller gave, only the listen socket of listen() closes: the app keeps its routes (the
+     * application among them), its other listen sockets, its connections and WebSockets until its own close().
+     * When the caller closed the app first, the listen socket went with it, and close() only stops the server. */
     close(callback?: (err?: Error) => void): this;
+    /** Closes the App listen() made, its connections and listen socket with it; does nothing to an app the caller gave. */
     closeAllConnections(): void;
+    /** closeAllConnections() when no request is in flight. */
     closeIdleConnections(): void;
+    /** After how many milliseconds with nothing sent or received a connection times out (see Socket.setTimeout); 0, the
+     * default, never. */
+    timeout: number;
+    setTimeout(msecs?: number, callback?: (socket: express.Socket) => void): this;
+    /** Connections over it are closed at once. */
+    maxConnections?: number;
+    /** The connections open; on Bun, the requests in flight. */
+    getConnections(callback: (error: Error | null, count: number) => void): this;
     ref(): this;
     unref(): this;
     on(event: 'listening' | 'close', listener: () => void): this;
     on(event: 'error', listener: (err: Error) => void): this;
+    on(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
+    on(event: 'timeout', listener: (socket: express.Socket) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     once(event: 'listening' | 'close', listener: () => void): this;
     once(event: 'error', listener: (err: Error) => void): this;
+    once(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
+    once(event: 'timeout', listener: (socket: express.Socket) => void): this;
     once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
+
+/* server.listen() from a uWS app the caller made, as app.listen() takes it (see there); the rest are the arguments
+ * of listen() */
+interface ServerOfApp {
+    listen(app: express.TemplatedApp, port?: number | string, hostname?: string, backlog?: number, listeningListener?: () => void): this;
+    listen(app: express.TemplatedApp, port?: number | string, hostname?: string, listeningListener?: () => void): this;
+    listen(app: express.TemplatedApp, port?: number | string, listeningListener?: () => void): this;
+    listen(app: express.TemplatedApp, options: express.ListenAddress, listeningListener?: () => void): this;
+}
+
+/* What lib "dom" and Node's types declare as AbortSignal */
+type GlobalAbortSignal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
 
 export = express;
