@@ -3,7 +3,8 @@
 One file per area. Each says what was changed, why that is faster, how it was measured, what was tried and
 dropped, and how it was checked that behaviour stayed the same.
 
-The `combined-*` files and `json.md` describe the code as it is in the tree, measured together: start there.
+The `combined-*` files, `json.md` and the `express-*` files describe the code as it is in the tree, measured
+together: start there.
 The area files are the separate explorations the combined code was made from. Each ends with an "As combined"
 section that says where the tree differs from its text.
 
@@ -15,6 +16,8 @@ section that says where the tree differs from its text.
 | [combined-addon.md](combined-addon.md) | The V8 bindings of the Node addon (`src/*.h`) on Node 22, 24 and 26 | Server CPU per request: −4 % to −11 % for hello world, −27 % to −30 % when all headers are read into an object, −26 % for a non-ASCII JSON response on Node 26. Lists the three cases that got slower. |
 | [combined-bun.md](combined-bun.md) | The Bun adapter (`src/bun.js`) | Server CPU per request on Bun 1.4.5: −9 % for a realistic application, −19 % for a matched parameter route, −17 % for `getQuery(key)`, −30 % for the remote address. Also lists every difference between the adapter and the addon. |
 | [json.md](json.md) | `json.validate`, `json.compile`, `json.get` (`src/Json.h` on stage 1 of simdjson, `src/json.js` for Bun) | `validate` is 1.5 to 10.8 times as fast as `JSON.parse` of the same bytes. Says when each function pays and when `JSON.parse` stays faster, and why no serializer ships. |
+| [express-request-path.md](express-request-path.md) | How the Express layer (`src/express/`) takes a request in: `req.getHeaders()`, `req.getFullUrl()`, `req.getBody()` in the addon and the Bun adapter, and the layer on top of them | Instructions per request of the layer on Node 26: −6.6 % for hello world, −11.2 % with seven browser headers of which three are read, −22.5 % for a JSON POST through `express.json()`. Raw uWS requests cost the same. Header values are Latin-1, as `node:http` gives them. |
+| [express-response-path.md](express-response-path.md) | How a response of the Express layer reaches uWS: `res.respond()`, `res.writeHead()`, `res.writeInterim()`, `res.omitDate()`, `uWS.etag()` | The layer's CPU per request on Node 26: −24 % for a text response, −29 % for JSON, −37 % for a 404. 45 of 52 response heads are the bytes Express sends, line for line (none before). Static files and 100 kB of JSON did not change. |
 
 ## The areas
 
@@ -53,7 +56,8 @@ not in the repository; this is what the names stand for.
   other with `taskset -c`. Any two idle physical cores do the same.
 - **`runtests node|node22|node24|bun|cpp|all`.** A wrapper that ran the suites of the repository as CI runs
   them: `tests/smoke.js`, `strings.js`, `yield.js`, `engines.js`, `esm.mjs` and `json.js` on that Node.js
-  version, `yield.js`, `engines.js` and `json.js` on Bun, and `make -C uWebSockets/tests` for `cpp`. It printed
+  version, `yield.js`, `engines.js` and `json.js` on Bun, and `make -C uWebSockets/tests` for `cpp`. From the
+  `express-*` write-ups on it also ran `tests/request.js` and `tests/respond.js` on both engines. It printed
   one line per suite, which is what the write-ups quote.
 - **`.tools/…`.** A scratch folder, ignored by git, where each harness lived while it was used. The sources a
   result depends on are quoted in the write-up, most of them in an appendix.
