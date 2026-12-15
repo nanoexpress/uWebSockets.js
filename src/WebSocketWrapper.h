@@ -254,9 +254,9 @@ struct WebSocketWrapper {
                 return false;
             }
         #if (V8_MAJOR_VERSION == 14)
-            length = string->WriteUtf8V2(args.GetIsolate(), (char *) buffer, sizeof(buffer), String::WriteFlags::kNone);
+            length = string->WriteUtf8V2(args.GetIsolate(), (char *) buffer, sizeof(buffer), String::WriteFlags::kReplaceInvalidUtf8);
         #else
-            length = (size_t) string->WriteUtf8(args.GetIsolate(), (char *) buffer, (int) sizeof(buffer), nullptr, String::WriteOptions::NO_NULL_TERMINATION);
+            length = (size_t) string->WriteUtf8(args.GetIsolate(), (char *) buffer, (int) sizeof(buffer), nullptr, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
         #endif
             unsigned int sendStatus = ws->send(std::string_view((char *) buffer, length), isBinary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, compress);
 

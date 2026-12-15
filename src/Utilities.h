@@ -27,8 +27,8 @@
 using namespace v8;
 
 /* NativeString encodes strings itself where String::ValueView exists (V8 13+) and its vector code is
- * written (x86-64); elsewhere V8 encodes them as before */
-#if (V8_MAJOR_VERSION >= 13) && (defined(__SSE2__) || defined(_M_X64))
+ * written (x86-64, unless UWS_NO_SIMD turns it off); elsewhere V8 encodes them as before */
+#if (V8_MAJOR_VERSION >= 13) && (defined(__SSE2__) || defined(_M_X64)) && !defined(UWS_NO_SIMD)
 #define NATIVE_STRING_ENCODER
 #include <immintrin.h>
 #endif
@@ -298,8 +298,8 @@ class NativeString {
     }
 
 #ifdef NATIVE_STRING_ENCODER
-    /* UTF-8 as V8 writes it without kReplaceInvalidUtf8: Latin-1 bytes from 0x80 take 2 bytes, a
-     * surrogate pair 4 and a lone surrogate the 3 bytes of its code unit. Runs of ASCII are copied
+    /* UTF-8 as V8 writes it with kReplaceInvalidUtf8: Latin-1 bytes from 0x80 take 2 bytes, a
+     * surrogate pair 4 and a lone surrogate the 3 bytes of U+FFFD. Runs of ASCII are copied
      * a vector at a time (V8 goes through two-byte strings one character at a time); the rest is
      * written per character, up to 2 bytes per Latin-1 unit and 3 per two-byte unit */
 
@@ -365,7 +365,12 @@ class NativeString {
                     d[0] = (char) (0xC0 | (c >> 6));
                     d[1] = (char) (0x80 | (c & 0x3F));
                     d += 2;
-                } else if ((c & 0xFC00) == 0xD800 && i < n && (src[i] & 0xFC00) == 0xDC00) {
+                } else if ((c & 0xF800) != 0xD800) {
+                    d[0] = (char) (0xE0 | (c >> 12));
+                    d[1] = (char) (0x80 | ((c >> 6) & 0x3F));
+                    d[2] = (char) (0x80 | (c & 0x3F));
+                    d += 3;
+                } else if (c < 0xDC00 && i < n && (src[i] & 0xFC00) == 0xDC00) {
                     c = 0x10000 + ((c - 0xD800) << 10) + (src[i++] - 0xDC00);
                     d[0] = (char) (0xF0 | (c >> 18));
                     d[1] = (char) (0x80 | ((c >> 12) & 0x3F));
@@ -373,9 +378,7 @@ class NativeString {
                     d[3] = (char) (0x80 | (c & 0x3F));
                     d += 4;
                 } else {
-                    d[0] = (char) (0xE0 | (c >> 12));
-                    d[1] = (char) (0x80 | ((c >> 6) & 0x3F));
-                    d[2] = (char) (0x80 | (c & 0x3F));
+                    memcpy(d, "\xEF\xBF\xBD", 3);
                     d += 3;
                 }
             } while (i < n && src[i] >= 0x80);
@@ -424,11 +427,11 @@ public:
             if ((size_t) string->Length() * (string->IsOneByte() ? 1 : 3) <= capacity) {
             #if (V8_MAJOR_VERSION == 14)
                 size_t processed = 0;
-                length = string->WriteUtf8V2(isolate, pool->buffer.data() + pool->offset, capacity, String::WriteFlags::kNone, &processed);
+                length = string->WriteUtf8V2(isolate, pool->buffer.data() + pool->offset, capacity, String::WriteFlags::kReplaceInvalidUtf8, &processed);
                 fits = capacity && processed == (size_t) string->Length();
             #else
                 int processed = 0;
-                length = string->WriteUtf8(isolate, pool->buffer.data() + pool->offset, (int) capacity, &processed, String::WriteOptions::NO_NULL_TERMINATION);
+                length = string->WriteUtf8(isolate, pool->buffer.data() + pool->offset, (int) capacity, &processed, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
                 fits = capacity && processed == string->Length();
             #endif
             }
@@ -441,11 +444,11 @@ public:
                 #if (V8_MAJOR_VERSION == 14)
                     length = string->Utf8LengthV2(isolate);
                     data = alloc(length);
-                    string->WriteUtf8V2(isolate, data, length);
+                    string->WriteUtf8V2(isolate, data, length, String::WriteFlags::kReplaceInvalidUtf8);
                 #else
                     length = string->Utf8Length(isolate);
                     data = alloc(length);
-                    string->WriteUtf8(isolate, data, length, nullptr, String::WriteOptions::NO_NULL_TERMINATION);
+                    string->WriteUtf8(isolate, data, length, nullptr, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
                 #endif
             }
 

@@ -179,7 +179,8 @@ body keep their result per input string (at most 64 each). Express parses and fo
 length is `Buffer.byteLength`, its tag `uWS.etag(string)`, and the string goes to uWS as it is. From 16384
 characters on it is made a Buffer once, as Express does (see json-100k above: two conversions of a string that
 size cost more than one Buffer). Strings that are not well formed (a lone surrogate) are made a Buffer as
-well, where Node writes U+FFFD.
+well, where Node writes U+FFFD. uWS now writes U+FFFD for them as well, at no measured cost for a JSON
+response (`portability.md`).
 
 ### 6. The final handler's 404 answers at once
 

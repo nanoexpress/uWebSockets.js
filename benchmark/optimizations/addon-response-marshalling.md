@@ -96,9 +96,12 @@ UTF-8 itself, straight into the pool, in one pass:
   (one-byte strings: load, `movemask`, store; two-byte strings: two loads, test the high 9 bits of each
   unit, `packus` into 16 bytes). This pass also had a NEON branch and a portable 64-bit-word fallback;
   the combined code has neither (see "As combined");
-- the characters that are not ASCII are written one at a time, exactly as V8 writes them without
-  `kReplaceInvalidUtf8`: Latin-1 ≥ 0x80 → 2 bytes, BMP → 2 or 3 bytes, a valid surrogate pair → 4 bytes, a
-  lone surrogate → the 3 bytes of its code unit.
+- the characters that are not ASCII are written one at a time, exactly as V8 writes them with
+  `kReplaceInvalidUtf8`, which is what `Buffer.from` gives: Latin-1 ≥ 0x80 → 2 bytes, BMP → 2 or 3 bytes,
+  a valid surrogate pair → 4 bytes, a lone surrogate → U+FFFD (`EF BF BD`). Until a later fix
+  (`portability.md`) a lone surrogate became the 3 bytes of its code unit, which is not UTF-8. The fix
+  costs nothing measurable here: 1000 two-byte characters, 2050 → 2052 ns on Node 26 and 2057 → 2056 ns
+  on Node 24 (15 rounds).
 
 The pool space check uses the worst case (2 bytes per Latin-1 unit, 3 per UTF-16 unit). When that does not fit
 (strings over about 43 k–64 k characters), the view is closed first and the old V8 path runs
@@ -385,7 +388,8 @@ differences from the passes above:
 - **Also on V8 13, x86-64 only.** The encoder is compiled where `String::ValueView` exists and the vector
   code is written: V8 13 and 14 (Node 24 and 26) on x86-64, macro `NATIVE_STRING_ENCODER` in
   `src/Utilities.h`. On Node 24 the differential check of `combined-addon.md` covers it (lone surrogates
-  included: the same bytes as V8 13's `WriteUtf8`), and it measured faster than V8 13's own path on every
+  included: the same bytes as V8 13's `WriteUtf8`; since the fix in `portability.md` both write U+FFFD
+  for them, V8 with `REPLACE_INVALID_UTF8`), and it measured faster than V8 13's own path on every
   input but dense Latin-1 (Node 24, 9 rounds, ns, V8's path → encoder): `s10k` 582.2 → 298.9, `two1k`
   1205.4 → 203.4, `cyr1k` 1483.8 → 852.3, `latmix1k` 915.6 → 555.0, `fr1k` 961.3 → 315.7.
 - **No NEON branch, no portable fallback.** Neither can be run here (no arm64 machine or emulator). Other

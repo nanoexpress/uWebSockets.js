@@ -296,8 +296,10 @@ stops reading, the handler sends 32 MB once to pass `maxBackpressure: 1024`, the
 (dropped).
 
 **Correctness** — `sendcheck.js`: the handler sends generated strings, a raw `net` client parses
-the frames and compares each payload with the expected UTF-8 (lone surrogates as the addon always
-wrote them, 3 bytes). 900,000 strings per addon (6 seeds × 150,000): ASCII, ASCII with control
+the frames and compares each payload with the expected UTF-8 (lone surrogates as the addon wrote
+them then, 3 bytes; since the fix in `portability.md` it sends U+FFFD, `EF BF BD`, as `Buffer.from`
+writes it, and a two-byte reply on Node 26 measured 8784 → 9025 ns of server CPU per message, inside
+the spread of the rounds). 900,000 strings per addon (6 seeds × 150,000): ASCII, ASCII with control
 characters and NUL, Latin-1 over all 256 code points, mostly-ASCII with accents, all-high Latin-1,
 two-byte strings with and without lone surrogates; lengths 0–5000 with the edges 2047/2048/2049 and
 4094–4097 (where widening stops fitting); flat, concatenated (cons) and sliced strings; called as
