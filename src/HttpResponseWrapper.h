@@ -17,6 +17,7 @@
 
 #include "App.h"
 #include "Utilities.h"
+#include "FileSender.h"
 
 #include <v8.h>
 using namespace v8;
@@ -770,6 +771,38 @@ struct HttpResponseWrapper {
         args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
     }
 
+    /* Takes status and header lines, as respond() does, then path, offset, length, closeConnection and a callback.
+     * Returns whether the file is sent as the body. When it cannot be, or when this throws, nothing is written */
+    template <int SSL>
+    static void res_respondWithFile(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        /* Read first: a valueOf may end the response */
+        uint64_t offset, length;
+        if (!toLength(args, args[3], offset, "uWS.HttpResponse.respondWithFile: the offset must be a whole number from 0 to 2^53 - 1.")
+            || !toLength(args, args[4], length, "uWS.HttpResponse.respondWithFile: the length must be a whole number from 0 to 2^53 - 1.")
+            || notAFunction(args, 6)) {
+            return;
+        }
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+        if (!res->canSendFile()) {
+            args.GetReturnValue().Set(false);
+            return;
+        }
+        int fd = FileSender::open(isolate, args[2], offset + length);
+        if (fd < 0) {
+            return;
+        }
+        res->cork([&]() {
+            head->write(res, args[5]->BooleanValue(isolate));
+            res->sendFile(fd, offset, length, FileSender::onEnd(isolate, args.This(), args[6].As<Function>()));
+        });
+        args.GetReturnValue().Set(true);
+    }
+
     /* Takes status, header lines and closeConnection; the status and the lines may be undefined. Writes
      * the head of a response whose body follows: with closeConnection, what ends it then closes the
      * connection. Returns this */
@@ -1077,6 +1110,7 @@ struct HttpResponseWrapper {
             if constexpr (SSL != 2) {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithETag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithETag<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithFile", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithFile<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitDate", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitDate<SSL>, Local<Value>(), signature));

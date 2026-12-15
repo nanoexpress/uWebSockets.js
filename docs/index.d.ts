@@ -245,6 +245,47 @@ export interface HttpResponse {
      * and respond read it twice. See respond.
     */
     respondWithETag(status: RecognizedString | undefined, headerLines: RecognizedString | undefined, body: RecognizedString, weak?: boolean, closeConnection?: boolean) : string;
+    /** Writes the whole response in one call as respond does, with length bytes of a file, from offset on, as its body:
+     * the kernel sends them from the page cache to the socket (sendfile), so that none of them pass through this
+     * process or wait in its memory for a client that reads slowly. Over TLS they are read and encrypted in it, 64 kB
+     * at a time, as the client takes them. Content-Length is written, and is not to be in headerLines; what was written
+     * of the head before (writeStatus, writeHeader, writeHead) stays, as with respond. A response to HEAD, or with
+     * status 204 or 304, has no body, as with end.
+     *
+     * Returns false when this response cannot be sent so: on Windows, when its body has begun (write, beginWrite, a
+     * first tryEnd, a file) or when a Transfer-Encoding was written. Nothing is written then, and the response is as it
+     * was, to be answered in another way. Under Bun the method is missing.
+     *
+     * Returns true when it has taken over the response, which needs nothing more. callback is called once when that has
+     * ended, in the async context of the call (AsyncLocalStorage), and res is not to be used from then on:
+     *  - with true when the kernel has all of the file, which may be before this returns. The next request on the
+     *    connection is handled after it.
+     *  - with false when the connection closed before that, after the handler of onAborted, if there is one (none is
+     *    needed): the client left or took nothing for 8 to 12 seconds, close() or the close() of the app was called, or
+     *    the file was cut short or could not be read, which closes the connection, as its length is announced already.
+     * An error that callback throws is thrown by this method, or by close(), when it is called there, else it is uncaught.
+     *
+     * Until then res stays valid, and the file is all that is sent: write, tryEnd, end, respond and whatever else writes
+     * do nothing to it, a handler of onWritable is not called and is gone with the end. close() ends it, pause() may
+     * hold it until resume(), getWriteOffset() is how much of it has gone out.
+     *
+     * The file is opened in the call, and is that one to the end, whatever is put at its path meanwhile or deletes it;
+     * what is written into it meanwhile is sent, from where the kernel is. What is not in the page cache is read
+     * while the event loop waits, at most 256 kB at once for each response, over TLS 64 kB.
+     *
+     * Throws, with nothing written: a RangeError when offset or length is not a whole number from 0 to 2^53 - 1, the
+     * file has less than offset + length bytes, or the status is none; a TypeError when path is not a string or has a
+     * null byte, or callback is not a function; and the error of fs.openSync (errno, code, syscall "open", path) for a
+     * file that cannot be opened, where the code is EISDIR for a directory and EINVAL for a device, a FIFO or a socket,
+     * which are not opened.
+     *
+     *     if (!res.respondWithFile('200 OK', 'Content-Type: video/mp4\r\n', path, 0, size, false, (sent) => {
+     *         console.log(sent ? 'sent' : 'the client left');
+     *     })) {
+     *         stream(res, path);
+     *     }
+    */
+    respondWithFile(status: RecognizedString | undefined, headerLines: RecognizedString | undefined, path: string, offset: number, length: number, closeConnection: boolean | undefined, callback: (sent: boolean) => void) : boolean;
     /** Writes the status and the header lines of a response whose body follows by write, tryEnd or end, as respond
      * writes them. With closeConnection, the connection is closed once that body is sent, whatever ends it.
      * See writeStatus and corking.

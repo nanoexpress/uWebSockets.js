@@ -36,6 +36,8 @@
 #include <uv.h>
 #include <v8.h>
 
+#include "AsyncCallback.h"
+
 namespace FileReader {
 
 using namespace v8;
@@ -65,13 +67,7 @@ static thread_local State *threadState = nullptr;
 struct Job {
     uv_work_t work;
     uv_loop_t *loop;
-    /* the callback is its resource */
-    node::AsyncResource *async;
-#if NODE_MAJOR_VERSION < 26
-    /* The async context frame of the call, where AsyncLocalStorage keeps its stores on Node 24 (and on Node 22 with
-     * --experimental-async-context-frame); the AsyncResource of Node 26 keeps it itself */
-    Global<Value> frame;
-#endif
+    AsyncCallback *callback;
     std::string path;
     uint64_t maxSize;
     /* written on the thread pool */
@@ -229,24 +225,10 @@ static void after(uv_work_t *work, int) {
         if (job->stated) {
             argv[2] = statOf(isolate, job->stat);
         }
-        Local<Object> resource = job->async->get_resource();
-        Local<Function> callback = resource.As<Function>();
-#if NODE_MAJOR_VERSION < 26
-        /* What AsyncResource::MakeCallback does (async hooks, then the ticks and microtasks; an exception is uncaught),
-         * in the frame of the call, which MakeCallback of Node 22 and 24 leaves out */
-        {
-            node::CallbackScope scope(isolate, resource, {job->async->get_async_id(), job->async->get_trigger_async_id()});
-            Local<Value> outer = isolate->GetContinuationPreservedEmbedderData();
-            isolate->SetContinuationPreservedEmbedderData(job->frame.Get(isolate));
-            callback->Call(context, resource, 3, argv).IsEmpty();
-            isolate->SetContinuationPreservedEmbedderData(outer);
-        }
-#else
-        job->async->MakeCallback(callback, 3, argv).IsEmpty();
-#endif
+        job->callback->call(3, argv);
     }
     free(job->data);
-    delete job->async;
+    delete job->callback;
     delete job;
     if (--state->running == 0 && state->closing) {
         finishCleanup(state);
@@ -291,10 +273,7 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     job->loop = state->loop;
     job->path.assign(*path, (size_t) path.length());
     job->maxSize = maxSize < 9007199254740992.0 ? (uint64_t) maxSize : UINT64_MAX;
-    job->async = new node::AsyncResource(isolate, args[2].As<Object>(), "uWS.readFile");
-#if NODE_MAJOR_VERSION < 26
-    job->frame.Reset(isolate, isolate->GetContinuationPreservedEmbedderData());
-#endif
+    job->callback = new AsyncCallback(isolate, args[2].As<Function>(), "uWS.readFile");
     uv_queue_work(state->loop, &job->work, work, after);
     state->running++;
 }
