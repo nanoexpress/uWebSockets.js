@@ -406,8 +406,69 @@ export interface HttpResponse {
      * response is ended instead. */
     upgrade<UserData>(userData : UserData, secWebSocketKey: RecognizedString, secWebSocketProtocol: RecognizedString, secWebSocketExtensions: RecognizedString, context: us_socket_context_t) : void;
 
+    /** Takes the connection of this request out of HTTP, for a protocol of your own: from then on every byte the client
+     * sends goes to the handlers of behavior, those it sent behind the request included, and what you write is sent as it
+     * is (over TLS with an SSLApp). Nothing is sent by the call itself: the answer, such as "HTTP/1.1 101 Switching
+     * Protocols" with its headers, is yours to write, from open on.
+     * Call it before anything of the response is written, from the handler of the request or later (see onAborted);
+     * res and req must not be used after it. The connection is no longer one of the app's: it does not time out, it stays
+     * open when the app closes, and filter is not told of its end. Throws, and leaves the response as it was, when a
+     * handler is missing, the response has begun or its connection is closed. Not there under Bun. See also the last
+     * argument of TemplatedApp.any. */
+    upgradeRaw(behavior: RawSocketBehavior) : void;
+
     /** Arbitrary user data may be attached to this object */
     [key: string]: any;
+}
+
+/** A connection that HttpResponse.upgradeRaw took out of HTTP. It is valid until its close handler was called: after that
+ * its methods throw. What a handler writes is sent together when the handler returns. */
+export interface RawSocket {
+    /** Writes bytes, or several pieces of them in one call, and returns how many bytes of them the connection took. When
+     * that is not all, the client does not read as fast as you write: go on with the rest in the drain handler. */
+    write(data: RecognizedString | RecognizedString[]) : number;
+    /** Ends what you send, as soon as all that was written is sent: returns false as long as that is not so, then call it
+     * again in the drain handler. What the client sends still comes, until it ends that. Once both sides have
+     * ended, the connection is closed: if the client was first, the close handler is called before this returns. */
+    end() : boolean;
+    /** Closes the connection at once and calls the close handler. Of what was written, some may not have been sent. */
+    close() : void;
+    /** Stops reading, which holds the client back. What was read already may still come; writing goes on. */
+    pause() : RawSocket;
+    /** Reads on after pause. */
+    resume() : RawSocket;
+    /** Whether a small write is sent at once, rather than held back until what went before it has arrived. */
+    setNoDelay(enable: boolean) : RawSocket;
+    /** Whether the system probes a client from which nothing came for delay seconds (0: for as long as it has set). */
+    setKeepAlive(enable: boolean, delay?: number) : RawSocket;
+    /** Returns the remote IP address as text, as HttpResponse.getRemoteAddressAsText does. */
+    getRemoteAddressAsText() : ArrayBuffer;
+    /** Returns the remote port number. */
+    getRemotePort() : number;
+    /** Returns the IP address the client connected to, as text. Empty for a unix socket. */
+    getLocalAddressAsText() : ArrayBuffer;
+    /** Returns the port the client connected to. */
+    getLocalPort() : number;
+
+    /** Arbitrary user data may be attached to this object */
+    [key: string]: any;
+}
+
+/** The handlers of a connection taken out of HTTP, see HttpResponse.upgradeRaw. All of them are required. The ArrayBuffers
+ * they are given can be kept. */
+export interface RawSocketBehavior {
+    /** Called once, after the handler that called upgradeRaw has returned. head is what came of the client behind its
+     * request so far, mostly nothing. */
+    open: (socket: RawSocket, head: ArrayBuffer) => void;
+    /** The client sent something. */
+    data: (socket: RawSocket, data: ArrayBuffer) => void;
+    /** There is room again after a write that was not taken whole, or an end that returned false. It may also come without
+     * either. */
+    drain: (socket: RawSocket) => void;
+    /** The client has ended what it sends. It may still receive: call end (or close) when you have sent all. */
+    end: (socket: RawSocket) => void;
+    /** The connection is closed: after the end of both sides, by close(), or (failed is true) because it broke. */
+    close: (socket: RawSocket, failed: boolean) => void;
 }
 
 /** An HttpRequest is stack allocated and only accessible during the callback invocation. */
@@ -566,8 +627,10 @@ export interface TemplatedApp {
     connect(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP TRACE handler matching specified URL pattern. */
     trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
-    /** Registers an HTTP handler matching specified URL pattern on any HTTP method. */
-    any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    /** Registers an HTTP handler matching specified URL pattern on any HTTP method. With upgradeHandler, a request that asks
+     * for another protocol on its connection (an Upgrade header, and upgrade in its Connection header) goes to that instead of
+     * handler: it answers the request, or takes the connection with res.upgradeRaw. Bun does not call it. */
+    any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>, upgradeHandler?: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
     /** Registers a handler that runs before the handlers of get, post, any and so on, and before a WebSocket upgrade, on any HTTP method.
      * All matching handlers run: at every segment of the URL a wildcard before a parameter before a static one ("/*", then "/api/*", then "/api/user"), and those of one pattern in the order they were registered.
      * A handler does not call req.setYield: the request goes on to the next handler by itself, which gets the same res and req objects, with the properties set on them.
@@ -594,15 +657,15 @@ export interface TemplatedApp {
     /** Attaches a "filter" function to track socket connections / disconnections */
     filter(cb: (res: HttpResponse, count: Number) => void | Promise<void>) : TemplatedApp;
     /** How many HTTP connections are open, with a port those accepted on it; -1 stands for the unix sockets. One that became
-     * a WebSocket is not counted. Not under Bun, as the two that follow. */
+     * a WebSocket or a RawSocket is not counted. Not under Bun, as the two that follow. */
     getConnections(port?: number) : number;
     /** Closes the HTTP connections (with a port, those accepted on it) that have all they asked for and have not begun
      * to ask again. One that has not asked for anything yet stays open. Returns how many are left. */
     closeIdleConnections(port?: number) : number;
     /** Closes all HTTP connections (with a port, those accepted on it), also while they are served. The app goes on
-     * listening, and its WebSockets stay open. Returns how many are left: 0. */
+     * listening, and its WebSockets and RawSockets stay open. Returns how many are left: 0. */
     closeAllConnections(port?: number) : number;
-    /** Closes all sockets including listen sockets. This will forcefully terminate all connections. */
+    /** Closes all sockets including listen sockets. This will forcefully terminate all connections, but RawSockets. */
     close() : TemplatedApp;
     /** Returns the app descriptor for worker thread distribution. */
     getDescriptor(): AppDescriptor;

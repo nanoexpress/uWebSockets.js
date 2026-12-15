@@ -609,10 +609,10 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
         /* A thread may end with its apps open: by terminate(), by process.exit(), or on its own when their listen sockets
          * are unreferenced. Node ends the process over a handle that is open then. No handler is called any more */
         for (auto &app : perContextData->apps) {
-            app->close();
+            app->close().closeRaw();
         }
         for (auto &app : perContextData->sslApps) {
-            app->close();
+            app->close().closeRaw();
         }
         us_internal_free_closed_sockets((us_loop_t *) uWS::Loop::get());
         perContextData->apps.clear();

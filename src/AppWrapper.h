@@ -785,9 +785,10 @@ static bool checkDeclarativeResponse(const FunctionCallbackInfo<Value> &args, st
     return true;
 }
 
-/* This method wraps get, post and all http methods */
+/* This method wraps get, post and all http methods. A route may have another handler for the requests that ask for an
+ * upgrade */
 template <typename APP, typename F>
-void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
+void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgradeHandler = Local<Value>()) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
     if (routesLocked(args)) {
@@ -944,24 +945,46 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
     /* This function requires perContextData */
     PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
 
-    (app->*f)(std::string(pattern.getString()), [cb = std::move(cb), perContextData](auto *res, auto *req) {
-        Isolate *isolate = perContextData->isolate;
-        HandleScope hs(isolate);
+    auto handlerOf = [perContextData](NoexceptPersistent<Function> &&cb) {
+        return [cb = std::move(cb), perContextData](auto *res, auto *req) {
+            Isolate *isolate = perContextData->isolate;
+            HandleScope hs(isolate);
 
-        auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
+            auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
 
-        Local<Value> argv[] = {resObject, reqObject};
-        callRouteHandler(perContextData, isolate, cb.Get(isolate), 2, argv, handedOver);
+            Local<Value> argv[] = {resObject, reqObject};
+            callRouteHandler(perContextData, isolate, cb.Get(isolate), 2, argv, handedOver);
 
-        /* Properly invalidate req */
-        //reqObject->SetAlignedPointerInInternalField(0, nullptr);
-        setInternalPointer(reqObject, nullptr);
+            /* Properly invalidate req */
+            //reqObject->SetAlignedPointerInInternalField(0, nullptr);
+            setInternalPointer(reqObject, nullptr);
 
-        keepIfYielded<APP>(perContextData, isolate, res, req, resObject, reqObject);
+            keepIfYielded<APP>(perContextData, isolate, res, req, resObject, reqObject);
 
-        /* µWS itself will terminate if not responded and not attached
-         * onAborted handler, so we can assume it's done */
-    });
+            /* µWS itself will terminate if not responded and not attached
+             * onAborted handler, so we can assume it's done */
+        };
+    };
+
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        if (!upgradeHandler.IsEmpty() && !upgradeHandler->IsUndefined()) {
+            Callback checkedUpgradeCallback(args.GetIsolate(), upgradeHandler);
+            if (checkedUpgradeCallback.isInvalid(args)) {
+                return;
+            }
+            (app->*f)(std::string(pattern.getString()), [handler = handlerOf(std::move(cb)), upgradeHandler = handlerOf(checkedUpgradeCallback.getFunction())](auto *res, auto *req) {
+                if (req->isUpgrade()) [[unlikely]] {
+                    upgradeHandler(res, req);
+                } else {
+                    handler(res, req);
+                }
+            });
+            args.GetReturnValue().Set(args.This());
+            return;
+        }
+    }
+
+    (app->*f)(std::string(pattern.getString()), handlerOf(std::move(cb)));
 
     args.GetReturnValue().Set(args.This());
 }
@@ -1621,6 +1644,8 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
             return;
         }
 
+        app->raw(RawSocketWrapper::behavior<std::is_same<APP, uWS::SSLApp>::value>(isolate));
+
     } else {
 
         appTemplate->SetClassName(String::NewFromUtf8(isolate, "uWS.H3App", NewStringType::kNormal).ToLocalChecked());
@@ -1791,7 +1816,7 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
     /* Any http method */
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "any", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
-        uWS_App_get<APP>(&APP::any, args);
+        uWS_App_get<APP>(&APP::any, args, args[2]);
     }, args.Data(), signature));
 
     /* Handlers that run before all of the above */
