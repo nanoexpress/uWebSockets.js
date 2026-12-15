@@ -2,7 +2,7 @@
 
 /* A layer of a router or of a route: a path, how it matches, and the handler it calls, as in router 2 */
 
-const { matcher } = require('./router-path');
+const { compile } = require('./router-path');
 const deprecate = require('./lib/depd')('router');
 
 const TRAILING_SLASHES = /\/+$/;
@@ -25,23 +25,32 @@ function Layer(path, options, fn) {
         end: opts.end === undefined ? true : opts.end,
         trailing: !opts.strict,
     };
-    const matcherOf = (p) => matcher(opts.strict ? p : loosen(p), matchOptions);
+    const compileOne = (p) => compile(opts.strict ? p : loosen(p), matchOptions);
     this.handle = fn;
     this.name = fn.name || '<anonymous>';
+    this.rawPath = Array.isArray(path) ? path.flat(Infinity) : path;
     this.slash = path === '/' && opts.end === false;
-    this.matchers = (Array.isArray(path) ? path.flat(Infinity) : [path]).map(matcherOf);
+    this.paths = Array.isArray(path) ? this.rawPath.map(compileOne) : [compileOne(path)];
+    this.matchers = this.paths.map((compiled) => (p) => compiled.match(p));
+    /* 0 for "/" of use(), which every path matches, else that of its paths, of several the greatest */
+    this.kind = this.slash ? 0 : Math.max(...this.paths.map((compiled) => compiled.kind));
+    /* the handler and its number of parameters as registered: reading that of a function is a call in V8 */
+    this._handle = fn;
+    this._length = fn.length;
     this.route = undefined;
     this.method = undefined;
 }
 
-/* { params, path } or false. Throws when a parameter does not decode */
+/* { params, path, keys, pattern } or false. Throws when a parameter does not decode */
 Layer.prototype.match = function match(path) {
     if (path == null) return false;
-    if (this.slash) return { params: {}, path: '' };
-    const matchers = this.matchers;
+    const { matchers, rawPath } = this;
+    if (this.slash) return { params: {}, path: '', keys: [], pattern: rawPath };
     for (let i = 0; i < matchers.length; i++) {
         const found = matchers[i](path);
-        if (found !== false) return found;
+        if (found === false) continue;
+        const pattern = Array.isArray(rawPath) ? rawPath[i] : rawPath;
+        return { params: found.params, path: found.path, keys: Object.keys(found.params), pattern };
     }
     return false;
 };
@@ -55,10 +64,10 @@ function onRejected(next) {
 
 Layer.prototype.handleRequest = function handleRequest(req, res, next) {
     const fn = this.handle;
-    if (fn.length > 3) return next();
+    if ((fn === this._handle ? this._length : fn.length) > 3) return next();
     try {
         const ret = fn(req, res, next);
-        if (isPromise(ret)) ret.then(noop, onRejected(next));
+        if (ret !== undefined && isPromise(ret)) ret.then(noop, onRejected(next));
     } catch (err) {
         next(err);
     }

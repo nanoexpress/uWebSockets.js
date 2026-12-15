@@ -3,7 +3,7 @@
 /* Path matching of Express 5. A string path has the syntax of path-to-regexp 8 (":name" and "*name"
  * parameters, names quoted with "", "{optional}" parts, "\\" escapes) and matches as it does; a
  * RegExp matches as router 2 matches it. A path without parameters is compared as a string, any
- * other is compiled to one RegExp. A matcher returns { params, path } or false */
+ * other is compiled to one RegExp */
 
 const ID_START = /^[$_\p{ID_Start}]$/u;
 const ID_CONTINUE = /^[$\u200c\u200d\p{ID_Continue}]$/u;
@@ -72,21 +72,22 @@ function parse(path) {
     return sequence('');
 }
 
-/* Every way to take or leave the optional parts, the longest first, as path-to-regexp orders them */
-function combinations(tokens, path) {
+/* Every way to take or leave the optional parts, the longest first, as path-to-regexp orders them, or, when
+ * there are too many, more than it allows */
+function combinations(tokens) {
     let sequences = [[]];
     for (const token of tokens) {
         if (token.group === undefined) {
             for (const sequence of sequences) sequence.push(token);
             continue;
         }
-        const parts = combinations(token.group, path);
+        const parts = combinations(token.group);
         const next = [];
         for (const sequence of sequences) {
             for (const part of parts) next.push(sequence.concat(part));
             next.push(sequence);
+            if (next.length > MAX_COMBINATIONS) break;
         }
-        if (next.length > MAX_COMBINATIONS) throw new PathError('Too many path combinations', path);
         sequences = next;
     }
     return sequences;
@@ -181,77 +182,185 @@ function canonical(code) {
     return code >= 128 && result < 128 ? code : result;
 }
 
-function sameAt(path, text, at, sensitive) {
-    for (let i = 0; i < text.length; i++) {
-        const a = path.charCodeAt(at + i);
-        const b = text.charCodeAt(i);
-        if (a === b) continue;
-        if (sensitive) return false;
-        if (a < 128 && b < 128) {
-            if ((a | 0x20) !== (b | 0x20) || (a | 0x20) < 0x61 || (a | 0x20) > 0x7a) return false;
-        } else if (canonical(a) !== canonical(b)) {
+/* Whether two texts of one length differ in nothing but upper and lower case */
+function sameLetters(a, b) {
+    for (let i = 0; i < a.length; i++) {
+        const x = a.charCodeAt(i);
+        const y = b.charCodeAt(i);
+        if (x === y) continue;
+        if (x < 128 && y < 128) {
+            if ((x | 0x20) !== (y | 0x20) || (x | 0x20) < 0x61 || (x | 0x20) > 0x7a) return false;
+        } else if (canonical(x) !== canonical(y)) {
             return false;
         }
     }
     return true;
 }
 
+/* A compiled path. match(path) is { params, path } or false, and throws when a parameter does not
+ * decode. A path that is a string answers the parts of it as well:
+ *   test(path)    whether it matches
+ *   prefix(path)  the part of the path that it matches, or null
+ *   params(path)  the parameters of a path without a "%" that matches
+ * Every path it matches starts with `head`, but for upper and lower case, and unless it is `open` then
+ * ends or goes on with "/": what a router tells its layers apart by */
+
+const STATIC = 1;
+const PATTERN = 2;
+const REGEXP = 3;
+
 /* A path without parameters: "/users", or "" for "/" with a trailing slash loosened away */
-function staticMatcher(text, sensitive, end, trailing) {
-    const length = text.length;
-    return function matchStatic(path) {
-        if (path.length < length || !sameAt(path, text, 0, sensitive)) return false;
-        const rest = path.length - length;
-        if (rest === 0) return { params: Object.create(null), path };
-        if (trailing && rest === 1 && path.charCodeAt(length) === 0x2f) return { params: Object.create(null), path };
-        if (!end && path.charCodeAt(length) === 0x2f) return { params: Object.create(null), path: path.slice(0, length) };
-        return false;
-    };
+class StaticPath {
+    constructor(text, { sensitive, end, trailing }) {
+        this.kind = STATIC;
+        this.text = text;
+        this.sensitive = Boolean(sensitive);
+        this.end = end;
+        this.trailing = trailing;
+        this.head = text;
+        this.open = false;
+    }
+
+    match(path) {
+        const prefix = this.prefix(path);
+        return prefix === null ? false : { params: this.params(), path: prefix };
+    }
+
+    test(path) {
+        return path === this.text || this.prefix(path) !== null;
+    }
+
+    prefix(path) {
+        const { text } = this;
+        const rest = path.length - text.length;
+        if (rest < 0 || (rest !== 0 && path.charCodeAt(text.length) !== 0x2f)) return null;
+        const whole = rest === 0 || (this.trailing && rest === 1);
+        if (!whole && this.end) return null;
+        const found = path.slice(0, text.length);
+        if (found !== text && (this.sensitive || !sameLetters(found, text))) return null;
+        return whole ? path : found;
+    }
+
+    params() {
+        return Object.create(null);
+    }
 }
 
-function regexpMatcher(regexp, keys) {
-    return function matchRegExp(path) {
-        const m = regexp.exec(path);
-        if (m === null) return false;
+/* A path with parameters, compiled to one RegExp. Where each of them ends at a "/" or with the path,
+ * `gaps` are the lengths of the texts before them and after the last, by which they are cut out */
+class PatternPath {
+    constructor(head, regexp, keys, gaps, { end, trailing }) {
+        this.kind = PATTERN;
+        this.regexp = regexp;
+        this.keys = keys;
+        this.gaps = gaps;
+        this.end = end;
+        this.trailing = trailing;
+        this.head = head;
+        this.open = true;
+    }
+
+    match(path) {
+        const m = this.regexp.exec(path);
+        return m === null ? false : { params: this.paramsOf(m), path: m[0] };
+    }
+
+    test(path) {
+        return this.regexp.test(path);
+    }
+
+    prefix(path) {
+        const { gaps } = this;
+        if (gaps === null) {
+            const m = this.regexp.exec(path);
+            return m === null ? null : m[0];
+        }
+        if (!this.regexp.test(path)) return null;
+        let at = gaps[0];
+        for (let i = 1; i < gaps.length; i++) at = endOfSegment(path, at) + gaps[i];
+        return this.trailing && at === path.length - 1 ? path : path.slice(0, at);
+    }
+
+    params(path) {
+        const { keys, gaps } = this;
+        if (gaps === null) return this.paramsOf(this.regexp.exec(path));
+        const params = Object.create(null);
+        let end = 0;
+        for (let i = 0; i < keys.length; i++) {
+            const start = end + gaps[i];
+            end = endOfSegment(path, start);
+            params[keys[i].param] = path.slice(start, end);
+        }
+        return params;
+    }
+
+    paramsOf(m) {
         const params = Object.create(null);
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
-            const key = keys[i - 1];
+            const key = this.keys[i - 1];
             params[key.param ?? key.wildcard] = key.param !== undefined ? decodeParam(m[i]) : m[i].split('/').map(decodeParam);
         }
-        return { params, path: m[0] };
-    };
+        return params;
+    }
+}
+
+function endOfSegment(path, from) {
+    const slash = path.indexOf('/', from);
+    return slash === -1 ? path.length : slash;
 }
 
 /* A RegExp given as the path: every capturing group is a parameter, named or numbered */
-function userRegExpMatcher(regexp) {
-    const names = [];
-    let number = 0;
-    for (const m of regexp.source.matchAll(CAPTURING_GROUP)) names.push(m[1] || number++);
-    return function matchUserRegExp(path) {
-        const m = regexp.exec(path);
+class RegExpPath {
+    constructor(regexp) {
+        this.kind = REGEXP;
+        this.regexp = regexp;
+        this.names = [];
+        let number = 0;
+        for (const m of regexp.source.matchAll(CAPTURING_GROUP)) this.names.push(m[1] || number++);
+        this.head = '';
+        this.open = true;
+    }
+
+    match(path) {
+        const m = this.regexp.exec(path);
         if (m === null) return false;
         const params = {};
         for (let i = 1; i < m.length; i++) {
             const value = decodeParam(m[i]);
-            if (value !== undefined) params[names[i - 1]] = value;
+            if (value !== undefined) params[this.names[i - 1]] = value;
         }
         return { params, path: m[0] };
-    };
+    }
+}
+
+/* The lengths of the texts around parameters that all end at a "/" or with the path, or null */
+function gapsOf(tokens) {
+    const gaps = [0];
+    for (let i = 0; i < tokens.length; i++) {
+        const { text, param } = tokens[i];
+        if (text !== undefined) gaps[gaps.length - 1] = text.length;
+        else if (param !== undefined && (i + 1 === tokens.length || tokens[i + 1].text?.startsWith('/'))) gaps.push(0);
+        else return null;
+    }
+    return gaps;
 }
 
 /* options: sensitive, end (the whole path, or a prefix ending at "/"), trailing (a "/" may follow) */
-function matcher(path, options) {
-    if (path instanceof RegExp) return userRegExpMatcher(path);
-    const { sensitive, end, trailing } = options;
-    const sequences = combinations(parse(path), path);
+function compile(path, options) {
+    if (path instanceof RegExp) return new RegExpPath(path);
+    const tokens = parse(path);
+    const sequences = combinations(tokens);
     if (sequences.length === 1 && sequences[0].every((token) => token.text !== undefined)) {
-        return staticMatcher(sequences[0].map((token) => token.text).join(''), sensitive, end, trailing);
+        return new StaticPath(sequences[0].map((token) => token.text).join(''), options);
     }
     const keys = [];
-    const source = sequences.map((tokens) => sequenceSource(tokens, keys, path)).join('|');
-    const regexp = new RegExp(`^(?:${source})${trailing ? '(?:\\/$)?' : ''}${end ? '$' : '(?=\\/|$)'}`, sensitive ? '' : 'i');
-    return regexpMatcher(regexp, keys);
+    const source = sequences.map((sequence, i) => {
+        if (i === MAX_COMBINATIONS) throw new PathError('Too many path combinations', path);
+        return sequenceSource(sequence, keys, path);
+    }).join('|');
+    const regexp = new RegExp(`^(?:${source})${options.trailing ? '(?:\\/$)?' : ''}${options.end ? '$' : '(?=\\/|$)'}`, options.sensitive ? '' : 'i');
+    return new PatternPath(tokens[0].text ?? '', regexp, keys, sequences.length === 1 ? gapsOf(tokens) : null, options);
 }
 
-module.exports = { matcher };
+module.exports = { compile, STATIC, PATTERN };
