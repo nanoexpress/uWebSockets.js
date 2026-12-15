@@ -199,10 +199,12 @@ export interface HttpResponse {
      * came first; for a status without a body they write none.
      *
      * CR, LF and NUL in a value are sent as spaces. A key that is no token (RFC 9110 5.1) leaves the header out, with
-     * a warning the first time, and says nothing of the framing.
+     * a warning the first time, and says nothing of the framing. Once the body has begun (write, or a first tryEnd or
+     * end), nothing more of the head is written.
     */
     writeHeader(key: RecognizedString, value: RecognizedString) : HttpResponse;
-    /** Enters or continues chunked encoding mode. Writes part of the response. End with zero length write. Returns true if no backpressure was added. */
+    /** Enters or continues chunked encoding mode. Writes part of the response. End with zero length write. Returns true if no backpressure was added.
+     * After a first tryEnd it writes more of the body whose Content-Length tryEnd wrote, up to that length. */
     write(chunk: RecognizedString) : boolean;
     /** Begins chunked encoding mode and flushes headers immediately. */
     beginWrite() : HttpResponse;
@@ -213,7 +215,9 @@ export interface HttpResponse {
     endWithoutBody(reportedContentLength?: number, closeConnection?: boolean) : HttpResponse;
     /** Ends this response, or tries to, by streaming appropriately sized chunks of body. Use in conjunction with onWritable. Returns tuple [ok, hasResponded].
      * totalSize is a whole number from 0 to 2^53 - 1, anything else throws a RangeError. Undefined or 0 makes the chunk the
-     * whole body. An empty chunk ends nothing. */
+     * whole body, and so does a totalSize that a first chunk is longer than. An empty chunk ends nothing. Once a first
+     * tryEnd wrote the Content-Length, that is the length of the body: what tryEnd, write and end are given beyond it
+     * is left out, and an end that leaves the body short leaves the response open until it times out. */
     tryEnd(fullBodyOrChunk: RecognizedString, totalSize: number) : [boolean, boolean];
 
     /** Writes the whole response in one call, corked: the status ("200 OK" when undefined), the header lines
@@ -230,7 +234,8 @@ export interface HttpResponse {
      * is closed once the response is sent.
      *
      * The header lines are written as they are given: their caller formats and checks them (names that are tokens, no
-     * CR or LF in a value). The status is checked as writeStatus checks it.
+     * CR or LF in a value). The status is checked as writeStatus checks it. Once the body has begun, nothing more of
+     * the head is written.
     */
     respond(status?: RecognizedString, headerLines?: RecognizedString, body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
     /** Writes the status and the header lines of a response whose body follows by write, tryEnd or end, as respond
@@ -337,7 +342,8 @@ export interface HttpResponse {
     /** Upgrades a HttpResponse to a WebSocket. See UpgradeAsync, UpgradeSync example files.
      * secWebSocketKey is the Sec-WebSocket-Key of the request, 24 characters, and context the one the upgrade handler
      * was given: anything else throws a TypeError. userData is copied, its own enumerable properties, before anything
-     * is written. CR, LF and NUL in secWebSocketProtocol are sent as spaces. */
+     * is written. CR, LF and NUL in secWebSocketProtocol are sent as spaces. Once a body has begun (write, tryEnd), the
+     * response is ended instead. */
     upgrade<UserData>(userData : UserData, secWebSocketKey: RecognizedString, secWebSocketProtocol: RecognizedString, secWebSocketExtensions: RecognizedString, context: us_socket_context_t) : void;
 
     /** Arbitrary user data may be attached to this object */
