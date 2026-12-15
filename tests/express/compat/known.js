@@ -3,7 +3,8 @@
 /* What the package does otherwise than Express over node:http and is known for it: each difference with
  * what differs, why (whose doing it is, and whether it stays or waits for a task), the engines running the
  * target it shows under (and, where only some versions of Node running the reference behave so, their major
- * versions as nodes), the scenarios it shows in, and the lines of lib/compare.js it explains there. A
+ * versions as nodes; where it shows only over TLS, run.js --tls, tls: true, and only without it, tls: false),
+ * the scenarios it shows in, and the lines of lib/compare.js it explains there. A
  * line is a string, the line as it is, or a RegExp. run.js fails a scenario on a line that no known
  * difference explains, and on a known difference that no longer shows: none of its lines in a scenario it
  * lists, or one of its lines in none of them. A RegExp that takes every line of an exchange goes with the
@@ -27,6 +28,9 @@ const body = (n, request) => new RegExp(`${at(n, request)}(header (etag|content-
 const PARSER = 'The core (uWS) decides it, and its HTTP/1.1 items (c051727) left it so';
 const WRITING = 'The response path of the layer (how it writes a response to uWS, 240f8a17) does not cover it';
 const BUN = 'Under Bun the package serves with src/bun.js on Bun.serve, which decide it';
+const SSL_APP = "Over TLS the application is served from the SSLApp given to app.listen(express.SSLApp(...), ...), which stays the caller's";
+const TLS_FINISH = 'node:https finishes a response once its TLS socket has written it out, a turn of the loop later than node:http over TCP; '
+    + 'the layer finishes it as over TCP';
 
 module.exports = [
     /* The HTTP parser of uWS */
@@ -102,6 +106,7 @@ module.exports = [
         reason: 'node:http closes an idle keep-alive connection at once, and leaves a busy one open after its answer; uWS can close all '
             + 'the connections of an app, not one: none while a request is in flight, all after it',
         engines: ['node'],
+        tls: false,
         scenarios: ['api/shutdown-keepalive'],
         lines: ['exchange 2 value: reference true | target false', 'exchange 4 value: reference false | target true'],
     },
@@ -172,9 +177,11 @@ module.exports = [
     {
         difference: 'writableFinished is true as soon as the body is written out, before the response emits finish',
         reason: 'Under Node 22 node:http says so once nothing waits to be written, and end() called again then calls back at once '
-            + "with ERR_STREAM_ALREADY_FINISHED; from Node 24 on it is true with 'finish', and the layer does as Node 24 and 26 do",
+            + "with ERR_STREAM_ALREADY_FINISHED; from Node 24 on it is true with 'finish', and the layer does as Node 24 and 26 do. Over "
+            + 'TLS node:https of Node 22 finishes later, as all do (see below)',
         engines: ['node'],
         nodes: [22],
+        tls: false,
         scenarios: ['patterns/response-node-properties', 'patterns/end-twice'],
         lines: [
             'record 4 "after end".writableFinished: reference true | target false',
@@ -185,9 +192,10 @@ module.exports = [
     {
         difference: "The response emits 'close' before the request",
         reason: "Under Node 22 the server emits 'close' on the response and then on the request it read; from Node 24 on the other "
-            + 'way round, and the layer does as Node 24 and 26 do',
+            + 'way round, and the layer does as Node 24 and 26 do. Over TLS node:https of Node 22 emits them as the later ones do',
         engines: ['node'],
         nodes: [22],
+        tls: false,
         scenarios: ['patterns/events-order'],
         lines: [
             'record 1 "order"[8]: reference "res close" | target "req close"',
@@ -404,5 +412,73 @@ module.exports = [
         engines: ['bun'],
         scenarios: ['patterns/events-order'],
         lines: [/^record 1 "order": reference \["req resume","req data","req data","req end",.+ \| target \["req resume","req data","req end",/],
+    },
+
+    /* Over TLS: the reference on https.createServer, the target on app.listen(express.SSLApp(...)) */
+    {
+        difference: 'closeIdleConnections() and closeAllConnections() close no connection',
+        reason: `${SSL_APP}: its connections end when their clients close them, at the idle timeout of uWS (10 s), or with the close() `
+            + 'of the SSLApp, which ends its WebSockets too. node:https closes them',
+        engines: ['node', 'bun'],
+        tls: true,
+        scenarios: ['api/close-all-connections'],
+        lines: [
+            'exchange 2 value: reference true | target false',
+            'exchange 3 (GET /hang HTTP/1.1) error: reference "closed without a response" | target "no response within 500 ms"',
+        ],
+    },
+    {
+        difference: 'close() closes no connection',
+        reason: `${SSL_APP}: close() stops listening and emits 'close' once the requests in flight are answered, and leaves the `
+            + 'connections open; node:https closes the idle ones at once',
+        engines: ['node'],
+        tls: true,
+        scenarios: ['api/shutdown-keepalive'],
+        lines: ['exchange 2 value: reference true | target false'],
+    },
+    {
+        difference: "A request followed by the client's close_notify is not answered",
+        reason: 'The client sends its request and half-closes: over TLS a close_notify alert right behind the request, in one read. '
+            + "uSockets takes SSL_read's SSL_ERROR_ZERO_RETURN for an error and closes the connection without handing over what it "
+            + 'decrypted before (uWebSockets/uSockets/src/crypto/openssl.c, lines 245-253, upstream; U2 in '
+            + 'benchmark/optimizations/tls.md); node:https answers, as uWS does over TCP',
+        engines: ['node'],
+        tls: true,
+        scenarios: ['patterns/client-half-close'],
+        lines: [
+            'exchange 1 (GET /now HTTP/1.1) error: reference (none) | target "closed without a response"',
+            exchange(1, 'GET /now '),
+            'record 1: reference "req close" | target (none)',
+        ],
+    },
+    {
+        difference: "The error event of a second end() comes after the callback of the first",
+        reason: `${TLS_FINISH}, after the error a second end() emits on the next tick`,
+        engines: ['node', 'bun'],
+        tls: true,
+        scenarios: ['patterns/end-twice'],
+        lines: [
+            'record 2: reference "error event" "ERR_STREAM_WRITE_AFTER_END" | target (none)',
+            'record 4 of the target: reference (none) | target "error event" "ERR_STREAM_WRITE_AFTER_END"',
+        ],
+    },
+    {
+        difference: "The response emits 'finish' before the request emits 'close'",
+        reason: `${TLS_FINISH}, before the request's 'close'`,
+        engines: ['node'],
+        tls: true,
+        scenarios: ['patterns/events-order'],
+        lines: ['record 1 "order"[7]: reference "req close" | target "res finish"', 'record 1 "order"[8]: reference "res finish" | target "req close"'],
+    },
+    {
+        difference: 'server.maxRequestsPerSocket is 0 where https.Server has none',
+        reason: "The layer's server has the 0 of node:http (no limit); the https.Server of Node leaves it undefined, no limit as well",
+        engines: ['node', 'bun'],
+        tls: true,
+        scenarios: ['api/server-properties'],
+        lines: [
+            'record 1 "defaults".maxRequestsPerSocket: reference {"#":"undefined"} | target 0',
+            'record 3 "after setting".maxRequestsPerSocket: reference {"#":"undefined"} | target 0',
+        ],
     },
 ];

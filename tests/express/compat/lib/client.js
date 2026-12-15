@@ -5,9 +5,14 @@
  * when they are missing), a body in pieces with delays, chunked with trailers if asked; it reads
  * responses as they come on the wire, 1xx included, and keeps everything it observed in the
  * transcript. A connection can carry several requests, pipelined or not, and be half-closed or
- * dropped at any moment */
+ * dropped at any moment. To a server over TLS it speaks TLS (node:tls), without verifying the
+ * server's certificate, and half-closes with close_notify. There it writes without Nagle's algorithm,
+ * as HTTP clients do: each write is a record of its own, and one written after another would wait for
+ * the server's ACK, which comes at once from node:https (its session tickets, sent after the handshake,
+ * carry it) and up to 40 ms later from uWS, which sends them with its first answer */
 
 const net = require('net');
+const tls = require('tls');
 const { realNow } = require('./environment');
 const { text } = require('./serialize');
 
@@ -181,10 +186,10 @@ function entryOf(base, parsed) {
 }
 
 class Connection {
-    constructor(toolkit, number, port, address = '127.0.0.1') {
+    constructor(toolkit, number, port, address = '127.0.0.1', secure = false) {
         this.toolkit = toolkit;
         this.number = number;
-        this.socket = net.connect({ port, host: address });
+        this.socket = secure ? tls.connect({ port, host: address, rejectUnauthorized: false }).setNoDelay(true) : net.connect({ port, host: address });
         this.received = Buffer.alloc(0);
         this.unparsed = Buffer.alloc(0);
         this.sent = [];
@@ -192,7 +197,7 @@ class Connection {
         this.error = undefined;
         this.waiters = [];
         this.connected = new Promise((resolve) => {
-            this.socket.once('connect', () => {
+            this.socket.once(secure ? 'secureConnect' : 'connect', () => {
                 toolkit.ports.client[number - 1] = this.socket.localPort;
                 resolve(true);
             });

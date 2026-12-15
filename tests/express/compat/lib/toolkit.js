@@ -1,12 +1,13 @@
 'use strict';
 
 /* What a scenario is given, t:
- *   await t.listen(app, ...args)   app.listen(...args, callback) (args default to port 0); the server, t.port
+ *   await t.listen(app, ...args)   app.listen(...args, callback) (args default to port 0), over TLS with --tls
+ *                                  (see child.js); the server, t.port
  *   await t.request(spec)          a request on a new connection, its response (see Connection.send);
  *                                  spec.port, spec.address, spec.timeout (ms, default 3000)
- *   t.connect(port, address)       a connection (to 127.0.0.1 unless address is given): send(spec),
- *                                  write(raw), response(), until(text, ms), closed(ms), pause(), resume(),
- *                                  end() (half-close), abort()
+ *   t.connect(port, address)       a connection (to 127.0.0.1 unless address is given; over TLS to a server
+ *                                  t.listen() made over TLS): send(spec), write(raw), response(),
+ *                                  until(text, ms), closed(ms), pause(), resume(), end() (half-close), abort()
  *   t.record(label, value)         a value worth comparing, from anywhere (handlers, events, the scenario)
  *   await t.waitFor(label, { count, timeout })   until label was recorded count times (default 1, 2000 ms)
  *   t.sleep(ms), t.clock.advance(ms), t.dir (the scratch folder, also the working directory)
@@ -28,8 +29,11 @@ const FILE_TIME = new Date(Date.UTC(2025, 5, 1, 12, 0, 0));
 const BOUNDARY = 'compat-boundary-7MA4YWxkTrZu0gW';
 
 class Toolkit {
-    constructor(dir) {
+    /* listenOverTls(app, args): the server serving app over TLS, listening with args */
+    constructor(dir, listenOverTls) {
         this.dir = dir;
+        this.listenOverTls = listenOverTls;
+        this.tlsPorts = new Set();
         this.port = undefined;
         this.exchanges = [];
         this.records = [];
@@ -81,14 +85,16 @@ class Toolkit {
                 const address = server.address();
                 this.port = address !== null && typeof address === 'object' ? address.port : undefined;
                 this.ports.server.push(this.port);
+                if (this.listenOverTls) this.tlsPorts.add(this.port);
                 resolve(server);
             };
-            server = app.listen(...(args.length ? args : [0]), done);
+            const listenArgs = [...(args.length ? args : [0]), done];
+            server = this.listenOverTls ? this.listenOverTls(app, listenArgs) : app.listen(...listenArgs);
         });
     }
 
     connect(port = this.port, address) {
-        const connection = new Connection(this, this.connections.length + 1, port, address);
+        const connection = new Connection(this, this.connections.length + 1, port, address, this.tlsPorts.has(port));
         this.connections.push(connection);
         return connection;
     }

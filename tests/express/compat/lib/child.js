@@ -1,6 +1,6 @@
 'use strict';
 
-/* One scenario on one side: node|bun lib/child.js <scenario file> <express> [<transcript file>]
+/* One scenario on one side: [COMPAT_TLS=1] node|bun lib/child.js <scenario file> <express> [<transcript file>]
  * <express> is what 'express' is in this process: "express" for the reference (Express 5.3.0 as
  * installed in tests/express), else the file of the target, the package's main. As with a package
  * manager override, every require('express') and import 'express' gets it, in the scenario and in
@@ -31,6 +31,22 @@ const main = expressArg === 'express' ? REFERENCE : path.resolve(expressArg);
 const mjs = main.replace(/\.c?js$/, '.mjs');
 const esmMain = main !== REFERENCE && fs.existsSync(mjs) ? mjs : main;
 const targetDir = path.dirname(main) + path.sep;
+
+/* With COMPAT_TLS=1 (run.js --tls) t.listen() serves over TLS: the reference on https.createServer({ key, cert },
+ * app), as its app.listen() serves on http.createServer, the target as the package serves over TLS, on
+ * app.listen(express.SSLApp({ key_file_name, cert_file_name }), ...). The certificate is one of tests/tls/ */
+const TLS_KEY = path.join(__dirname, '..', '..', '..', 'tls', 'a.test-key.pem');
+const TLS_CERT = path.join(__dirname, '..', '..', '..', 'tls', 'a.test.pem');
+
+/* args end with the callback */
+function listenOverTls(app, args) {
+    if (main === REFERENCE) {
+        const server = require('https').createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) }, app);
+        server.once('error', args[args.length - 1]);
+        return server.listen(...args);
+    }
+    return app.listen(require(main).SSLApp({ key_file_name: TLS_KEY, cert_file_name: TLS_CERT }), ...args);
+}
 
 function overrideExpress() {
     if (process.versions.bun === undefined) {
@@ -70,7 +86,7 @@ const dir = process.env.COMPAT_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 
 process.chdir(dir);
 overrideExpress();
 
-const t = new Toolkit(dir);
+const t = new Toolkit(dir, process.env.COMPAT_TLS === '1' ? listenOverTls : undefined);
 let finished = false;
 
 function errorValue(err) {
