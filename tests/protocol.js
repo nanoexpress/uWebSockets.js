@@ -1,0 +1,157 @@
+/* The HTTP/1.1 core against node:http. The same bytes go to a uWS app and to a node:http server that does the same,
+ * and what comes back is compared byte for byte, with Date, Connection and Keep-Alive taken out, and so is whether
+ * the connection stays open. Every case also says what is answered: the status codes and the fate of the connection.
+ * Where uWS differs on purpose, the case says why and only that is checked. Bun serves with Bun.serve: there only
+ * what is answered is checked, of the cases that hold there.
+ * Run with: node protocol.js, bun protocol.js */
+const uWS = require('../dist/index.js');
+const http = require('http');
+const net = require('net');
+
+const isBun = process.versions.bun !== undefined;
+let failures = 0;
+
+/* ---- the apps: the same for each path on both ---- */
+
+/* method, the target as it came, the path, Host and the body, as JSON */
+const echo = (m, u, p, h, b) => JSON.stringify({ m, u, p, h: h || null, b });
+
+function uwsApp() {
+    const app = uWS.App();
+    app.any('/*', (res, req) => {
+        const path = req.getUrl();
+        const info = [req.getCaseSensitiveMethod(), req.getFullUrl(), path, req.getHeader('host')];
+        const chunks = [];
+        res.onAborted(() => {});
+        res.onData((chunk, isLast) => {
+            chunks.push(Buffer.from(chunk.slice(0)));
+            if (isLast) res.end(echo(...info, Buffer.concat(chunks).toString('latin1')));
+        });
+    });
+    return app;
+}
+
+function nodeServer() {
+    return http.createServer((req, res) => {
+        const url = req.url;
+        const path = url.split('?')[0];
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => res.end(echo(req.method, url, path, req.headers.host, Buffer.concat(chunks).toString('latin1'))));
+    });
+}
+
+/* ---- the cases ---- */
+
+const H = 'Host: x\r\n';
+const get = (path, more = '', version = '1.1') => `GET ${path} HTTP/${version}\r\n${H}${more}\r\n`;
+const post = (path, more, body) => `POST ${path} HTTP/1.1\r\n${H}${more}\r\n${body}`;
+const chunked = (body, path = '/echo') => post(path, 'Transfer-Encoding: chunked\r\n', body);
+
+/* The cases: [name, the request (or its parts, sent one by one), what is answered: the status codes ("200*3" for three) and
+ * "open" or "closed", and why, where uWS differs from Node.js on purpose] */
+const cases = [];
+/* What Bun.serve answers otherwise, for the cases that do not hold there */
+const notOnBun = new Map();
+
+/* the end of a request */
+cases.push(
+    ['a head in pieces, Content-Length: 0', ['POST /echo HTTP/1.1\r\nHost: x\r\nContent-Le', 'ngth: 0\r\n\r\n'], '200 open'],
+    ['a chunked body with a trailer', chunked('3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n') + get('/echo'), '200 200 open'],
+    ['a chunked body in pieces', [chunked('3\r\nab'), 'c\r\n0\r', '\n\r', '\n' + get('/echo')], '200 200 open'],
+    ['quick, then Connection: close, then one more', get('/echo') + get('/echo', 'Connection: close\r\n') + get('/echo'), '200 200 closed',
+        'nothing behind Connection: close is read (RFC 9112 9.6); Node.js answers 400 to it in place of the responses in front'],
+);
+notOnBun.set('a chunked body with a trailer', 'reads the trailer as the next request, and answers 400 to it');
+
+/* what stays refused */
+cases.push(
+    ['Transfer-Encoding not ending with chunked', post('/echo', 'Transfer-Encoding: chunked, gzip\r\n', 'abc'), '400 closed'],
+    ['bare LF', `GET /echo HTTP/1.1\n${H}\r\n`, '400 closed'],
+    ['space before the colon', `GET /echo HTTP/1.1\r\n${H}X : y\r\n\r\n`, '400 closed'],
+    ['obs-fold', `GET /echo HTTP/1.1\r\n${H}X: y\r\n z\r\n\r\n`, '400 closed'],
+    ['control character in a value', `GET /echo HTTP/1.1\r\n${H}X: a\x01b\r\n\r\n`, '400 closed'],
+);
+notOnBun.set('bare LF', 'answers 505');
+
+/* ---- sending ---- */
+
+/* What came back, and whether the connection was closed, once nothing more came for a while */
+function send(port, request) {
+    const parts = Array.isArray(request) ? request : [request];
+    return new Promise((resolve) => {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.setNoDelay(true);
+        let data = '';
+        let idle = null;
+        let done = false;
+        const finish = (closed) => {
+            if (done) return;
+            done = true;
+            clearTimeout(idle);
+            socket.destroy();
+            resolve({ data, closed });
+        };
+        const wait = () => {
+            clearTimeout(idle);
+            idle = setTimeout(() => finish(false), 200);
+        };
+        socket.on('data', (chunk) => {
+            data += chunk.toString('latin1');
+            wait();
+        });
+        socket.on('close', () => finish(true));
+        socket.on('error', () => finish(true));
+        socket.on('connect', async () => {
+            for (const part of parts) {
+                socket.write(part, 'latin1');
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            wait();
+        });
+    });
+}
+
+const tidy = (data) => data.replace(/^(Date|Connection|Keep-Alive): .*\r\n/gim, '');
+const outcome = ({ data, closed }) => [...data.matchAll(/HTTP\/1\.1 (\d{3}) /g)].map((match) => match[1]).concat(closed ? 'closed' : 'open').join(' ');
+const expanded = (expect) => expect.replace(/(\d{3})\*(\d+)/g, (_, status, times) => Array(Number(times)).fill(status).join(' '));
+
+function report(name, ok, message) {
+    if (ok) return;
+    failures++;
+    console.error(`Test failed: ${name}\n${message}`);
+}
+
+async function main() {
+    const app = uwsApp();
+    const uwsPort = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+    const server = isBun ? null : nodeServer();
+    const nodePort = server && await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+
+    let checked = 0;
+    let same = 0;
+    const batch = 16;
+    for (let i = 0; i < cases.length; i += batch) {
+        await Promise.all(cases.slice(i, i + batch).map(async ([name, request, expect, why]) => {
+            if (isBun && notOnBun.has(name)) return;
+            const u = await send(uwsPort, request);
+            checked++;
+            report(name, outcome(u) === expanded(expect), `  expected ${expect}${why ? ` (${why})` : ''}\n  actual   ${outcome(u)}`);
+            if (why || isBun) return;
+            const n = await send(nodePort, request);
+            const ok = tidy(u.data) === tidy(n.data) && u.closed === n.closed;
+            if (ok) same++;
+            report(name, ok, `  node:http ${JSON.stringify(tidy(n.data).slice(0, 400))} ${n.closed ? 'closed' : 'open'}\n  uWS       ${JSON.stringify(tidy(u.data).slice(0, 400))} ${u.closed ? 'closed' : 'open'}`);
+        }));
+    }
+
+    app.close();
+    if (server) server.close();
+    const differences = cases.filter((c) => c[3]).length;
+    console.log(isBun
+        ? `protocol (bun): ${checked} checked, ${notOnBun.size} left out as Bun.serve answers them otherwise, ${failures} failed`
+        : `protocol: ${checked} checked, ${same} cases byte for byte as node:http, ${differences} different on purpose, ${failures} failed`);
+    process.exit(failures ? 1 : 0);
+}
+
+main();
