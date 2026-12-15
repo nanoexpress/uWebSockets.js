@@ -259,6 +259,12 @@ to 142): the addon frees no app before its thread ends, which is older than this
   `unref()` needs in the adapter (`src/bun.js`), which are a change of their own. `signal`, `backlog`, `fd`,
   `reusePort` and `ipv6Only` are not used, some errors are Bun's, `close()` waits for all requests,
   `getConnections()` counts requests, and an open connection does not hold an unreferenced server's process.
+  Since the fifth round of `bun-parity.md` the adapter has those two functions and `closeIdleConnections()`, which
+  closes only the idle connections, as on Node: 33 of the 49 probes of now give what Bun's node:http gives (25
+  without them). Of the 16 others, Bun's node:http, the reference there, differs from Node's in 13 (its errors,
+  no check of the port, a crash on two `listen()` in a tick or on some names, `listening` after `close()`, not an
+  `http.Server`), and in three `close()` of the app, `stop(true)` of Bun, ends all connections at once: one that
+  has not asked yet is not answered, and an answer still on its way is cut.
 - What it leans on: `net-listener.js` on four members of `net.Server` that Node keeps for those who wrap it
   (`_listen2`, `_handle`, `_connections`, `_emitCloseIfDrained`), the same on Node 22, 24 and 26; `AppWrapper.h` on
   uSockets' `internal/internal.h`. The tests above fail when one of them changes.

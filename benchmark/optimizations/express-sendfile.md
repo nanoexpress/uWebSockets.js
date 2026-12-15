@@ -17,8 +17,9 @@ clang 18.1 too. Kernel 6.12.
 A file above 64 kB went through a read stream: a trip to the thread pool, a copy and a `write()` for every 64 kB. Now the
 kernel sends it, from the page cache to the socket, with `sendfile(2)`: no byte of it passes through the process. It is a
 method of the raw response, `res.respondWithFile()`, for every user of uWS, and the Express layer uses it wherever nobody
-can tell the difference from the stream. Over TLS the same method reads and encrypts the file natively. On Windows and
-under Bun the layer streams as before.
+can tell the difference from the stream. Over TLS the same method reads and encrypts the file natively. On Windows the
+layer streams as before. So it did under Bun until the fifth round of `bun-parity.md`, which has it use the method there,
+with the differences that `known.js` lists.
 
 The layer's CPU per request, end to end, as `benchmark/express` measures it (see "Method"). The floor is the same answer
 written by hand on the uWS API, with `respondWithFile()` after a synchronous stat. "before" is the layer as it was.
@@ -228,7 +229,11 @@ server; the throughput is of both.)
 macOS has a `sendfile(2)` with other arguments, six guarded lines of `FileTransfer.h`. They are written from its manual,
 compile for both macOS targets of CI (clang of zig 0.13, with the macOS headers it brings), and have not been run: CI is
 the first to do that. Windows would need `TransmitFile` on an overlapped socket: there `respondWithFile()` returns false
-and the layer streams. So it does under Bun, whose adapter (`src/bun.js`) does not have the method yet.
+and the layer streams. So it did under Bun, whose adapter (`src/bun.js`) did not have the method yet: it has it since the
+fifth round of `bun-parity.md`, as a `Bun.file()` that Bun sends with `sendfile`, and the layer takes it there for the
+types Bun sends without a `Content-Disposition` of its own (`text/`, `image/`, `audio/`, `video/`, `font/` and three of
+`application/`), without a timeout of the response and once the request's body is whole. Bun tells nothing of the end
+of such a file: the response ends when Bun has it.
 
 ## The event loop
 
@@ -403,8 +408,11 @@ Where the kernel sends the file, this differs from a stream:
 - **Files that are not cached** are read on the event loop thread (see "The event loop"). On ext4 and xfs `cachestat(2)`
   could tell, for a system call per turn, and the pool could read such a piece first, or the file be streamed. It needs a
   machine with such a filesystem and a slow disk to measure.
-- **Bun.** `src/bun.js` has no `respondWithFile()` yet, so the layer streams there. `docs/index.d.ts` says what it has to
-  do, and `Bun.file()` sends the body the same way.
+- **Bun.** `src/bun.js` has `respondWithFile()` since the fifth round of `bun-parity.md` (a `Bun.file()`): 307 instead
+  of 1,866 CPU µs per request for 1 MB, 4,107 instead of 26,937 for 32 MB, beside 184 and 3,715 of `Bun.file()` in
+  `Bun.serve()` alone. The other types, a Range on a whole file, a response with a timeout and one to a request whose
+  body is still coming stream there. A file that Bun sends has ended once Bun has it: a client that leaves it is not
+  told, and `destroy()` does not cut it (`known.js`).
 - **macOS** has been compiled, not run.
 - **A filesystem that refuses `sendfile`** (`EINVAL`: on Linux 5.10 to 6.4 one without `splice_read`, which the common
   ones have) has the connection closed behind the head. The read of section 5 could take over there. Not built, as there

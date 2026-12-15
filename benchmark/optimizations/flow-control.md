@@ -99,11 +99,9 @@ submodule now does it.
 also while the response waits to be sent. `resumeUws()`, which called `pause()` and `resume()` to get the shared table
 right, is gone. `req.socket.pause()` and the reader of the body pause independently of each other, as before.
 
-The bound of 16 MB, at which the request is destroyed, stays in two places where nothing can be held back:
-
-- After the response is out. The response of uWS is gone with it, so there is no `pause()`. Node lets a handler read
-  the rest of the body as slowly as it likes; here it has to keep up with the client within 16 MB.
-- Under Bun, while the response waits. `pause()` of `src/bun.js` does nothing (see "Bun").
+The bound of 16 MB, at which the request is destroyed, stays where nothing can be held back: after the response is out.
+The response of uWS is gone with it, so there is no `pause()`. Node lets a handler read the rest of the body as slowly
+as it likes; here it has to keep up with the client within 16 MB.
 
 A request whose whole body is in is read again although nobody took the body yet: else nobody would see the client leave.
 
@@ -247,11 +245,16 @@ says it does.
 
 ## Bun
 
-`pause()` and `resume()` of `src/bun.js` do nothing, so there an echo to a client that does not read is still cut at
-16 MB, and a slow reader has the whole body in memory. The adapter takes the body from `request.body` part by part. It
-should take no more between `pause()` and `resume()`, so that `Bun.serve` holds the client back. Until then three cases
-of `security.js` and the new scenario are marked as known under Bun, `flow.js` checks only that bodies come whole there, and
-the layer keeps its old rule for Bun (`isBun` in `onBody()`).
+`src/bun.js` takes the body from `request.body` part by part, and between `pause()` and `resume()` it takes none, not
+even a part that was on its way: `Bun.serve` then holds the client back. The response goes on meanwhile. The end of the
+response ends the pause as Bun ends it: what is left of the body is dropped and the next request is read, as `Bun.serve`
+gives no more of a body once its response is complete. Reading on before that would let Bun read a request pipelined
+behind the body while the response is still sent, and Bun closes such a connection: a 32 MB answer arrived as 2.6 MB
+(`bun-parity.md`, fifth round). So the three cases of `security.js` and `patterns/body-echo-read-late` pass under Bun
+(3 of 3 runs; plain and TLS), `held()` of `flow.js` runs there with a bound of 4 MB, as Bun hands over what it has read
+in larger parts, and the layer has the same rule for both engines. The rest of `flow.js` is skipped under Bun:
+`tryEnd()` of `src/bun.js` takes all of its chunk at once, so the response ends there, and `Bun.serve` answers no request
+behind one that is pending.
 
 ## Not changed
 

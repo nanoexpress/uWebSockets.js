@@ -3,7 +3,7 @@
 What an application sees when the same uWS code runs on Bun (the adapter `src/bun.js` over `Bun.serve`)
 and on Node (the native addon), what the adapter now does about it, and what it cannot do.
 
-Four rounds. The first took the API as it was at `04b10e7f`. The second, on `d7fb6fd7`, took the
+Five rounds. The first took the API as it was at `04b10e7f`. The second, on `d7fb6fd7`, took the
 eight methods that the Express layer now sends nearly every response and reads every request through:
 `respond()`, `writeHead()`, `writeInterim()`, `omitDate()`, `getHeaders()`, `getFullUrl()`,
 `getBody()` and `etag()`. The adapter's side of them was written against the adapter as it was before
@@ -19,7 +19,12 @@ lines before a request line. The known differences, the difference table and the
 checked again against that addon, by the suites that test them and by the probes of the appendix; the
 sections of the earlier rounds keep what they measured then, with a note where the addon has changed
 since. The adapter follows the addon where Bun lets it, takes `respondWithETag()`, and the Express layer
-gets its lines for Bun (`closesConnection()`, `beginWrite()`).
+gets its lines for Bun (`closesConnection()`, `beginWrite()`). The fifth (below, "Fifth round") is on `c1aa8cc5`
+with the addon's patches of that time applied (`merged-all-on-c1aa8cc5.patch`, the submodule at `1ebb4ea` with
+`merged-sub-on-1ebb4ea.patch`): what the addon gained since and the adapter did not have, `respondWithFile()`,
+`pause()` and `resume()`, the server's lifetime (`us_listen_socket_ref()`, `closeIdleConnections()`) and
+`getJoinedHeaders()`, and two questions about request bodies: what is left of one when its response ends, and
+the bodies of up to 1 MiB that come in one piece.
 
 Tools: Bun 1.4.5 (`a7733435`), Node 26.15.0 (the suites also on 24.23.0 and 22.23.5), the addon built
 from the tree of each round. Bun's sources for the claims about its router: `src/runtime/server/mod.rs` and
@@ -29,7 +34,8 @@ from the tree of each round. Bun's sources for the claims about its router: `src
 
 For the user documentation: what `Bun.serve` decides and the adapter cannot change, one line each, as of
 Bun 1.4.5 and the addon of `e64b7205`. Each was checked by an experiment (the tables below name it); the
-ones checked again in the fourth round with `head-now.js` (appendix) say so.
+ones checked again in the fourth round with `head-now.js` (appendix) say so. Those of the fifth round, about bodies,
+files and the server, are against the addon of that round and name their probe.
 
 Requests, decided by Bun before the application runs:
 
@@ -47,8 +53,9 @@ Requests, decided by Bun before the application runs:
 - `Transfer-Encoding: gzip, chunked` gets 400; the addon takes it.
 - A chunked body with trailers is answered before the trailers are read, which then get a 400 of their own, also those the addon refuses before the handler.
 - A GET, HEAD or TRACE request has no body: Bun drops it, and `onData()` gets one empty last chunk (the adapter warns once).
-- `forEach()` and `getHeaders()` give the headers in Bun's order, and a header sent twice as one value joined by `, ` (`; ` for `Cookie`), which `getHeader()` gives too; the addon gives each line in order, `getHeader()` the first.
+- `forEach()`, `getHeaders()` and `getJoinedHeaders()` give the headers in Bun's order, and a header sent twice as one value joined by `, ` (`; ` for `Cookie`), which `getHeader()` gives too; the addon gives each line in order, `getHeader()` the first.
 - `getBody()` gives `undefined` for a request with a body until `onData()` reads it: Bun reads every body after the head.
+- What is left of a body when its response ends is dropped: `Bun.serve` reads no body after its response (a read fails with "The connection was closed." as soon as the response is handed over; Bun reads the rest and drops it, and the connection stays open). `onData()` gets no more of it and no last chunk, `onAborted()` is not called, as the response has ended, and so a `pause()` ends with the response. The addon reads on and hands it over (fifth round: an 8 MB upload answered one tick after its head, `late-body-probe.js`).
 
 Responses, written by Bun:
 
@@ -65,6 +72,7 @@ Responses, written by Bun:
 - A request that asks to close (`Connection: close`, HTTP/1.0) is closed after its answer, which does not say `Connection: close` (the addon's `respond()` and `writeHead()` say it); for HTTP/1.0 no form of the request tells the adapter. The Express layer says it where it has read the request's headers.
 - `close()` resets the connection (ECONNRESET) where the addon ends it with a FIN; to HEAD, which Bun answers without a look at the body, no answer goes and the connection is closed after up to 4 seconds, Bun's shortest timeout.
 - The head goes out with the first part of the body, not before: `writeHead()` and an empty `write()` send nothing until there is data or an end (the addon sends the status line and the headers so far).
+- `respondWithFile()` hands the file to Bun (`Bun.file()`, which Bun sends with `sendfile` over TCP) and returns false, with nothing written, where Bun would not send the head as written: without a `Content-Type` (Bun takes one from the file's name and makes a part of a file 206), with a type to which Bun adds a `Content-Disposition` of its own unless the lines have one (all but `text/`, `image/`, `audio/`, `video/` and `font/` types and `application/json`, `application/geo+json` and `application/wasm`, in lower case: 766 of the 1015 types of mime-db), and to a request with a `Range`, unless the status is 206 (Bun applies it to a whole file). The `Content-Length` is Bun's, in lower case. Bun tells nothing of how far the file is or of its end (`request.signal` tells of a client that leaves while it is sent, not of the end): the callback is called with true before the method returns, a client that leaves later is not reported, and `close()` does not stop the file; what is left of the request's body is dropped, as after any response. Bun opens the path again to send it, so what is at the path then is sent (the addon sends the file it opened in the call). Through the Express layer a large file of `res.sendFile()` or `express.static()` has so ended (`'finish'`, the callback) once Bun has it, a client that leaves gets no `ECONNABORTED`, and `destroy()` does not cut the file; the layer streams it instead where the response has a timeout or the request's body is still coming (`known.js`, `patterns/large-files`). Fifth round: `bunfile-probe.js`, `disposition-probe.js`, `signal-probe.js`, `tests/sendfile.js`.
 
 WebSocket:
 
@@ -84,12 +92,18 @@ TLS (`SSLApp`):
 - No `getX509Certificate()`, and a client certificate is not asked for: `Bun.serve` gives a handler no certificate of the client, so asking for one (Bun's `requestCert`) would give the application nothing.
 - `ssl_prefer_low_memory_usage` is ignored. Bun's `lowMemoryMode` is the same OpenSSL mode, but nothing a client or the application sees tells it, so it is not passed on untested.
 
+The server:
+
+- `closeIdleConnections()` closes what the addon closes (connections that have their answer and have not begun another request), but returns the number of requests in flight, each on a connection that is left: Bun counts no connections, so there is no `getConnections()` and no `closeAllConnections()` (fifth round: `idle-probe.js`).
+- `us_listen_socket_unref()` lets the process end although connections are open, as Bun's `unref()` of a server does; on the addon they keep it going until they close (`unref-probe.js`).
+- The `close()` of an app stops its servers with Bun's `stop(true)`, which closes every connection at once: an answer that has ended but is not all sent yet is cut. So the `close()` of the Express layer's server, which closes the app once no request is in flight, cuts such an answer on Bun, where Express on node:http lets it arrive (`tests/express/lifecycle.js`, "close() while a large answer is sent: it arrives whole").
+
 Not on Bun: `H3App`, `filter`, `addServerName`/`removeServerName`/`missingServerName`/`domain` (one router), `adoptSocket`, app descriptors, and values shared between threads (`setString()` and the like).
 
 Left to Bun on purpose, for their cost (the adapter could change them):
 
 - An untyped string or bytes body that is not a page keeps Bun's `Content-Type`: sending every untyped body without one costs +55 % per request (a direct stream).
-- A request body of up to 1 MB with a `Content-Length` comes in one `onData()` call once complete, and an upload aborted before its end delivers none of its data: reading every upload in parts is slower.
+- A request body of up to 1 MiB with a `Content-Length` comes in one `onData()` call once complete, and an upload aborted before its end delivers none of its data. `Bun.serve` hands over both as they come (fifth round, `parts-probe.js`): it is the adapter that reads such a body with `request.arrayBuffer()`, as reading it in parts costs 67 to 86 % more CPU per request for a JSON POST of 200 bytes on the raw API, 53 % through the layer, and 17 to 40 % for 64 kB to 1 MB (Timings). Left for the owner to decide.
 - `respond()` and `writeHead()` do not say `Connection: close` to a client that asked to close: reading its header makes Bun build the request's `Headers` for every answer, +14 to +17 % per `respond()`. The Express layer, which reads them for most answers anyway, says it on Bun where it has.
 
 Kept on purpose for other reasons (the adapter could change them):
@@ -468,7 +482,77 @@ each time with a three-way merge):
   copying it, which cost 245 ns a response of six lines (Timings). Only one space, as `trim()` would take a
   NBSP too.
 
+Fifth round, on `c1aa8cc5` with the addon's patches of the round (what the addon gained, and the notes of its
+authors):
+
+- `respondWithFile(status, lines, path, offset, length, closeConnection, callback)`: the response of
+  `respond()` with `Bun.file(path).slice(offset, offset + length)` as its body, which Bun sends from the page
+  cache with `sendfile` over TCP (`Bun.file(fd).slice()` sends nothing useful in Bun 1.4.5, so the path is
+  given: `bunfile-probe.js`). The arguments and the file are checked in the call as the addon checks them, with
+  its errors: the RangeErrors of offset, length and a file that ends before offset + length, the TypeErrors of
+  path and callback, and the error of `fs.openSync()` for a file that cannot be opened, `EISDIR` for a directory
+  and `EINVAL` for a device, a FIFO or a socket, which are not opened. It returns false, with nothing written, where
+  the addon does (the body has begun, a `Transfer-Encoding` was written) and where Bun would not send the head as
+  written (see the known differences). The type of the head is the only one: Bun gives the body the type of the
+  file's name, which is taken off. HEAD, 204 and 304 have no body, as with `end()`. callback is called with true
+  once Bun has the response, before the method returns.
+- `pause()` and `resume()` hold back the body as on the addon: no chunk is handed over between them, and Bun is
+  not asked for more meanwhile (`_readParts()`: a chunk that was on its way waits too). The end of the response
+  ends a pause as Bun ends it: what is left of the body is dropped. Reading on there would let Bun read a request
+  pipelined behind the body while the response is sent, and Bun closes the connection then (a 32 MB answer arrived
+  as 2.6 MB, `pause-probe.js`).
+- `us_listen_socket_ref()` and `us_listen_socket_unref()` (the patch of the author of the lifecycle work, as it
+  came): `ref()` and `unref()` of the Bun server. Bun's `ref()` of a stopped server does nothing, so it needs no
+  guard (`ref-probe.js`).
+- `app.closeIdleConnections(port)`: Bun's `closeIdleConnections()` of each server (of the port), which closes the
+  connections that have their answer and have not begun another request, and not one that has not asked yet, one
+  with half a head or one that is served (`idle-probe.js`), as the addon. It returns the requests in flight.
+- `req.getJoinedHeaders()`: the list of `getHeaders()` joined by NUL, so that the raw API is the same on both
+  engines. The layer keeps the list on Bun (`keepHeaders()`), as it did: there the string would be that list joined,
+  to be split again when asked for.
+
 ## Evidence
+
+### Fifth round (base `c1aa8cc5` with the addon's patches of the round)
+
+The base is `c1aa8cc5` with `merged-all-on-c1aa8cc5.patch`, `uWebSockets` at `1ebb4ea` with
+`merged-sub-on-1ebb4ea.patch`, the addon built from it; "before" is that tree, "now" this delivery on it. Under Bun:
+
+- `runtests bun`: every suite passes. api 228 checks (225 before: `getJoinedHeaders()` taken off a request,
+  `closeIdleConnections()` and `us_listen_socket_ref()`/`unref()`, the last two on both engines), flow 10 (4), sendfile
+  102 (skipped before: "no file responses here"), request with `getJoinedHeaders()` on Bun too, tls 83 (82: that
+  bodies were paused is checked on Bun now); the others as before.
+- `runtests node`: every suite passes, as before. api 241 (239: the two new checks that run on both engines), flow 189
+  (187: a paused body whose response ends, then a request), sendfile 863 (863). `send.js` and `serve-static.js` of
+  `tests/express/lib` on Node: as before, with `.mp4` in place of `.bin` in their kernel checks (`send.js`: 139, 80 of
+  Express, 26 of the kernel; `serve-static.js`: 92, 90, 11; the differential runs of 4,000 requests the same, 120
+  aborted downloads leave no descriptor).
+- Express's own suite: 1251 of 1261 pass, as before, and the 10 that fail are the same 10 (Bun's: "From the author of
+  the Express core").
+- The compatibility scenarios: 157 of 208 the same and 51 only as `known.js` says; over TLS 156 and 52; `run.js`
+  passes both. (On the tree this went into, which has 96 more scenarios: 196 of 304 and 108, over TLS 193 and 111;
+  `software/media-player` is one more of the new entry for large files.) Before: 156 and 52 both ways, and over TLS `run.js` failed ("2 known differences gone":
+  `patterns/body-echo-read-late` behaved the same there already). That scenario is the same now without TLS too, as
+  `pause()` holds the body back, and its entry is out of `known.js`. `patterns/large-files` differs on Bun as its new
+  entry says: a large file has ended once Bun has it (`'finish'` and the callback when Bun takes it, no `ECONNABORTED`
+  for a client that leaves, `destroy()` does not cut it). Its upload, whose body was lost when the file went to Bun
+  before the body was whole, gets the file streamed now (`_sendFile()`, see "Needs the layer"). Over TLS the entry for
+  `closeIdleConnections()` and `closeAllConnections()` is down to `closeAllConnections()`: the first closes the idle
+  connection now. The reasons of the two entries for bodies read whole say that `src/bun.js` decides them, for cost
+  (`parts-probe.js`).
+- `tests/express/security.js`: 70 passed, 0 failed, 5 known (67 / 0 / 8 before): the three marks "pause() does nothing"
+  are out, and the bound of a body held back is 4 MB on both engines.
+- `tests/flow.js`: 10 passed (4 before). `tests/express/lifecycle.js`: 33 of 49 pass (25 before). `tests/sendfile.js`:
+  102 passed, plain and over TLS (skipped before). The helpers of `tests/express/lib`: each passes, as before;
+  `send.js` and `serve-static.js` take the kernel path under Bun for `.mp4` files (26 and 11 checks), and their
+  differential runs leave Bun's framing of a file out.
+- The probes of the appendix show each thing Bun decides: `parts-probe.js` (a body in parts as it comes, and up to an
+  abort, from `Bun.serve`; in one piece from the adapter), `pause-probe.js` and `bun-cut-probe.js` (reading on after
+  a response that is pending cuts it), `late-body-probe.js` and `hold-probe.js` (the body after its response),
+  `idle-probe.js` (`closeIdleConnections()` of Bun), `ref-probe.js` and `unref-probe.js` (`ref()` of a stopped Bun
+  server, and connections that do not keep an unreferenced one going), `bunfile-probe.js` (what Bun does with a
+  `Bun.file()`), `disposition-probe.js` (the types Bun adds a disposition to), `signal-probe.js` (nothing tells of the
+  end of a `Bun.file()`), `floor-check.js` (the floor of the benchmark).
 
 ### Fourth round (base `c1aa8cc5`, tree `e64b7205`)
 
@@ -707,6 +791,71 @@ fuzz (24 lines differ, all in the rows "cannot" above); a stress run with vanish
 `app.close()`: no error on either engine.
 
 ## Timings
+
+### Fifth round (base `c1aa8cc5` with the addon's patches of the round)
+
+Method as in `express-sendfile.md` and `benchmark/express/run.js`: `benchslot`, the server on one core, the
+generator (`benchmark/express/load.c`) on another and its sibling; keep-alive connections, one request in flight on
+each; every server first gets 3 s of load, then 7 rounds in which each subject gets 1 s of warm-up and 3 s measured,
+the order turning by one from a round to the next; the server's CPU time (user + system, `/proc/<pid>/stat`) and its
+instructions in user space (`perf_event_open`) per response; median (min–max) over the rounds. Bun 1.4.5, files on
+tmpfs.
+
+**`respondWithFile()` through the layer.** `express.static()` of a file of 1 MB and one of 32 MB (`video/mp4`, a
+type Bun sends without a `Content-Disposition`, so that the layer takes the method); "before" is the package at the
+base, where the layer streams; beside them `Bun.serve()` answering with a `Bun.file()` of the same file
+(`files-bench.js`, appendix):
+
+| file | | before: the layer's stream | now: `respondWithFile()` | `Bun.serve()` and `Bun.file()` |
+| --- | --- | ---: | ---: | ---: |
+| 1 MB, 100 connections | CPU µs per request | 1,866 (1,792–2,073) | 306.8 (300.6–316.2) | 183.7 (179.6–185.3) |
+| | instructions per request | 781,542 (643,400–857,887) | 106,373 (105,133–157,139) | 19,638 (19,442–19,702) |
+| | requests/s | 534 (482–556) | 3,241 (3,152–3,314) | 5,390 (5,374–5,512) |
+| 32 MB, 8 connections | CPU µs per request | 26,937 (26,696–28,846) | 4,107 (4,035–4,298) | 3,715 (3,676–3,838) |
+| | instructions per request | 9,872,864 (9,368,910–10,137,135) | 210,866 (129,897–343,728) | 36,888 (30,582–43,814) |
+| | requests/s | 37 (35–37) | 241 (232–247) | 242 (214–265) |
+
+6.1 and 6.6 times less CPU per request, each outside the spread. What is left above `Bun.file()` alone is the
+layer (Express's routing, `send`'s stat and head) and the adapter's check of the file (a stat, an open and an fstat
+per response, as the addon does it).
+
+**Memory with clients that do not read.** As in `express-sendfile.md`: 1,000 clients ask for a file of 8 MB and
+read nothing for 6 seconds, then all of it; the resident memory of the server (`VmRSS`) after 20 downloads and a
+collection (`Bun.gc(true)`), and the most while the 1,000 wait; one run, in one `benchslot` call
+(`files-memory.js`, appendix):
+
+| | before, MB | while they wait, MB | for each client | all of it read in |
+| --- | ---: | ---: | ---: | ---: |
+| now: `respondWithFile()` | 34 | 49 | 15 kB | 4.8 s |
+| before: the layer's stream | 37 | 490 | 463 kB | 7.0 s |
+| `Bun.serve()` and `Bun.file()` | 24 | 29 | 5 kB | 4.6 s |
+
+Every client had the whole file in all three. On Node the same test gave 10 kB for each client with the kernel and
+244 kB with the stream (`express-sendfile.md`).
+
+**A request body in parts.** The adapter reads a body with a `Content-Length` of up to 1 MiB with
+`request.arrayBuffer()`, in one piece once it is whole. Read in parts as larger ones are (`request.body`,
+`_readParts()`), it would come as Bun hands it over: as it arrives, and up to an abort. A JSON POST through the raw
+API (`collectBody()`, `JSON.parse()`, one field echoed) and through the layer (`express.json()`); "parts" is the
+adapter with the shortcut taken out (`body-bench.js`, appendix):
+
+| body | | raw: whole | raw: parts | layer: whole | layer: parts |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 200 B, 100 connections | CPU µs per request | 33.0 (32.3–33.7) | 61.4 (61.1–63.1), +86 % | 71.5 (70.7–73.7) | 109.4 (106.6–111.9), +53 % |
+| | instructions per request | 35,497 | 93,511 | 78,307 | 161,131 |
+| 64 kB, 100 connections | CPU µs per request | 85.4 (82.7–86.2) | 119.8 (116.0–122.0), +40 % | 151.0 (138.2–169.2) | 187.9 (181.3–210.9), +24 % |
+| | instructions per request | 134,480 | 192,168 | 210,459 | 296,556 |
+| 1 MB, 8 connections | CPU µs per request | 900.6 (872.6–940.5) | 1,056 (1,021–1,155), +17 % | 1,349 (1,273–1,458) | 1,610 (1,534–1,857), +19 % |
+| | instructions per request | 1,719,604 | 1,961,031 | 1,928,003 | 2,551,222 |
+
+Every difference is outside the spread. Taken apart, for 200 B on the raw API in another call (the same seven
+rounds): `request.arrayBuffer()` 35.9 µs (34.0–36.7), the stream with `for await` 65.1 (62.2–69.8), a reader whose
+`read()` stops at the declared length, so that no read waits for the end of the stream, 59.8 (57.9–62.0), +67 %, and
+Bun's `readMany()` 60.5 (59.5–62.6). The cost is in making the stream and its reader and in the promise of each read,
+which a body that is whole when the handler asks for it pays too: nothing public of Bun tells whether a body is whole
+before it is read, and a body that `arrayBuffer()` has taken can no longer be read in parts. The shortcut stays as it
+was; whether to pay 67 to 86 % for a small JSON POST on the raw API (53 % through the layer, 17 to 40 % for 64 kB to
+1 MB) for parts as they come and what came before an abort is the owner's decision.
 
 ### Fourth round (base `c1aa8cc5`, tree `e64b7205`)
 
@@ -986,6 +1135,27 @@ Decisions:
   Bun's internal `onNodeHTTPRequest` form answered 403 or crashed.
 
 ## Needs the layer (`src/express/**`)
+
+Applied in the fifth round, these lines only (two other tasks change `http.js` and `server.js` meanwhile: the
+'upgrade' event, and the body of a request that was answered early):
+
+- `src/express/http.js`, `keepHeaders()` (lines 373-376): on Bun the list of the headers is kept, elsewhere the string
+  of `getJoinedHeaders()`. It chose by whether `getJoinedHeaders` is there, which the adapter now has: on Bun the list
+  would be joined, to be split again when asked for.
+- `src/express/http.js`, the comment of `MAX_UNPAUSED_BODY` (lines 675-676) and `onBody()` (line 690): the half for
+  Bun and its `isBun` condition go, as `pause()` holds a body back on Bun too.
+- `src/express/http.js`, `_sendFile()` (lines 1546-1555): on Bun not where the response has a timeout, which asks
+  `getWriteOffset()` whether the file goes on (`timedOut()`), and Bun does not tell, nor while the body of the request
+  is still coming, which Bun would drop once it has the response (`patterns/large-files`, the upload: its body never
+  came); the comment says where the method returns false on Bun.
+- `src/express/uws-listener.js`, `closeIdleConnections()` (lines 209-212): the app's `closeIdleConnections(port)`
+  where it has one (the adapter now, and the addon on Windows, which was not run), else all connections when none
+  has a request, as before.
+- Not the layer: `benchmark/express/uws.js`, `sendStatic()` (lines 48-52), the floor of the Express benchmark, reads a
+  file where `respondWithFile()` returns false. It did not look at what the method returned, and under Bun, where the
+  method now refuses the `application/octet-stream` of the benchmark's files (Bun would add a `Content-Disposition`),
+  `static-1m` got no answer: the handler returned without one, an uncaught error (`floor-check.js`); its README says
+  so.
 
 Applied in the fourth round to the `src/express/http.js` of the tree `e64b7205`, these lines only (two
 other tasks change other parts of the file):
@@ -1660,4 +1830,781 @@ X1             HTTP/1.1 200 OK any X1 open
 GET_PARAMETER  HTTP/1.1 200 OK any GET_PARAMETER open
 PROPFIND       HTTP/1.1 200 OK any PROPFIND open
 QUERY          HTTP/1.1 200 OK any QUERY open
+```
+
+Fifth round. `parts-probe.js` (item 6: a body of 200 kB in ten pieces 100 ms apart, then a client that leaves after half
+of it; `bun parts-probe.js <bun|raw|express> <dist>`):
+
+```js
+/* bun parts-probe.js <bun|raw|express> <dist of the package>: when the parts of a 200 kB body sent in 10 pieces 100 ms apart
+ * reach the app, and what it hears of a client that leaves after half of it */
+setTimeout(() => process.exit(2), 9000).unref();
+const net = require('net');
+const MODE = process.argv[2];
+const PKG = process.argv[3];
+const SIZE = 200000;
+const PIECES = 10;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let log = [];
+let start = 0;
+const at = () => Math.round(performance.now() - start);
+const seen = (what) => log.push(`${at()}:${what}`);
+
+async function serve() {
+    if (MODE === 'bun') {
+        const server = Bun.serve({
+            port: 0,
+            async fetch(request) {
+                start = performance.now();
+                try {
+                    for await (const chunk of request.body) seen(chunk.byteLength);
+                    seen('end');
+                } catch (e) {
+                    seen(`error ${e.message}`);
+                }
+                return new Response('ok');
+            },
+        });
+        return server.port;
+    }
+    if (MODE === 'raw') {
+        const uWS = require(PKG);
+        const app = uWS.App().post('/*', (res) => {
+            start = performance.now();
+            res.onAborted(() => seen('aborted'));
+            res.onData((chunk, isLast) => {
+                seen(chunk.byteLength + (isLast ? ' last' : ''));
+                if (isLast) res.end('ok');
+            });
+        });
+        return new Promise((resolve) => app.listen('127.0.0.1', 0, (socket) => resolve(uWS.us_socket_local_port(socket))));
+    }
+    const express = require(PKG + '/index.js');
+    const app = express();
+    app.post('/', (req, res) => {
+        start = performance.now();
+        req.on('data', (chunk) => seen(chunk.length));
+        req.on('end', () => {
+            seen('end');
+            res.end('ok');
+        });
+        req.on('aborted', () => seen('aborted'));
+        req.on('error', (e) => seen(`error ${e.code || e.message}`));
+        req.on('close', () => seen('close'));
+    });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    return server.address().port;
+}
+
+async function client(port, pieces) {
+    const socket = net.connect(port, '127.0.0.1');
+    await new Promise((resolve) => socket.once('connect', resolve));
+    socket.on('error', () => {});
+    let answer = '';
+    socket.on('data', (data) => { answer += data; });
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: ${SIZE}\r\n\r\n`);
+    for (let i = 0; i < pieces; i++) {
+        await wait(100);
+        socket.write(Buffer.alloc(SIZE / PIECES, 97));
+    }
+    await wait(300);
+    socket.destroy();
+    return answer.split('\r\n')[0];
+}
+
+(async () => {
+    const port = await serve();
+    const whole = await client(port, PIECES);
+    console.log(`${MODE} whole: [${log.join(' ')}] answer: ${whole}`);
+    log = [];
+    await client(port, PIECES / 2);
+    await wait(300);
+    console.log(`${MODE} half then gone: [${log.join(' ')}]`);
+    process.exit(0);
+})();
+```
+
+Output:
+
+```
+bun whole: [100:20000 200:20000 300:20000 401:20000 501:20000 601:20000 702:20000 802:20000 902:20000 1002:20000 1002:end] answer: HTTP/1.1 200 OK
+bun half then gone: [100:20000 201:20000 301:20000 401:20000 502:20000 802:error The connection was closed.]
+raw whole: [1003:200000 last] answer: HTTP/1.1 200 OK
+raw half then gone: [802:aborted]
+express whole: [1002:200000 1003:end 1005:close] answer: HTTP/1.1 200 OK
+express half then gone: [802:aborted 802:error ECONNRESET 802:close]
+```
+
+`pause-probe.js` (a POST of 32 MB whose body is paused, answered with 32 MB by `tryEnd()`, then `GET /` behind it; `bun
+pause-probe.js <dist> <paused|unpaused>`):
+
+```js
+/* bun pause-probe.js <package dir> <way> [body MB] [response MB] [readsAfter ms]: a POST whose body is paused (or not)
+ * while a response of the given size goes out whole with tryEnd(); then GET / on the same connection. Prints what the
+ * client got and what the handler saw of the body */
+setTimeout(() => { console.log('timeout', JSON.stringify(state)); process.exit(2); }, 12000).unref();
+const net = require('net');
+const [PKG, WAY, BODY_MB = '32', RESPONSE_MB = '32', READS_AFTER = '300'] = process.argv.slice(2);
+const MB = 1024 * 1024;
+const uWS = require(PKG);
+const body = Buffer.alloc(+BODY_MB * MB, 98);
+const answer = Buffer.alloc(+RESPONSE_MB * MB, 97);
+const state = { taken: 0, last: false, aborted: false };
+const app = uWS.App().post('/*', (res) => {
+    res.onAborted(() => { state.aborted = true; });
+    res.onData((chunk, isLast) => {
+        state.taken += chunk.byteLength;
+        if (isLast) state.last = true;
+    });
+    if (WAY !== 'unpaused') res.pause();
+    if (WAY === 'later') setTimeout(() => res.cork(() => res.tryEnd(answer, answer.length)), 1);
+    else res.tryEnd(answer, answer.length);
+}).get('/*', (res) => res.end('next'));
+app.listen('127.0.0.1', 0, (token) => {
+    const port = uWS.us_socket_local_port(token);
+    const socket = net.connect(port, '127.0.0.1');
+    let got = 0;
+    let text = '';
+    socket.on('error', (e) => { state.error = e.code; });
+    socket.on('close', () => {
+        console.log(WAY, `got ${got} of ${answer.length + 100}`, JSON.stringify(state), text.slice(-40).replace(/\r\n/g, '|'));
+        process.exit(0);
+    });
+    socket.pause();
+    setTimeout(() => socket.resume(), +READS_AFTER);
+    socket.on('data', (data) => {
+        got += data.length;
+        text = (text + data.toString('latin1', Math.max(0, data.length - 200))).slice(-400);
+        if (text.endsWith('next')) socket.end();
+    });
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+    socket.write(body);
+    socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+});
+```
+
+Unpaused, the body is read while the answer is sent, as it would be if the end of a response ended a pause by reading
+on: Bun then reads the `GET` behind the body and closes the connection, and the answer is cut. `bun-cut-probe.js` shows
+the same on `Bun.serve` alone.
+
+Output:
+
+```
+paused got 33554673 of 33554532 {"taken":0,"last":false,"aborted":false}  13:35:24 GMT|Content-Length: 4||next
+unpaused got 2614080 of 33554532 {"taken":33554432,"last":true,"aborted":false} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+`bun-cut-probe.js` (`Bun.serve` alone: the body read to its end while a 32 MB answer is pending, or not, with a `GET`
+behind it; `bun bun-cut-probe.js <read|ignore> <buffer|direct>`):
+
+```js
+/* bun bun-cut-probe.js <read|ignore|read-later> <direct|buffer>: Bun.serve alone. A POST of 32 MB answered with 32 MB at
+ * once; the handler reads the body (to its end), or not; the client reads after 300 ms, then asks GET / */
+setTimeout(() => { console.log('timeout', JSON.stringify(state)); process.exit(2); }, 12000).unref();
+const net = require('net');
+const [READ, BODY] = process.argv.slice(2);
+const MB = 1024 * 1024;
+const body = Buffer.alloc(32 * MB, 98);
+const answer = Buffer.alloc(32 * MB, 97);
+const state = { taken: 0, end: false, error: null };
+async function read(request) {
+    try {
+        for await (const chunk of request.body) state.taken += chunk.byteLength;
+        state.end = true;
+    } catch (e) {
+        state.error = e.message;
+    }
+}
+const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+        if (request.method === 'GET') return new Response('next');
+        if (READ === 'read') read(request);
+        if (READ === 'read-later') setTimeout(() => read(request), 100);
+        if (BODY === 'buffer') return new Response(answer);
+        return new Response(new ReadableStream({
+            type: 'direct',
+            pull(controller) {
+                controller.write(answer);
+                controller.flush();
+                controller.end();
+            },
+        }));
+    },
+});
+const socket = net.connect(server.port, '127.0.0.1');
+let got = 0;
+let text = '';
+socket.on('error', (e) => { state.clientError = e.code; });
+socket.on('close', () => {
+    console.log(READ, BODY, `got ${got}`, JSON.stringify(state), text.slice(-30).replace(/\r\n/g, '|'));
+    process.exit(0);
+});
+socket.pause();
+setTimeout(() => socket.resume(), 300);
+socket.on('data', (data) => {
+    got += data.length;
+    text = (text + data.toString('latin1', Math.max(0, data.length - 200))).slice(-400);
+    if (text.endsWith('next')) socket.end();
+});
+socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+socket.write(body);
+socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+```
+
+Output:
+
+```
+read buffer got 2614080 {"taken":33554432,"end":true,"error":null} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ignore buffer got 33554673 {"taken":0,"end":false,"error":null} GMT|Content-Length: 4||next
+read direct got 33554651 {"taken":0,"end":false,"error":"The connection was closed."} GMT|Content-Length: 4||next
+```
+
+`late-body-probe.js` (item 4b: an 8 MB upload answered one tick after its head; with `half` the client leaves after half
+of it; `nodehttp` is Express 5 on node:http, from `tests/express/node_modules`):
+
+```js
+/* bun|node late-body-probe.js <mode> <dir> [half]: an 8 MB upload, sent 256 kB every 20 ms, answered one tick after its
+ * head; what the server hears of the body after that, and what the client sees. With half, the client leaves after
+ * half of it. Modes: bun (Bun.serve reading request.body), bunab (Bun.serve with request.arrayBuffer()), raw (the uWS
+ * API of the package in <dir>), express (its Express layer), nodehttp (Express itself on node:http, <dir> is express) */
+setTimeout(() => { console.log(MODE, 'timed out:', JSON.stringify(log)); process.exit(2); }, 12000).unref();
+const net = require('net');
+const MODE = process.argv[2];
+const PKG = process.argv[3];
+const HALF = process.argv[4] === 'half';
+const SIZE = 8 * 1024 * 1024;
+const PIECE = 256 * 1024;
+const log = [];
+let start = 0;
+let received = 0;
+const at = () => Math.round(performance.now() - start);
+const seen = (what) => log.push(`${at()}:${what}`);
+const done = () => { seen(`server has ${received}`); };
+
+function serve(listening) {
+    if (MODE === 'bunab') {
+        const server = Bun.serve({
+            port: 0,
+            fetch(request) {
+                start = performance.now();
+                request.arrayBuffer().then((body) => { received = body.byteLength; seen('end'); }, (e) => seen(`error ${e.message}`));
+                return new Promise((resolve) => setTimeout(() => resolve(new Response('ok')), 0));
+            },
+        });
+        listening(server.port);
+    } else if (MODE === 'bun') {
+        const server = Bun.serve({
+            port: 0,
+            fetch(request) {
+                start = performance.now();
+                (async () => {
+                    try {
+                        for await (const chunk of request.body) received += chunk.byteLength;
+                        seen('end');
+                    } catch (e) {
+                        seen(`error ${e.message}`);
+                    }
+                })();
+                return new Promise((resolve) => setTimeout(() => resolve(new Response('ok')), 0));
+            },
+        });
+        listening(server.port);
+    } else if (MODE === 'raw') {
+        const uWS = require(PKG);
+        uWS.App().post('/*', (res) => {
+            start = performance.now();
+            res.onAborted(() => seen('aborted'));
+            res.onData((chunk, isLast) => { received += chunk.byteLength; if (isLast) seen('last'); });
+            setTimeout(() => res.end('ok'), 0);
+        }).listen(0, (token) => listening(uWS.us_socket_local_port(token)));
+    } else {
+        const express = require(MODE === 'nodehttp' ? PKG : PKG + '/index.js');
+        const app = express();
+        app.post('/', (req, res) => {
+            start = performance.now();
+            req.on('data', (chunk) => (received += chunk.length));
+            for (const event of ['end', 'aborted', 'error', 'close']) req.on(event, (e) => seen(`req ${event}${e?.code ? ' ' + e.code : ''}`));
+            setTimeout(() => res.end('ok'), 0);
+        });
+        const server = app.listen(0, () => listening(server.address().port));
+    }
+}
+
+serve((port) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let sent = 0;
+    let answer = '';
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${SIZE}\r\n\r\n`);
+    const timer = setInterval(() => {
+        if (HALF && sent >= SIZE / 2) { clearInterval(timer); seen('client leaves after half'); socket.destroy(); return; }
+        if (sent >= SIZE) { clearInterval(timer); seen('client sent all'); return; }
+        socket.write(Buffer.alloc(PIECE, 97), (err) => err && seen(`client write ${err.code}`));
+        sent += PIECE;
+    }, 20);
+    socket.on('data', (chunk) => { if (answer === '') seen('client has the answer'); answer += chunk; });
+    socket.on('end', () => seen('client: server ended'));
+    socket.on('error', (e) => seen(`client error ${e.code}`));
+    socket.on('close', () => {
+        clearInterval(timer);
+        seen(`client closed, sent ${sent}`);
+        setTimeout(() => { done(); console.log(MODE, JSON.stringify(log)); process.exit(0); }, 500);
+    });
+    setTimeout(() => { seen(`client still open, sent ${sent}`); socket.destroy(); }, 9000);
+});
+```
+
+Output:
+
+```
+bun bun ["2:error The connection was closed.","2:client has the answer","658:client sent all","8997:client still open, sent 8388608","8999:client: server ended","9000:client closed, sent 8388608","9500:server has 0"]
+bun bunab ["1:error The connection was closed.","2:client has the answer","657:client sent all","8996:client still open, sent 8388608","9000:client: server ended","9000:client closed, sent 8388608","9501:server has 0"]
+bun raw ["3:client has the answer","655:client sent all","8995:client still open, sent 8388608","8996:client: server ended","8996:client closed, sent 8388608","9497:server has 0"]
+bun express ["3:client has the answer","654:client sent all","8993:client still open, sent 8388608","8995:client: server ended","8996:client closed, sent 8388608","9496:server has 0"]
+bun nodehttp ["3:client has the answer","635:req end","636:req close","654:client sent all","6638:client: server ended","6642:client closed, sent 8388608","7144:server has 8388608"]
+node raw ["2:client has the answer","642:last","663:client sent all","8998:client still open, sent 8388608","8999:client closed, sent 8388608","9500:server has 8388608"]
+node express ["3:client has the answer","640:req end","640:req close","660:client sent all","8997:client still open, sent 8388608","8998:client closed, sent 8388608","9498:server has 8388608"]
+node nodehttp ["4:client has the answer","652:req end","652:req close","672:client sent all","6653:client: server ended","6653:client closed, sent 8388608","7153:server has 8388608"]
+half, bun raw ["3:client has the answer","333:client leaves after half","334:client: server ended","335:client closed, sent 4194304","835:server has 0"]
+half, node raw ["2:client has the answer","339:client leaves after half","340:client closed, sent 4194304","841:server has 4194304"]
+half, bun express ["3:client has the answer","333:client leaves after half","334:client: server ended","334:client closed, sent 4194304","835:server has 0"]
+half, node express ["2:client has the answer","337:client leaves after half","338:client closed, sent 4194304","839:server has 4194304"]
+```
+
+`hold-probe.js` (item 4b: what holding the last byte of the answer until the body is whole would do):
+
+```js
+/* bun hold-probe.js <steady|stops>: Bun.serve answering an 8 MB upload at once, but holding the last byte of the
+ * answer until the body is read whole (what would keep the body readable). steady: the client sends all of it, 256 kB
+ * every 20 ms; stops: the client sends 1 MB and then waits for the end of the answer before it sends more, as a
+ * client does that stops an upload that was answered */
+setTimeout(() => { console.log(MODE, 'timed out', JSON.stringify(log)); process.exit(2); }, 8000).unref();
+const net = require('net');
+const MODE = process.argv[2];
+const SIZE = 8 * 1024 * 1024;
+const PIECE = 256 * 1024;
+const log = [];
+let start = 0;
+let received = 0;
+const at = () => Math.round(performance.now() - start);
+const seen = (what) => log.push(`${at()}:${what}`);
+
+const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+        start = performance.now();
+        let whole;
+        const read = new Promise((resolve) => (whole = resolve));
+        (async () => {
+            try {
+                for await (const chunk of request.body) received += chunk.byteLength;
+                seen(`server has the body, ${received}`);
+            } catch (e) {
+                seen(`server: ${e.message}`);
+            }
+            whole();
+        })();
+        return new Response(new ReadableStream({
+            async start(controller) {
+                controller.enqueue(new TextEncoder().encode('o'));
+                await read;
+                controller.enqueue(new TextEncoder().encode('k'));
+                controller.close();
+            },
+        }));
+    },
+});
+
+const socket = net.connect(server.port, '127.0.0.1');
+let sent = 0;
+let answer = '';
+const send = () => {
+    if (sent >= SIZE) return;
+    socket.write(Buffer.alloc(PIECE, 97));
+    sent += PIECE;
+    if (MODE === 'stops' && sent >= 1024 * 1024) { seen('client waits for the end of the answer'); return; }
+    setTimeout(send, 20);
+};
+socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${SIZE}\r\n\r\n`);
+send();
+socket.on('data', (chunk) => {
+    if (answer === '') seen('client has the head');
+    answer += chunk;
+    if (answer.endsWith('0\r\n\r\n')) {
+        seen(`client has the whole answer, sent ${sent}`);
+        socket.destroy();
+        setTimeout(() => { console.log(MODE, JSON.stringify(log)); process.exit(0); }, 100);
+    }
+});
+setTimeout(() => { seen(`no end of the answer, sent ${sent}`); console.log(MODE, JSON.stringify(log)); process.exit(0); }, 4000);
+```
+
+Output:
+
+```
+steady ["1:client has the head","624:server has the body, 8388608","624:client has the whole answer, sent 8388608"]
+stops ["2:client has the head","53:client waits for the end of the answer","3993:no end of the answer, sent 1048576"]
+```
+
+`idle-probe.js` (item 3: which connections `closeIdleConnections()` of `Bun.serve` closes):
+
+```js
+/* bun idle-probe.js: which connections server.closeIdleConnections() of Bun.serve closes: one answered and idle, one that
+ * has not asked yet, one with half a request head, one whose answer is pending */
+setTimeout(() => process.exit(2), 5000).unref();
+const net = require('net');
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const server = Bun.serve({
+    port: 0,
+    idleTimeout: 10,
+    fetch: (request) => (new URL(request.url).pathname === '/late' ? wait(300).then(() => new Response('late')) : new Response('answer')),
+});
+const open = () => new Promise((resolve) => {
+    const socket = net.connect(server.port, '127.0.0.1', () => resolve(socket));
+    socket.closed = false;
+    socket.got = '';
+    socket.on('data', (data) => { socket.got += data; });
+    socket.on('close', () => { socket.closed = true; });
+    socket.on('error', () => {});
+});
+(async () => {
+    const [idle, fresh, partial, busy] = await Promise.all([open(), open(), open(), open()]);
+    idle.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+    partial.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+    await wait(50);
+    partial.write('GET / HTTP/1.1\r\nHo');
+    busy.write('GET /late HTTP/1.1\r\nHost: x\r\n\r\n');
+    await wait(50);
+    console.log('pending requests', server.pendingRequests);
+    server.closeIdleConnections();
+    await wait(100);
+    console.log('closed at once: idle', idle.closed, 'fresh', fresh.closed, 'partial', partial.closed, 'busy', busy.closed);
+    await wait(400);
+    console.log('later: busy answered', busy.got.includes('late'), 'busy closed', busy.closed, 'pending', server.pendingRequests);
+    server.stop(true);
+    process.exit(0);
+})();
+```
+
+Output:
+
+```
+pending requests 1
+closed at once: idle true fresh false partial false busy false
+later: busy answered true busy closed false pending 0
+```
+
+`ref-probe.js` (item 3: `ref()` of a Bun server that was stopped):
+
+```js
+/* bun ref-probe.js <way>: whether the process ends by itself after Bun.serve, stop() and ref()/unref(): exit code 0,
+ * or 2 from the timer, which holds nothing, when the server holds the process */
+setTimeout(() => process.exit(2), 2000).unref();
+const server = Bun.serve({ port: 0, fetch: () => new Response('x') });
+const way = process.argv[2];
+if (way === 'stop-ref') { server.stop(); server.ref(); }
+if (way === 'stop') server.stop();
+if (way === 'unref') server.unref();
+if (way === 'unref-stop-ref') { server.unref(); server.stop(); server.ref(); }
+console.log(way, 'set');
+```
+
+Output:
+
+```
+none set exit 2
+stop set exit 0
+stop-ref set exit 0
+unref set exit 0
+unref-stop-ref set exit 0
+```
+
+`unref-probe.js` (item 3: whether a connection keeps a process going whose listen socket is unreferenced; `node|bun
+unref-probe.js <dist>`):
+
+```js
+/* bun|node unref-probe.js <dist>: after us_listen_socket_unref(), does a connection that stays open keep the process
+ * going? Exit code 0 when the process ends by itself, 2 from the timer, which holds nothing, when it is held */
+setTimeout(() => { console.log('held until the timer'); process.exit(2); }, 2000).unref();
+const uWS = require(process.argv[2] + '/index.js');
+const net = require('net');
+uWS.App().get('/*', (res) => res.end('x')).listen('127.0.0.1', 0, (token) => {
+    uWS.us_listen_socket_unref(token);
+    const socket = net.connect(uWS.us_socket_local_port(token), '127.0.0.1', () => socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+    socket.once('data', () => {
+        /* the client holds nothing: only the server's side of the connection could */
+        socket.unref();
+        console.log('answered, the connection stays open');
+    });
+});
+```
+
+Output:
+
+```
+node: answered, the connection stays open held until the timer exit 2
+bun: answered, the connection stays open exit 0
+```
+
+`bunfile-probe.js` (item 1: what `Bun.serve` does with a `Bun.file()` as the body: the type it takes from the name, a
+`Range` and an `If-Modified-Since` of the request, the slice of a descriptor, 206, HEAD, and a client that leaves; `bun
+bunfile-probe.js`):
+
+```js
+/* bunfile-probe.js: what Bun.serve does with a Bun.file() body: Range, extra headers, the signal, the slice of an fd */
+setTimeout(() => process.exit(2), 30000).unref();
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'bunfile-'));
+const big = path.join(dir, 'big.txt');
+fs.writeFileSync(big, Buffer.alloc(32 * 1024 * 1024, 'x'));
+fs.writeFileSync(path.join(dir, 'small.html'), 'Hello, World!');
+const t0 = Date.now();
+const log = (...a) => console.log(String(Date.now() - t0).padStart(5), ...a);
+const fd = fs.openSync(path.join(dir, 'small.html'), 'r');
+const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+        const url = new URL(req.url);
+        const name = url.pathname;
+        req.signal.addEventListener('abort', () => log(`signal abort ${name} reason=${req.signal.reason}`));
+        if (name === '/small') return new Response(Bun.file(path.join(dir, 'small.html')).slice(0, 13));
+        if (name === '/small-typed') return new Response(Bun.file(path.join(dir, 'small.html')).slice(0, 13), { headers: { 'content-type': 'x/y' } });
+        if (name === '/small-untyped') return new Response(Bun.file(path.join(dir, 'small.html')).slice(0, 13, ''));
+        if (name === '/fd') return new Response(Bun.file(fd).slice(2, 7));
+        if (name === '/fd-size') return new Response(`${Bun.file(fd).size} ${Bun.file(fd).slice(2, 7).size}`);
+        if (name === '/big') return new Response(Bun.file(big).slice(0, 32 * 1024 * 1024));
+        if (name === '/big-206') return new Response(Bun.file(big).slice(10, 20), { status: 206 });
+        return new Response('none', { status: 404 });
+    },
+});
+const raw = (text, { read = true, destroyAfter = 0 } = {}) => new Promise((resolve) => {
+    const s = net.connect(server.port, '127.0.0.1', () => s.write(text));
+    let head = '';
+    let bytes = 0;
+    s.on('data', (d) => { bytes += d.length; if (head.indexOf('\r\n\r\n') < 0) head += d.toString('latin1').slice(0, 2000); });
+    if (!read) s.pause();
+    s.on('error', () => {});
+    s.on('close', () => resolve(`${JSON.stringify(head.slice(0, head.indexOf('\r\n\r\n') + 4 || 400))} bytes=${bytes}`));
+    if (destroyAfter) setTimeout(() => s.destroy(), destroyAfter);
+    else setTimeout(() => s.end(), 1500);
+});
+(async () => {
+    log('small', await raw('GET /small HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('small typed', await raw('GET /small-typed HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('small untyped', await raw('GET /small-untyped HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('small with Range', await raw('GET /small HTTP/1.1\r\nHost: x\r\nRange: bytes=0-3\r\n\r\n'));
+    log('small with If-Modified-Since', await raw(`GET /small HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: ${new Date(Date.now() + 86400000).toUTCString()}\r\n\r\n`));
+    log('fd slice', await raw('GET /fd HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('fd size', await raw('GET /fd-size HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('big 206', await raw('GET /big-206 HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('HEAD big', await raw('HEAD /big HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('big read', await raw('GET /big HTTP/1.1\r\nHost: x\r\n\r\n'));
+    log('big not read, destroyed after 2 s', await raw('GET /big HTTP/1.1\r\nHost: x\r\n\r\n', { read: false, destroyAfter: 2000 }));
+    await new Promise((r) => setTimeout(r, 500));
+    fs.rmSync(dir, { recursive: true });
+    process.exit(0);
+})();
+```
+
+Output:
+
+```
+ 1511 small "HTTP/1.1 200 OK\r\ncontent-type: text/html;charset=utf-8\r\ncontent-length: 13\r\nDate: Tue, 15 Dec 2026 13:36:49 GMT\r\n\r\n" bytes=128
+ 3013 small typed "HTTP/1.1 200 OK\r\nContent-Type: x/y\r\ncontent-disposition: filename=\"small.html\"\r\ncontent-length: 13\r\nDate: Tue, 15 Dec 2026 13:36:50 GMT\r\n\r\n" bytes=152
+ 4514 small untyped "HTTP/1.1 200 OK\r\ncontent-type: text/html;charset=utf-8\r\ncontent-length: 13\r\nDate: Tue, 15 Dec 2026 13:36:52 GMT\r\n\r\n" bytes=128
+ 6017 small with Range "HTTP/1.1 206 Partial Content\r\ncontent-type: text/html;charset=utf-8\r\ncontent-length: 4\r\ncontent-range: bytes 0-3/13\r\naccept-ranges: bytes\r\nDate: Tue, 15 Dec 2026 13:36:53 GMT\r\n\r\n" bytes=182
+ 7518 small with If-Modified-Since "HTTP/1.1 200 OK\r\ncontent-type: text/html;charset=utf-8\r\ncontent-length: 13\r\nDate: Tue, 15 Dec 2026 13:36:55 GMT\r\n\r\n" bytes=128
+ 9020 fd slice "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 13\r\nDate: Tue, 15 Dec 2026 13:36:56 GMT\r\n\r\n" bytes=121
+10522 fd size "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nDate: Tue, 15 Dec 2026 13:36:58 GMT\r\nContent-Length: 4\r\n\r\n" bytes=119
+12023 big 206 "HTTP/1.1 206 Partial Content\r\ncontent-type: text/plain;charset=utf-8\r\ncontent-length: 10\r\ncontent-range: bytes 10-19/*\r\nDate: Tue, 15 Dec 2026 13:36:59 GMT\r\n\r\n" bytes=169
+13524 HEAD big "HTTP/1.1 200 OK\r\ncontent-length: 33554432\r\n\r\n" bytes=45
+15025 big read "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\ncontent-length: 33554432\r\nDate: Tue, 15 Dec 2026 13:37:02 GMT\r\n\r\n" bytes=33554554
+17027 big not read, destroyed after 2 s "" bytes=0
+17028 signal abort /big reason=AbortError: The connection was closed.
+```
+
+`disposition-probe.js` (item 1: the types of mime-db, as the layer's `contentType()` gives them, to which Bun adds a
+`Content-Disposition`; `bun disposition-probe.js <checkout>`):
+
+```js
+/* bun disposition-probe.js <checkout>: for every type of mime-db (as the layer's mime-types gives it, with its charset), whether
+ * Bun.serve adds a Content-Disposition to a Bun.file() body that has it */
+setTimeout(() => process.exit(2), 60000).unref();
+const fs = require('fs');
+const path = require('path');
+const mime = require(process.argv[2] + '/src/express/lib/mime-types.js');
+const file = path.join(process.env.TMPDIR || '/tmp', `disposition-probe-${process.pid}.dat`);
+fs.writeFileSync(file, 'x'.repeat(100));
+const types = [...new Set(Object.keys(mime.extensions).map((type) => mime.contentType(type) || type))];
+let type = '';
+const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(file).slice(0, 100), { headers: { 'content-type': type } }) });
+(async () => {
+    const added = [];
+    const none = [];
+    for (type of types) {
+        const response = await fetch(`http://127.0.0.1:${server.port}/`);
+        await response.arrayBuffer();
+        (response.headers.has('content-disposition') ? added : none).push(type);
+    }
+    const top = (list) => [...new Set(list.map((t) => t.split('/')[0]))].map((top) => `${top}:${list.filter((t) => t.startsWith(top + '/')).length}`).join(' ');
+    console.log('types', types.length, 'with a disposition', added.length, top(added));
+    console.log('without', none.length, top(none));
+    console.log('without, application/*:', none.filter((t) => t.startsWith('application/')).join(' | '));
+    console.log('with, text|image|audio|video|font:', added.filter((t) => /^(text|image|audio|video|font)\//.test(t)).join(' | '));
+    fs.unlinkSync(file);
+    server.stop(true);
+    process.exit(0);
+})();
+```
+
+Output:
+
+```
+types 1015 with a disposition 766 application:715 chemical:6 message:7 model:37 x-conference:1
+without 249 application:3 audio:41 font:5 image:92 text:67 video:41
+without, application/*: application/geo+json | application/json; charset=utf-8 | application/wasm
+with, text|image|audio|video|font: 
+```
+
+`signal-probe.js` (item 1: whether `request.signal` of `Bun.serve` tells of a client that leaves while a `Bun.file()` of
+32 MB is sent, or of the end of the file):
+
+```js
+/* bun signal-probe.js: does request.signal of Bun.serve tell of a client that leaves while a Bun.file() answer of 32 MB
+ * is sent, or of the end of that answer? */
+setTimeout(() => { console.log('timeout', JSON.stringify(log)); process.exit(2); }, 6000).unref();
+const net = require('net');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signal-probe-'));
+process.on('exit', () => fs.rmSync(dir, { recursive: true }));
+const file = path.join(dir, 'file.mp4');
+fs.writeFileSync(file, Buffer.alloc(32 * 1024 * 1024, 'x'));
+const log = [];
+let start = 0;
+const seen = (what) => log.push(`${Math.round(performance.now() - start)}:${what}`);
+const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+        start = performance.now();
+        request.signal.addEventListener('abort', () => seen('signal: abort'));
+        return new Response(Bun.file(file));
+    },
+});
+(async () => {
+    for (const leaves of [true, false]) {
+        log.length = 0;
+        await new Promise((resolve) => {
+            const socket = net.connect(server.port, '127.0.0.1', () => socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+            let got = 0;
+            socket.on('data', (data) => { got += data.length; });
+            socket.pause();
+            setTimeout(() => {
+                if (leaves) { seen(`client leaves, got ${got}`); socket.destroy(); setTimeout(resolve, 500); }
+                else { socket.resume(); setTimeout(() => { seen(`client has ${got}`); socket.destroy(); setTimeout(resolve, 500); }, 1000); }
+            }, 200);
+        });
+        console.log(leaves ? 'leaves:' : 'reads all:', JSON.stringify(log));
+    }
+    process.exit(0);
+})();
+```
+
+Output:
+
+```
+leaves: ["189:client leaves, got 0","191:signal: abort"]
+reads all: ["1201:client has 33554539"]
+```
+
+`floor-check.js` (whether the floor of `benchmark/express` answers `static-1m` under Bun, the floor and the adapter each
+of the base and of this delivery; `bun floor-check.js <dist>/index.js [<benchmark/express of the base>]`):
+
+```js
+// bun floor-check.js <target> [<benchmark/express of another tree>]: the floor of benchmark/express (uws.js) answers static-1m under Bun?
+setTimeout(() => process.exit(2), 8000).unref();
+const Module = require('module');
+const path = require('path');
+const target = process.argv[2];
+const bench = process.argv[3] || path.join(__dirname, '..', '..', 'benchmark', 'express');
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) { return request === 'uWebSockets.js' ? target : resolve.call(this, request, ...rest); };
+require(bench + '/data').writeStaticFile();
+require(bench + '/uws')('static-1m').listen('127.0.0.1', 0, async (token) => {
+  const port = require(target).us_socket_local_port(token);
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/static/file-1m.bin`, { signal: AbortSignal.timeout(3000) });
+    console.log(response.status, (await response.arrayBuffer()).byteLength);
+  } catch (e) {
+    console.log('no answer:', e.name);
+  }
+  process.exit(0);
+});
+```
+
+Output:
+
+```
+== the floor of the base, the adapter of the base
+200 1048576
+exit 0
+== the floor of the base, this adapter
+error: Returning from a request handler without responding or attaching an abort handler is forbidden!
+exit 1
+== this floor, the adapter of the base
+200 1048576
+exit 0
+== this floor, this adapter
+200 1048576
+exit 0
+```
+
+The servers of the timings: `files-server.js` (`express.static()` on the layer, or `Bun.serve()` with a `Bun.file()`)
+and `body-server.js` (a JSON POST, raw and through the layer). `files-bench.js` and `body-bench.js` start them pinned to
+`BENCH_SERVER_CPU` and measure them with `benchmark/express/load.c` as `run.js` does (3 s of load first, then 7 rounds
+of 1 s and 3 s, the order turning); `files-memory.js` is the client of the memory test of `express-sendfile.md`, with a
+route `/gc` in the server for `Bun.gc(true)`.
+
+```js
+'use strict';
+// bun files-server.js <subject> <dir> <port> <target>: "layer" = express.static(<dir>) on the layer of <target>,
+// "bunfile" = Bun.serve() answering with a Bun.file() of <dir>. Prints "listening".
+setTimeout(() => process.exit(2), 470000).unref();
+const [subject, dir, port, target] = process.argv.slice(2);
+if (subject === 'bunfile') {
+  Bun.serve({ hostname: '127.0.0.1', port: Number(port), fetch: (request) => new Response(Bun.file(dir + new URL(request.url).pathname)) });
+  console.log('listening');
+} else {
+  const express = require(target);
+  const app = express();
+  app.use(express.static(dir));
+  app.listen(Number(port), '127.0.0.1', () => console.log('listening'));
+}
+```
+
+```js
+'use strict';
+// bun body-server.js <raw|layer> <port> <target>: POST /echo of JSON, its name echoed (as benchmark/express post-json)
+setTimeout(() => process.exit(2), 470000).unref();
+const [kind, port, target] = process.argv.slice(2);
+if (kind === 'raw') {
+  const uWS = require(target);
+  uWS.App().post('/echo', (res) => {
+    res.onAborted(() => { res.aborted = true; });
+    res.collectBody(2 * 1024 * 1024, (body) => {
+      if (res.aborted) return;
+      const name = JSON.parse(Buffer.from(body).toString()).name;
+      res.cork(() => res.writeHeader('Content-Type', 'application/json; charset=utf-8').end(JSON.stringify({ name })));
+    });
+  }).listen('127.0.0.1', Number(port), (token) => console.log(token ? 'listening' : 'failed'));
+} else {
+  const express = require(target);
+  const app = express();
+  app.post('/echo', express.json({ limit: '2mb' }), (req, res) => res.json({ name: req.body.name }));
+  app.listen(Number(port), '127.0.0.1', () => console.log('listening'));
+}
 ```
