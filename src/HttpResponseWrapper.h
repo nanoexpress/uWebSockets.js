@@ -857,6 +857,31 @@ struct HttpResponseWrapper {
         }
     }
 
+    /* Takes whole seconds, returns this */
+    template <int SSL>
+    static void res_setStall(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        if (res) {
+            if (!args[0]->IsInt32() || args[0].As<Int32>()->Value() < 0) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, "setStall takes a whole number of seconds, from 0 to 2^31 - 1.", NewStringType::kNormal).ToLocalChecked())));
+                return;
+            }
+            res->setStall((unsigned int) args[0].As<Int32>()->Value());
+            args.GetReturnValue().Set(args.This());
+        }
+    }
+
+    /* Takes nothing, returns this */
+    template <int SSL>
+    static void res_omitKeepAlive(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL>(args);
+        if (res) {
+            res->omitKeepAlive();
+            args.GetReturnValue().Set(args.This());
+        }
+    }
+
     /* Takes data and optionally totalLength, returns true for success, false for backpressure */
     template <int PROTOCOL>
     static void res_tryEnd(const FunctionCallbackInfo<Value> &args) {
@@ -1152,6 +1177,8 @@ struct HttpResponseWrapper {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitDate", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitDate<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setStall", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_setStall<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitKeepAlive", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitKeepAlive<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onDataV2", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_onDataV2<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collectBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_collectBody<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getWriteOffset", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getWriteOffset<SSL>, Local<Value>(), signature));

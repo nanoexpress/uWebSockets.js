@@ -12,5 +12,5 @@ app.get('/', (req, res) => {
 });
 
 const server = app.listen(0);
-server.keepAliveTimeout = 5000; // differs: the server of app.listen() is uWS and has no keep-alive timeout
+server.maxRequestsPerSocket = 100; // differs: the server of app.listen() is uWS and does not count the requests of a connection
 void request(server).get('/').expect(200);

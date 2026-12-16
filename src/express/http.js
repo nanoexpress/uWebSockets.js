@@ -338,6 +338,16 @@ function setIdleTimeout(res, msecs) {
     }
 }
 
+/* A timeout as uWS takes it: in whole seconds, none the sooner for it, and 0 where there is none, which for Node is
+ * also one that is no finite number */
+const seconds = (msecs) => (Number.isFinite(msecs) && msecs > 0 ? Math.min(Math.ceil(msecs / 1000), 2 ** 30) : 0);
+
+/* Before the last of a response goes to uWS: with it the timer ends, and what the client has not taken then is for uWS to
+ * time (under Bun it has its own time) */
+function leaveTimeout(res) {
+    if (res._timeout !== null && !isBun) res._uws.setStall(seconds(res._timeout._idleTimeout));
+}
+
 /* What Node's server does with a connection that timed out: the request (while it is received), the
  * response and the server are told, and when none of them listens, the connection is closed */
 function timedOut(res) {
@@ -771,7 +781,8 @@ function statusLine(res) {
  * them as Latin-1, as Node does (UTF-8 where Node does, see _utf8Head). framed: uWS frames the body, with its Content-Length or in chunks, so
  * the application's Content-Length and Transfer-Encoding stay out; with no body to frame they go as it
  * set them, as Node writes them. An application's Date goes instead of uWS's, and none goes when
- * sendDate is off. One string crosses to the addon faster than an array of names and values */
+ * sendDate is off; its Connection goes instead of uWS's Connection and Keep-Alive, and its Keep-Alive instead of
+ * the latter. One string crosses to the addon faster than an array of names and values */
 function headerLines(res, uws, framed) {
     const headers = res._headers;
     let lines = '';
@@ -779,6 +790,7 @@ function headerLines(res, uws, framed) {
         const names = res._headerNames;
         for (const key in headers) {
             if (framed && (key === 'content-length' || key === 'transfer-encoding')) continue;
+            if (key === 'connection' || key === 'keep-alive') lines += ownConnection(res, uws, key);
             const value = headers[key];
             const name = names[key];
             if (Array.isArray(value)) {
@@ -790,6 +802,13 @@ function headerLines(res, uws, framed) {
     }
     if (!res.sendDate || (headers !== null && headers.date !== undefined)) uws.omitDate();
     return lines;
+}
+
+/* The application's Connection goes instead of uWS's Connection and Keep-Alive, its Keep-Alive instead of the latter
+ * alone: then the former is the line this returns */
+function ownConnection(res, uws, key) {
+    if (!isBun) uws.omitKeepAlive();
+    return key === 'keep-alive' && res._headers.connection === undefined && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
 }
 
 /* The head of a body that follows in parts, or chunked. When the response closes the connection uWS
@@ -845,6 +864,19 @@ function closesConnection(res) {
     return (code === 204 || code === 304) && headers['transfer-encoding'] !== undefined && CHUNKED.test(headers['transfer-encoding']);
 }
 
+/* The same with what the request asks for. To HTTP/1.0 Node keeps the connection only when it was asked to and the
+ * application set a Content-Length */
+function closesAsAsked(res) {
+    if (closesConnection(res)) return true;
+    if (res.req === undefined) return false;
+    const asked = res.req.headers.connection;
+    if (isAncient(res.req)) return asked === undefined || !KEEP_ALIVE.test(asked) || res._headers === null || res._headers['content-length'] === undefined;
+    return asked !== undefined && CONNECTION_CLOSE.test(asked);
+}
+
+/* The value of Keep-Alive, as Node makes it of the keepAliveTimeout of the server: empty for none */
+const keepAlive = (server) => (server.keepAliveTimeout > 0 ? `timeout=${Math.floor(server.keepAliveTimeout / 1000)}` : '');
+
 /* A body as uWS takes it: a string as it is in UTF-8, as bytes else */
 function bodyOf(chunk, encoding) {
     if (typeof chunk !== 'string' || encoding === undefined || encoding === null || encoding === 'utf8' || encoding === 'utf-8') return chunk;
@@ -876,6 +908,7 @@ function corked(res, fn, chunk, encoding) {
 
 /* The whole response at once: status, headers, body */
 function writeEnd(res, chunk, encoding) {
+    leaveTimeout(res);
     const uws = res._uws;
     const code = res.statusCode;
     if (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res))) {
@@ -1029,6 +1062,7 @@ function endParts(res, chunk, encoding) {
     if (stream.length < 0) {
         /* throws on an encoding there is not, and then the response is still open */
         const body = chunk ? bodyOf(chunk, encoding) : undefined;
+        leaveTimeout(res);
         res._uwsDone = true;
         res._uws.end(body);
         return true;
@@ -1778,10 +1812,9 @@ ServerResponse.prototype._headers = null;
 ServerResponse.prototype._headerNames = null;
 
 /* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
- * and some read what it says. Node's own fields follow those of the application: Date, Connection (and
- * Keep-Alive, with Node's default timeout), and the framing of the body, its Content-Length when the head
- * went with end(), chunked else. To HTTP/1.0 Node frames nothing, and keeps the connection only when it
- * was asked to and the application set a Content-Length */
+ * and some read what it says. Node's own fields follow those of the application: Date, Connection and
+ * Keep-Alive, and the framing of the body, its Content-Length when the head went with end(), chunked else. To
+ * HTTP/1.0 Node frames nothing */
 function renderHead(res) {
     let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
     const headers = res._headers;
@@ -1791,13 +1824,13 @@ function renderHead(res) {
     }
     const has = (key) => headers !== null && headers[key] !== undefined;
     if (res.sendDate && !has('date')) head += `Date: ${new Date().toUTCString()}\r\n`;
-    const ancient = res.req !== undefined && isAncient(res.req);
     if (!has('connection')) {
-        const asked = res.req !== undefined ? res.req.headers.connection : undefined;
-        const close = closesConnection(res) || (typeof asked === 'string' && CONNECTION_CLOSE.test(asked)) ||
-            (ancient && !(typeof asked === 'string' && KEEP_ALIVE.test(asked) && has('content-length')));
-        head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n';
+        const close = closesAsAsked(res);
+        head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\n';
+        const value = close || has('keep-alive') || res._server === null ? '' : keepAlive(res._server);
+        if (value !== '') head += `Keep-Alive: ${value}\r\n`;
     }
+    const ancient = res.req !== undefined && isAncient(res.req);
     if (!ancient && !has('content-length') && !has('transfer-encoding') && res._hasBody()) {
         const chunk = res._endChunk;
         if (chunk === undefined) head += 'Transfer-Encoding: chunked\r\n';
@@ -1948,6 +1981,8 @@ module.exports = {
     release,
     setCurrent,
     setIdleTimeout,
+    seconds,
+    keepAlive,
     linkNodeHttp,
     endTagged,
 };

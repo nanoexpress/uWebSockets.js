@@ -275,7 +275,7 @@ export interface HttpResponse {
      *  - with true when the kernel has all of the file, which may be before this returns. The next request on the
      *    connection is handled after it.
      *  - with false when the connection closed before that, after the handler of onAborted, if there is one (none is
-     *    needed): the client left or took nothing for 8 to 12 seconds, close() or the close() of the app was called, or
+     *    needed): the client left or took nothing for 8 to 12 seconds (stall of TemplatedApp.setTimeouts), close() or the close() of the app was called, or
      *    the file was cut short or could not be read, which closes the connection, as its length is announced already.
      * An error that callback throws is thrown by this method, or by close(), when it is called there, else it is uncaught.
      *
@@ -314,6 +314,14 @@ export interface HttpResponse {
      * Call before anything of the response is written. Under Bun a Date is always sent.
     */
     omitDate() : HttpResponse;
+    /** How many seconds the client may take to take more of this response (or to send more of its body), in place of stall of
+     * TemplatedApp.setTimeouts; 0 for as long as it likes. Holds from what is written next on. Not under Bun.
+    */
+    setStall(seconds: number) : HttpResponse;
+    /** Leaves out what keepAlive of TemplatedApp.setTimeouts has in every response, for one with a Connection or Keep-Alive
+     * of its own. Call before anything of the body is written. Not under Bun, which has no setTimeouts.
+    */
+    omitKeepAlive() : HttpResponse;
 
     /** Immediately force closes the connection. Any onAborted callback will run. */
     close() : HttpResponse;
@@ -359,8 +367,8 @@ export interface HttpResponse {
      * it back again), and then the next request. Under Bun it is dropped, see onData.
      *
      * A paused request has no timeout, as it waits for the program: resume it, end its response or close it, whatever
-     * happens. Only a client that does not take what was written for 10 seconds is disconnected, as ever. One
-     * that leaves is noticed when something is written, or after resume: onAborted is called then.
+     * happens. Only a client that does not take what was written for 10 seconds is disconnected, as ever (stall of
+     * TemplatedApp.setTimeouts). One that leaves is noticed when something is written, or after resume: onAborted is called then.
      *
      * Pausing again does nothing. Under Bun a body that comes in one chunk (see onData) comes in spite of a pause. */
     pause() : void;
@@ -556,7 +564,8 @@ export interface HttpRequest {
  * come, or the connection is gone, its methods do nothing. */
 export interface HttpRequestBody {
     /** As HttpResponse.pause. After the response it holds the rest of the body back for 60 seconds at most: the
-     * connection is closed when it is not resumed by then, as nobody else would find out that the client has left. */
+     * connection is closed when it is not resumed by then, as nobody else would find out that the client has left. With
+     * TemplatedApp.setTimeouts for as long as idle, if that is longer. */
     pause() : HttpRequestBody;
     /** As HttpResponse.resume. */
     resume() : HttpRequestBody;
@@ -620,6 +629,28 @@ export interface AppOptions {
 export enum ListenOptions {
   LIBUS_LISTEN_DEFAULT = 0,
   LIBUS_LISTEN_EXCLUSIVE_PORT = 1
+}
+
+/** How long the clients of an app may take, see TemplatedApp.setTimeouts. In whole seconds, 0 for as long as they like. No
+ * time is over early, but each up to 8 seconds late, as uWS looks every 4 seconds: 6 comes out as 8 to 12. */
+export interface HttpTimeouts {
+    /** To begin the first request of a connection. 6 if left out. */
+    open?: number;
+    /** To begin the next request, once a response is sent. A proxy or load balancer in front keeps its connections for the next
+     * requests too: this has to be longer than it does (60 seconds usually), or it sends requests into connections that
+     * are being closed. 6 if left out. */
+    idle?: number;
+    /** To send more of a body, at 16 kB a second on average, and to take more of a response. 6 if left out. */
+    stall?: number;
+    /** To send the head of a request, from its first byte on, or from the opening of a connection that sends nothing. Who takes
+     * longer is answered 408 Request Timeout, and the connection is closed. 0 if left out. */
+    head?: number;
+    /** To send all of a request, as head. 0 if left out. */
+    request?: number;
+    /** Tells the clients of idle: the value of the Keep-Alive field, as "timeout=5", that each response which keeps its
+     * connection has, with Connection: keep-alive; that alone if this is empty. Some clients (the agents of Node.js,
+     * undici) then do not use a connection that is about to be closed. Neither field if left out, HTTP/1.1 goes without. */
+    keepAlive?: RecognizedString;
 }
 
 /** TemplatedApp is either an SSL or non-SSL app. See App for more info, read user manual.
@@ -691,6 +722,14 @@ export interface TemplatedApp {
     missingServerName(cb: (hostname: string) => void) : TemplatedApp;
     /** Attaches a "filter" function to track socket connections / disconnections */
     filter(cb: (res: HttpResponse, count: Number) => void | Promise<void>) : TemplatedApp;
+    /** Sets how long clients may take, where uWS gives them about 10 seconds each time; what is left out is as if never set.
+     * A request that is there has no timeout while the program works on it. Also holds for the connections that are open:
+     * from the next thing they are waited for on, and for a request that is coming in within half a minute. WebSockets
+     * have their idleTimeout, RawSockets none. Not under Bun.
+     *
+     *   app.setTimeouts({ idle: 65, stall: 30, head: 10, request: 120 });
+     */
+    setTimeouts(timeouts: HttpTimeouts) : TemplatedApp;
     /** How many HTTP connections are open, with a port those accepted on it; -1 stands for the unix sockets. One that became
      * a WebSocket or a RawSocket is not counted. Not under Bun, which counts no connections, nor is closeAllConnections. */
     getConnections(port?: number) : number;
@@ -1765,7 +1804,7 @@ type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localAddres
     | 'writable' | 'destroyed' | 'address' | 'destroy' | 'pause' | 'resume' | 'timeout' | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref'
     | 'unref';
 type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'timeout' | 'setTimeout'
-    | 'maxConnections' | 'getConnections' | 'ref' | 'unref' | (typeof Symbol extends { readonly asyncDispose: infer S } ? S : never);
+    | 'keepAliveTimeout' | 'keepAliveTimeoutBuffer' | 'headersTimeout' | 'requestTimeout' | 'maxConnections' | 'getConnections' | 'ref' | 'unref' | (typeof Symbol extends { readonly asyncDispose: infer S } ? S : never);
 
 interface NodeRequest extends NodeIncomingMessage {
     socket: express.Socket;
@@ -2088,7 +2127,7 @@ interface OwnServer extends OwnEmitter {
     /** { address, family, port }, the path of a unix socket, or null when not listening. */
     address(): OwnAddressInfo | string | null;
     /** Stops listening and closes the idle connections. The others are closed with the answer to their next request, which
-     * says Connection: close, or when they were idle for 5 s; 'close' comes after the last one. The connections that
+     * says Connection: close, or when they were idle for keepAliveTimeout; 'close' comes after the last one. The connections that
      * 'upgrade' listeners have are theirs to close, and 'close' waits for them too. Of a uWS app the caller gave this
      * concerns the connections to the port of listen(): the app keeps its routes (the application among them), its other
      * listen sockets and its WebSockets until its own close(). When the caller closed the app first, the listen socket
@@ -2105,6 +2144,19 @@ interface OwnServer extends OwnEmitter {
      * default, never. */
     timeout: number;
     setTimeout(msecs?: number, callback?: (socket: express.Socket) => void): this;
+    /** How many milliseconds a connection stays open after a response for the next request: 5000 at first; with 0, as long as
+     * timeout says. The client is told (Keep-Alive: timeout=5), and the connection closed keepAliveTimeoutBuffer (1000)
+     * later, and up to 8 seconds after that, as uWS looks every 4. Behind a load balancer or proxy it has to be longer
+     * than that keeps its connections, 65000 for the 60 s that are usual: else it sends requests into connections that
+     * are being closed, and answers 502. Of a uWS app the caller gave, these four and timeout hold for all its routes. On Bun
+     * these four do nothing: it closes a connection after 10 s without traffic. */
+    keepAliveTimeout: number;
+    keepAliveTimeoutBuffer: number;
+    /** How many milliseconds a client may take to send the head of a request, 60000 at first, and all of it, 300000; 0 for as
+     * long as it likes. Then it is answered 408 and disconnected. The head has the shorter of the two, as in Node. No other
+     * timeout ends an upload that stalls. */
+    headersTimeout: number;
+    requestTimeout: number;
     /** Connections over it are closed at once. */
     maxConnections?: number;
     /** The connections open, with those that 'upgrade' listeners have and without the WebSockets of an app the caller gave;

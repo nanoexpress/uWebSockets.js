@@ -1,10 +1,10 @@
 /* Flow control on the raw API. res.pause() holds the body of the request back, so that TCP holds the client back, and
  * nothing else: what the response waits to send is sent, tryEnd() and onWritable() go on. It holds through whatever is
  * written, until res.resume() or the end of the response; the requests behind it wait. After the response, what
- * req.onData() returns holds the rest of the body back. Also here: what the client has a timeout for meanwhile, and
- * that what write() could not send at once is sent.
+ * req.onData() returns holds the rest of the body back. Also here: what the client has a timeout for meanwhile, what
+ * app.setTimeouts() makes of the timeouts, and that what write() could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
- * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 17 s.
+ * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 18 s.
  * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked: src/bun.js
  * takes all of a tryEnd() at once, and Bun.serve answers no request behind a pending one and gives no body after its
  * response */
@@ -26,20 +26,21 @@ const isBody = (bytes, offset) => bytes.equals(BODY.subarray(offset, offset + by
 
 /* ---- the client, in the worker ---- */
 
-/* One connection. Writes before, the parts of the body (their lengths) with 30 ms between them, and after. Reads from
- * readsAfter ms on, or never (-1). Resolves once it has that many answers, the connection is closed or limit ms are
- * over, with what it got in one line and how long it took */
-function talk({ port, secure, before, body = [], after = '', answers = 1, readsAfter = 0, limit = 15000 }) {
+/* One connection. Writes before, the parts of the body (their lengths) with 30 ms between them, and after, which it can
+ * wait with. Reads from readsAfter ms on, or never (-1). Resolves once it has that many answers, the connection is
+ * closed or limit ms are over, with what it got in one line, the Connection and Keep-Alive of the last answer, and
+ * how long it took */
+function talk({ port, secure, before, body = [], after = '', waits = 0, answers = 1, readsAfter = 0, limit = 15000 }) {
     return new Promise((resolve) => {
         const started = Date.now();
         const got = [];
-        let head = '', answer = null, over = false;
+        let head = '', fields = '', answer = null, over = false;
         const done = (end) => {
             if (over) return;
             over = true;
             socket.destroy();
             if (answer) got.push(`${answer.length} bytes of ${answer.total}`);
-            resolve({ said: [...got, end].join(', '), ms: Date.now() - started });
+            resolve({ said: [...got, end].join(', '), fields, ms: Date.now() - started });
         };
         const read = (data) => {
             while (data.length && !over) {
@@ -49,6 +50,7 @@ function talk({ port, secure, before, body = [], after = '', answers = 1, readsA
                     if (end === -1) return void (head = text);
                     data = data.subarray(end + 4 - head.length);
                     head = '';
+                    fields = text.split('\r\n').filter((line) => /^(connection|keep-alive):/i.test(line)).join(', ');
                     answer = { status: text.slice(9, 12), total: Number(/content-length: (\d+)/i.exec(text)?.[1] ?? 0), length: 0, text: '', isBody: true };
                 }
                 const bytes = data.subarray(0, answer.total - answer.length);
@@ -74,6 +76,7 @@ function talk({ port, secure, before, body = [], after = '', answers = 1, readsA
                     if (!socket.write(bytes)) await new Promise((drained) => socket.once('drain', drained));
                 }
             }
+            if (waits) await sleep(waits);
             if (after) socket.write(after);
         };
         const socket = secure ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, write) : net.connect(port, '127.0.0.1', write);
@@ -707,6 +710,141 @@ async function timeouts({ over, on, client }) {
     ]);
 }
 
+/* The timeouts of app.setTimeouts(). Each server has one kind of them: limits of 1 s, which come out as up to 8 where uWS
+ * looks every 4, 408 among them, and none at all, where clients are silent for longer than without setTimeouts() */
+async function configured(serve, secure) {
+    const stalls = { open: 1, idle: 1, stall: 1 };
+    const requests = { open: 0, idle: 0, stall: 0, head: 1, request: 1, keepAlive: '' };
+    const none = { open: 0, idle: 0, stall: 0, keepAlive: 'timeout=5' };
+    const [stalling, requesting, waiting] = await Promise.all([stalls, requests, none].map((timeouts) => serve(secure, timeouts)));
+    const over = stalling.over;
+    const file = path.join(os.tmpdir(), `uws-timeouts-${process.pid}-${secure}`);
+    fs.writeFileSync(file, BODY);
+
+    const upload = (res) => {
+        res.onAborted(() => {});
+        const body = read(res, (isLast) => isLast && end(res, body.text()));
+    };
+    for (const { on } of [stalling, requesting, waiting]) {
+        on('/upload', upload);
+        on('/large', (res) => {
+            res.onAborted(() => {});
+            stream(res, 32 * MB);
+        });
+        on('/patient', (res) => res.setStall(60).end(BODY));
+        on('/head', (res) => res.endWithoutBody(5));
+        on('/paused', (res) => upload(res.pause()));
+        on('/begun', (res) => {
+            res.onAborted(() => {});
+            res.onData(() => {});
+            res.tryEnd(BODY.subarray(0, 10), 100);
+        });
+        on('/late', (res) => {
+            res.onAborted(() => {});
+            setTimeout(() => end(res, 'late'), 9500);
+        });
+        on('/file', (res) => res.respondWithFile('200 OK', undefined, file, 0, 32 * MB, false, () => {}));
+        on('/own', (res) => res.omitKeepAlive().writeHeader('Keep-Alive', 'timeout=9').end('own'));
+        on('/parts', (res) => res.cork(() => {
+            res.write('parts');
+            res.end();
+        }));
+    }
+
+    const limited = (what, server, job, said) => server.client({ limit: 17000, answers: 2, ...job }).then((got) => {
+        check(`${what}, ${over}`, `${got.said} after ${within(got.ms / 1000, 1, 9.5)}`, `${said} after 1 to 9.5`);
+    });
+    const unlimited = (what, server, job, said) => server.client({ limit: 25000, waits: 13500, ...job }).then((got) => check(`${what}, ${over}`, got.said, said));
+    const fields = (what, server, job, expected) => server.client(job).then((got) => check(`the Connection and Keep-Alive of ${what}, ${over}`, got.fields, expected));
+    const large = `200 ${32 * MB} bytes, answered`;
+
+    await Promise.all([
+        limited('open: a client that sends nothing', stalling, { before: '' }, 'closed'),
+        limited('open: half a head', stalling, { before: 'GET / HT' }, 'closed'),
+        limited('stall: half a body', stalling, { before: post('/upload', 100), body: [50] }, 'closed'),
+        /* a client that does not read does not see the end */
+        ...[['a response that is not taken', stalling, (res) => stream(res, 32 * MB)], ['setStall(): a response that is not taken', waiting, (res) => stream(res.setStall(1), 32 * MB)]].map(async ([what, server, respond]) => {
+            const aborted = new Promise((resolve) => server.on('/not-taken', (res) => {
+                const started = Date.now();
+                res.onAborted(() => resolve((Date.now() - started) / 1000));
+                respond(res);
+            }));
+            server.client({ before: get('/not-taken'), readsAfter: -1, limit: 17000 });
+            check(`${what}, ${over}`, within(await aborted, 1, 9.5), '1 to 9.5');
+        }),
+        unlimited('setStall(): a response that is not taken for 13.5 s', stalling, { before: get('/patient'), readsAfter: 13500 }, large),
+        limited('idle: after a response', stalling, { before: get('/') }, '200 next, closed'),
+        limited('idle: after a response to HEAD', stalling, { before: get('/head').replace('GET', 'HEAD') }, '0 bytes of 5, closed'),
+
+        limited('head: a client that sends nothing', requesting, { before: '' }, '408 0 bytes, closed'),
+        limited('head: half a head', requesting, { before: 'GET / HT' }, '408 0 bytes, closed'),
+        limited('head: half a head after a response', requesting, { before: get('/') + 'GET / HT', answers: 3 }, '200 next, 408 0 bytes, closed'),
+        limited('request: half a body', requesting, { before: post('/upload', 100), body: [50] }, '408 0 bytes, closed'),
+        limited('request: a body that trickles in', requesting, { before: post('/upload', 1000), body: Array(400).fill(1) }, '408 0 bytes, closed'),
+        limited('request: a body that is held back', requesting, { before: post('/paused', MB), body: [MB] }, '408 0 bytes, closed'),
+        limited('request: half a body once the response has begun', requesting, { before: post('/begun', 100), body: [50] }, '10 bytes of 100, closed'),
+        unlimited('head and request: an answer that takes 9.5 s', requesting, { before: get('/late'), waits: 0 }, '200 late, answered'),
+
+        unlimited('no limit: a client that sends nothing for 13.5 s', waiting, { before: '', after: get('/') }, '200 next, answered'),
+        unlimited('no limit: half a head for 13.5 s', waiting, { before: 'GET / HT', after: 'TP/1.1\r\nHost: x\r\n\r\n' }, '200 next, answered'),
+        unlimited('no limit: half a body for 13.5 s', waiting, { before: post('/upload', 100), body: [50], after: BODY.subarray(50, 100) }, '200 got 100, answered'),
+        unlimited('no limit: nothing for 13.5 s after a response', waiting, { before: get('/'), after: get('/'), answers: 2 }, '200 next, 200 next, answered'),
+        unlimited('no limit: a response that is not taken for 13.5 s', waiting, { before: get('/large'), readsAfter: 13500 }, large),
+        unlimited('no limit: a file that is not taken for 13.5 s', waiting, { before: get('/file'), readsAfter: 13500 }, large),
+
+        fields('a response', waiting, { before: get('/') }, 'Connection: keep-alive, Keep-Alive: timeout=5'),
+        fields('one in chunks', waiting, { before: get('/parts') }, 'Connection: keep-alive, Keep-Alive: timeout=5'),
+        fields('one with the field left out', waiting, { before: get('/own') }, 'Keep-Alive: timeout=9'),
+        fields('one that closes the connection', waiting, { before: get('/', 'Connection: close\r\n') }, ''),
+        fields('one to HTTP/1.0', waiting, { before: 'GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n' }, 'Connection: keep-alive, Keep-Alive: timeout=5'),
+        fields('one with an empty keepAlive', requesting, { before: get('/') }, 'Connection: keep-alive'),
+        fields('one without keepAlive', stalling, { before: get('/') }, ''),
+    ]);
+    fs.unlinkSync(file);
+}
+
+/* What app.setTimeouts() takes, and that it holds for connections that are open */
+async function setTimeouts(uWS) {
+    const app = uWS.App().get('/*', (res) => res.end('next'));
+    const thrown = (argument) => {
+        try {
+            return app.setTimeouts(argument) === app ? 'nothing' : 'not the app returned';
+        } catch (e) {
+            return e.name;
+        }
+    };
+    check('setTimeouts() with nothing, a negative number, a fraction, a string, a line break, and as it should be',
+        [undefined, { idle: -1 }, { open: 1.5 }, { head: '5' }, { keepAlive: 'a\r\nb' }, {}, { request: 2 ** 31 - 1 }].map(thrown).join(),
+        'TypeError,RangeError,RangeError,RangeError,TypeError,nothing,nothing');
+
+    app.setTimeouts({ idle: 0, keepAlive: 'timeout=1' });
+    const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+    setTimeout(() => app.setTimeouts({ idle: 1 }), 300);
+    const got = await talk({ port, before: get('/'), after: get('/'), waits: 600, answers: 3 });
+    check('a timeout that is set while a connection is open', `${got.said} after ${within(got.ms / 1000, 1.6, 9.5)}`, '200 next, 200 next, closed after 1.6 to 9.5');
+    app.close();
+}
+
+/* A WebSocket whose upgrade comes after its handler returned, and behind whose request the client sent more than is kept:
+ * that is lost, as it was sent too early (RFC 6455 4.1), but the socket is read again */
+async function lateUpgrade(uWS) {
+    const lengths = [];
+    const app = uWS.App().ws('/*', {
+        upgrade: (res, req, context) => {
+            const key = req.getHeader('sec-websocket-key');
+            res.onAborted(() => {});
+            setTimeout(() => res.cork(() => res.upgrade({}, key, '', '', context)), 50);
+        },
+        message: (ws, message) => void lengths.push(message.byteLength),
+    });
+    const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+    const frame = (length) => Buffer.concat([Buffer.from([0x82, 0xfe, length >> 8, length & 255, 0, 0, 0, 0]), Buffer.alloc(length)]);
+    const request = 'GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n';
+    await talk({ port, before: Buffer.concat([Buffer.from(request), ...Array(100).fill(frame(1000))]), after: frame(500), waits: 300, answers: 2, limit: 600 });
+    check('a message over a WebSocket that was upgraded late, with much behind its request', lengths.includes(500), true);
+    app.close();
+}
+
 async function main() {
     const uWS = require('../dist/index.js');
     /* a handler that throws is a failure, and the others still run */
@@ -720,18 +858,19 @@ async function main() {
     const jobs = [];
     worker.on('message', ({ id, result }) => jobs[id](result));
 
-    const servers = [];
-    for (const secure of [false, true]) {
+    const serve = async (secure, timeouts) => {
         const app = secure ? uWS.SSLApp({ key_file_name: path.join(__dirname, 'tls/a.test-key.pem'), cert_file_name: path.join(__dirname, 'tls/a.test.pem') }) : uWS.App();
+        if (timeouts) app.setTimeouts(timeouts);
         const handlers = { '/': (res) => res.end('next') };
         app.any('/*', (res, req) => handlers[req.getUrl()](res, req));
         const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
-        servers.push({
+        return {
             over: secure ? 'over TLS' : 'over TCP',
             on: (url, handler) => { handlers[url] = handler; },
             client: (job) => new Promise((resolve) => worker.postMessage({ id: jobs.push(resolve) - 1, job: { port, secure, ...job } })),
-        });
-    }
+        };
+    };
+    const servers = [await serve(false), await serve(true)];
 
     for (const server of servers) {
         await held(server);
@@ -744,7 +883,8 @@ async function main() {
     }
     if (!isBun) {
         await connections(uWS);
-        await Promise.all(servers.map(timeouts));
+        await lateUpgrade(uWS);
+        await Promise.all([...servers.map(timeouts), configured(serve, false), configured(serve, true), setTimeouts(uWS)]);
     }
 
     if (failures) {

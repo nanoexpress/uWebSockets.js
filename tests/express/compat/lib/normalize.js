@@ -19,10 +19,11 @@ const RULES = [
             + 'its own timer. Its value is written <date> when it is a valid IMF-fixdate; whether it is there is still compared',
     },
     {
-        name: 'keep-alive announcement',
+        name: 'keep-alive announcement under Bun',
         reason: 'An HTTP/1.1 connection persists unless a side says close (RFC 9112 9.3). node:http still announces it on every response '
-            + 'to an HTTP/1.1 request, with its idle timeout (Connection: keep-alive, Keep-Alive: timeout=5), uWS does not. These two '
-            + 'fields are dropped on such responses; Connection: close is compared, and so is whether a connection stays usable',
+            + 'to an HTTP/1.1 request, with its idle timeout (Connection: keep-alive, Keep-Alive: timeout=5), and so does the layer, '
+            + 'but Bun.serve does not. With the target under Bun these two fields are dropped on such responses; Connection: close is '
+            + 'compared, and so is whether a connection stays usable',
     },
     {
         name: 'position and spelling of the fields of the transport',
@@ -152,8 +153,8 @@ function response(entry, bun) {
     /* date */
     for (const pair of headers) if (pair[0].toLowerCase() === 'date' && IMF_FIXDATE.test(pair[1])) pair[1] = '<date>';
 
-    /* keep-alive announcement */
-    if (/ HTTP\/1\.1$/.test(entry.request || '')) {
+    /* keep-alive announcement under Bun */
+    if (bun && / HTTP\/1\.1$/.test(entry.request || '')) {
         headers = headers.filter(([name, value]) => {
             const key = name.toLowerCase();
             return key !== 'keep-alive' && !(key === 'connection' && value.toLowerCase() === 'keep-alive');

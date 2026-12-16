@@ -1250,6 +1250,53 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* Takes uWS::HttpTimeouts as an object: whole seconds, and the value of Keep-Alive. Returns this */
+template <typename APP>
+void uWS_App_setTimeouts(const FunctionCallbackInfo<Value> &args) {
+    APP *app = (APP *) getInternalPointer(args.This());
+
+    Isolate *isolate = args.GetIsolate();
+    Local<Context> context = isolate->GetCurrentContext();
+    if (!args[0]->IsObject()) {
+        args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.App.setTimeouts: an object is expected.", NewStringType::kNormal).ToLocalChecked())));
+        return;
+    }
+    Local<Object> object = args[0].As<Object>();
+
+    uWS::HttpTimeouts timeouts;
+    Local<Value> value;
+    for (auto [name, seconds] : {std::pair("open", &timeouts.open), std::pair("idle", &timeouts.idle), std::pair("stall", &timeouts.stall), std::pair("head", &timeouts.head), std::pair("request", &timeouts.request)}) {
+        if (!object->Get(context, String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked()).ToLocal(&value)) {
+            return;
+        }
+        if (value->IsUndefined()) {
+            continue;
+        }
+        if (!value->IsInt32() || value.As<Int32>()->Value() < 0) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(isolate, (std::string("uWS.App.setTimeouts: ") + name + " must be a whole number of seconds, from 0 to 2^31 - 1.").c_str(), NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        *seconds = (unsigned int) value.As<Int32>()->Value();
+    }
+    if (!object->Get(context, String::NewFromUtf8(isolate, "keepAlive", NewStringType::kInternalized).ToLocalChecked()).ToLocal(&value)) {
+        return;
+    }
+    if (!value->IsUndefined()) {
+        NativeString keepAlive(isolate, value);
+        if (keepAlive.isInvalid(args)) {
+            return;
+        }
+        if (HttpResponseWrapper::hasLineBreak(keepAlive.getString())) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.App.setTimeouts: keepAlive must not have a line break.", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        timeouts.keepAlive = std::string(keepAlive.getString());
+    }
+    app->setTimeouts(std::move(timeouts));
+
+    args.GetReturnValue().Set(args.This());
+}
+
 template <typename APP>
 void uWS_App_domain(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
@@ -1837,6 +1884,8 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_NONE>, args.Data(), signature));
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "closeIdleConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_IDLE>, args.Data(), signature));
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "closeAllConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_ALL>, args.Data(), signature));
+
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setTimeouts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_setTimeouts<APP>, args.Data(), signature));
 
         /* load balancing */
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeChildApp<APP>, args.Data(), signature));

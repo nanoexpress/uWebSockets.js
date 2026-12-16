@@ -555,6 +555,17 @@ module.exports = [
         ],
     },
 
+    {
+        difference: 'The timeouts of the server do nothing under Bun but timeout',
+        reason: 'Bun.serve has one timeout, idleTimeout, which src/bun.js sets to 10 s and lifts while the application works on a request: '
+            + 'an idle connection, an upload that stalls, a response that is not taken and half a head end there, whatever '
+            + 'keepAliveTimeout, headersTimeout and requestTimeout say, and without a 408. What src/bun.js would need is in '
+            + 'benchmark/optimizations/timeouts.md',
+        engines: ['bun'],
+        scenarios: ['api/timeouts', 'api/timeouts-none'],
+        lines: [/^/],
+    },
+
     /* Over TLS: the reference on https.createServer, the target on app.listen(express.SSLApp(...)) */
     {
         difference: 'closeAllConnections() closes no connection',

@@ -26,6 +26,10 @@ const server = app.listen(0);
 server.setTimeout(1000);
 server.setTimeout(1000, (socket) => socket.destroy());
 server.timeout = 30000;
+server.keepAliveTimeout = 65000;
+server.keepAliveTimeoutBuffer = 1000;
+server.headersTimeout = 10000;
+server.requestTimeout = 120000;
 server.maxConnections = 100;
 server.getConnections((err, count) => {
     if (err) throw err;

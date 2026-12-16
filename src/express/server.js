@@ -7,7 +7,7 @@
  * caller's. This is how it serves; how it listens and closes is in the class it extends */
 
 const Listener = process.versions.bun !== undefined || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive } = require('./http');
 const { methods } = require('./utils');
 
 /* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
@@ -58,12 +58,13 @@ class Server extends Listener {
             return this.listenerCount('upgrade') > 0;
         };
         this._onConnection = (uwsRes, count) => this._connection(uwsRes, count);
-        /* node:http's, with its defaults. Of these only timeout acts, and keepAliveTimeout once the server closes:
-         * uWS closes idle connections and slow heads itself after 10 s, and takes up to 100 headers */
-        this.timeout = 0;
-        this.keepAliveTimeout = 5000;
-        this.headersTimeout = 60000;
-        this.requestTimeout = 300000;
+        /* node:http's, with its defaults, see _setTimeouts() */
+        this._timeout = 0;
+        this._keepAliveTimeout = 5000;
+        this._keepAliveTimeoutBuffer = 1000;
+        this._headersTimeout = 60000;
+        this._requestTimeout = 300000;
+        /* these do nothing: uWS takes up to 100 headers */
         this.maxHeadersCount = null;
         this.maxRequestsPerSocket = 0;
     }
@@ -75,6 +76,26 @@ class Server extends Listener {
         app.any('/*', this._onRequest, this._onUpgrade);
         if (typeof app.filter === 'function') app.filter(this._onConnection);
         this._routed = app;
+        this._setTimeouts();
+    }
+
+    /* Called when the server begins to listen and when one of its timeouts is set. uWS keeps them, for all connections
+     * of the app; the time without traffic while a request is worked on is that of _serve(). As with node:http a body
+     * that stalls and a response that is not taken have no limit but these (Bun.serve has timeouts of its own) */
+    _setTimeouts() {
+        if (typeof this._routed?.setTimeouts !== 'function') return;
+        const idle = seconds(this._keepAliveTimeout);
+        const headers = seconds(this._headersTimeout);
+        const request = seconds(this._requestTimeout);
+        this._routed.setTimeouts({
+            open: seconds(this._timeout),
+            idle: idle > 0 ? idle + seconds(this._keepAliveTimeoutBuffer) : seconds(this._timeout),
+            stall: 0,
+            /* Node takes the shorter of the two for the head, whichever it is */
+            head: request > 0 ? Math.min(headers, request) : headers,
+            request: request > 0 ? Math.max(headers, request) : 0,
+            keepAlive: keepAlive(this),
+        });
     }
 
     /* A connection opened (count 1) or closed (-1). One over maxConnections is closed at once */
@@ -147,7 +168,7 @@ class Server extends Listener {
         const req = new this._Request(uwsReq, res, method, uwsReq.getFullUrl());
         res.req = req;
         this._requests++;
-        if (this.timeout > 0) setIdleTimeout(res, this.timeout);
+        if (this._timeout > 0) setIdleTimeout(res, this._timeout);
         setCurrent(res);
         try {
             if (this._connects && !this._connect(req, res)) return;
@@ -199,6 +220,20 @@ class Server extends Listener {
             res.end();
         }
     }
+}
+
+for (const name of ['timeout', 'keepAliveTimeout', 'keepAliveTimeoutBuffer', 'headersTimeout', 'requestTimeout']) {
+    const field = '_' + name;
+    Object.defineProperty(Server.prototype, name, {
+        configurable: true,
+        get() {
+            return this[field];
+        },
+        set(msecs) {
+            this[field] = msecs;
+            this._setTimeouts();
+        },
+    });
 }
 
 module.exports = Server;
