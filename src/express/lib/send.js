@@ -41,8 +41,8 @@ const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 const BYTES_RANGE = /^ *bytes=/;
 
 /* uWS.readFile of the addon (of src/bun.js under Bun): the stat of a file and, up to a size, its bytes, in one trip
- * to the thread pool. Not there under Node when this file is loaded from src/, where no addon is built next to
- * index.js: there files are stated and streamed */
+ * to the thread pool, or none for what the kernel has in memory on Linux. Not there under Node when this file is loaded
+ * from src/, where no addon is built next to index.js: there files are stated and streamed */
 const readFile = (() => {
     try {
         return require('../../index.js').readFile;
@@ -457,7 +457,7 @@ class SendStream extends Stream {
     }
 
     /* Stats `path`: found(err, stat), stat undefined when the stat failed. A file that may go in one piece is read in
-     * the same trip to the thread pool, into this.content (this.contentError when it could not be opened or read),
+     * the same call, into this.content (this.contentError when it could not be opened or read),
      * but for a request that mostly sends none of it (wholeMax), and with options for the read stream that change what
      * it sends (hasStreamOptions). Only for a response of the layer (_uws, set when it is made): one of Node's own,
      * where an application is a server of Node's, is answered as the reference answers it, the file stated and

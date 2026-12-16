@@ -1,13 +1,16 @@
 /* uWS.readFile(path, maxSize, callback): the stat of a file and, when it is a regular file of at most maxSize bytes,
  * its bytes, from one trip to the thread pool. Its errors are those the engine's fs gives for the same step (stat,
  * open), its stat the numbers of fs.Stats. Run with both engines: node readfile.js, bun readfile.js. On Linux it
- * also counts the descriptors of the process around 100,000 calls, errors among them, and its memory */
+ * also counts the descriptors of the process around 100,000 calls, errors among them, and its memory; and as Node
+ * takes no trip there for what the kernel has in memory, all of this runs again with the answers of other kernels and
+ * file systems (kernels below), where there is a C compiler */
 const uWS = require('../dist/index.js');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { AsyncLocalStorage } = require('async_hooks');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const bun = process.versions.bun !== undefined;
 const linux = process.platform === 'linux';
@@ -194,10 +197,14 @@ async function main() {
         const many = await Promise.all(Array.from({ length: 1000 }, (_, i) => read(at(i % 2 ? 'hello.txt' : 'big.bin'), Infinity)));
         check('1000 at once: each its own file', many.every((r, i) => (i % 2 ? text(r.data) === 'Hello, World!' : r.data.byteLength === big.length)), true);
 
+        await turns(at);
         await leaks(at);
         await exits(dir);
         await contexts(dir);
         await races(dir);
+        await replaced(dir);
+        await ways(at);
+        if (process.env.KERNEL === undefined) await kernels(dir);
     } finally {
         if (fs.existsSync(at('closed'))) fs.chmodSync(at('closed'), 0o700);
         fs.rmSync(dir, { recursive: true, force: true });
@@ -242,14 +249,38 @@ async function leaks(at) {
     check('100,000 calls: memory does not grow with them (under 32 MB)', grown < 32, true);
 }
 
+/* A handler goes on after readFile() and may count on the callback not having run before it and what it queued are
+ * through, also when the file is in memory. Asked from a callback of the poll phase, as the handlers of a server are */
+async function turns(at) {
+    for (const [what, file, maxSize] of [['a small file', 'hello.txt', 1024], ['its stat alone', 'hello.txt', 0], ['a missing file', 'missing', 1024]]) {
+        const order = await new Promise((resolve) => fs.stat(at(file), () => {
+            const seen = [];
+            uWS.readFile(at(file), maxSize, () => {
+                seen.push('callback');
+                resolve(seen);
+            });
+            process.nextTick(() => seen.push('tick'));
+            Promise.resolve().then(() => seen.push('promise'));
+            setImmediate(() => seen.push('immediate'));
+            seen.push('caller');
+        }));
+        check(`${what}: called back after what the caller did next`, order.join(), bun ? order.join() : 'caller,tick,promise,immediate,callback');
+    }
+}
+
 /* The process or a worker ending while reads are in flight: no crash, no callback after its end */
 async function exits(dir) {
+    await exitsDuring(dir, 'big.bin', 'reads');
+    await exitsDuring(dir, 'hello.txt', 'reads of a small file');
+}
+
+async function exitsDuring(dir, file, what) {
     const reads = (callback) => `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
-        for (let i = 0; i < 200; i++) uWS.readFile(${JSON.stringify(path.join(dir, 'big.bin'))}, Infinity, ${callback});`;
+        for (let i = 0; i < 200; i++) uWS.readFile(${JSON.stringify(path.join(dir, file))}, Infinity, ${callback});`;
     const late = "() => process.stderr.write('called back after the end\\n')";
     const run = (code) => spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', timeout: 30000 });
     let r = run(`${reads(late)} process.exit(0);`);
-    check('process.exit() with 200 reads in flight: exits with 0, no output', `${r.status} ${(r.stderr || '').trim()}`, '0 ');
+    check(`process.exit() with 200 ${what} in flight: exits with 0, no output`, `${r.status} ${(r.stderr || '').trim()}`, '0 ');
     r = run(`const { Worker } = require('worker_threads');
         let ended = 0;
         const end = () => { if (++ended === 2) console.log('workers ended'); };
@@ -257,8 +288,8 @@ async function exits(dir) {
         terminated.on('message', () => terminated.terminate().then(end));
         const exiting = new Worker(${JSON.stringify(`${reads(late)} process.exit(0);`)}, { eval: true });
         exiting.on('exit', end);`);
-    check('workers ended (terminated, exited) with reads in flight: the process carries on', (r.stdout || '').trim(), 'workers ended');
-    check('workers ended with reads in flight: exits with 0, no output', `${r.status} ${(r.stderr || '').trim()}`, '0 ');
+    check(`workers ended (terminated, exited) with ${what} in flight: the process carries on`, (r.stdout || '').trim(), 'workers ended');
+    check(`workers ended with ${what} in flight: exits with 0, no output`, `${r.status} ${(r.stderr || '').trim()}`, '0 ');
 }
 
 /* The async context of the callback: AsyncLocalStorage both ways Node keeps it (async hooks, and the async context
@@ -324,6 +355,170 @@ async function races(dir) {
         }`], { encoding: 'utf8', timeout: 30000 });
     check('a FIFO put at the path after the stat: no read waits in open(), each told by what it opened',
         `${(r.stdout || '').trim()} ${r.status} ${(r.stderr || '').trim()}`, 'all 4000 called back, 0 wrong 0 ');
+}
+
+/* The path given to another file again and again by another thread, so that it changes between any two steps of a call:
+ * what is told is one of the files, with its own bytes or, for what may not be read, none */
+async function replaced(dir) {
+    if (process.platform === 'win32' || spawnSync('mkfifo', [path.join(dir, 'other-fifo')]).status !== 0) return;
+    const r = spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+        const fs = require('fs');
+        const { Worker } = require('worker_threads');
+        const dir = ${JSON.stringify(dir)} + '/';
+        const contents = { 'other-small': 'small', 'other-smaller': 'less', 'other-empty': '', 'other-large': 'x'.repeat(3000) };
+        for (const name of Object.keys(contents)) fs.writeFileSync(dir + name, contents[name]);
+        const sizes = new Map(Object.values(contents).map((content) => [content.length, content]));
+        fs.linkSync(dir + 'other-small', dir + 'turns');
+        const worker = new Worker(\`const fs = require('fs');
+            const dir = \${JSON.stringify(dir)};
+            for (let i = 0; ; i++) {
+                fs.linkSync(dir + ['other-fifo', 'other-small', 'other-large', 'other-smaller', 'other-empty'][i % 5], dir + 'turns-next');
+                fs.renameSync(dir + 'turns-next', dir + 'turns');
+            }\`, { eval: true });
+        const wrong = new Set(), kinds = new Set();
+        let left = 20000;
+        const next = () => uWS.readFile(dir + 'turns', 1024, (error, data, stat) => {
+            const regular = stat !== undefined && (stat[1] & 0o170000) === 0o100000;
+            const expected = regular && stat[8] <= 1024 ? sizes.get(stat[8]) : undefined;
+            if (error || stat === undefined || (data && Buffer.from(data).toString()) !== (expected === '' ? data && '' : expected) || (expected === undefined) !== (data === undefined)) wrong.add(String(error || stat));
+            kinds.add(regular ? stat[8] : 'fifo');
+            if (--left > 0) next();
+            else if (left === 0) { console.log(wrong.size + ' wrong of 20000, ' + (kinds.size > 1 ? 'of several files' : 'all of one file')); process.exit(0); }
+        });
+        worker.once('online', () => { for (let i = 0; i < 16; i++) next(); });
+        setTimeout(() => process.exit(2), 25000).unref();`], { encoding: 'utf8', timeout: 30000 });
+    check('another file put at the path during the calls: each tells one file, with its bytes',
+        `${(r.stdout || '').trim()} ${r.status} ${(r.stderr || '').trim()}`, '0 wrong of 20000, of several files 0 ');
+}
+
+/* Which way a call takes: 'loop' when it is answered while every thread of the pool is busy, else 'pool' */
+async function way(file, maxSize) {
+    let done = 0;
+    const busy = Promise.all(Array.from({ length: Number(process.env.UV_THREADPOOL_SIZE) || 4 }, () => new Promise((resolve) => {
+        crypto.pbkdf2('password', 'salt', 300000, 64, 'sha512', () => {
+            done++;
+            resolve();
+        });
+    })));
+    await read(file, maxSize);
+    const taken = done === 0 ? 'loop' : 'pool';
+    await busy;
+    return taken;
+}
+
+/* The ways of a small file, its stat alone and a large file, by the kernel and file system that the environment variable
+ * KERNEL names */
+const KERNELS = {
+    'all in memory': ['loop', 'loop', 'pool'],
+    'file not in memory': ['pool', 'loop', 'pool'],
+    'half of the file in memory': ['pool', 'loop', 'pool'],
+    'no reads without waiting': ['pool', 'loop', 'pool'],
+    'path not in memory': ['pool', 'pool', 'pool'],
+    'file system of another machine': ['pool', 'pool', 'pool'],
+    'before 5.6': ['pool', 'pool', 'pool'],
+    'before 5.12': ['pool', 'pool', 'pool'],
+    'openat2 not allowed': ['pool', 'pool', 'pool'],
+};
+
+async function ways(at) {
+    if (!linux || bun) return;
+    const taken = [await way(at('hello.txt'), 1024), await way(at('hello.txt'), 0), await way(at('big.bin'), Infinity)];
+    if (process.env.KERNEL !== undefined) {
+        check('a small file, its stat alone, a large file: the way each takes', taken.join(), KERNELS[process.env.KERNEL].join());
+        return;
+    }
+    console.log(`  here a small file takes the ${taken[0]}, its stat alone the ${taken[1]}, a large file the ${taken[2]}`);
+    /* GNU dd, which tells the kernel that it needs the file no more. Not a check: whether it left memory is up to the
+     * file system, and a disk may be quick enough to have it back in time */
+    if (taken[0] === 'loop' && spawnSync('dd', [`of=${at('hello.txt')}`, 'oflag=nocache', 'conv=notrunc,fdatasync', 'count=0']).status === 0) {
+        console.log(`  sent out of memory it takes the ${await way(at('hello.txt'), 1024)}, after that the ${await way(at('hello.txt'), 1024)}`);
+    }
+}
+
+/* The answers that KERNEL names to what src/FileReader.h asks of the kernel: openat2() (437) with RESOLVE_CACHED,
+ * statx() and preadv2() with RWF_NOWAIT (8). Written to the file COUNTS at the end: how often the first and the last
+ * were called */
+const OTHER_KERNEL = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+
+static int lookups, reads;
+static int is(const char *name) { return !strcmp(getenv("KERNEL"), name); }
+
+long syscall(long number, ...) {
+    long (*kernel)(long, ...) = (long (*)(long, ...)) dlsym(RTLD_NEXT, "syscall"), a[6];
+    va_list list;
+    va_start(list, number);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(list, long);
+    va_end(list);
+    if (number == 437) {
+        lookups++;
+        int error = is("before 5.6") ? ENOSYS : is("before 5.12") ? EINVAL : is("openat2 not allowed") ? EPERM : is("path not in memory") ? EAGAIN : 0;
+        if (error) return errno = error, -1;
+    }
+    if (number == SYS_preadv2 && a[5] == 8) {
+        reads++;
+        if (is("file not in memory")) return errno = EAGAIN, -1;
+        if (is("no reads without waiting")) return errno = EOPNOTSUPP, -1;
+        struct iovec part = *(struct iovec *) a[1];
+        if (is("half of the file in memory") && part.iov_len > 1) part.iov_len /= 2;
+        return kernel(number, a[0], &part, 1L, a[3], a[4], 0L);
+    }
+    return kernel(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+int statx(int dir, const char *restrict path, int flags, unsigned mask, struct statx *restrict stat) {
+    int (*kernel)(int, const char *, int, unsigned, struct statx *) = (int (*)(int, const char *, int, unsigned, struct statx *)) dlsym(RTLD_NEXT, "statx");
+    int result = kernel(dir, path, flags, mask, stat);
+    if (result == 0 && is("file system of another machine")) stat->stx_attributes_mask = 0;
+    return result;
+}
+
+__attribute__((destructor)) static void count(void) {
+    FILE *file = getenv("COUNTS") ? fopen(getenv("COUNTS"), "w") : NULL;
+    if (file) fprintf(file, "%d %d", lookups, reads), fclose(file);
+}
+`;
+
+/* This file again on each of KERNELS, two at a time; and how often a kernel that refuses is asked */
+async function kernels(dir) {
+    if (!linux || bun) return;
+    const library = path.join(dir, 'other-kernel.so');
+    const source = path.join(dir, 'other-kernel.c');
+    fs.writeFileSync(source, OTHER_KERNEL);
+    if (spawnSync('cc', ['-shared', '-fPIC', '-o', library, source, '-ldl']).status !== 0) {
+        console.log('  no C compiler: not run again as on other kernels');
+        return;
+    }
+    const environment = (KERNEL) => ({ ...process.env, KERNEL, LD_PRELOAD: [process.env.LD_PRELOAD, library].filter(Boolean).join(' ') });
+    const names = Object.keys(KERNELS);
+    await Promise.all(Array.from({ length: 2 }, async () => {
+        for (let name; (name = names.shift()) !== undefined;) {
+            const child = spawn(process.execPath, [__filename], { env: environment(name), timeout: 180000 });
+            let passed = '', failed = '';
+            child.stdout.on('data', (chunk) => passed += chunk);
+            child.stderr.on('data', (chunk) => failed += chunk);
+            const code = await new Promise((resolve) => child.on('close', resolve));
+            check(`as on another kernel (${name}): all of this passes`, `${code} ${failed}`.trim(), '0');
+            check(`as on another kernel (${name}): all of this ran`, passed.includes('All readFile tests passed'), true);
+        }
+    }));
+    const counts = path.join(dir, 'counts');
+    const asked = (name) => {
+        spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
+            let left = 10;
+            (function next() { if (left--) uWS.readFile(${JSON.stringify(path.join(dir, 'hello.txt'))}, 1024, next); })();`], { env: { ...environment(name), COUNTS: counts } });
+        return fs.readFileSync(counts, 'utf8');
+    };
+    check('a kernel without openat2(): asked once for ten files', asked('before 5.6'), '1 0');
+    check('a file system that does not read without waiting: asked to once for ten files', asked('no reads without waiting').split(' ')[1], '1');
 }
 
 main().catch((error) => {

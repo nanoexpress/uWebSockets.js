@@ -854,7 +854,10 @@ export interface ReadFileError extends Error {
 
 /** Stats a file and, when it is a regular file of at most maxSize bytes, reads it: one trip to libuv's thread pool,
  * which stats, opens, stats what it opened, reads and closes, and one callback on the loop, in the async context of
- * the call (AsyncLocalStorage). fs.stat() and fs.readFile() take a trip for each of these steps. The callback gets:
+ * the call (AsyncLocalStorage). fs.stat() and fs.readFile() take a trip for each of these steps. On Linux 5.12 and later
+ * what the kernel has in memory takes none: the stat, that there is no such file, and the bytes of up to 64 kB where the
+ * file system reads without waiting (ext4, XFS, Btrfs, F2FS, but not overlayfs, tmpfs, ZFS). The callback always comes in
+ * a later turn of the loop. It gets:
  *  - error: null, or the error of the step that failed. A stat that fails gives neither data nor stat; a file that
  *    cannot be opened or read gives its stat all the same.
  *  - data: the bytes, when the file was read: as many as its stat says, fewer when it was cut short meanwhile. Else

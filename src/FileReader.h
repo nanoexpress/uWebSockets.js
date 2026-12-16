@@ -18,19 +18,30 @@
 /* uWS.readFile(path, maxSize, callback): the stat of a file and, when it is a regular file of at most maxSize bytes,
  * its bytes, from one job on libuv's thread pool (stat, open, fstat, read, close) and one callback, in the async
  * context of the call. fs.stat() and a read stream take a trip to the pool for each step. src/bun.js has the same
- * function on the fs of Bun.
+ * function on the fs of Bun. On Linux, what the kernel has in memory is answered on the event loop (fromMemory).
  *
  * What it never does: open what its stat does not say is a regular file (a FIFO would block the thread, a device may
  * act on being opened), wait in open() for what was put at the path after the stat, read what is not a regular
- * file or more than maxSize bytes, keep a descriptor past the job, or call into JavaScript once the environment is
- * torn down: the jobs still running then are waited for and dropped. */
+ * file or more than maxSize bytes, let the event loop wait for a disk, keep a descriptor past the job, or call into
+ * JavaScript once the environment is torn down: the jobs still running then are waited for and dropped. */
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
+
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include <node.h>
 #include <uv.h>
@@ -49,13 +60,22 @@ enum {
     ATIME_NS, MTIME_NS, CTIME_NS, BIRTHTIME_NS, STAT_LENGTH
 };
 
+struct Job;
+
 /* One per environment (the main thread, a worker) */
 struct State {
     Isolate *isolate;
     uv_loop_t *loop;
     Global<Context> context;
     node::AsyncCleanupHookHandle cleanupHook;
-    unsigned int running = 0;
+    /* The calls of this turn of the event loop, for begin() in the next */
+    std::vector<Job *> asked;
+    uv_idle_t idle;
+    /* For fromMemory(): whether the kernel looks up a path without waiting, and the devices it does not read so */
+    bool cachedLookup = true;
+    std::vector<uint64_t> refusing;
+    /* The jobs, and the environment itself */
+    unsigned int running = 1;
     /* The environment is being torn down: what still runs is dropped, done(doneArg) after the last of it */
     bool closing = false;
     void (*done)(void *) = nullptr;
@@ -70,7 +90,8 @@ struct Job {
     AsyncCallback *callback;
     std::string path;
     uint64_t maxSize;
-    /* written on the thread pool */
+    /* written by fromMemory(), then on the thread pool */
+    uv_file fd = -1;
     int error = 0;
     const char *syscall = nullptr;
     bool stated = false;
@@ -114,47 +135,161 @@ static void readAll(Job *job, uv_file fd) {
     job->read = true;
 }
 
-/* On the thread pool: libuv's file functions without a callback run where they are called */
+/* On the thread pool: libuv's file functions without a callback run where they are called. What fromMemory() got to is
+ * not done again */
 static void work(uv_work_t *work) {
     Job *job = (Job *) work->data;
     uv_fs_t req;
-    int result = uv_fs_stat(job->loop, &req, job->path.c_str(), nullptr);
-    if (result == 0) {
-        job->stat = req.statbuf;
+    if (!job->stated) {
+        int result = uv_fs_stat(job->loop, &req, job->path.c_str(), nullptr);
+        if (result == 0) {
+            job->stat = req.statbuf;
+        }
+        uv_fs_req_cleanup(&req);
+        if (result < 0) {
+            job->error = result;
+            job->syscall = "stat";
+            return;
+        }
+        job->stated = true;
+        if (!isReadable(job->stat, job->maxSize)) {
+            return;
+        }
     }
-    uv_fs_req_cleanup(&req);
-    if (result < 0) {
-        job->error = result;
-        job->syscall = "stat";
-        return;
-    }
-    job->stated = true;
-    if (!isReadable(job->stat, job->maxSize)) {
-        return;
-    }
-    /* Not blocking: a FIFO put at the path since the stat would hold the thread in open() until a writer comes.
-     * The flag does not apply to the reads of a regular file (it is 0 on Windows) */
-    uv_file fd = uv_fs_open(job->loop, &req, job->path.c_str(), UV_FS_O_RDONLY | UV_FS_O_NONBLOCK | UV_FS_O_NOCTTY, 0, nullptr);
-    uv_fs_req_cleanup(&req);
-    if (fd < 0) {
-        job->error = fd;
-        job->syscall = "open";
-        return;
+    if (job->fd < 0) {
+        /* Not blocking: a FIFO put at the path since the stat would hold the thread in open() until a writer comes.
+         * The flag does not apply to the reads of a regular file (it is 0 on Windows) */
+        job->fd = uv_fs_open(job->loop, &req, job->path.c_str(), UV_FS_O_RDONLY | UV_FS_O_NONBLOCK | UV_FS_O_NOCTTY, 0, nullptr);
+        uv_fs_req_cleanup(&req);
+        if (job->fd < 0) {
+            job->error = job->fd;
+            job->syscall = "open";
+            return;
+        }
     }
     /* The file opened may have replaced the one stated: what is read is told with its own stat */
-    result = uv_fs_fstat(job->loop, &req, fd, nullptr);
+    int result = uv_fs_fstat(job->loop, &req, job->fd, nullptr);
     if (result == 0) {
         job->stat = req.statbuf;
     }
     uv_fs_req_cleanup(&req);
     if (result == 0 && isReadable(job->stat, job->maxSize)) {
-        readAll(job, fd);
+        readAll(job, job->fd);
     }
-    uv_fs_close(job->loop, &req, fd, nullptr);
+    uv_fs_close(job->loop, &req, job->fd, nullptr);
     uv_fs_req_cleanup(&req);
 }
 
-static void finishCleanup(State *state) {
+#ifdef __linux__
+/* The numbers of SYS_openat2, RESOLVE_CACHED, RWF_NOWAIT and STATX_ATTR_IMMUTABLE, which the headers of an older kernel
+ * or another C library do not have */
+constexpr long OPENAT2 = 437;
+constexpr uint64_t CACHED_LOOKUP = 0x20;
+constexpr int NO_WAIT = 0x8;
+constexpr uint64_t IMMUTABLE = 0x10;
+
+/* A larger file is read on the thread pool also when it is in memory: the copy holds the event loop */
+constexpr uint64_t IN_MEMORY_MAX = 64 * 1024;
+
+/* open() of what the kernel finds without waiting for a disk (Linux 5.12) */
+static int openCached(const std::string &path, int flags) {
+    struct { uint64_t flags, mode, resolve; } how = {(uint64_t) (flags | O_CLOEXEC), 0, CACHED_LOOKUP};
+    return (int) syscall(OPENAT2, AT_FDCWD, path.c_str(), &how, sizeof(how));
+}
+
+/* The stat of an open file as uv_fs_fstat() gives it, or false where that, or opening the file, may wait for another
+ * machine or process: on NFS, SMB and FUSE, which do not tell whether a file is immutable. Local file systems do (ext4,
+ * XFS, Btrfs, F2FS, overlayfs, tmpfs, ZFS) */
+static bool statCached(int fd, uv_stat_t &stat) {
+    struct statx s;
+    if (statx(fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS | STATX_BTIME, &s) != 0 || !(s.stx_attributes_mask & IMMUTABLE)) {
+        return false;
+    }
+    stat.st_dev = makedev(s.stx_dev_major, s.stx_dev_minor);
+    stat.st_mode = s.stx_mode;
+    stat.st_nlink = s.stx_nlink;
+    stat.st_uid = s.stx_uid;
+    stat.st_gid = s.stx_gid;
+    stat.st_rdev = makedev(s.stx_rdev_major, s.stx_rdev_minor);
+    stat.st_ino = s.stx_ino;
+    stat.st_size = s.stx_size;
+    stat.st_blksize = s.stx_blksize;
+    stat.st_blocks = s.stx_blocks;
+    stat.st_atim = {(long) s.stx_atime.tv_sec, (long) s.stx_atime.tv_nsec};
+    stat.st_mtim = {(long) s.stx_mtime.tv_sec, (long) s.stx_mtime.tv_nsec};
+    stat.st_ctim = {(long) s.stx_ctime.tv_sec, (long) s.stx_ctime.tv_nsec};
+    stat.st_birthtim = {(long) s.stx_btime.tv_sec, (long) s.stx_btime.tv_nsec};
+    return true;
+}
+
+/* The bytes of the open file when all of them are in the page cache (Linux 4.14). Where the file system does not read
+ * without waiting (overlayfs, tmpfs, ZFS) it is not asked to again */
+static bool readCached(State *state, Job *job) {
+    size_t size = (size_t) job->stat.st_size;
+    if (size != 0) {
+        struct iovec buffer = {malloc(size), size};
+        long length = buffer.iov_base ? syscall(SYS_preadv2, job->fd, &buffer, 1, 0L, 0L, NO_WAIT) : 0;
+        if (length != (long) size) {
+            if (length < 0 && errno != EAGAIN) {
+                state->refusing.push_back(job->stat.st_dev);
+            }
+            free(buffer.iov_base);
+            return false;
+        }
+        job->data = (char *) buffer.iov_base;
+        job->length = size;
+    }
+    job->read = true;
+    return true;
+}
+
+/* On the event loop: does the job when the kernel has in memory all that it takes. False when the thread pool has to go
+ * on with it, because something is not, or is refused or unexpected */
+static bool fromMemory(State *state, Job *job) {
+    if (!state->cachedLookup) {
+        return false;
+    }
+    /* Stated without opening it: O_PATH */
+    int fd = openCached(job->path, O_PATH);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            job->error = UV_ENOENT;
+            job->syscall = "stat";
+            return true;
+        }
+        /* An older kernel, or a container that does not allow the call */
+        if (errno == ENOSYS || errno == EINVAL || errno == EPERM) {
+            state->cachedLookup = false;
+        }
+        return false;
+    }
+    job->stated = statCached(fd, job->stat);
+    close(fd);
+    if (!job->stated || !isReadable(job->stat, job->maxSize)) {
+        return job->stated;
+    }
+    uint64_t maxSize = std::min(job->maxSize, IN_MEMORY_MAX);
+    if (job->stat.st_size > maxSize || std::count(state->refusing.begin(), state->refusing.end(), job->stat.st_dev) != 0) {
+        return false;
+    }
+    job->fd = openCached(job->path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (job->fd < 0 || !statCached(job->fd, job->stat) || !isReadable(job->stat, maxSize) || !readCached(state, job)) {
+        return false;
+    }
+    close(job->fd);
+    return true;
+}
+#else
+static bool fromMemory(State *, Job *) {
+    return false;
+}
+#endif
+
+/* A job less, or the environment: the state goes with the last of them */
+static void release(State *state) {
+    if (--state->running != 0) {
+        return;
+    }
     void (*done)(void *) = state->done;
     void *doneArg = state->doneArg;
     delete state;
@@ -230,8 +365,25 @@ static void after(uv_work_t *work, int) {
     free(job->data);
     delete job->callback;
     delete job;
-    if (--state->running == 0 && state->closing) {
-        finishCleanup(state);
+    release(state);
+}
+
+/* On the event loop, in the turn after the calls, as the callers go on with what they do and count on being called back
+ * later. All calls of a turn together: the thread pool gets its jobs at once, where one after the other wakes a thread
+ * for each */
+static void begin(uv_idle_t *idle) {
+    State *state = (State *) idle->data;
+    uv_idle_stop(idle);
+    std::vector<Job *> jobs;
+    jobs.swap(state->asked);
+    auto rest = std::stable_partition(jobs.begin(), jobs.end(), [state](Job *job) {
+        return fromMemory(state, job);
+    });
+    for (auto job = rest; job != jobs.end(); ++job) {
+        uv_queue_work(state->loop, &(*job)->work, work, after);
+    }
+    for (auto job = jobs.begin(); job != rest; ++job) {
+        after(&(*job)->work, 0);
     }
 }
 
@@ -241,9 +393,12 @@ static void cleanup(void *arg, void (*done)(void *), void *doneArg) {
     state->context.Reset();
     state->done = done;
     state->doneArg = doneArg;
-    if (state->running == 0) {
-        finishCleanup(state);
+    for (Job *job : state->asked) {
+        after(&job->work, 0);
     }
+    uv_close((uv_handle_t *) &state->idle, [](uv_handle_t *idle) {
+        release((State *) idle->data);
+    });
 }
 
 static void throwTypeError(Isolate *isolate, const char *message) {
@@ -274,8 +429,9 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     job->path.assign(*path, (size_t) path.length());
     job->maxSize = maxSize < 9007199254740992.0 ? (uint64_t) maxSize : UINT64_MAX;
     job->callback = new AsyncCallback(isolate, args[2].As<Function>(), "uWS.readFile");
-    uv_queue_work(state->loop, &job->work, work, after);
     state->running++;
+    state->asked.push_back(job);
+    uv_idle_start(&state->idle, begin);
 }
 
 static Local<Function> init(Isolate *isolate) {
@@ -284,6 +440,8 @@ static Local<Function> init(Isolate *isolate) {
         state->isolate = isolate;
         state->loop = node::GetCurrentEventLoop(isolate);
         state->context.Reset(isolate, isolate->GetCurrentContext());
+        uv_idle_init(state->loop, &state->idle);
+        state->idle.data = state;
         state->cleanupHook = node::AddEnvironmentCleanupHook(isolate, cleanup, state);
     }
     Local<Context> context = isolate->GetCurrentContext();
