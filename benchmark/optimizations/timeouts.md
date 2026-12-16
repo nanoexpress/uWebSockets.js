@@ -141,6 +141,7 @@ inlined otherwise, 52 remain.
   `idle` as the `idleTimeout` of `Bun.serve` and for its calls of `server.timeout(request, seconds)`, 0 where there is no
   `stall`, and that puts the two fields into the head. Bun answers no 408.
 - **`'timeout'` of an idle connection.** Node emits it for a connection that waits for its next request when `timeout` is set,
-  and then leaves the connection to the listener. The layer has no socket object for a connection without a request: it
-  closes it.
+  and then leaves the connection to the listener. Here the core keeps that time and closes the connection. A time that the
+  application sets on the socket of an idle connection (`socket.setTimeout()`) is the layer's own timer and does emit it
+  ([express-connection.md](express-connection.md)).
 - `maxRequestsPerSocket` still does nothing, and so `Keep-Alive` has no `max`.

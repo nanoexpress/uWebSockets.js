@@ -111,24 +111,24 @@ it, and what wraps the listeners of a server finds it. @godaddy/terminus puts it
 listener to wrap, their paths answered 404. While the application is the only listener it is called directly,
 without `emit()`; with others, or once it was removed, 'request' is emitted and the listeners run in their order.
 
-'connection' is emitted with the socket of each request, ahead of 'request', once something has listened for it:
-uWS gives JavaScript no object for a connection. stoppable, @godaddy/terminus, http-terminator,
+'connection' is emitted when a connection opens, with the socket that all of its requests have
+([express-connection.md](express-connection.md)). stoppable, @godaddy/terminus, http-terminator,
 http-graceful-shutdown and the drain plugin of Apollo Server note each socket at 'connection' and each request at
 'request', to end the idle sockets at once and the others with their answers. Without the event they counted
 requests on sockets they had never seen, and kept every one: with stoppable the heap grew from 6 MB to 1,052 MB in
 400,000 requests (now it stays near 6 MB; Express has about 9), and none of them could end a request that
-outlasts its timeout. Such a socket closes with its response, has the response as `_httpMessage`, and one that a
-listener destroys closes its connection before the application is called.
+outlasts its timeout.
 
-Whether something listens is noted when the listener is added ('newListener'), not asked at each request: to V8
-the listeners of an emitter are a dictionary, and to look there for a name that is not in it took about 130
-instructions per request, more than the rest of this together (see "What it costs").
+Bun.serve tells of no connections: there the event comes with a socket for each request, ahead of 'request', once
+something has listened for it. Such a socket closes with its response, has the response as `_httpMessage`, and one that
+a listener destroys closes its connection before the application is called. Whether something listens is noted when the
+listener is added ('newListener'), not asked at each request: to V8 the listeners of an emitter are a dictionary, and
+to look there for a name that is not in it took about 130 instructions per request, more than the rest of this
+together (see "What it costs").
 
-These programs end a server by ending its sockets, each when its answer is out. From a request that is answered
-uWS has no way to its connection; but of a server that closes it is one of the idle ones by then, so `destroy()`
-and `end()` of such a socket close the idle connections of that server on the next turn of the loop. `stop()` of
-stoppable with one connection that waits for its answer took 5,072 ms, the `keepAliveTimeout` that `close()`
-leaves such a connection, and takes 72 ms, as on Express (71 to 73).
+These programs end a server by ending its sockets, each when its answer is out. `stop()` of stoppable with one
+connection that waits for its answer took 5,072 ms, the `keepAliveTimeout` that `close()` leaves such a connection,
+and took 72 ms with the event, as on Express (71 to 73).
 
 ### unref(), and a thread that ends
 
@@ -259,9 +259,9 @@ to 142): the addon frees no app before its thread ends, which is older than this
 - An open WebSocket of an app given to `listen()` is none of the server's connections: `getConnections()` and
   `maxConnections` leave it out, and 'close' does not wait for it. On node:http it is one, whatever library serves
   it.
-- 'connection' comes once for each request, not once for each connection, and the requests of one connection have
-  a socket object each: who counts connections by it counts requests in flight. No 'drop' event. No connection
-  becomes a socket of Node (`tests/express/compat/known.js`).
+- Under Bun 'connection' comes once for each request, not once for each connection, and the requests of one
+  connection have a socket object each: who counts connections by it counts requests in flight. No 'drop' event. No
+  connection becomes a socket of Node (`tests/express/compat/known.js`).
 - A socket that is ended after its answer, on a server that closes, closes all idle connections of that server,
   not its own alone.
 - Requests pipelined behind the one that is answered with `Connection: close` are dropped; the client asks again.

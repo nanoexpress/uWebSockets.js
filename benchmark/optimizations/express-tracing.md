@@ -85,8 +85,9 @@ no one listens to emits nothing here; with a patched `emit()` it does, as tools 
 
 `http.server.response.created`, `http.server.request.start` and, on the response's 'finish',
 `http.server.response.finish`, with the request, the response, the socket and the server; `net.server.socket` where
-the server emits 'connection'. Each is looked at once for a request and costs nothing else without a subscriber. The
-address of a socket is read before the response is out when someone waits for `finish`: uWS does not know it later.
+the server emits 'connection', once for a connection. The others are looked at once for a request and cost nothing
+else without a subscriber. The address of a socket is read before the response is out when someone waits for `finish`:
+uWS does not know it once the connection is closed.
 
 ### An instance of http.Server
 
@@ -185,8 +186,6 @@ of the client is read. Most of what OpenTelemetry costs is its own.
 
 - dd-trace names its server span `web.request` and not `express.request`, and has no tags of Express's code origin.
   Without the lines above OpenTelemetry names a server span by its method alone, and Sentry a transaction by its path.
-- 'connection', and with it `net.server.socket`, comes once for each request: uWS gives JavaScript no object for a
-  connection. An upgrade emits 'connection' but does not publish `net.server.socket`.
 - uWS answers requests without Host and CONNECT itself: no channel and no tool hears of them.
 - Who subscribes to `http.server.response.finish` while a request is served hears of the next ones.
 - A server of TLS is an instance of `http.Server`, not of `https.Server`.

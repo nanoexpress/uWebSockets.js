@@ -85,7 +85,6 @@ What differs from node:http, for a listener of 'upgrade':
   `req.socket` of any request; the cipher, the protocol, `servername` and `alpnProtocol` cannot be asked for.
 - On Node 26 the body of a request that upgrades is at the beginning of `head`, as on Node 22 and 24, and not in
   `req`.
-- `socket.bytesRead` counts from the upgrade on, and so leaves out the request.
 - A client that sends `Expect: 100-continue` with its request gets the `100 Continue` first.
 
 What does not differ, and is easily forgotten: `server.close()` leaves the upgraded connections open and calls back
@@ -161,9 +160,10 @@ A `stream.Duplex` from `node:stream`, whose prototype inherits from `net.Socket.
 `_getsockname()`. What touches a handle is replaced. `push()` that returns false stops reading, `_read()` goes on;
 `_write()` and `_writev()` give uWS what they have and keep the rest for `drain`.
 
-The server emits 'connection' with this socket, ahead of 'upgrade'. For a request it does the same with the socket of
-that request. So what ends a server by its connections, as `stoppable` and `http-terminator` do, has the upgraded ones
-too. Without it those packages left them open, and 'close' never came.
+It is the socket that 'connection' gave when the connection opened, and that the requests before this one had, made an
+upgraded one in place ([express-connection.md](express-connection.md)). So what ends a server by its connections, as
+`stoppable` and `http-terminator` do, has the upgraded ones too. Without it those packages left them open, and 'close'
+never came.
 
 ### 4. The application is a listener of 'request'
 
