@@ -95,9 +95,9 @@ function testFiles(filter) {
     return [...list('test'), ...list('test/acceptance')].filter((f) => f.includes(filter));
 }
 
-function runFile(file, opts) {
+function runFile(file, opts, folder) {
     return new Promise((resolve) => {
-        const resultFile = path.join(SCRATCH, `result-${process.pid}-${file.replace(/\W/g, '_')}.json`);
+        const resultFile = path.join(folder, `${file.replace(/\W/g, '_')}.json`);
         const args = [__filename, '--child', file, '--out', resultFile];
         if (opts.grep !== undefined) args.push('--grep', opts.grep);
         if (opts.nodeHttp) args.push('--node-http');
@@ -129,14 +129,18 @@ async function main(opts) {
     prepare();
     const files = testFiles(opts.filter);
     const results = new Array(files.length);
+    /* the results of the files in a folder of this run's own: runs at the same time share SCRATCH, and those in
+     * containers can have the same process id */
+    const folder = fs.mkdtempSync(path.join(SCRATCH, 'results-'));
     let next = 0;
     const worker = async () => {
         while (next < files.length) {
             const i = next++;
-            results[i] = await runFile(files[i], opts);
+            results[i] = await runFile(files[i], opts, folder);
         }
     };
     await Promise.all(Array.from({ length: Math.max(1, opts.jobs) }, worker));
+    fs.rmSync(folder, { recursive: true, force: true });
 
     const width = Math.max(...files.map((f) => f.length), 5);
     const line = (name, p, f, s) => `${name.padEnd(width)}  ${String(p).padStart(6)}  ${String(f).padStart(6)}  ${String(s).padStart(7)}`;
