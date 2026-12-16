@@ -15,6 +15,9 @@ const { spawn, spawnSync } = require('child_process');
 const bun = process.versions.bun !== undefined;
 const linux = process.platform === 'linux';
 const root = typeof process.getuid === 'function' && process.getuid() === 0;
+/* A build with the address sanitizer keeps what is freed (its quarantine, 256 MB unless it is told otherwise), so its
+ * memory grows whatever readFile() does */
+const sanitized = /asan/.test(process.env.LD_PRELOAD ?? '') || process.env.ASAN_OPTIONS !== undefined;
 let failures = 0;
 
 function check(what, actual, expected) {
@@ -263,7 +266,8 @@ async function leaks(at) {
     check('100,000 calls, errors among them: no descriptor left open', descriptors(), before);
     const grown = (process.memoryUsage().rss - memory) / 1048576;
     console.log(`  memory after 100,000 calls: ${grown.toFixed(1)} MB more than before them`);
-    check('100,000 calls: memory does not grow with them (under 32 MB)', grown < 32, true);
+    if (sanitized) console.log('Test skipped: 100,000 calls: memory does not grow with them (the address sanitizer keeps what is freed)');
+    else check('100,000 calls: memory does not grow with them (under 32 MB)', grown < 32, true);
 }
 
 /* A handler goes on after readFile() and may count on the callback not having run before it and what it queued are
@@ -480,9 +484,17 @@ const KERNELS = {
 
 async function ways(at) {
     if (!linux || bun) return;
-    const taken = [await way(at('hello.txt'), 1024), await way(at('hello.txt'), 0), await way(at('big.bin'), Infinity), await way(at('missing'), 1024)];
-    if (process.env.KERNEL !== undefined) {
-        check('a small file, its stat alone, a large file, a missing one: the way each takes', taken.join(), KERNELS[process.env.KERNEL].join());
+    const expected = KERNELS[process.env.KERNEL];
+    const taken = [];
+    for (const [file, maxSize] of [[at('hello.txt'), 1024], [at('hello.txt'), 0], [at('big.bin'), Infinity], [at('missing'), 1024]]) {
+        let found = await way(file, maxSize);
+        /* The kernel refuses a lookup without waiting while another process renames a file, anywhere on the machine, and
+         * that call takes the pool. Where the loop is expected it is asked again, twice at most */
+        for (let again = 0; again < 2 && expected !== undefined && expected[taken.length] === 'loop' && found === 'pool'; again++) found = await way(file, maxSize);
+        taken.push(found);
+    }
+    if (expected !== undefined) {
+        check('a small file, its stat alone, a large file, a missing one: the way each takes', taken.join(), expected.join());
         return;
     }
     console.log(`  here a small file takes the ${taken[0]}, its stat alone the ${taken[1]}, a large file the ${taken[2]}, a missing one the ${taken[3]}`);
