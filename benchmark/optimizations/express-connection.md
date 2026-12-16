@@ -85,7 +85,9 @@ A connection that brings one request and closes, CPU µs of the server for each,
 ## What differs from a socket of node:http
 
 - Nothing can be written to it between two responses: `write()` gives its callback an error, `end(data)` in a 'connection'
-  listener closes without the data. During a response, what is written goes into that.
+  listener closes without the data. During a response, what is written goes into that. (On a server of
+  `http.createServer(app)` node:http takes a connection whose socket a 'connection' listener reads, writes to or ends:
+  [express-create-server.md](express-create-server.md).)
 - It emits no 'end', and no 'error' for a connection that was reset or a request the parser refuses; the server has no
   'clientError' and, over TLS, no 'secureConnection': there 'connection' comes before the handshake with the TLS socket,
   whose certificate is known from the first request on.

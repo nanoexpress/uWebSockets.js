@@ -39,14 +39,14 @@ const targetDir = path.dirname(main) + path.sep;
 
 /* With COMPAT_TLS=1 (run.js --tls) t.listen() serves over TLS: the reference on https.createServer({ key, cert },
  * app), as its app.listen() serves on http.createServer, the target as the package serves over TLS, on
- * app.listen(express.SSLApp({ key_file_name, cert_file_name }), ...), or with COMPAT_NODE_HTTP (--node-http) or
+ * app.listen(express.SSLApp({ key_file_name, cert_file_name }), ...), or with COMPAT_CREATE_SERVER (--node-http) or
  * COMPAT_NO_ADDON (--no-addon) on https.createServer as the reference. The certificate is one of tests/tls/ */
 const TLS_KEY = path.join(__dirname, '..', '..', '..', 'tls', 'a.test-key.pem');
 const TLS_CERT = path.join(__dirname, '..', '..', '..', 'tls', 'a.test.pem');
 
 /* args end with the callback */
 function listenOverTls(app, args) {
-    if (main === REFERENCE || process.env.COMPAT_NODE_HTTP !== undefined || process.env.COMPAT_NO_ADDON !== undefined) {
+    if (main === REFERENCE || process.env.COMPAT_CREATE_SERVER !== undefined || process.env.COMPAT_NO_ADDON !== undefined) {
         const server = require('https').createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) }, app);
         server.once('error', args[args.length - 1]);
         return server.listen(...args);

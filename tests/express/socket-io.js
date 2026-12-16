@@ -2,13 +2,15 @@
  * compat/scenarios/upgrade/socket-io.js: its own support for uWebSockets.js, io.attachApp(uwsApp), on the app that the
  * application listens on, where it serves its transports through the raw API (app.any(), app.ws(), res.onData(),
  * res.cork()), with the WebSockets of uWS and without ws; and new Server(http.createServer(app)), as it documents its
- * start.
+ * start: engine.io takes the place of the application among the listeners of the server then, and uWS has the connections
+ * that come after the first request of the application, so this is tried with and without one before all else.
  * Run with each engine, after the build copied src to dist: node socket-io.js, bun socket-io.js */
 const express = require('../../dist/index.js');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const path = require('path');
+const { isTakenOver } = require('./compat/lib/create-server.js');
 const { Server } = require('socket.io');
 const { io: connect } = require('socket.io-client');
 
@@ -65,6 +67,13 @@ const ways = {
         io.attach(server);
         return { server: server.listen(0, host), close: () => io.close() };
     },
+    async 'http.createServer(app) that has served a page'(secure, io, app) {
+        const { server, close } = ways['http.createServer(app)'](secure, io, app);
+        await event(server, 'listening');
+        await get(secure, server.address().port, '/');
+        if (process.versions.bun === undefined) check(`uWS has its connections over ${secure ? 'TLS' : 'TCP'}`, isTakenOver(server), !secure);
+        return { server, close };
+    },
 };
 
 async function run(way, secure) {
@@ -87,8 +96,8 @@ async function run(way, secure) {
     const app = express();
     app.get('/', (req, res) => res.send('page'));
     app.get('/count', (req, res) => res.json({ clients: io.engine.clientsCount }));
-    const { server, close } = ways[way](secure, io, app);
-    await event(server, 'listening');
+    const { server, close } = await ways[way](secure, io, app);
+    if (!server.listening) await event(server, 'listening');
     const { port } = server.address();
 
     const open = async (transports) => {

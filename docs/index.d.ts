@@ -1991,16 +1991,27 @@ export namespace core {
     }
 
     /** An application: a router, and a handler to mount in another application, to serve with app.listen(), or to
-     * give a server of node:http (http.createServer(app)). */
+     * give a server of Node.
+     *
+     * uWS serves http.createServer(app) too: it stays the server that Node made, with its events, properties and
+     * methods, and what it asks for that uWS does not do (a listener of 'clientError', maxHeaderSize, ...; the list is in
+     * docs/express.md) has node:http serve it. node:http serves all others (https.createServer(options, app)), and all
+     * of them on Bun, on Windows and where the addon does not load. To leave http.createServer(app) to it as well:
+     *
+     * ```
+     * app.enable('node http');   // before the server listens; or UWS_NODE_HTTP=1 in the environment, for the process
+     * ```
+     */
     export interface Application<LocalsObj extends Record<string, any> = Record<string, any>> extends EmitterBase, IRouter, GlobalApplication {
-        /** Handles a request of this layer (what app.listen() and a parent application do), or one of node:http
-         * (http.createServer(app), supertest(app)): those are answered by Node's own methods, as with Express. */
+        /** Handles a request of this layer (of app.listen(), http.createServer(app) and a parent application), or one of
+         * node:http (https.createServer(options, app)): those are answered by Node's own methods, as with Express. */
         (req: Request | NodeHttpRequest, res: Response | NodeHttpResponse, next?: NextFunction): void;
         init(): void;
         defaultConfiguration(): void;
         /** The view engine of a file extension. */
         engine(ext: string, fn: (path: string, options: object, callback: (e: any, rendered?: string) => void) => void): this;
-        /** Sets a setting ("env", "etag", "query parser", "trust proxy", "views", "view engine", "json spaces", ...). */
+        /** Sets a setting ("env", "etag", "query parser", "trust proxy", "views", "view engine", "json spaces", ...; "node
+         * http" is this package's own, see above). */
         set(setting: string, val: any): this;
         /** A setting, or the handlers of GET for a path. */
         get: ((name: string) => any) & IRouterMatcher<this>;

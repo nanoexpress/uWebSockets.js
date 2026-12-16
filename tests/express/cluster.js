@@ -1,7 +1,8 @@
 /* node:cluster, which pm2's cluster mode is: the same program runs on Express over node:http and on this package,
  * and what its primary, its workers and its clients see is compared. What node:http does not do itself (a worker
  * that exits while its keep-alive connections stay busy) is checked on this package alone.
- * Run on Node, after the build copied src to dist: node cluster.js [--only <text in the name>] */
+ * Run on Node, after the build copied src to dist: node cluster.js [--only <text in the name>], with CREATE_SERVER=1
+ * for servers of http.createServer(app) in place of those of app.listen(), without what node:http does not do */
 const cluster = require('cluster');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -17,9 +18,10 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const event = (emitter, name) => new Promise((resolve) => emitter.once(name, (...args) => resolve(args)));
 
 const { ANSWER, dial, urlOf, connect, WebSocketServer } = require('./compat/lib/upgrade.js');
+const { createsServer, listeningAsTold } = require('./compat/lib/create-server.js');
 
 const { ENGINE, SCENARIO } = process.env;
-const express = ENGINE === undefined ? undefined : require(ENGINE === 'reference' ? 'express' : '../../dist/index.js');
+const express = ENGINE === undefined ? undefined : listeningAsTold(require(ENGINE === 'reference' ? 'express' : '../../dist/index.js'));
 
 /* app.listen(), over TLS as each engine has it */
 function listen(app, tls, ...args) {
@@ -490,7 +492,7 @@ async function main() {
     let passed = 0;
     for (const [name, scenario] of Object.entries(scenarios)) {
         if (!name.includes(only)) continue;
-        const skipped = await scenario.skip?.();
+        const skipped = createsServer && scenario.alone ? 'what node:http does not do' : await scenario.skip?.();
         if (skipped) {
             console.log(`Test skipped: ${name} (${skipped})`);
             continue;

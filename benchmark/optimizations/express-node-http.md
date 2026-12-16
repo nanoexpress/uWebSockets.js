@@ -10,6 +10,11 @@ application's call (`docs/index.d.ts`); `tests/express/node-server.js`, the swit
 Since then the package serves this way by itself where its addon does not load: see "Where the addon does not load"
 (`src/index.js`, `src/json.js`, `tests/express/no-addon.js` and the switch `--no-addon`).
 
+And since then uWS serves the first of these servers, `http.createServer(app)`, and with it `supertest(app)`: see
+[express-create-server.md](express-create-server.md). What this page says holds for the others, for such a server where
+something in it needs node:http, and with `UWS_NODE_HTTP=1` in the environment, which the tests of this page set now: the
+switch of `tests/express/run.js` for it is `--bridge`, that of `tests/express/compat/run.js` still `--node-http`.
+
 Engines: Node 26.15, 24.23 and 22.23; Bun 1.4.5 for behaviour. Performance measured on `c1aa8cc5` (submodule
 `1ebb4ea`) with this change, release build, Node 26; the checks ran on the tree as it is here.
 
@@ -66,10 +71,11 @@ Details that the checks asked for:
   classes extend node:http's and is also called when a server of the layer listens, is guarded against a second
   call, so nothing redefines them afterwards.
 
-The module is loaded by the first response that is not the layer's, from `app.handle()`:
+The module is loaded by the first response that is not the layer's, from `app.handle()` (and called by it since
+[express-create-server.md](express-create-server.md), which looks at the server of the request):
 
 ```js
-if (res._uws === undefined) require('./node-http');
+if (res._uws === undefined) require('./node-http')(req, this);
 ```
 
 Nothing else in the layer changed: `http.js`, `response.js`, `request.js`, `server.js` and the adapter of Bun are
@@ -203,7 +209,7 @@ All with the package as built (`dist/`), against Express 5.3.0 where there is a 
 
 | | Node 26 | Node 24 | Node 22 | Bun 1.4.5 |
 | --- | --- | --- | --- | --- |
-| Express's tests, supertest wrapping the application in `http.createServer` (`tests/express/run.js --node-http`) | 1261 / 1261 | 1261 / 1261 | 1261 / 1261 | 1258 / 1261 |
+| Express's tests, supertest wrapping the application in `http.createServer` (`tests/express/run.js --node-http`, now `--bridge`) | 1261 / 1261 | 1261 / 1261 | 1261 / 1261 | 1258 / 1261 |
 | The harness with the target on `http.createServer(app)` (`tests/express/compat/run.js --node-http`) | 205 / 205 | 205 / 205 | 205 / 205 | 184 / 205 |
 | The same over TLS, the target on `https.createServer` (`--node-http --tls`) | 205 / 205 | | | |
 | `tests/express/node-server.js`: 423 checks | 0 differences | 0 | 0 | 2 |

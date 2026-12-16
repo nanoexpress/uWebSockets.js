@@ -64,7 +64,8 @@ tracingChannel('express.router.request').start.subscribe(({ req }) => {
 Sentry.setupExpressErrorHandler(app);   // errors, as with Express
 ```
 
-With `http.createServer(app)` the server is Node's own, and all of this holds by itself but for the names of routes.
+With `http.createServer(app)` all of this holds as well, uWS serving it or node:http
+([express-create-server.md](express-create-server.md)).
 
 **Bun.** Its node:http publishes nothing on the channels, and so does this package there. dd-trace and `@sentry/bun`
 patch `Bun.serve()` and trace the server there, one span per request, named after the route uWS has for the

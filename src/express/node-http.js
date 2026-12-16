@@ -10,6 +10,7 @@
  * Loaded when the first such response comes (application.js) */
 
 const http = require('http');
+const { onRequest } = require('./created-servers');
 const { IncomingMessage, ServerResponse, linkNodeHttp, requestType, responseType } = require('./http');
 const request = require('./request');
 const response = require('./response');
@@ -60,3 +61,6 @@ function membersInFront(proto, layerClass, nodeClass, layerType, layerField) {
 linkNodeHttp();
 membersInFront(request, IncomingMessage.prototype, http.IncomingMessage.prototype, requestType, '_uwsReq');
 membersInFront(response, ServerResponse.prototype, http.ServerResponse.prototype, responseType, '_uws');
+
+/* called for each such request */
+module.exports = onRequest;

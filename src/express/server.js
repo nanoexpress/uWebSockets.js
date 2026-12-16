@@ -52,13 +52,16 @@ function unexpected(req) {
 }
 
 class Server extends Listener {
-    constructor(app) {
+    /* front: a server of node:http whose connections it serves, see take-over.js */
+    constructor(app, front) {
         super();
+        /* the server that the program has: its events and settings count */
+        this._front = front ?? this;
         this._app = app;
         /* the application is a listener of 'request', as of node:http's server, and nearly always the only one: then
          * it is called without the cost of emit(), see _serve(). Null while the server closes */
         this._direct = app;
-        this.on('request', app);
+        if (front === undefined) this.on('request', app);
         /* the last app the application was added to as the catch-all route */
         this._routed = null;
         this._requests = 0;
@@ -89,7 +92,7 @@ class Server extends Listener {
         };
         this._onConnect = (uwsRes, uwsReq) => {
             tracing.look();
-            if (this.listenerCount('connect') > 0) require('./upgrade')(this, uwsRes, uwsReq, 'CONNECT');
+            if (this._front.listenerCount('connect') > 0) require('./upgrade').upgrade(this, uwsRes, uwsReq, 'CONNECT');
             else uwsRes.close();
         };
         /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
@@ -234,17 +237,18 @@ class Server extends Listener {
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
         if (connection !== undefined) assignConnection(res, connection);
-        setCurrent(res);
+        const front = this._front;
+        setCurrent(res, uwsReq);
         try {
             if (this._connects && !this._connect(req, res)) return;
-            if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(this, req, res);
+            if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(front, req, res);
             /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
              * response, which is not emitted when no one listens to it */
-            const traced = this.emit !== emit;
+            const traced = front.emit !== emit;
             if (traced) res._events ??= { __proto__: null };
             if (!get && method !== 'HEAD' && unexpected(req)) {
                 this._expectation(req, res);
-            } else if (!traced && this._events.request === this._direct) {
+            } else if (!traced && front._events.request === this._direct) {
                 app(req, res);
             } else {
                 this._emitRequest(req, res);
@@ -261,7 +265,7 @@ class Server extends Listener {
         const method = uwsReq.getCaseSensitiveMethod();
         let taken = false;
         try {
-            taken = METHODS.has(method) && require('./upgrade')(this, uwsRes, uwsReq, method);
+            taken = METHODS.has(method) && require('./upgrade').upgrade(this, uwsRes, uwsReq, method);
         } catch (err) {
             /* as Node leaves the connection when shouldUpgradeCallback throws: open, and without an answer */
             uwsRes.onAborted(() => {});
@@ -282,8 +286,8 @@ class Server extends Listener {
 
     /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for */
     _expectation(req, res) {
-        if (this.listenerCount('checkExpectation') !== 0) {
-            this.emit('checkExpectation', req, res);
+        if (this._front.listenerCount('checkExpectation') !== 0) {
+            this._front.emit('checkExpectation', req, res);
         } else {
             res.writeHead(417);
             res.end();

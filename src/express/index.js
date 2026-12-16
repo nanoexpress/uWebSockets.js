@@ -8,6 +8,7 @@ const application = require('./application');
 const request = require('./request');
 const response = require('./response');
 const Router = require('./router');
+const { addApplication } = require('./created-servers');
 
 /* The own properties of source onto destination, as merge-descriptors does, keeping those it has */
 function mixin(destination, source) {
@@ -26,6 +27,7 @@ function createApplication() {
     app.request = Object.create(request, { app: { configurable: true, enumerable: true, writable: true, value: app } });
     app.response = Object.create(response, { app: { configurable: true, enumerable: true, writable: true, value: app } });
     app.init();
+    addApplication(app);
     return app;
 }
 

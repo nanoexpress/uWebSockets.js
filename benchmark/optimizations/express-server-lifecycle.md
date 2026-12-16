@@ -86,6 +86,17 @@ then stays for a next request, which is answered with `Connection: close`, or un
 the caller gave (`app.listen(uWS.SSLApp(…), port)`) all this concerns the HTTP connections to the port of that
 `listen()`, and neither its WebSockets nor its other listen sockets.
 
+### An answer, and the end in the same turn
+
+`res.send('bye'); server.close();` in a handler lost the answer, and so did the same in a promise, at 'finish', or with
+`process.exit()`: what a handler answers uWS sends when the handler has returned, with the ticks and microtasks it left,
+and by then the connection was closed, or the process gone. `close()`, `closeIdleConnections()` and
+`closeAllConnections()` that come after an answer in its turn now close when that is over, and at `'exit'` the connection
+of the request that is worked on sends what it has. An answer that comes after a request body was read is still lost when
+the process ends in its turn. It had been so on this server from the beginning, and was found with the servers of
+[express-create-server.md](express-create-server.md), which says how the layer knows whether a handler still runs, and has
+the checks.
+
 ### listen() again
 
 `close(callback)` followed by `listen()` in the same turn of the loop: the callback and 'close' are of that

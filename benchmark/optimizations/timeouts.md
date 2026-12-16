@@ -145,3 +145,6 @@ inlined otherwise, 52 remain.
   application sets on the socket of an idle connection (`socket.setTimeout()`) is the layer's own timer and does emit it
   ([express-connection.md](express-connection.md)).
 - `maxRequestsPerSocket` still does nothing, and so `Keep-Alive` has no `max`.
+
+(Both are about the server of `app.listen()`. One of `http.createServer(app)` that has a listener of `'timeout'`, or
+`maxRequestsPerSocket`, is served by node:http: [express-create-server.md](express-create-server.md).)

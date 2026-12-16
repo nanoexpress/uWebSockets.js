@@ -15,6 +15,7 @@ const expressWs = require('express-ws');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const { Server } = require('socket.io');
 const { io } = require('socket.io-client');
+const { createsServer } = require('./compat/lib/create-server.js');
 const target = require('../../dist/index.js');
 const { ANSWER, event, connect, bytes, WebSocketServer } = require('./compat/lib/upgrade.js');
 
@@ -27,19 +28,15 @@ const REQUEST = 'GET /chat?room=1 HTTP/1.1\r\nHost: compat.test\r\nConnection: U
 const LARGE = bytes(24 << 20);
 
 /* With a ca the certificate of the client is asked for */
+const createServer = (app, { key, cert, ca } = certificate) => https.createServer({
+    key: fs.readFileSync(key),
+    cert: fs.readFileSync(cert),
+    ...(ca && { ca: fs.readFileSync(ca), requestCert: true, rejectUnauthorized: false }),
+}, app).listen(0, host);
+const listen = (app, { key, cert, ca } = certificate) => app.listen(target.SSLApp({ key_file_name: key, cert_file_name: cert, ca_file_name: ca }), 0, host);
 const sides = [
-    {
-        express: require('express'),
-        listen: (app, { key, cert, ca } = certificate) => https.createServer({
-            key: fs.readFileSync(key),
-            cert: fs.readFileSync(cert),
-            ...(ca && { ca: fs.readFileSync(ca), requestCert: true, rejectUnauthorized: false }),
-        }, app).listen(0, host),
-    },
-    {
-        express: target,
-        listen: (app, { key, cert, ca } = certificate) => app.listen(target.SSLApp({ key_file_name: key, cert_file_name: cert, ca_file_name: ca }), 0, host),
-    },
+    { express: require('express'), listen: createServer },
+    { express: target, listen: createsServer ? createServer : listen },
 ];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

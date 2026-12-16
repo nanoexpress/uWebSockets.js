@@ -52,8 +52,8 @@ module.exports = [
         reason: "Bun.serve tells of no connection that has no request, so there is no 'connection' event for it and nothing to close it "
             + 'by. Bun closes it itself 8 to 12 s after it opened, and not at all once the server has stopped',
         engines: ['bun'],
-        scenarios: ['software/lil-http-terminator'],
-        lines: ['exchange 7 value: reference true | target false'],
+        scenarios: ['software/lil-http-terminator', 'software/nestjs'],
+        lines: ['exchange 7 value: reference true | target false', 'exchange 31 value: reference true | target false'],
     },
     {
         difference: 'One socket object per request, not per connection',
@@ -328,8 +328,8 @@ module.exports = [
             + 'are worded by the engine: the body parser and the application send the message, and with it the length and ETag of the body change',
         engines: ['bun'],
         scenarios: ['api/builtin-parsers', 'middleware/typical-stack', 'patterns/keepalive-after-errors', 'patterns/write-encodings',
-            'software/apollo-server', 'software/connect-rpc', 'software/feathers', 'software/openapi-backend', 'software/routing-controllers',
-            'software/sanitizers', 'software/view-consolidate-mustache', 'software/view-eta-liquid'],
+            'software/apollo-server', 'software/connect-rpc', 'software/feathers', 'software/nestjs', 'software/openapi-backend',
+            'software/routing-controllers', 'software/sanitizers', 'software/view-consolidate-mustache', 'software/view-eta-liquid'],
         lines: [
             body(4, 'POST /talk.Talk/Say '),
             body(8, 'POST /graphql '),
@@ -337,6 +337,7 @@ module.exports = [
             'record 3 "error": reference "Expected property name or \'}\' in JSON at position 1 (line 1 column 2)" | target "JSON Parse error: Expected \'}\'"',
             body(11, 'POST /pets '),
             body(16, 'POST /users '),
+            body(19, 'POST /cats '),
             body(1, 'POST /strict'),
             body(9, 'GET /no-engine '),
             body(3, 'GET /eta/fails '),

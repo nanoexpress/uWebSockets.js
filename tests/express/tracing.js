@@ -4,7 +4,8 @@
  * channels, the AsyncLocalStorage of everything that is called back, and the spans that OpenTelemetry, dd-trace and
  * Sentry make of the same requests to the same application. The tools are test dependencies, and a probe is skipped when
  * its tool is not installed. They export to memory: nothing is sent.
- * Run with each engine, after the build copied src to dist: node tracing.js, bun tracing.js [--only <text in the name>].
+ * Run with each engine, after the build copied src to dist: node tracing.js, bun tracing.js [--only <text in the name>],
+ * with CREATE_SERVER=1 for the server of http.createServer(app) in place of that of app.listen().
  * Express runs on Node for both. The node:http of Bun publishes nothing on the channels, and so does this package there */
 const { spawn } = require('child_process');
 const { AsyncLocalStorage } = require('async_hooks');
@@ -17,6 +18,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const tls = require('tls');
+const { listeningAsTold } = require('./compat/lib/create-server.js');
 
 const host = '127.0.0.1';
 const keyFile = path.join(__dirname, '..', '..', 'uWebSockets', 'misc', 'key.pem');
@@ -29,7 +31,7 @@ const onExpress = ENGINE === 'reference';
 /* also where Express runs to compare with it */
 const forBun = process.versions.bun !== undefined || process.env.FOR_BUN !== undefined;
 /* loaded by the probes, once their tool is: that is how tools are used */
-const loadExpress = () => require(onExpress ? 'express' : '../../dist/index.js');
+const loadExpress = () => listeningAsTold(require(onExpress ? 'express' : '../../dist/index.js'));
 
 /* ---- what the probes have in common ---- */
 

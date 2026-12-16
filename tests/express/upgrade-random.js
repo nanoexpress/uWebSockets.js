@@ -4,7 +4,8 @@
  * must come, in order, up to where a side gave up, and both servers must agree on the rest. Then, for this package alone,
  * connections by the thousand that come and go in the worst ways, after which descriptors and memory must be back.
  * Run with each Node, after the build copied src to dist: node upgrade-random.js
- * SEED (default: a new one), CONNECTIONS (of each kind, 200), CHURN (3000) */
+ * SEED (default: a new one), CONNECTIONS (of each kind, 200), CHURN (3000), CREATE_SERVER=1 (over TCP the server of
+ * http.createServer(app) in place of that of app.listen()) */
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -15,7 +16,8 @@ const tls = require('tls');
 const v8 = require('v8');
 const vm = require('vm');
 const { isDeepStrictEqual } = require('util');
-const target = require('../../dist/index.js');
+const { listeningAsTold } = require('./compat/lib/create-server.js');
+const target = listeningAsTold(require('../../dist/index.js'));
 const { ANSWER, WebSocketServer } = require('./compat/lib/upgrade.js');
 const WebSocket = require('ws');
 

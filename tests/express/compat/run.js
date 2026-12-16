@@ -8,15 +8,16 @@
  * a scenario fails on a line no known difference explains, and on a known difference it no longer
  * shows.
  *
- *   node tests/express/compat/run.js [--target <file>] [--engine node|bun] [--tls] [--node-http] [--no-addon] [--only <text>] [--list] [--verbose]
+ *   node tests/express/compat/run.js [--target <file>] [--engine node|bun] [--tls] [--create-server] [--node-http] [--no-addon] [--only <text>] [--list] [--verbose]
  *     --target  the package's main (default dist/index.js, the package as built); "express" puts the
  *               reference on both sides, where every scenario must pass (the check of the scenarios)
  *     --engine  what runs the target (default node; under Bun the package serves with src/bun.js)
  *     --tls     t.listen() serves over TLS and the client speaks TLS to it: the reference on
  *               https.createServer, the target on app.listen(express.SSLApp(...)) (lib/child.js)
- *     --node-http  the target's t.listen() serves with http.createServer(app), as Express's listen() does (with
- *               --tls, https.createServer), and the layer serves the requests of node:http; known.js is about
- *               uWS and is not used
+ *     --create-server  the target's t.listen() serves with http.createServer(app), as Express's listen() does, and uWS
+ *               serves that server (src/express/take-over.js)
+ *     --node-http  the same with UWS_NODE_HTTP=1 (with --tls, https.createServer): node:http serves, and the layer
+ *               the requests of node:http (src/express/node-http.js); known.js is about uWS and is not used
  *     --no-addon  the target loads no .node file, as on a system without a binary of the package: t.listen() is
  *               its app.listen(), Express's on node:http (with --tls, https.createServer as the reference), with
  *               the warning Express does not give disabled (--disable-warning=UWS_NO_ADDON); known.js is about
@@ -47,13 +48,14 @@ const JOBS = 4;
 const CHILD_TIMEOUT_MS = 40000;
 
 function options(argv) {
-    const result = { target: path.join(HERE, '..', '..', '..', 'dist', 'index.js'), engine: 'node', tls: false, nodeHttp: false, noAddon: false, only: '', list: false, verbose: false };
+    const result = { target: path.join(HERE, '..', '..', '..', 'dist', 'index.js'), engine: 'node', tls: false, createServer: false, nodeHttp: false, noAddon: false, only: '', list: false, verbose: false };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--target') result.target = argv[++i] === 'express' ? 'express' : path.resolve(argv[i]);
         else if (arg === '--engine') result.engine = argv[++i];
         else if (arg === '--tls') result.tls = true;
-        else if (arg === '--node-http') result.nodeHttp = true;
+        else if (arg === '--create-server') result.createServer = true;
+        else if (arg === '--node-http') result.createServer = result.nodeHttp = true;
         else if (arg === '--no-addon') result.noAddon = true;
         else if (arg === '--only') result.only = argv[++i];
         else if (arg === '--list') result.list = true;
@@ -61,6 +63,8 @@ function options(argv) {
         else throw new Error(`unknown argument ${arg}`);
     }
     if (result.engine !== 'node' && result.engine !== 'bun') throw new Error('--engine is node or bun');
+    /* a server of node:https, and one under Bun, stays with that */
+    if (result.createServer && (result.tls || result.engine === 'bun')) result.nodeHttp = true;
     return result;
 }
 
@@ -75,16 +79,17 @@ function scenarios(only) {
 }
 
 /* One side of a scenario: its transcript, or what happened instead */
-function runChild(executable, name, express, dir, tls, nodeHttp, noAddon) {
+function runChild(executable, name, express, dir, { tls, createServer, nodeHttp, noAddon }) {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     const out = `${dir}.json`;
     /* NODE_PATH: as if the package were installed as node_modules/express beside the modules of the
      * applications, where what it requires by name (a view engine) is found */
     const env = { ...process.env, COMPAT_SCRATCH: dir, NODE_PATH: MODULES };
-    for (const variable of ['NODE_ENV', 'DEBUG', 'FORCE_COLOR', 'NODE_OPTIONS', 'COMPAT_TLS', 'COMPAT_NODE_HTTP', 'COMPAT_NO_ADDON']) delete env[variable];
+    for (const variable of ['NODE_ENV', 'DEBUG', 'FORCE_COLOR', 'NODE_OPTIONS', 'COMPAT_TLS', 'COMPAT_CREATE_SERVER', 'COMPAT_NO_ADDON', 'UWS_NODE_HTTP']) delete env[variable];
     if (tls) env.COMPAT_TLS = '1';
-    if (nodeHttp) env.COMPAT_NODE_HTTP = '1';
+    if (createServer) env.COMPAT_CREATE_SERVER = '1';
+    if (nodeHttp) env.UWS_NODE_HTTP = '1';
     if (noAddon) env.COMPAT_NO_ADDON = '1';
     return new Promise((resolve) => {
         const args = [CHILD, path.join(SCENARIOS, `${name}.js`), express, out];
@@ -113,8 +118,8 @@ function runChild(executable, name, express, dir, tls, nodeHttp, noAddon) {
 
 async function runScenario(name, opts, scratch) {
     const dir = path.join(scratch, name.replace('/', '__'));
-    const reference = await runChild(process.execPath, name, 'express', dir, opts.tls, false, false);
-    const target = await runChild(opts.engine === 'bun' ? 'bun' : process.execPath, name, opts.target, dir, opts.tls, opts.nodeHttp, opts.noAddon);
+    const reference = await runChild(process.execPath, name, 'express', dir, { tls: opts.tls });
+    const target = await runChild(opts.engine === 'bun' ? 'bun' : process.execPath, name, opts.target, dir, opts);
     fs.rmSync(dir, { recursive: true, force: true });
     const [ref, tgt] = normalize(reference, target);
     if (ref.crashed !== undefined || ref.error !== undefined) {
@@ -229,7 +234,8 @@ async function main() {
     const target = opts.target === 'express' ? 'the reference' : path.relative(process.cwd(), opts.target) || opts.target;
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     const known = (differ ? `, ${differ} more only as known.js says` : '') + (gone.length ? `, ${gone.length} known differences gone` : '');
-    const served = `${opts.tls ? ' over TLS' : ''}${opts.nodeHttp ? ', served by node:http' : ''}${opts.noAddon ? ', without the addon' : ''}`;
+    const made = opts.createServer && !opts.nodeHttp ? ', with http.createServer(app)' : '';
+    const served = `${opts.tls ? ' over TLS' : ''}${made}${opts.nodeHttp ? ', served by node:http' : ''}${opts.noAddon ? ', without the addon' : ''}`;
     console.log(`${names.length - failed - differ} of ${names.length} scenarios behave the same${known} (target ${target} on ${opts.engine}${served}, ${seconds} s)`);
     process.exitCode = failed === 0 && gone.length === 0 ? 0 : 1;
 }

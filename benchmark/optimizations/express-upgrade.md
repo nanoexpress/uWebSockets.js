@@ -49,9 +49,9 @@ const wss = new WebSocketServer({ server });   // ws; or noServer with wss.handl
 const io = new Server(server);                 // or socket.io
 ```
 
-`http.createServer(app)`, with which the documentation of many libraries begins, works as well. There the requests and
-the event are those of node:http, at its cost ([express-node-http.md](express-node-http.md)). Under Bun it is the only
-way to have the event.
+`http.createServer(app)`, with which the documentation of many libraries begins, works as well, and uWS serves it too
+([express-create-server.md](express-create-server.md)). Under Bun, where node:http serves it, it is the only way to have
+the event.
 
 The WebSockets of uWS do the same work for less, and socket.io can use them: it knows uWS apps itself, and
 `app.listen()` takes the uWS app that the application is to share.

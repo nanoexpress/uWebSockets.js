@@ -26,13 +26,14 @@ compiles unchanged.
 ## What it is measured against
 
 - **Express's own tests** (tag `v5.3.0`): 1261 of 1261 pass on Node 22, 24 and 26.
-- **322 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
-  event (`tests/express/compat/`): the API (58), patterns of applications (85), middleware (83: body parsers,
+- **326 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
+  event (`tests/express/compat/`): the API (59), patterns of applications (87), middleware (83: body parsers,
   sessions, CORS, helmet, compression, multer, passport, proxies, loggers, rate limiters, …), programs built on
-  Express (65: Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with Vite,
-  React Router and Angular, …) and what takes a connection over (31: `ws`, `socket.io`, SockJS, WebSocket proxies,
-  `CONNECT`). 318 behave the same on Node 22, 24 and 26; the others differ as listed below and in
-  `tests/express/compat/known.js`, each with its reason.
+  Express (66: NestJS, Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with
+  Vite, React Router and Angular, …) and what takes a connection over (31: `ws`, `socket.io`, SockJS, WebSocket
+  proxies, `CONNECT`). 323 behave the same on Node 22, 24 and 26, with `app.listen()` and with
+  `http.createServer(app)`; the others differ as listed below and in `tests/express/compat/known.js`, each with its
+  reason.
 
 ## The server
 
@@ -40,6 +41,9 @@ compiles unchanged.
 `closeIdleConnections()`, `unref()`, `'listening'`, `'close'`, `'error'`, unix sockets, `node:cluster` and pm2's
 cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-server-lifecycle.md)).
 
+- **`http.createServer(app)`** is served by uWS too, at the speed of `app.listen()`. It is how express-generator
+  (`bin/www`), NestJS, `supertest(app)` and the guides of `ws`, socket.io and Apollo Server start an application, and
+  nothing in it has to change: see [below](#a-server-that-the-application-makes).
 - **TLS**: `app.listen(express.SSLApp({ key_file_name, cert_file_name }), 443)`.
 - **WebSockets**: what listens for `'upgrade'` on a server works on this one (`new WebSocketServer({ server })`,
   `new Server(server)` of socket.io). The WebSockets of uWS do the same for less: `app.listen(uwsApp, port)` serves
@@ -70,18 +74,47 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   with Express, when they are loaded first. For the names of routes (`GET /users/:id`) they need one line to a few,
   as they look for a module that is Express by name and version
   ([express-tracing.md](../benchmark/optimizations/express-tracing.md)).
-- **`http.createServer(app)`, `https.createServer(options, app)`, `supertest(app)`** work: the application is a
-  request listener of node:http too. Requests that come that way are served by node:http, at its speed
-  ([express-node-http.md](../benchmark/optimizations/express-node-http.md)).
 - **Where the addon does not load** (a platform or Node version without a binary), `app.listen()` serves through
   node:http and warns once (`UWS_NO_ADDON`): the application runs, at Express's speed.
-- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 201 of
-  the 322 scenarios behave the same; what `Bun.serve` decides differently is listed in
+- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 204 of
+  the 326 scenarios behave the same; what `Bun.serve` decides differently is listed in
   [bun-parity.md](../benchmark/optimizations/bun-parity.md).
+
+## A server that the application makes
+
+```js
+const server = http.createServer(app);
+const io = new Server(server);          // socket.io, ws, a health check, a drain plugin, …
+server.listen(3000);
+```
+
+The server stays the one of Node that the application made, with everything it sets on it and does with it, before
+`listen()` and after. Node listens and accepts, and each connection goes to uWS
+([express-create-server.md](../benchmark/optimizations/express-create-server.md)).
+
+- Where something stands between the server and the application (`new Server(server)` of socket.io before `listen()`,
+  `connect().use(app)`, `(req, res) => app(req, res)`), the package learns of the server by its first request: node:http
+  serves the connections that are open then, and uWS those to come, with about a quarter more CPU per request than
+  without (on Node 22 almost twice as much, where a change of an object's prototype costs more).
+- **node:http goes on to serve**, at its speed, what asks for something that uWS does not do
+  ([express-node-http.md](../benchmark/optimizations/express-node-http.md)):
+  - `https.createServer(options, app)` and the servers of `http2`; every server on Bun, on Windows, and where the addon
+    does not load; an application that is mounted in one of npm's Express;
+  - the options of `createServer()` `IncomingMessage`, `ServerResponse`, `maxHeaderSize`, `insecureHTTPParser`,
+    `httpValidation`, `requireHostHeader`, `joinDuplicateHeaders`, `uniqueHeaders`, `rejectNonStandardBodyWrites`,
+    `optimizeEmptyRequests`, `connectionsCheckingInterval`, `highWaterMark` and `noDelay: false`, and the properties
+    `maxHeadersCount`, `maxRequestsPerSocket`, `httpAllowHalfOpen`, `pauseOnConnect`, `blockList` and
+    `allowHalfOpen: false`;
+  - a listener of `'clientError'`, `'checkContinue'` or `'timeout'`, and one of `'connection'` that reads from its
+    socket (one that writes to it has node:http serve that connection alone).
+
+  What is set later counts as well: for the next connection, and for an open one from its next request on.
+- **To say no**: `app.enable('node http')` before the server listens leaves the servers of that application to
+  node:http, `UWS_NODE_HTTP=1` in the environment those of the whole process. `app.listen()` is not affected.
 
 ## What differs from Express on node:http
 
-On Node, over plain TCP, in the 322 scenarios:
+On Node, over plain TCP, in the 326 scenarios:
 
 - A `Content-Length` that the application sets and that is not the length of what it writes: the length of the body
   is sent. Node sends the header as it was set.
@@ -92,7 +125,7 @@ On Node, over plain TCP, in the 322 scenarios:
 Outside of the scenarios: some requests that Node serves are refused with 400, such as one with two `Host` fields
 ([protocol-edges.md](../benchmark/optimizations/protocol-edges.md) has the list).
 
-Over TLS eight more scenarios differ on Node 26 (310 of 321 behave the same), which `known.js` lists.
+Over TLS eight more scenarios differ on Node 26 (312 of 323 behave the same), which `known.js` lists.
 
 ## How fast
 

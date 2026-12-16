@@ -65,11 +65,23 @@ app.defaultConfiguration = function defaultConfiguration() {
     if (env === 'production') this.enable('view cache');
 };
 
+/* A request that comes from elsewhere than the layer's server for this application: from node:http, or from the layer where
+ * something gets the requests of a server before an application. In a function of its own, as V8 puts handle() into the
+ * server's _serve() only while it is this small */
+function receive(req, res, app) {
+    /* a response of the layer has _uws */
+    if (res._uws === undefined) require('./node-http')(req, app);
+    if (res.app === undefined) {
+        /* the prototypes before req.res: see NO_APPLICATION in take-over.js */
+        Object.setPrototypeOf(req, app.request);
+        Object.setPrototypeOf(res, app.response);
+    }
+}
+
 app.handle = function handle(req, res, callback) {
-    /* the request and response of another server, as of http.createServer(app): a response of the layer has _uws */
-    if (res._uws === undefined) require('./node-http');
     const done = callback || finalhandler(req, res, this);
     if (this.enabled('x-powered-by')) res.setHeader('X-Powered-By', 'Express');
+    if (res._uws === undefined || res.app === undefined) receive(req, res, this);
     req.res = res;
     res.req = req;
     if (Object.getPrototypeOf(req) !== this.request) Object.setPrototypeOf(req, this.request);

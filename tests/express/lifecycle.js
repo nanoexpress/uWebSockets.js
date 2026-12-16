@@ -2,7 +2,8 @@
  * on Express over node:http and on this package, and what it gives is compared: the addresses, the errors, the
  * events and their order, unix sockets, close() in every state, and whether the process ends by itself. Where this
  * package means to differ, the probe says what is expected and why.
- * Run on Node, after the build copied src to dist: node lifecycle.js [--only <text in the name>] */
+ * Run on Node, after the build copied src to dist: node lifecycle.js [--only <text in the name>], with CREATE_SERVER=1
+ * for the server of http.createServer(app) in place of that of app.listen() */
 const { spawn } = require('child_process');
 const dns = require('dns');
 const fs = require('fs');
@@ -12,6 +13,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { Worker } = require('worker_threads');
+const { createsServer, listeningAsTold } = require('./compat/lib/create-server.js');
 
 const host = '127.0.0.1';
 const tls = { key: path.join(__dirname, '..', 'tls', 'a.test-key.pem'), cert: path.join(__dirname, '..', 'tls', 'a.test.pem') };
@@ -20,7 +22,9 @@ const event = (emitter, name) => new Promise((resolve) => emitter.once(name, (..
 
 const { ENGINE, PROBE } = process.env;
 const expressPath = require.resolve(ENGINE === 'reference' ? 'express' : '../../dist/index.js');
-const express = ENGINE === undefined ? undefined : require(expressPath);
+const express = ENGINE === undefined ? undefined : listeningAsTold(require(expressPath));
+/* the same in a program of its own */
+const requireExpress = `require(${JSON.stringify(require.resolve('./compat/lib/create-server.js'))}).listeningAsTold(require(${JSON.stringify(expressPath)}))`;
 
 /* An application with an answer at once, one after a while and one in two parts */
 function application() {
@@ -490,7 +494,8 @@ const probes = {
     /* Its first request may be on the way. Node does the same up to 24, and closes it from 26 on; and Node leaves it
      * open after the answer, until it was idle for keepAliveTimeout */
     'close() with a connection that has not asked yet: it is answered, then closed': {
-        expected: [false, true, true, true],
+        /* (the close() of http.createServer(app) is Node's) */
+        expected: createsServer ? undefined : [false, true, true, true],
         async run() {
             const server = await listening(0, host);
             const fresh = connection(server.address().port);
@@ -680,7 +685,7 @@ const probes = {
         for (const end of ['', 'process.exit(3);', 'server.unref();']) {
             const thread = new Worker(`
                 const { parentPort } = require('worker_threads');
-                const app = require(${JSON.stringify(expressPath)})().get('/', (req, res) => res.send('answer'));
+                const app = ${requireExpress}().get('/', (req, res) => res.send('answer'));
                 const server = app.listen(0, '${host}', () => parentPort.postMessage(server.address().port));
                 parentPort.once('message', () => { ${end} });
             `, { eval: true });
@@ -727,7 +732,7 @@ const probes = {
         for (const end of ['', 'process.exit(3);']) {
             const thread = new Worker(`
                 const { parentPort } = require('worker_threads');
-                const server = require(${JSON.stringify(expressPath)})().listen(0, '${host}', () => parentPort.postMessage(server.address().port));
+                const server = ${requireExpress}().listen(0, '${host}', () => parentPort.postMessage(server.address().port));
                 /* one that echoes, and one that is paused with more written to it than the client takes */
                 server.on('upgrade', (req, socket) => {
                     if (req.url === '/echo') socket.pipe(socket);

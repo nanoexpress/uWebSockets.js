@@ -5,11 +5,17 @@
  *
  *   node tests/express/node-server.js [part of the names of the cases to run]
  *
+ * node:http serves them all, as UWS_NODE_HTTP=1 says. With CREATE_SERVER=1 uWS serves those of http.createServer(app)
+ * (src/express/take-over.js): then BY_UWS tells what is known to be different, the fields of a head may have another order,
+ * and a body that was ended at once may have a Content-Length where node:http sends it in chunks.
+ *
  * Install the reference first: cd tests/express && npm install --ignore-scripts. Differences go to
  * stderr, then one summary line; the exit code is 1 when there was a difference */
 'use strict';
 
 process.env.NODE_ENV = 'test';
+const byUws = process.env.CREATE_SERVER === '1';
+if (!byUws) process.env.UWS_NODE_HTTP = '1';
 
 const assert = require('assert');
 const crypto = require('crypto');
@@ -68,6 +74,20 @@ async function within(promise, what) {
     }
 }
 
+/* The fields of the heads in what was noted, an answer or the bytes of some, in the order of their names; and of bodies in
+ * one chunk the bytes, with their length */
+function comparable(value) {
+    if (Array.isArray(value)) return value.map(comparable);
+    if (typeof value === 'string') {
+        return value.replace(/Transfer-Encoding: chunked\r\n((?:[^\r\n]+\r\n)*)\r\n([0-9a-f]+)\r\n([^]*?)\r\n0\r\n\r\n/g, (all, fields, size, body) => (
+            body.length === Number.parseInt(size, 16) ? `Content-Length: ${body.length}\r\n${fields}\r\n${body}` : all))
+            .replace(/(HTTP\/1\.1 \d{3}[^\r]*\r\n)((?:[^\r\n]+\r\n)+)(?=\r\n)/g, (all, line, fields) => line + fields.split('\r\n').sort().slice(1).join('\r\n') + '\r\n');
+    }
+    if (!Array.isArray(value?.fields)) return value;
+    const isFraming = (field) => /^(?:Transfer-Encoding|Content-Length): /.test(field);
+    return { ...value, fields: value.fields.filter((field) => !isFraming(field)).sort(), framed: value.fields.some(isFraming) };
+}
+
 class Case {
     constructor(express) {
         this.express = express;
@@ -76,7 +96,7 @@ class Case {
     }
 
     note(what, value) {
-        this.transcript.push([what, value]);
+        this.transcript.push([what, byUws ? comparable(value) : value]);
     }
 
     /* Has the server listen; it is closed when the case is over */
@@ -466,7 +486,7 @@ compared['aborts, by the client and by the application'] = async (t) => {
         await sleep(50);
         socket.destroy();
         await recorded;
-        t.note(target, 'the client went away');
+        t.note(`${target} is over`, 'the client went away');
     }
     for (const target of ['/req.destroy', '/req.destroy-error', '/res.destroy', '/res.destroy-begun', '/socket.destroy', '/socket.end', '/answered']) {
         await t.ask(port, target);
@@ -591,7 +611,7 @@ compared['the objects and their prototypes'] = async (t) => {
     delete express.response.everywhere;
     const { end } = http.ServerResponse.prototype;
     app.response.end = function (...args) { this.setHeader('X-End', 'of the application'); return end.apply(this, args); };
-    await t.ask(port, '/patched');
+    await t.ask(port, '/patched', { note: "with an end() that calls node:http's" });
     delete app.response.end;
     await t.ask(port, '/wrapped');
 
@@ -670,6 +690,30 @@ own['loaded on first use only'] = async () => {
     return [['the bridge, after uWS requests and after one of another server', execFileSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: WAIT_MS }).trim(), '0 1']];
 };
 
+/* ---- what is known to be different when uWS serves http.createServer(app), as it serves app.listen() ---- */
+
+const onNode26 = Number.parseInt(process.versions.node, 10) >= 26;
+const BY_UWS = new Map(Object.entries({
+    'a listener for upgrades next to the application: upgrade': 'the constructor of the request is not http.IncomingMessage, which is in its prototype chain',
+    'a listener for upgrades next to the application: no listener: an upgrade is a request': 'the connection stays open after `Connection: Upgrade, close`',
+    'aborts, by the client and by the application: /upload': 'the end of a connection within a body is ECONNRESET on the request, and not an error of the parser on the socket too',
+    ...(onNode26 && {
+        'aborts, by the client and by the application: /req.destroy': 'a request without a body is complete before its handler runs, which Node 26 says after it',
+        'aborts, by the client and by the application: /req.destroy-error': 'the same',
+        'aborts, by the client and by the application: /res.destroy': 'the same',
+        'aborts, by the client and by the application: /socket.destroy': 'the same',
+    }),
+    'one connection: keep-alive, pipelining, HTTP/1.0, Connection: close: pipelined': 'a request after one with `Connection: close` is ignored, where node:http answers 400 in place of all before it',
+    'errors before and after the head was sent: /ended/throw': 'an error after the end of a response leaves the connection open',
+    'errors before and after the head was sent: /ended/next': 'the same',
+    'errors before and after the head was sent: /ended/late': 'the same',
+    'errors before and after the head was sent: handled /ended/throw': 'the same',
+    'the objects and their prototypes: request': 'fields and members of the layer',
+    'the objects and their prototypes: response': 'the same',
+    'the objects and their prototypes: as Express has them': 'the same',
+    "the objects and their prototypes: GET /patched with an end() that calls node:http's": 'http.ServerResponse.prototype.end() writes to a socket of Node',
+}));
+
 /* ---- running them ---- */
 
 function makeFiles() {
@@ -688,8 +732,9 @@ async function main(filter) {
     let differences = 0;
     const check = (name, what, actual, expected) => {
         checks++;
+        const isKnown = byUws && BY_UWS.has(`${name}: ${what}`);
         try {
-            assert.deepStrictEqual(actual, expected);
+            assert[isKnown ? 'notDeepStrictEqual' : 'deepStrictEqual'](actual, expected);
         } catch (err) {
             differences++;
             console.error(`${name}: ${what}\n${err.message.split('\n').slice(1, 30).join('\n')}\n`);

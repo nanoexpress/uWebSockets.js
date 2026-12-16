@@ -3,7 +3,7 @@
 /* What a scenario is given, t:
  *   await t.listen(app, ...args)   app.listen(...args, callback) (args default to port 0), over TLS with --tls
  *                                  (see child.js); the server, t.port.
- *                                  With COMPAT_NODE_HTTP set, a server of node:http instead, as Express's listen makes it
+ *                                  With COMPAT_CREATE_SERVER set, a server of node:http instead, as Express's listen makes it
  *   await t.request(spec)          a request on a new connection, its response (see Connection.send);
  *                                  spec.port, spec.address, spec.timeout (ms, default 3000)
  *   t.connect(port, address)       a connection (to 127.0.0.1 unless address is given; over TLS to a server
@@ -94,7 +94,7 @@ class Toolkit {
             };
             const listenArgs = [...(args.length ? args : [0]), done];
             if (this.listenOverTls) server = this.listenOverTls(app, listenArgs);
-            else if (process.env.COMPAT_NODE_HTTP === undefined) server = app.listen(...listenArgs);
+            else if (process.env.COMPAT_CREATE_SERVER === undefined) server = app.listen(...listenArgs);
             else server = http.createServer(app).once('error', done).listen(...listenArgs);
         });
     }

@@ -12,7 +12,7 @@
 
 const { Duplex } = require('stream');
 const {
-    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
+    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, spelledHeaders, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
 } = require('./http');
 
 /* As the listeners of node:http get it: not a request of the application */
@@ -117,10 +117,11 @@ function writeAfterEnd(chunk, encoding, callback) {
 /* Base: net.Socket or tls.TLSSocket */
 function socketType(Base) {
     class UpgradedSocket extends Duplex {
-        /* Has uWS give the connection, and calls opened(head) when it has. In place of a constructor: called on the socket
-         * the connection had, see http.js, whose fields for the server, the addresses, the timer and the bytes go on */
+        /* Has uWS give the connection, and calls opened(head) when it has, what came behind the body of req, or without one
+         * all that came behind the request. In place of a constructor: called on the socket the connection had, see http.js,
+         * whose fields for the server, the addresses, the timer and the bytes go on */
         _upgrade(uwsRes, req, opened) {
-            const { _connection: connection, server } = this;
+            const { _connection: connection, _serving: server } = this;
             /* as when a request comes: one set before the first goes on, else that of the server is set */
             const timeout = this._idle !== null && this._response === undefined ? this.timeout : server.timeout;
             clearTimeout(this._idle);
@@ -150,7 +151,7 @@ function socketType(Base) {
             /* the request, while its body is read */
             this._incoming = null;
             this._body = null;
-            if (READS_BODY && req.method !== 'CONNECT' && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0)) {
+            if (READS_BODY && req !== null && req.method !== 'CONNECT' && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0)) {
                 req.complete = false;
                 req._bodyFlow = { pause: () => this._raw?.pause(), resume: () => this._raw?.resume() };
                 this._incoming = req;
@@ -276,7 +277,7 @@ function socketType(Base) {
             }
             callback(err);
             /* the server's 'close' comes before that of the last socket */
-            this.server._upgradeClosed();
+            this._serving._upgradeClosed();
             setImmediate(closed, this, Boolean(err));
         }
 
@@ -374,7 +375,9 @@ function upgrade(server, uwsRes, uwsReq, method) {
     release(req);
     req.upgrade = true;
     const event = method === 'CONNECT' ? 'connect' : 'upgrade';
-    if (event === 'upgrade' && !server.shouldUpgradeCallback(req)) return false;
+    /* (a server of node:http has it since Node 22.21 and 24.9) */
+    const { _front: front } = server;
+    if (event === 'upgrade' && !(front.shouldUpgradeCallback ?? server.shouldUpgradeCallback).call(front, req)) return false;
     res._uwsDone = true;
     const connection = uwsReq.getConnection();
     /* shouldUpgradeCallback may have closed it */
@@ -389,11 +392,35 @@ function upgrade(server, uwsRes, uwsReq, method) {
         : Socket ??= socketType(require('net').Socket);
     Object.setPrototypeOf(socket, Type.prototype);
     socket._upgrade(uwsRes, req, (head) => {
-        if (!server.emit(event, req, socket, head)) socket.destroy();
+        if (!front.emit(event, req, socket, head)) socket.destroy();
     });
     server._upgrades++;
     req.socket = socket;
     return true;
 }
 
-module.exports = upgrade;
+/* The connection goes to node:http, which reads it as any stream that a program emits 'connection' with: with a request that
+ * nobody has seen yet, or without one (null) when it has just opened */
+function giveToNode(server, uwsRes, uwsReq) {
+    const socket = socketOn(uwsRes.getConnection(), server);
+    Object.setPrototypeOf(socket, (Socket ??= socketType(require('net').Socket)).prototype);
+    let head = '';
+    if (uwsReq !== null) {
+        head = `${uwsReq.getCaseSensitiveMethod()} ${uwsReq.getFullUrl()} HTTP/1.${uwsReq.isAncient() ? 0 : 1}\r\n`;
+        const fields = spelledHeaders(uwsReq.getHeadersWithCapitals());
+        for (let i = 0; i < fields.length; i += 2) head += `${fields[i]}: ${fields[i + 1]}\r\n`;
+        head += '\r\n';
+    }
+    server._upgrades++;
+    socket._upgrade(uwsRes, null, (rest) => {
+        const { _front: front } = server;
+        /* this one node:http reads when a connection opens, and when this one did it was not set: see fits() in take-over.js */
+        const { maxHeadersCount } = front;
+        front.maxHeadersCount = null;
+        require('http')._connectionListener.call(front, socket);
+        front.maxHeadersCount = maxHeadersCount;
+        socket.push(Buffer.concat([Buffer.from(head, 'latin1'), rest]));
+    });
+}
+
+module.exports = { upgrade, giveToNode };

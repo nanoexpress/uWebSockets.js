@@ -37,6 +37,11 @@ let current = null;
  * or of the app. No abort handler is attached to tell by then, see attachLate() */
 let closedDuring = null;
 
+/* The request and the part of a body that uWS gave a handler last. They are valid while that runs, with the ticks and
+ * microtasks it leaves, and what is answered meanwhile uWS sends when it is over */
+let givenRequest = null;
+let givenPart = null;
+
 /* ---- errors as node:http raises them ---- */
 
 /* The first line of the stack names the code, as with Node's errors: "TypeError [ERR_...]: message" */
@@ -150,7 +155,9 @@ class Socket extends SocketEvents {
         this._connection = connection;
         /* the response in flight: undefined before the first one, null between two. On Bun the one it is made for */
         this._response = undefined;
-        this.server = server;
+        /* the server of the layer, and the one the program has */
+        this._serving = server;
+        this.server = server._front;
         /* true on TLS sockets only, as in Node; Express reads it for req.protocol */
         this.encrypted = server._ssl ? true : undefined;
         this.timeout = server.timeout || undefined;
@@ -204,7 +211,7 @@ class Socket extends SocketEvents {
     /* Our address where uWS does not tell it: the one listened on. Of a wildcard, the loopback address a client on one
      * came from */
     _listenedOn() {
-        const { _host: host, _port: port, _path: path } = this.server;
+        const { _host: host, _port: port, _path: path } = this._serving;
         if (path !== undefined) return {};
         const isAddress = host !== undefined && host !== '::' && host !== '0.0.0.0' && require('net').isIP(host) !== 0;
         const address = isAddress ? host : this.remoteAddress;
@@ -1054,6 +1061,7 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) 
      * and "end" came in a tick after that */
     const req = this;
     res._uws.onData((chunk, isLast) => {
+        givenPart = chunk;
         if (isLast) process.nextTick(deliverTaken, req, body, deliver, a, b);
     });
     return true;
@@ -1309,6 +1317,7 @@ const pushPart = (req, part) => req.push(part);
 /* A part of the body from uWS, and with the last one the trailer fields, if any came. An ArrayBuffer is gone when this
  * returns, so it is copied */
 function onBody(req, chunk, isLast, trailers) {
+    givenPart = chunk;
     const res = req._response;
     if (res._timeout !== null) res._timeout.refresh();
     if (req._awaited !== null) {
@@ -1692,13 +1701,14 @@ const CONNECTION_KEPT = /(?:^|\W)keep-alive(?:$|\W)/i;
 const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
 
 /* Whether the connection closes after the response, as Node decides it: the application said close in
- * Connection or, saying nothing there, the request said close or the answer is 204 or 304 with a chunked
- * Transfer-Encoding. uWS closes a connection whose request said close, and says so, untold. Bun closes it
- * too but says so only when told: the layer tells it where it has read the request's headers already, as
+ * Connection or, saying nothing there, set shouldKeepAlive to false, the request said close or the answer is 204 or
+ * 304 with a chunked Transfer-Encoding. uWS closes a connection whose request said close, and says so, untold. Bun
+ * closes it too but says so only when told: the layer tells it where it has read the request's headers already, as
  * reading them costs where nothing else does (res.write()) */
 function closesConnection(res) {
     const names = res._fieldNames;
     if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection'));
+    if (res._keepAlive !== undefined && !res._keepAlive) return true;
     if (isBun && res.req !== undefined && res.req._headers != null) {
         const asked = res.req._headers.connection;
         if (asked !== undefined && CONNECTION_CLOSE.test(asked)) return true;
@@ -1707,6 +1717,9 @@ function closesConnection(res) {
     const code = res.statusCode;
     return (code === 204 || code === 304) && CHUNKED.test(valueOf(res, 'transfer-encoding'));
 }
+
+/* What the application set shouldKeepAlive to, as NestJS does while it shuts down */
+ServerResponse.prototype._keepAlive = undefined;
 
 /* The same with what the request asks for. To HTTP/1.0 Node keeps the connection only when it was asked to and the
  * application set a Content-Length */
@@ -2058,8 +2071,22 @@ function onWritable(res) {
     return true;
 }
 
+/* make(proto), once for each prototype. So the servers of an application have the same hidden classes for its requests, of
+ * which supertest(app) makes one for each request */
+function perPrototype(make) {
+    const made = new WeakMap();
+    return (proto) => {
+        let type = made.get(proto);
+        if (type === undefined) {
+            type = make(proto);
+            made.set(proto, type);
+        }
+        return type;
+    };
+}
+
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
-function responseType(proto) {
+const responseType = perPrototype((proto) => {
     const noFields = new Fields();
     function Response(uws, server, forHead) {
         this._events = undefined;
@@ -2101,11 +2128,11 @@ function responseType(proto) {
     }
     Response.prototype = proto;
     return Response;
-}
+});
 
 /* The constructor of requests with the prototype given (an application's). All fields, in one order, but body and
  * route: middleware asks whether a body parser ('body' in req) or a route ('route' in req) has set them */
-function requestType(proto) {
+const requestType = perPrototype((proto) => {
     function Request(uwsReq, res, method, url) {
         this._events = undefined;
         this._eventsCount = 0;
@@ -2139,7 +2166,7 @@ function requestType(proto) {
     }
     Request.prototype = proto;
     return Request;
-}
+});
 
 ServerResponse.prototype._hasBody = function _hasBody() {
     const code = this.statusCode;
@@ -2277,6 +2304,8 @@ function linkNodeHttp() {
     if (linked) return;
     linked = true;
     const http = require('http');
+    /* what a handler has answered before it calls process.exit() is sent, as node:http has sent it by then */
+    process.on('exit', () => givenConnection()?.close());
     Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
     Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
     makeFast(http.IncomingMessage.prototype);
@@ -2300,6 +2329,8 @@ function linkNodeHttp() {
 }
 
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
+    /* NestJS takes it from app.response, to call it on every response: also on one of node:http, see node-http.js */
+    if (this._uws === undefined) return require('http').ServerResponse.prototype.writeHead.apply(this, arguments);
     if (this._headerSent) throw headersSentError('write');
     const code = statusCode | 0;
     if (code < 100 || code > 999) {
@@ -2541,16 +2572,17 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
  * them for those of somebody who wants to see the body */
 const plain = { writeHead: ServerResponse.prototype.writeHead, write: ServerResponse.prototype.write, end: ServerResponse.prototype.end };
 
+/* (_encoder is undefined on a response of node:http under Bun, where the layer's constructor never ran) */
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
-    return this._encoder === null ? plain.writeHead.call(this, statusCode, reason, headers) : this._encoder.writeHead(statusCode, reason, headers);
+    return this._encoder == null ? plain.writeHead.call(this, statusCode, reason, headers) : this._encoder.writeHead(statusCode, reason, headers);
 };
 
 ServerResponse.prototype.write = function write(chunk, encoding, callback) {
-    return this._encoder === null ? plain.write.call(this, chunk, encoding, callback) : this._encoder.write(chunk, encoding, callback);
+    return this._encoder == null ? plain.write.call(this, chunk, encoding, callback) : this._encoder.write(chunk, encoding, callback);
 };
 
 ServerResponse.prototype.end = function end(chunk, encoding, callback) {
-    return this._encoder === null ? plain.end.call(this, chunk, encoding, callback) : this._encoder.end(chunk, encoding, callback);
+    return this._encoder == null ? plain.end.call(this, chunk, encoding, callback) : this._encoder.end(chunk, encoding, callback);
 };
 
 /* end() with a part of the body still to go: onWritable() ends it. 'prefinish' is emitted now, as Node's end() emits it.
@@ -2827,11 +2859,12 @@ Object.defineProperties(ServerResponse.prototype, {
     shouldKeepAlive: {
         configurable: true,
         get() {
+            if (this._keepAlive !== undefined) return this._keepAlive;
             const connection = this.req === undefined ? undefined : this.req.headers.connection;
             return typeof connection !== 'string' || !CONNECTION_CLOSE.test(connection);
         },
         set(value) {
-            ownProperty(this, 'shouldKeepAlive', value);
+            this._keepAlive = value;
         },
     },
     socket: {
@@ -2930,8 +2963,28 @@ function releaseRest(req, res, uwsReq) {
     if (res !== null) finish(res);
 }
 
-function setCurrent(res) {
+/* At the begin of a handler the response and the request of uWS, at its end null */
+function setCurrent(res, uwsReq) {
     current = res;
+    if (res !== null) givenRequest = uwsReq;
+}
+
+/* The connection of the request whose handler is running, or what it left, undefined when none is */
+function givenConnection() {
+    try {
+        return givenRequest?.getConnection();
+    } catch {
+        /* uWS has taken the request back */
+        return undefined;
+    }
+}
+
+/* Calls close, which closes connections of a server. When it may be the handler of one that wants it, then as soon as
+ * that is over: a connection that closes before loses the answer it was given */
+function closeWhenSent(close) {
+    const isAnswered = current !== null ? current._uwsDone : givenConnection() !== undefined || givenPart?.detached === false;
+    if (isAnswered) setImmediate(close);
+    else close();
 }
 
 function noteClose() {
@@ -2957,11 +3010,14 @@ module.exports = {
     release,
     readOn,
     setCurrent,
+    closeWhenSent,
     setIdleTimeout,
     seconds,
     keepAlive,
     socketOn,
+    spelledHeaders,
     assignConnection,
+    Socket,
     noteClose,
     linkNodeHttp,
     endTagged,

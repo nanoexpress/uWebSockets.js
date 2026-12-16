@@ -2,13 +2,15 @@
  * which is the Express of dist/express next to uWS), served by uWS. Run it with the engine to test:
  * node tests/express/run.js, or bun tests/express/run.js.
  *
- *   run.js [filter] [--grep <pattern>] [--out <file>] [--jobs <n>] [--node-http] [--no-addon]
+ *   run.js [filter] [--grep <pattern>] [--out <file>] [--jobs <n>] [--node-http] [--bridge] [--no-addon]
  *     filter       only the test files whose path (as test/app.use.js, test/acceptance/auth.js) contains it
  *     --grep       only the tests whose full title matches the pattern (mocha --grep)
  *     --out        where the failing tests go, one per line with the first line of their error
  *                  (default failures-<engine>.txt next to the checkout), for comparing runs
  *     --node-http  supertest as it is: it wraps the application in http.createServer, as with Express,
- *                  and the layer serves the requests of node:http (src/express/node-http.js)
+ *                  and uWS serves that server (src/express/take-over.js)
+ *     --bridge     the same with UWS_NODE_HTTP=1: node:http serves, and the layer the requests of node:http
+ *                  (src/express/node-http.js)
  *     --no-addon   no .node file loads, as on a system without a binary of the package: its Express serves
  *                  with node:http, app.listen() as Express's (src/index.js); supertest as with --node-http
  *
@@ -22,7 +24,7 @@
  * Only module resolution is adapted: express as the tests and the examples require it (the package and
  * lib/express.js) resolves to this package, as when a package manager overrides express with it, and
  * lib/utils.js (for its list of methods, and its helpers) to that of the layer. supertest is given the
- * layer's server instead of wrapping the application in http.createServer, unless --node-http or --no-addon.
+ * layer's server instead of wrapping the application in http.createServer, unless --node-http, --bridge or --no-addon.
  * Each test file runs in a process of its own */
 const fs = require('fs');
 const os = require('os');
@@ -42,7 +44,7 @@ const FILE_TIMEOUT_MS = 120000;
 const engine = process.versions.bun ? `bun${process.versions.bun.split('.')[0]}` : `node${process.versions.node.split('.')[0]}`;
 
 function options(argv) {
-    const result = { filter: '', grep: undefined, out: path.join(SCRATCH, `failures-${engine}.txt`), jobs: 4, child: undefined, nodeHttp: false, noAddon: false };
+    const result = { filter: '', grep: undefined, out: path.join(SCRATCH, `failures-${engine}.txt`), jobs: 4, child: undefined, nodeHttp: false, bridge: false, noAddon: false };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--grep') result.grep = argv[++i];
@@ -50,6 +52,7 @@ function options(argv) {
         else if (arg === '--jobs') result.jobs = Number(argv[++i]);
         else if (arg === '--child') result.child = argv[++i];
         else if (arg === '--node-http') result.nodeHttp = true;
+        else if (arg === '--bridge') result.nodeHttp = result.bridge = true;
         else if (arg === '--no-addon') result.noAddon = true;
         else result.filter = arg;
     }
@@ -104,6 +107,7 @@ function runFile(file, opts, folder) {
         if (opts.noAddon) args.push('--no-addon');
         /* what the tests, the examples and the layer require by name (view engines) is found where the suite's modules are */
         const env = { ...process.env, NODE_PATH: [path.join(HERE, 'node_modules'), process.env.NODE_PATH].filter(Boolean).join(path.delimiter) };
+        if (opts.bridge) env.UWS_NODE_HTTP = '1';
         const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
         let output = '';
         child.stdout.on('data', (d) => { output += d; });
