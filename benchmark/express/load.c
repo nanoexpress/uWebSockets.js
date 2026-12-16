@@ -1,6 +1,6 @@
 /* The load generator of the Express benchmark, on uSockets: keep-alive connections, each with one request in
  * flight (no pipelining). A response is complete when its body is (Content-Length, chunked, or none for 204 and
- * 304), and only then does that connection send the request again.
+ * 304, and after a HEAD request), and only then does that connection send the request again.
  *
  *   load <connections> <host> <port> <request file> <expected status> <warm-up ms> <window ms> <server pid> <cpus>
  *
@@ -237,7 +237,7 @@ static int parse_head(struct connection *c, const char *head, int length) {
         }
         line = eol + 1;
     }
-    if (c->status == 204 || c->status == 304) {
+    if (c->status == 204 || c->status == 304 || !memcmp(request, "HEAD ", 5)) {
         complete(c);
     } else if (chunked) {
         c->state = CHUNK_SIZE;
