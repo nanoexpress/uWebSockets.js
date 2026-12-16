@@ -116,6 +116,14 @@ const CASES = [
     ['express.validate(), a body that fails', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":-1}', status: 400 },
         (e, app) => app.use(e.json()).post('/', e.validate ? e.validate({ body: USER }) : (req, res, next) => next(Object.assign(new Error('age'), { status: 400 })), json((req) => ({ name: req.body.name })))
             .use((err, req, res, next) => res.status(err.status).json({ error: err.message }))],
+    ['express.compression(), a body in one piece', { path: '/', headers: { 'Accept-Encoding': 'gzip, deflate, br' } },
+        (e, app) => app.use((e.compression ?? require('compression'))()).get('/', json(() => ({ id: 1, text: 'compressed '.repeat(150) })))],
+    ['express.compression(), a longer body, on libuv\'s pool', { path: '/', headers: { 'Accept-Encoding': 'gzip' } },
+        (e, app) => app.use((e.compression ?? require('compression'))()).get('/', json(() => ({ id: 1, text: 'compressed '.repeat(1000) })))],
+    ['express.compression(), a body in parts', { path: '/', headers: { 'Accept-Encoding': 'gzip' } },
+        (e, app) => app.use((e.compression ?? require('compression'))()).get('/', (req, res) => { res.type('text').write('one '.repeat(500)); res.end('two'); })],
+    ['express.compression(), not asked for, behind morgan', { path: '/' },
+        (e, app) => app.use(require('morgan')('tiny', { stream: { write() {} } }), (e.compression ?? require('compression'))()).get('/', json(() => ({ id: 1, text: 'as it is '.repeat(150) })))],
     ['express.fastETag', { path: '/' }, (e, app) => app.set('etag', e.fastETag ?? 'weak').get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
     /* a key of one character is the same string to V8 wherever it comes from: the parser of node needs two to miss */
     ['one query key of several characters, simple parser', { path: '/?name=express' }, (e, app) => app.get('/', json((req) => req.query))],

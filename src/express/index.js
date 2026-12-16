@@ -36,11 +36,12 @@ module.exports.response = response;
 module.exports.Route = Router.Route;
 module.exports.Router = Router;
 
-/* the body parsers, express.static and express.validate, which Express does not have, are loaded when first read */
-for (const name of ['json', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+/* the body parsers, express.static, and express.compression and express.validate, which Express does not have, are loaded
+ * when first read */
+for (const name of ['compression', 'json', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
     Object.defineProperty(module.exports, name, {
         configurable: true,
         enumerable: true,
-        get: () => (name === 'static' ? require('./lib/serve-static') : name === 'validate' ? require('./lib/validate') : require('./lib/body-parser')[name]),
+        get: () => (name === 'static' ? require('./lib/serve-static') : name === 'compression' || name === 'validate' ? require(`./lib/${name}`) : require('./lib/body-parser')[name]),
     });
 }

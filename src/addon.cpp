@@ -41,6 +41,7 @@ using namespace v8;
 #include "Multipart.h"
 #include "Json.h"
 #include "FileReader.h"
+#include "Compressor.h"
 #include "ProcessorCheck.h"
 
 /* This function is somewhat of a simplifying wrapper that does not follow the C++ library.
@@ -607,6 +608,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "json", NewStringType::kNormal).ToLocalChecked(), Json::init(isolate)).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "etag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_etag)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "readFile", NewStringType::kNormal).ToLocalChecked(), FileReader::init(isolate)).ToChecked();
+    /* For express.compression(), not part of the API */
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();

@@ -630,6 +630,24 @@ function lowerHeaders(req) {
     return req._uwsReq === null ? splitHeaders(req) : readHeaders(req, req._uwsReq);
 }
 
+/* One field, as req.headers has it, whose values are joined with ", ": from the string of keepHeaders when nobody read the
+ * headers yet, as reading them takes ten times as long */
+function fieldOf(req, name) {
+    if (isBun || req._uwsReq === undefined || req._headers !== null || req._rawHeaders !== null || req._lowerHeaders !== null) return req.headers[name];
+    if (req._joinedHeaders === null) keepHeaders(req, req._uwsReq);
+    const joined = req._joinedHeaders;
+    let value;
+    for (let start = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x7f) << 8), end; start < joined.length; start = end + 1) {
+        const middle = joined.indexOf('\0', start);
+        end = joined.indexOf('\0', middle + 1);
+        if (end === -1) end = joined.length;
+        if (middle - start !== name.length || !joined.startsWith(name, start)) continue;
+        const item = joined.slice(middle + 1, end);
+        value = value === undefined ? item : value + ', ' + item;
+    }
+    return value;
+}
+
 /* The same with the keys as they came */
 function spelledHeaders(list) {
     const spelled = list.slice(0, list.length & ~1);
@@ -1484,7 +1502,7 @@ function sendsTagged(res) {
     const code = res.statusCode;
     if (uws === undefined || res._aborted || res._uwsDone) return false;
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
-        || res.setHeader !== ServerResponse.prototype.setHeader) return false;
+        || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
     if (res._headers !== null && (res._headers['transfer-encoding'] !== undefined || res._headers.trailer !== undefined)) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
@@ -1507,6 +1525,10 @@ function sendsTagged(res) {
 /* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
 function endTagged(res, chunk, encoding, weak, fast) {
     if (!sendsTagged(res) || isKept(chunk)) return false;
+    if (res._encoder !== null && res._encoder.tags(chunk, weak, fast)) {
+        res.end(chunk, encoding);
+        return true;
+    }
     tagging = fast ? FAST_TAG : weak ? WEAK_TAG : STRONG_TAG;
     try {
         res.end(chunk, encoding);
@@ -1681,6 +1703,8 @@ function responseType(proto) {
         this._headerText = null;
         /* the head in UTF-8, as Node writes it then; undefined until Node would have decided */
         this._utf8Head = undefined;
+        /* what express.compression() put in front of writeHead(), write() and end() */
+        this._encoder = null;
     }
     Response.prototype = proto;
     return Response;
@@ -2154,6 +2178,23 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     return this;
 };
 
+/* The methods above as they are, for the encoder of express.compression() (lib/compression.js). On a response that has
+ * one, its methods come first: so they need not be set on the response, where res.send() and res.sendFile() would take
+ * them for those of somebody who wants to see the body */
+const plain = { writeHead: ServerResponse.prototype.writeHead, write: ServerResponse.prototype.write, end: ServerResponse.prototype.end };
+
+ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
+    return this._encoder === null ? plain.writeHead.call(this, statusCode, reason, headers) : this._encoder.writeHead(statusCode, reason, headers);
+};
+
+ServerResponse.prototype.write = function write(chunk, encoding, callback) {
+    return this._encoder === null ? plain.write.call(this, chunk, encoding, callback) : this._encoder.write(chunk, encoding, callback);
+};
+
+ServerResponse.prototype.end = function end(chunk, encoding, callback) {
+    return this._encoder === null ? plain.end.call(this, chunk, encoding, callback) : this._encoder.end(chunk, encoding, callback);
+};
+
 /* end() with a part of the body still to go: onWritable() ends it. 'prefinish' is emitted now, as Node's end() emits it.
  * When the client leaves before that, there is no 'finish', but the callback of end() is told, see aborted() */
 function endLater(res, callback) {
@@ -2182,7 +2223,7 @@ function endHeld(res) {
     res._heldEnd = res._ended = false;
     tagging = tag;
     try {
-        scope.runInAsyncScope(ServerResponse.prototype.end, res, chunk, encoding);
+        scope.runInAsyncScope(plain.end, res, chunk, encoding);
     } finally {
         tagging = NOT_TAGGING;
     }
@@ -2199,6 +2240,7 @@ ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, se
     if (uws.respondWithFile === undefined || process.platform === 'win32'
         || (isBun && (this._timeout !== null || (this.req !== undefined && !this.req.complete)))
         || this.write !== ServerResponse.prototype.write || this.end !== ServerResponse.prototype.end || this.listenerCount('pipe') !== 0
+        || (this._encoder !== null && !this._encoder.passes())
         || this._uwsDone || !this._hasBody() || streamLength(this) !== length) return false;
     if (this.writeHead !== ServerResponse.prototype.writeHead) {
         /* on-headers calls its listeners once: for the head of the error, when the file cannot be read */
@@ -2566,4 +2608,6 @@ module.exports = {
     noteClose,
     linkNodeHttp,
     endTagged,
+    fieldOf,
+    plain,
 };

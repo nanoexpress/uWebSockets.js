@@ -1637,6 +1637,40 @@ export interface UrlencodedOptions extends BodyParserOptions {
     interpretNumericEntities?: boolean | undefined;
 }
 
+/** What zlib.createBrotliCompress() and zlib.createZstdCompress() take. */
+export interface CodecOptions {
+    /** By the number of the parameter, as zlib.constants.BROTLI_PARAM_QUALITY. */
+    params?: { [parameter: number]: number | boolean } | undefined;
+    chunkSize?: number | undefined;
+    flush?: number | undefined;
+    finishFlush?: number | undefined;
+}
+
+/** The options of express.compression(): those of the npm package compression, and zstd. */
+export interface CompressionOptions {
+    /** Whether a response may be compressed, asked when its head goes out. Default express.compression.filter. */
+    filter?: ((req: core.Request, res: core.Response) => boolean) | undefined;
+    /** The shortest body to compress, in bytes or as "1kb" (the default). One whose length is not known when the head
+     * goes out is compressed, however short it is. */
+    threshold?: number | string | undefined;
+    /** The encoding for a request without Accept-Encoding: "gzip", "deflate" or "br". Default "identity", not compressed. */
+    enforceEncoding?: string | undefined;
+    /** For br. The quality is 4 where params does not say. */
+    brotli?: CodecOptions | undefined;
+    /** Answers in zstd, ahead of br and gzip, a client that accepts it as much: true, or the options for it (the level is 3
+     * where params does not say). Default false, as the npm package compression does not know it. Node.js has zstd from 22.15
+     * on, before that the option does nothing. */
+    zstd?: boolean | CodecOptions | undefined;
+    /** For gzip and deflate: from 1, the fastest, to 9, the smallest. Default -1, which is 6. */
+    level?: number | undefined;
+    memLevel?: number | undefined;
+    strategy?: number | undefined;
+    windowBits?: number | undefined;
+    chunkSize?: number | undefined;
+    flush?: number | undefined;
+    finishFlush?: number | undefined;
+}
+
 /** What express.validate() checks of a request. */
 export interface ValidateSchemas {
     /** The JSON Schema of req.body, as json.compile() takes it. */
@@ -1715,6 +1749,21 @@ export function urlencoded(options?: UrlencodedOptions): RequestHandler;
  * accessor on the prototype of the requests, not a property of each request.
  */
 export function validate(schemas: ValidateSchemas): RequestHandler;
+/**
+ * A middleware that compresses responses, in place of the npm package compression: with the same options it compresses the
+ * same ones, with the same encoding (br, gzip or deflate). Express does not have it.
+ *
+ *     app.use(express.compression());
+ *
+ * A body that is given whole, as res.send() and res.json() give it, is compressed in one call and sent with its
+ * Content-Length: up to 4 kB at once (2 kB with br), up to 1 MB on the thread pool of Node.js. A longer one, and one that is
+ * written in parts or piped, goes through a stream of node:zlib, as all do with the package.
+ */
+export function compression(options?: CompressionOptions): RequestHandler;
+export namespace compression {
+    /** Whether the Content-Type of the response is one that compresses: the filter there is without the option. */
+    function filter(req: core.Request, res: core.Response): boolean;
+}
 /** Serves the files under root. */
 export var static: (root: string, options?: ServeStaticOptions) => RequestHandler;
 
@@ -1862,6 +1911,8 @@ export namespace core {
         app: Application;
         /** Adds a value to a header. */
         append(field: string, value?: string[] | string): this;
+        /** Behind express.compression(), and only there: sends what was written so far, as a server-sent event needs it. */
+        flush(): void;
         req: Request;
     }
 

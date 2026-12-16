@@ -142,3 +142,26 @@ app.post('/users', express.validate({ body: userSchema }), (req, res) => res.jso
   from Express.
 
 How both work, what a schema may have in it, and the measurements: [json.md](../benchmark/optimizations/json.md).
+
+## Beyond Express: compression
+
+`express.compression()` goes where an application has `compression()` of the npm package, with the options, the filter
+and the `res.flush()` of that package:
+
+```js
+app.use(express.compression());   // was: app.use(compression())
+```
+
+It compresses the responses that `compression` 1.8 compresses, with the same encoding and the same headers. The package
+makes a stream of node:zlib for each of them. Here a body that is given whole, as by `res.send()` and `res.json()`, is
+compressed in one call: a request that is answered with 1.6 kB of JSON takes 62 µs of CPU with `gzip` and 83 µs with
+`br`, where it takes 335 and 435 µs with the package on this server.
+
+- A body below 4 kB (with `br` 2 kB) is compressed on the event loop, in at most 0.1 ms, a longer one on a thread. One
+  from 1 MiB on, and one that is written in parts, piped or flushed, goes through a stream, as with the package.
+- A body compressed in one call has a `Content-Length`. The package sends it chunked.
+- `express.compression({ zstd: true })` answers with `zstd` where the client accepts it, which the package does not
+  know: about as small as `gzip`, for 240 µs instead of 429 for 16 kB. Node.js has it from 22.15.
+- On Bun all of it goes through node:zlib: that request takes 115 µs with `gzip`, and 267 µs with the package.
+
+What else differs, and the measurements: [express-compression.md](../benchmark/optimizations/express-compression.md).
