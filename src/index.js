@@ -146,6 +146,22 @@ for (const name of ['application', 'request', 'response', 'Route', 'Router', 'co
   });
 }
 
+/* uWS.sqlite is the module `bun:sqlite`: on Bun itself, on Node.js from a package that has SQLite and that only those
+ * install who use it. Not enumerable, so that nothing that lists the exports (esm.js) loads it */
+const SQLITE_PACKAGE = '@nanoexpress/sqlite';
+Object.defineProperty(module.exports, 'sqlite', {
+  configurable: true,
+  get() {
+    try {
+      return require(process.versions.bun ? 'bun:sqlite' : SQLITE_PACKAGE);
+    } catch (error) {
+      /* Any other error is of the package itself */
+      if (error.code !== 'MODULE_NOT_FOUND' || !error.message.includes(`'${SQLITE_PACKAGE}'`)) throw error;
+      throw new Error(`uWS.sqlite needs the package ${SQLITE_PACKAGE}, which is not installed: npm install ${SQLITE_PACKAGE}`, { cause: error });
+    }
+  },
+});
+
 const MAX_U8 = Math.pow(2, 8) - 1;
 const MAX_U16 = Math.pow(2, 16) - 1;
 const textEncoder = new TextEncoder();

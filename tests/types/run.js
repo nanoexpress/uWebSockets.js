@@ -130,6 +130,10 @@ function makeTree(tree) {
         standIn(modules, 'express');
         standIn(modules, 'uWebSockets.js');
     }
+    /* uWS.sqlite has its types from this package, which is installed here and not in bare */
+    if (tree === 'package') {
+        for (const file of ['package.json', 'index.d.ts', 'index.d.mts']) write(path.join(modules, '@nanoexpress', 'sqlite', file), fs.readFileSync(path.join(ROOT, 'sqlite', file), 'utf8'));
+    }
 }
 
 function corpusFiles(dirs, leaveOut) {

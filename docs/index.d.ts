@@ -1229,6 +1229,11 @@ export namespace EnvironmentVariables {
     const UWS_HTTP_MAX_HEADERS_COUNT: string | undefined;
 }
 
+/** SQLite with the API of `bun:sqlite`: on Bun that module itself, on Node.js the package `@nanoexpress/sqlite`, which is
+ * installed beside this one. It is loaded when it is first read, and without the package that throws. */
+// @ts-ignore: an error where that package is not installed; then this is any
+export const sqlite: typeof import('@nanoexpress/sqlite');
+
 /* ---- Express ----
  * The package is Express 5 as well: express() makes an application, which app.listen() serves on uWS, and the
  * exports of Express are next to those of uWS. The declarations are those of @types/express 5, by the same names

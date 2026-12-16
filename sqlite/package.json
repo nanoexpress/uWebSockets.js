@@ -1,0 +1,34 @@
+{
+  "name": "@nanoexpress/sqlite",
+  "version": "0.1.0",
+  "description": "The API of bun:sqlite for Node.js, with SQLite inside",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "require": {
+        "types": "./index.d.ts",
+        "default": "./index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "index.d.mts",
+    "index.d.ts",
+    "index.js",
+    "index.mjs",
+    "lib"
+  ],
+  "engines": {
+    "node": "22 || 24 || 26",
+    "bun": ">=1.2"
+  }
+}

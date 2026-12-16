@@ -101,6 +101,41 @@ void prepare_simdjson() {
     run("curl -fL https://raw.githubusercontent.com/simdjson/simdjson/" SIMDJSON_COMMIT "/singleheader/simdjson.cpp -o targets/simdjson.cpp");
 }
 
+/* SQLite for the package in sqlite/, pinned by commit. It is 3.54.1, the release that Node.js 22, 24 and 26 have, as Bun
+ * 1.4.5 compiles it: its parser is generated for UPDATE and DELETE with a LIMIT, which that of the release and the copy
+ * of Node.js are not. No option of the compiler adds them */
+#define SQLITE_COMMIT "a7733435cf40429e3b35c36072769df2052b80f1"
+
+/* The options of Bun, so that SQL written for it runs. And no mutex for a connection, which one thread uses */
+#define SQLITE_FLAGS \
+    " -DSQLITE_ENABLE_COLUMN_METADATA" \
+    " -DSQLITE_ENABLE_DBSTAT_VTAB" \
+    " -DSQLITE_ENABLE_FTS3" \
+    " -DSQLITE_ENABLE_FTS3_PARENTHESIS" \
+    " -DSQLITE_ENABLE_FTS5" \
+    " -DSQLITE_ENABLE_GEOPOLY" \
+    " -DSQLITE_ENABLE_MATH_FUNCTIONS" \
+    " -DSQLITE_ENABLE_PERCENTILE" \
+    " -DSQLITE_ENABLE_PREUPDATE_HOOK" \
+    " -DSQLITE_ENABLE_RBU" \
+    " -DSQLITE_ENABLE_RTREE" \
+    " -DSQLITE_ENABLE_SESSION" \
+    " -DSQLITE_ENABLE_UPDATE_DELETE_LIMIT" \
+    " -DSQLITE_MAX_VARIABLE_NUMBER=250000" \
+    " -DSQLITE_DEFAULT_MEMSTATUS=0" \
+    " -DSQLITE_THREADSAFE=2"
+
+/* Downloads SQLite unless it is there */
+void prepare_sqlite() {
+    FILE *f = fopen("targets/sqlite3.c", "r");
+    if (f) {
+        fclose(f);
+        return;
+    }
+    run("curl -fL https://raw.githubusercontent.com/oven-sh/bun/" SQLITE_COMMIT "/src/jsc/bindings/sqlite/sqlite3_local.h -o targets/sqlite3.h");
+    run("curl -fL https://raw.githubusercontent.com/oven-sh/bun/" SQLITE_COMMIT "/src/jsc/bindings/sqlite/sqlite3.c -o targets/sqlite3.c");
+}
+
 void build_lsquic(const char *arch) {
 #ifndef IS_WINDOWS
     /* Build for arm64 and x64 for macOS */
@@ -214,10 +249,52 @@ void build_windows(char *compiler, char *cpp_compiler, char *cpp_linker, char *o
     }
 }
 
-int main() {
+/* The addon of the package in sqlite/, for the processors that the main one is for (see build()). Its object files stay in
+ * targets: the main addon is linked from all that are here */
+void build_sqlite(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
+#ifdef IS_WINDOWS
+    const char *opt_flags = " -O3", *link_flags = " -O3", *march = "", *level = "";
+    run("mkdir sqlite\\dist");
+#else
+    const char *opt_flags = OPT_FLAGS " -fPIC", *link_flags = LINK_FLAGS " -pthread", *march = arch == X64 ? " -march=x86-64-v3" : "";
+#ifdef IS_LINUX
+    const char *level = arch == X64 ? " -Wl,-z,x86-64-v3" : "";
+#else
+    const char *level = "";
+#endif
+    run("mkdir -p sqlite/dist");
+#endif
+
+    /* SQLite once for the architecture. Hidden: Node.js exports the symbols of an SQLite of its own */
+    run("%s%s" SQLITE_FLAGS "%s -c -fvisibility=hidden -Itargets sqlite/src/sqlite.c -o targets/sqlite.o", compiler, opt_flags, march);
+
+    for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
+        run("%s%s%s -c -std=c++20 -fvisibility=hidden -Itargets -Itargets/node-%s/include/node sqlite/src/addon.cpp -o targets/sqlite_addon.o", cpp_compiler, opt_flags, march, versions[i].name);
+#ifdef IS_WINDOWS
+        run("%s%s targets/sqlite_addon.o targets/sqlite.o targets/node-%s/node.lib -shared -o sqlite/dist/sqlite_%s_%s_%s.node", cpp_compiler, link_flags, versions[i].name, os, arch, versions[i].abi);
+#else
+        run("%s%s targets/sqlite_addon.o targets/sqlite.o -shared%s %s -o sqlite/dist/sqlite_%s_%s" LIBC "_%s.node", cpp_compiler, link_flags, level, cpp_linker, os, arch, versions[i].abi);
+#endif
+    }
+}
+
+int main(int argc, char **argv) {
+#ifdef IS_WINDOWS
+    void (*build_addon)(char *, char *, char *, char *, const char *) = build_windows;
+#else
+    void (*build_addon)(char *, char *, char *, char *, const char *) = build;
+#endif
+    /* With the argument "sqlite" the addon of the package in sqlite/ and nothing else */
+    int is_sqlite = argc > 1 && !strcmp(argv[1], "sqlite");
+
     printf("[Preparing]\n");
     prepare();
-    prepare_simdjson();
+    if (is_sqlite) {
+        prepare_sqlite();
+        build_addon = build_sqlite;
+    } else {
+        prepare_simdjson();
+    }
     printf("\n[Building]\n");
     
     const char *arch = X64;
@@ -228,22 +305,24 @@ int main() {
     arch = ARM64;
 #endif
 
+    if (!is_sqlite) {
 #ifdef IS_MACOS
-    /* If we are macOS, build both arm64 and x64 */
-    build_boringssl(X64);
-    build_boringssl(ARM64);
-    build_lsquic(X64);
-    build_lsquic(ARM64);
+        /* If we are macOS, build both arm64 and x64 */
+        build_boringssl(X64);
+        build_boringssl(ARM64);
+        build_lsquic(X64);
+        build_lsquic(ARM64);
 #else
-    /* For other platforms we simply compile the host */
-    build_boringssl(arch);
-    build_lsquic(arch);
+        /* For other platforms we simply compile the host */
+        build_boringssl(arch);
+        build_lsquic(arch);
 #endif
+    }
 
 
 #ifdef IS_WINDOWS
     /* We can use clang, but we currently do use cl.exe still */
-    build_windows("clang -fms-runtime-lib=static",
+    build_addon("clang -fms-runtime-lib=static",
           "clang++ -fms-runtime-lib=static",
           "",
           OS,
@@ -252,14 +331,14 @@ int main() {
 #ifdef IS_MACOS
 
     /* Apple special case */
-    build("clang -target x86_64-apple-macos12",
+    build_addon("clang -target x86_64-apple-macos12",
           "clang++ -stdlib=libc++ -target x86_64-apple-macos12",
           "-undefined dynamic_lookup" MACOS_LINK_EXTRAS,
           OS,
           X64);
 
     /* Try and build for arm64 macOS 12 */
-    build("clang -target arm64-apple-macos12",
+    build_addon("clang -target arm64-apple-macos12",
           "clang++ -stdlib=libc++ -target arm64-apple-macos12",
           "-undefined dynamic_lookup" MACOS_LINK_EXTRAS,
           OS,
@@ -269,10 +348,10 @@ int main() {
     /* Linux does not cross-compile but picks whatever arch the host is on (we run on both x64 and ARM64). On musl
      * (Alpine) the clang of the release, as 3.25 packages none of version 18 */
 #ifdef __GLIBC__
-    build("clang-18",
+    build_addon("clang-18",
           "clang++-18",
 #else
-    build("clang",
+    build_addon("clang",
           "clang++",
 #endif
           LINUX_LINK_EXTRAS,
@@ -281,5 +360,5 @@ int main() {
 #endif
 #endif
 
-    copy_files();
+    if (!is_sqlite) copy_files();
 }

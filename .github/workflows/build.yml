@@ -29,7 +29,7 @@ jobs:
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node sqlite.js && cd ..
           ls dist
           git fetch origin binaries:binaries
           git checkout binaries
@@ -53,6 +53,35 @@ jobs:
           # this job's version of a file both changed, like source_commit
           git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
           git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries
+  # The package in sqlite/, on its own so that it never holds up the binaries above. Nothing is published: the binaries
+  # are kept with the run
+  sqlite:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - name: Setup Windows
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          toolset: "14.44"
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build
+        run: ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }} sqlite_addon
+      - name: Test
+        run: node --expose-gc sqlite/tests/lifetimes.js && node sqlite/tests/worker.js && node sqlite/tests/esm.mjs
+      - name: Keep the binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-${{ matrix.os }}
+          path: sqlite/dist
   # musl libc (Alpine): binaries of their own (uws_linux_<arch>_musl_<abi>.node), built by Alpine's own toolchain
   # in a container as build.c does on Ubuntu (gcc and CMake for BoringSSL and lsquic, clang with LTO for the addon,
   # libstdc++ and libgcc linked statically); see benchmark/optimizations/portability.md. Only run steps: the
@@ -78,7 +107,7 @@ jobs:
           cd uWebSockets.js
           make
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node sqlite.js && cd ..
           git fetch origin binaries:binaries
           git checkout binaries
           cp dist/*_musl_*.node .
