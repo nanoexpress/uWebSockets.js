@@ -136,9 +136,10 @@ closes just that one, as with WebSockets in pairs, moved it into the list of the
 to its end. Of 20 connections in pairs `app.close()` closed 2. Now the first one left is closed until none is. The queue
 is gone through from its beginning after each close, for the same reason.
 
-Not changed: `getConnections()`, `closeIdleConnections()` and `closeAllConnections()` of the addon (`src/AppWrapper.h`) go
-through the list of the context by themselves, and do not see that queue. At the same moment as above the first says 10
-of 64, and after the last 54 are served.
+`getConnections()` and `closeAllConnections()` of the addon (`src/AppWrapper.h`) went through the list of the context by
+themselves, and did not see that queue: at the same moment as above the first said 10 of 64. Now it counts the
+connections of the queue too, and `closeAllConnections()` closes those of its own app there, from the beginning of the
+queue after each close. `closeIdleConnections()` leaves them: a connection whose handshake waits has sent no request yet.
 
 ## The workarounds in `uWebSockets/src`
 

@@ -1076,7 +1076,9 @@ void uWS_App_close(const FunctionCallbackInfo<Value> &args) {
 }
 
 /* The HTTP connections of an app: how many there are, after closing none, the idle ones or all of them. With a port
- * only those accepted on it. WebSockets are in contexts of their own, and stay */
+ * only those accepted on it. WebSockets are in contexts of their own, and stay. A connection whose TLS handshake waits
+ * for its turn is in a queue of the loop, not in the list of its context: it counts, and goes with all of them, but
+ * it is not idle, as no request of it was served yet */
 enum Closing { CLOSE_NONE, CLOSE_IDLE, CLOSE_ALL };
 
 template <typename APP, Closing CLOSING>
@@ -1107,6 +1109,15 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
             }
         }
         context->iterator = isSweeping ? context->head_sockets : nullptr;
+        /* Those in the queue, from its beginning after each: what closing one calls may close any other */
+        for (us_socket_t *s = context->loop->data.low_prio_head; s; ) {
+            if (s->context == context && counts(s)) {
+                us_socket_close(SSL, s, 0, nullptr);
+                s = context->loop->data.low_prio_head;
+            } else {
+                s = s->next;
+            }
+        }
     } else {
         std::vector<us_socket_t *> idle;
         for (us_socket_t *s = context->head_sockets; s; s = s->next) {
@@ -1116,6 +1127,11 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
             if (CLOSING == CLOSE_IDLE && ((uWS::HttpResponseData<SSL> *) us_socket_ext(SSL, s))->isIdle()) {
                 idle.push_back(s);
             } else {
+                left++;
+            }
+        }
+        for (us_socket_t *s = context->loop->data.low_prio_head; s; s = s->next) {
+            if (s->context == context && counts(s)) {
                 left++;
             }
         }

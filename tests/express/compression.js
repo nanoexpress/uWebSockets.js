@@ -371,6 +371,7 @@ const WRITTEN = [
     ['Vary: *', 'gzip', { accept: 'gzip', steps: [['vary', '*'], ['json', 2000]] }],
     ['Vary: Origin', 'gzip', { accept: 'gzip', steps: [['vary', 'Origin'], ['json', 2000]] }],
     ['HEAD', undefined, { method: 'HEAD', accept: 'gzip', steps: [['json', 2000]] }],
+    ['POST', 'gzip', { method: 'POST', accept: 'gzip', steps: [['json', 2000]] }],
     ['204', undefined, { accept: 'gzip', steps: [['sendStatus', 204]] }],
     ['204 with a type and a body', 'gzip', { accept: 'gzip', steps: [['status', 204], type, ['end', 'text', 2000]] }],
     ['304', undefined, { accept: 'gzip', headers: { 'If-None-Match': '*' }, steps: [['json', 2000]] }],

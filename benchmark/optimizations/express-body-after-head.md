@@ -311,7 +311,8 @@ Found on the way, and left as it is, since it is so without this change:
 
 - a listener added in the handler right behind the parser gets `'data'`, `'end'` and `'close'` on Express, and here when the
   body comes after its head; of a body that came whole with its head it gets `'close'` alone;
-- `req.eventNames()` of a request that nobody listens to throws (`Reflect.ownKeys called on non-object`); on Express it is `[]`.
+- `req.eventNames()` of a request that nobody listens to threw (`Reflect.ownKeys called on non-object`); on Express it is
+  `[]`. That one is fixed since: it is `[]` here too, and of a response as well.
 
 ## Checked
 

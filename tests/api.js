@@ -608,6 +608,8 @@ const addon = ${JSON.stringify(require.resolve('../dist/index.js'))};
     console.log(...seen);
 })();`, '1 3 thrown 1');
     inChild('app.close closes the connections whose handshake waits for its turn, and those of no other app', handshakes('apps[0].close()'), '0 32');
+    inChild('app.getConnections counts the connections whose handshake waits for its turn, and app.closeAllConnections closes them',
+        handshakes('answered.push(apps[0].getConnections() + apps[1].getConnections(), apps[0].closeAllConnections(), apps[0].getConnections(), apps[1].getConnections())'), '0 32 64 0 0 32');
     inChild('a thread that ends while handshakes wait for their turn: the process goes on', `
 new (require('worker_threads').Worker)(${JSON.stringify(handshakes('process.exit()'))}, { eval: true }).on('exit', (code) => console.log('ended', code));`, 'ended 0');
     inChild('us_listen_socket_unref of a closed listen socket does nothing, of none throws', `

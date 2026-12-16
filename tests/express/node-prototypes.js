@@ -276,6 +276,13 @@ const server = app.listen(0, '127.0.0.1', async () => {
         ], RESPONSE, res);
     });
     for (const [what, fn] of checks) report(what, await onRequest(port, fn));
+    /* Stream's eventNames() of Node 26 goes through _events, which the layer makes with the first listener */
+    report('eventNames() of a request and a response that nobody listens to', await onRequest(port, (req, res) => {
+        assert.deepStrictEqual([req.eventNames(), res.eventNames()], [[], []]);
+        req.on('close', () => {});
+        res.on('finish', () => {});
+        assert.deepStrictEqual([req.eventNames(), res.eventNames()], [['close'], ['finish']]);
+    }));
     server.close();
     if (failures) {
         console.error(`${failures} failed`);

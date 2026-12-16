@@ -1515,6 +1515,12 @@ function valueOf(res, key) {
 function ServerResponse() {}
 ServerResponse.prototype = Object.create(Stream.prototype, { constructor: { value: ServerResponse, writable: true, configurable: true } });
 
+/* Stream's eventNames() of Node 26 goes through _events, which a request and a response get with their first listener */
+const namesOfStream = Stream.prototype.eventNames;
+IncomingMessage.prototype.eventNames = ServerResponse.prototype.eventNames = function eventNames() {
+    return this._events === undefined ? [] : namesOfStream.call(this);
+};
+
 const STATUS_LINES = Object.create(null);
 
 function statusLine(res) {

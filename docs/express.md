@@ -55,8 +55,9 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
 - **`req.socket` and `'connection'`** are of the connection: one socket for all of its requests, the event once when it
   opens ([express-connection.md](../benchmark/optimizations/express-connection.md)).
 - **ETag**: on by default, as in Express, and switched as in Express: `app.disable('etag')`,
-  `app.set('etag', 'strong')` or a function, `express.static(dir, { etag: false })`,
-  `res.sendFile(path, { etag: false })`. The tag of a body has its SHA-1, as in Express. With
+  `app.set('etag', 'strong')` or a function, `express.static(dir, { etag: false })`. `res.sendFile()` and
+  `res.download()` take the setting of the app whatever their options say, as in Express. The tag of a body has its
+  SHA-1, as in Express. With
   `app.set('etag', express.fastETag)` it has a hash that costs a fourteenth of that and is not cryptographic (XXH64):
   enough to tell whether what the server makes has changed
   ([express-large-responses.md](../benchmark/optimizations/express-large-responses.md)).
