@@ -6,9 +6,10 @@ import type { Equal, Expect } from '../assert.js';
 App().post('/*', (res: HttpResponse, req: HttpRequest) => {
     res.end('accepted');
     let received = 0;
-    const body = req.onData((chunk, isLast) => {
+    const body = req.onData((chunk, isLast, trailers) => {
         type Chunk = Expect<Equal<typeof chunk, ArrayBuffer>>;
         type IsLast = Expect<Equal<typeof isLast, boolean>>;
+        type Trailers = Expect<Equal<typeof trailers, string[] | undefined>>;
         received += chunk.byteLength;
         if (!isLast) setTimeout(() => body.resume(), 10);
         body.pause();

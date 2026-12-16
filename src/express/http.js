@@ -22,6 +22,7 @@ const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
 
 const isBun = process.versions.bun !== undefined;
+const BEFORE_NODE_24 = Number.parseInt(process.versions.node, 10) < 24;
 
 /* The response being handled by the uWS handler that is running: its writes are corked already */
 let current = null;
@@ -563,7 +564,8 @@ const SINGLE_HEADERS = new Set(['age', 'authorization', 'content-length', 'conte
 /* lowercase: false for names as uWS gives them, in lowercase already */
 function headersOf(rawHeaders, lowercase) {
     const headers = {};
-    for (let i = 0; i < rawHeaders.length; i += 2) {
+    /* the one more item that the list of readHeaders may have is no header */
+    for (let i = 0; i < rawHeaders.length - 1; i += 2) {
         const key = lowercase ? rawHeaders[i].toLowerCase() : rawHeaders[i];
         const value = rawHeaders[i + 1];
         /* "constructor" is found in every object, but is no string */
@@ -581,19 +583,55 @@ function headersOf(rawHeaders, lowercase) {
     return headers;
 }
 
-/* [key, value, ...] in the order they came, keys in lowercase */
-function readRawHeaders(uwsReq) {
-    return uwsReq.getHeaders();
+/* The same with all the values of a name in a list */
+function distinctOf(raw) {
+    const distinct = { __proto__: null };
+    for (let i = 0; i < raw.length - 1; i += 2) {
+        const key = raw[i].toLowerCase();
+        if (distinct[key] === undefined) distinct[key] = [raw[i + 1]];
+        else distinct[key].push(raw[i + 1]);
+    }
+    return distinct;
+}
+
+/* [key, value, ...] in the order they came, keys in lowercase, and behind them the capitals these came with, where that is not
+ * as most clients write them (Content-Type): 8 characters for each key, with a bit for each of its first 64 */
+function readHeaders(req, uwsReq) {
+    return req._lowerHeaders = isBun ? uwsReq.getHeaders() : uwsReq.getHeadersWithCapitals();
 }
 
 /* The headers of a request whose handler returned, for whoever asks later: one string, which the
  * list is made of when asked for (splitHeaders); on Bun, whose getJoinedHeaders joins that list, the list */
 function keepHeaders(req, uwsReq) {
-    if (isBun) req._rawHeaders = readRawHeaders(uwsReq);
-    else req._joinedHeaders = uwsReq.getJoinedHeaders();
+    if (isBun) readHeaders(req, uwsReq);
+    else req._joinedHeaders = uwsReq.getJoinedHeadersWithCapitals();
 }
 
-const splitHeaders = (joined) => (joined === null || joined === '' ? [] : joined.split('\0'));
+function splitHeaders(req) {
+    const joined = req._joinedHeaders;
+    const items = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x7f) << 8);
+    const list = items === 2 ? [] : joined.slice(items).split('\0');
+    if (items !== 2) list.push(joined.slice(2, items));
+    return req._lowerHeaders = list;
+}
+
+/* The list of readHeaders: what it gave before, what it gives now, or made of what keepHeaders kept */
+function lowerHeaders(req) {
+    if (req._lowerHeaders !== null) return req._lowerHeaders;
+    return req._uwsReq === null ? splitHeaders(req) : readHeaders(req, req._uwsReq);
+}
+
+/* The same with the keys as they came */
+function spelledHeaders(list) {
+    const spelled = list.slice(0, list.length & ~1);
+    const capitals = list[spelled.length];
+    for (let i = 0; i < spelled.length; i += 2) {
+        spelled[i] = capitals === undefined
+            ? spelled[i].replace(/(?:^|-)[a-z]/g, (start) => start.toUpperCase())
+            : spelled[i].replace(/[a-z]/g, (letter, at) => (at < 64 && capitals.charCodeAt(4 * i + (at >> 3)) >> (at & 7) & 1 ? letter.toUpperCase() : letter));
+    }
+    return spelled;
+}
 
 /* Whether it is an HTTP/1.0 request: uWS is asked while it has the request, and once more at the end of that */
 function isAncient(req) {
@@ -640,11 +678,8 @@ Object.defineProperties(IncomingMessage.prototype, {
         enumerable: true,
         get() {
             if (this._headers == null) {
-                /* read from uWS here, or from what release() kept of them, the names are as uWS gave them; else
-                 * rawHeaders was handed out */
-                this._headers = this._rawHeaders === null
-                    ? headersOf(this._rawHeaders = this._uwsReq !== null ? readRawHeaders(this._uwsReq) : splitHeaders(this._joinedHeaders), false)
-                    : headersOf(this.rawHeaders, true);
+                /* as in Node, of rawHeaders if that was handed out, which may have been changed */
+                this._headers = this._rawHeaders === null ? headersOf(lowerHeaders(this), false) : headersOf(this._rawHeaders, true);
             }
             return this._headers;
         },
@@ -655,15 +690,8 @@ Object.defineProperties(IncomingMessage.prototype, {
     headersDistinct: {
         configurable: true,
         get() {
-            const distinct = { __proto__: null };
-            const raw = this.rawHeaders;
-            for (let i = 0; i < raw.length; i += 2) {
-                const key = raw[i].toLowerCase();
-                if (distinct[key] === undefined) distinct[key] = [raw[i + 1]];
-                else distinct[key].push(raw[i + 1]);
-            }
-            ownProperty(this, 'headersDistinct', distinct);
-            return distinct;
+            ownProperty(this, 'headersDistinct', distinctOf(this._rawHeaders ?? lowerHeaders(this)));
+            return this.headersDistinct;
         },
         set(value) {
             ownProperty(this, 'headersDistinct', value);
@@ -673,11 +701,48 @@ Object.defineProperties(IncomingMessage.prototype, {
         configurable: true,
         enumerable: true,
         get() {
-            if (this._rawHeaders === null) this._rawHeaders = this._uwsReq === null ? splitHeaders(this._joinedHeaders) : readRawHeaders(this._uwsReq);
+            if (this._rawHeaders === null) {
+                const list = lowerHeaders(this);
+                /* a request that an application made has none */
+                this._rawHeaders = isBun || list === undefined ? list : spelledHeaders(list);
+            }
             return this._rawHeaders;
         },
         set(value) {
             this._rawHeaders = value;
+        },
+    },
+    /* The fields behind a chunked body, from its end on. As in Node, trailers that somebody had sooner get them then, see
+     * onBody(), and a trailersDistinct does not */
+    trailers: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this._trailers ??= headersOf(this.rawTrailers, true);
+        },
+        set(value) {
+            this._trailers = value;
+        },
+    },
+    trailersDistinct: {
+        configurable: true,
+        get() {
+            ownProperty(this, 'trailersDistinct', distinctOf(this.rawTrailers));
+            return this.trailersDistinct;
+        },
+        set(value) {
+            ownProperty(this, 'trailersDistinct', value);
+        },
+    },
+    rawTrailers: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            ownProperty(this, 'rawTrailers', []);
+            return this.rawTrailers;
+        },
+        set(value) {
+            ownProperty(this, 'rawTrailers', value);
         },
     },
     socket: {
@@ -722,8 +787,9 @@ Object.defineProperties(IncomingMessage.prototype, {
 });
 
 IncomingMessage.prototype.httpVersionMajor = 1;
-IncomingMessage.prototype.trailers = Object.freeze({});
-IncomingMessage.prototype.rawTrailers = Object.freeze([]);
+IncomingMessage.prototype._trailers = null;
+/* what rawHeaders gave or was set to */
+IncomingMessage.prototype._rawHeaders = null;
 /* of the response Node's client receives: null on a request */
 IncomingMessage.prototype.statusCode = null;
 IncomingMessage.prototype.statusMessage = null;
@@ -877,7 +943,7 @@ IncomingMessage.prototype._destroy = function _destroy(err, callback) {
         const socket = this.socket;
         if (!socket.destroyed) socket.destroy(err);
     }
-    if (err == null && !this.aborted) {
+    if (err == null && !this.aborted && !finishesFirst(this._response)) {
         callback();
     } else {
         /* as in Node, an error is only passed on to listeners there are */
@@ -905,23 +971,22 @@ function requestSignal() {
  * read too slowly then ends as if the client had gone */
 const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
 
-const ENTER_STAYS = Number.parseInt(process.versions.node, 10) < 24;
-
 /* uWS gives the body to onBody, from when its handler returns. Also when the response is out: its req takes the
  * handler then, where its res is of no use any more. Before Node 24 it runs in what enterWith() left in the handler,
  * as the parser of Node does (AsyncResource.bind() would do that for 25 times the price) */
 function receive(req, uwsReq) {
-    const scope = ENTER_STAYS ? new AsyncResource('uWS.HttpRequest') : null;
-    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast) => {
-        if (scope === null) onBody(req, chunk, isLast);
-        else scope.runInAsyncScope(onBody, undefined, req, chunk, isLast);
+    const scope = BEFORE_NODE_24 ? new AsyncResource('uWS.HttpRequest') : null;
+    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast, trailers) => {
+        if (scope === null) onBody(req, chunk, isLast, trailers);
+        else scope.runInAsyncScope(onBody, undefined, req, chunk, isLast, trailers);
     });
 }
 
 const push = (req, part) => req.push(part);
 
-/* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
-function onBody(req, chunk, isLast) {
+/* A part of the body from uWS, and with the last one the trailer fields, if any came. The ArrayBuffer is gone when this
+ * returns, so it is copied */
+function onBody(req, chunk, isLast, trailers) {
     const res = req._response;
     if (res._timeout !== null) res._timeout.refresh();
     const late = res._ended || res._uwsDone;
@@ -945,6 +1010,10 @@ function onBody(req, chunk, isLast) {
     }
     if (isLast) {
         req.complete = true;
+        if (trailers !== undefined) {
+            req.rawTrailers = trailers;
+            if (req._trailers !== null) Object.assign(req._trailers, headersOf(trailers, true));
+        }
         /* as in Node, the connection is read once the body is whole: else no one would see the client leave */
         readOn(req);
         if ((req._streaming || req._bodyStarted) && !req.destroyed) req.push(null);
@@ -1035,16 +1104,34 @@ function writeHead(res, uws) {
  * as long in UTF-8 as it is, as it is (Buffer.byteLength() counts that faster than a regex finds it) */
 const utf8 = (text) => (Buffer.byteLength(text, 'utf8') !== text.length ? Buffer.from(text, 'utf8') : text);
 
-/* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or no length
- * known when the head was stored (when not stored by end()) and none of the application */
+/* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or none of its
+ * lengths and no length known when the head was stored (when not stored by end()), or trailers announced */
 function nodeChunked(res, lengthKnown) {
     const headers = res._headers;
     if (headers !== null) {
         const te = headers['transfer-encoding'];
         if (te !== undefined) return CHUNKED.test(te);
         if (headers['content-length'] !== undefined) return false;
+        if (headers.trailer !== undefined) return true;
     }
     return !lengthKnown;
+}
+
+/* Whether a body that end() gives whole goes in chunks, not with its length: the application said so, or it has
+ * trailers, which Node sends behind chunks alone */
+function endsChunked(res) {
+    const headers = res._headers;
+    return (headers !== null && (headers['transfer-encoding'] !== undefined || headers.trailer !== undefined))
+        || (res._trailer !== '' && nodeChunked(res, res._endChunk !== undefined));
+}
+
+/* A Trailer field with a body that has no chunks: Node refuses that head */
+function checkTrailer(res) {
+    const ancient = res.req !== undefined && isAncient(res.req);
+    const code = res.statusCode;
+    if (code !== 204 && code !== 304 && nodeChunked(res, false)
+        && (res._headers['transfer-encoding'] !== undefined || (res._hasBody() && !ancient))) return;
+    throw nodeError(Error, 'ERR_HTTP_TRAILER_INVALID', 'Trailers are invalid with this transfer encoding');
 }
 
 /* Node's tests of the values of Connection and Transfer-Encoding */
@@ -1119,17 +1206,22 @@ function writeEnd(res, chunk, encoding) {
     const code = res.statusCode;
     if (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res))) {
         respond(res, uws, undefined);
-    } else if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) {
+    } else if (endsChunked(res)) {
         /* chunked, even when empty; uWS writes the Transfer-Encoding */
         writeHead(res, uws);
         uws.beginWrite();
-        if (chunk) uws.write(bodyOf(chunk, encoding));
-        uws.end();
+        endChunks(res, uws, chunk ? bodyOf(chunk, encoding) : undefined);
     } else {
         respond(res, uws, chunk ? bodyOf(chunk, encoding) : '');
     }
     /* only now: a response that failed half way is still closed by socket.destroy() */
     res._uwsDone = true;
+}
+
+/* The end of a body in chunks, and the trailers as Node's addTrailers() rendered them */
+function endChunks(res, uws, body) {
+    if (res._trailer === '') uws.end(body);
+    else uws.endWithTrailers(body, res._trailer);
 }
 
 /* A GET that middleware made HEAD: Express's send() ends it without the body, and node:http sends the length
@@ -1167,19 +1259,19 @@ function sendsTagged(res) {
     if (uws === undefined || res._aborted || res._uwsDone) return false;
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
-    if (res._headers !== null && res._headers['transfer-encoding'] !== undefined) return false;
+    if (res._headers !== null && (res._headers['transfer-encoding'] !== undefined || res._headers.trailer !== undefined)) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
     if (req === undefined || res._forHead || req.method === 'HEAD') return false;
     /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
     if ((req.method !== 'GET' && req.method !== 'QUERY') || code > 299) return true;
     /* while uWS has the request and nobody read its headers, they are kept now as release() keeps them, and the
-     * fields are read only where that string has "if-" in it: where one of the two is there (or another field
-     * of a conditional request, or a value with that text). Not under Bun, which says close where the headers
+     * fields are read only where that string says that the name of one begins with "if-": where one of the two is
+     * there (or another field of a conditional request). Not under Bun, which says close where the headers
      * were read (closesConnection) */
     const uwsReq = req._uwsReq;
-    if (!isBun && uwsReq !== null && req._headers === null && req._rawHeaders === null) {
+    if (!isBun && uwsReq !== null && req._headers === null && req._rawHeaders === null && req._lowerHeaders === null) {
         if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
-        if (req._joinedHeaders !== null && !req._joinedHeaders.includes('if-')) return true;
+        if (req._joinedHeaders.charCodeAt(1) < 0x80) return true;
     }
     const headers = req.headers;
     return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
@@ -1270,7 +1362,7 @@ function endParts(res, chunk, encoding) {
         const body = chunk ? bodyOf(chunk, encoding) : undefined;
         leaveTimeout(res);
         res._uwsDone = true;
-        res._uws.end(body);
+        endChunks(res, res._uws, body);
         return true;
     }
     if (chunk && !res._uwsDone && !sendRaw(res, typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : chunk)) {
@@ -1377,7 +1469,8 @@ function requestType(proto) {
         this._ancient = false;
         this._response = res;
         this._headers = null;
-        this._rawHeaders = null;
+        /* the list of uWS, see readHeaders */
+        this._lowerHeaders = null;
         /* the headers kept when nobody read them in the handler, see keepHeaders */
         this._joinedHeaders = null;
         this._socket = undefined;
@@ -1613,6 +1706,7 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
     if (INVALID_HEADER_CHAR.test(this.statusMessage)) {
         throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
     }
+    if (this._headers !== null && this._headers.trailer !== undefined) checkTrailer(this);
     this._headerSent = true;
     return this;
 };
@@ -1781,7 +1875,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         validateChunk(chunk);
     } else if (this._ended) {
         if (typeof callback === 'function') {
-            if (!this._finished) this.once('finish', callback);
+            if (!this.writableFinished) this.once('finish', callback);
             else callback(nodeError(Error, 'ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished'));
         }
         return this;
@@ -1954,6 +2048,10 @@ function dump(req) {
 /* Whether someone reads the stream of the request, or is about to, as Node's server decides it */
 const isRead = (req) => req._consuming || req._readableState.resumeScheduled;
 
+/* Node 22 finishes a response with the write that ends it: writableFinished says so before 'finish', and one that ends
+ * with its request closes before it. Over TLS that write takes longer, and it is as in the later versions */
+const finishesFirst = BEFORE_NODE_24 ? (res) => res._server !== null && !res._server._ssl : () => false;
+
 /* The request no longer counts as in flight for Server.close() */
 function settle(res) {
     if (res._settled) return;
@@ -2021,6 +2119,8 @@ ServerResponse.prototype.strictContentLength = false;
 /* set on each response: in front of the accessors of Node 22 and Bun, which the constructor would call */
 ServerResponse.prototype._headers = null;
 ServerResponse.prototype._headerNames = null;
+/* where Node's addTrailers() puts the lines it makes */
+ServerResponse.prototype._trailer = '';
 
 /* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
  * and some read what it says. Node's own fields follow those of the application: Date, Connection and
@@ -2044,7 +2144,7 @@ function renderHead(res) {
     const ancient = res.req !== undefined && isAncient(res.req);
     if (!ancient && !has('content-length') && !has('transfer-encoding') && res._hasBody()) {
         const chunk = res._endChunk;
-        if (chunk === undefined) head += 'Transfer-Encoding: chunked\r\n';
+        if (chunk === undefined || has('trailer')) head += 'Transfer-Encoding: chunked\r\n';
         else head += `Content-Length: ${typeof chunk === 'number' ? chunk : typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length}\r\n`;
     }
     return head + '\r\n';
@@ -2055,7 +2155,7 @@ Object.defineProperties(ServerResponse.prototype, {
     headersSent: { configurable: true, get() { return this._headerSent; } },
     finished: { configurable: true, get() { return this._ended; } },
     writableEnded: { configurable: true, get() { return this._ended; } },
-    writableFinished: { configurable: true, get() { return this._finished; } },
+    writableFinished: { configurable: true, get() { return this._finished || (finishesFirst(this) && this._ended && this._uwsDone); } },
     writableNeedDrain: { configurable: true, get() { return this._needDrain; } },
     writableLength: { configurable: true, get() { return 0; } },
     writableHighWaterMark: { configurable: true, get() { return 16384; } },
@@ -2064,12 +2164,12 @@ Object.defineProperties(ServerResponse.prototype, {
     destroyed: { configurable: true, get() { return this._closed || (this._socket !== null && this._socket.destroyed); } },
     closed: { configurable: true, get() { return this._closed; } },
     errored: { configurable: true, get() { return null; } },
-    /* a body written in parts with no length, or one the application set a Transfer-Encoding for */
+    /* a body written in parts with no length, or one that ended in chunks all the same */
     chunkedEncoding: {
         configurable: true,
         get() {
             if (this._stream !== null) return this._stream.length < 0;
-            return this._ended && this._hasBody() && this._headers !== null && this._headers['transfer-encoding'] !== undefined;
+            return this._ended && this._hasBody() && endsChunked(this);
         },
         set(value) {
             ownProperty(this, 'chunkedEncoding', value);
@@ -2116,7 +2216,7 @@ function attachLate(req, res, uwsReq) {
     }
     req._ancient = uwsReq.isAncient();
     req._uwsReq = null;
-    if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
+    if (req._lowerHeaders === null) readHeaders(req, uwsReq);
     if (res._uwsDone) return;
     const uws = res._uws;
     if (closedDuring === res && uws.getConnection() === undefined) {
@@ -2129,7 +2229,7 @@ function attachLate(req, res, uwsReq) {
         if (res._socket === null || res._socket._error === undefined) aborted(res);
     });
     if (!req.complete) {
-        if (hasBody(req._rawHeaders)) {
+        if (hasBody(req._lowerHeaders)) {
             receive(req, uwsReq);
         } else {
             req.complete = true;
@@ -2145,8 +2245,8 @@ function attachLate(req, res, uwsReq) {
 function release(req) {
     const uwsReq = req._uwsReq;
     req._ancient = uwsReq.isAncient();
-    if (req._rawHeaders === null) {
-        if (req._response._events !== undefined) req._rawHeaders = readRawHeaders(uwsReq);
+    if (req._lowerHeaders === null) {
+        if (req._response._events !== undefined) readHeaders(req, uwsReq);
         else if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
     }
     req._uwsReq = null;
@@ -2193,6 +2293,8 @@ function noteClose() {
 }
 
 module.exports = {
+    validateHeaderName,
+    validateHeaderValue,
     addressOf,
     peerCertificate,
     IncomingMessage,
@@ -2202,6 +2304,7 @@ module.exports = {
     responseType,
     attachLate,
     release,
+    readOn,
     setCurrent,
     setIdleTimeout,
     seconds,

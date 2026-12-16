@@ -157,11 +157,11 @@ struct HttpRequestWrapper {
      * request after request repeats as the same internalized strings, so neither the name nor, where
      * it becomes a property key, the key is looked up in V8's string table again. Open addressing in
      * a table per isolate that is never filled beyond half: a name that finds no place in it any
-     * more is made as before. One of them is the data of getHeaders */
+     * more is made as before. One of them is the data of getHeaders and getHeadersWithCapitals */
     struct HeaderNames {
         static constexpr unsigned SIZE_LOG2 = 8;
         static constexpr unsigned SIZE = 1 << SIZE_LOG2;
-        static constexpr size_t MAX_LENGTH = 39;
+        static constexpr size_t MAX_LENGTH = 47;
         /* The names that browsers, proxies and API clients send, put in when the table is made, so that
          * names a client makes up cannot fill it before them. The rest is left to an application's own */
         static constexpr std::string_view common[] = {
@@ -178,16 +178,34 @@ struct HttpRequestWrapper {
         static_assert(sizeof(common) / sizeof(common[0]) <= SIZE / 4, "half of what the table takes is left to an application");
         struct Entry {
             Global<String> string;
+            uint64_t usualCapitals;
             uint8_t length = 0;
             char bytes[MAX_LENGTH];
         };
         Entry entries[SIZE];
         unsigned count = 0;
+        /* Set by every name that did not come with the usual capitals */
+        uint64_t unusual = 0;
+        /* What getCapitals gave last, which the next request of a proxy, or of a client, gets again */
+        std::string lastCapitals;
+        Global<String> lastCapitalsString;
 
-        Local<String> get(Isolate *isolate, std::string_view name) {
+        /* Content-Type: the capitals that most clients write a name with, as HeaderIterator::capitals() gives them */
+        static uint64_t usualCapitals(std::string_view name) {
+            uint64_t capitals = 0;
+            for (size_t i = 0; i < name.length() && i < 64; i++) {
+                if ((!i || name[i - 1] == '-') && name[i] >= 'a' && name[i] <= 'z') {
+                    capitals |= (uint64_t) 1 << i;
+                }
+            }
+            return capitals;
+        }
+
+        Local<String> get(Isolate *isolate, std::string_view name, uint64_t capitals) {
             size_t length = name.length();
             /* An empty name counts as too long, so that a length of 0 marks a free entry */
             if (length - 1 >= MAX_LENGTH) {
+                unusual |= capitals ^ usualCapitals(name);
                 return newUtf8String(isolate, name, NewStringType::kInternalized);
             }
             /* From the first and the last 8 bytes and the length, which tell apart the names that
@@ -203,13 +221,17 @@ struct HttpRequestWrapper {
             for (unsigned i = (unsigned) (hash >> (64 - SIZE_LOG2)); ; i = (i + 1) & (SIZE - 1)) {
                 Entry &entry = entries[i];
                 if (entry.length == length && !memcmp(entry.bytes, name.data(), length)) {
+                    unusual |= capitals ^ entry.usualCapitals;
                     return entry.string.Get(isolate);
                 }
                 if (!entry.length) {
+                    uint64_t usual = usualCapitals(name);
+                    unusual |= capitals ^ usual;
                     Local<String> string = newUtf8String(isolate, name, NewStringType::kInternalized);
                     if (count < SIZE / 2) {
                         count++;
                         entry.length = (uint8_t) length;
+                        entry.usualCapitals = usual;
                         memcpy(entry.bytes, name.data(), length);
                         entry.string.Reset(isolate, string);
                     }
@@ -217,12 +239,32 @@ struct HttpRequestWrapper {
                 }
             }
         }
+
+        /* The capitals of all names of a request: 8 characters for each, or none at all if no name has any */
+        UWS_HTTP_NOINLINE Local<String> getCapitals(Isolate *isolate, uWS::HttpRequest *req) {
+            uint64_t capitals[UWS_HTTP_MAX_HEADERS_COUNT];
+            uint64_t any = 0;
+            size_t length = 0;
+            for (auto header = req->begin(); header != req->end(); ++header) {
+                any |= capitals[length++] = header.capitals();
+            }
+            if (!any) {
+                return String::Empty(isolate);
+            }
+            std::string_view characters((char *) capitals, length * sizeof(capitals[0]));
+            if (characters != lastCapitals) {
+                lastCapitals = characters;
+                lastCapitalsString.Reset(isolate, String::NewFromOneByte(isolate, (const uint8_t *) characters.data(), NewStringType::kNormal, (int) characters.length()).ToLocalChecked());
+            }
+            return lastCapitalsString.Get(isolate);
+        }
     };
 
     /* Takes nothing, returns all headers in one array: [key0, value0, key1, value1, ...] in the order
      * they came, with the keys forEach gives. The values are Latin-1, one character per byte, as Node.js
-     * gives them in http: a copy, where forEach decodes UTF-8 */
-    template <int QUIC>
+     * gives them in http: a copy, where forEach decodes UTF-8. With capitals, there is one more item where
+     * a key did not come with the usual ones, what getCapitals gives */
+    template <int QUIC, bool WITH_CAPITALS>
     static void req_getHeaders(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *req = getHttpRequest<QUIC>(args);
@@ -231,18 +273,29 @@ struct HttpRequestWrapper {
             auto newValue = [isolate](std::string_view value) {
                 return String::NewFromOneByte(isolate, (const uint8_t *) value.data(), NewStringType::kNormal, (int) value.length()).ToLocalChecked();
             };
-            /* Room for what requests have: the headers of a rare one with more are added one by one */
-            Local<Value> elements[200];
+            /* Room for what requests have, and for their capitals: the headers of a rare one with more are added one by one */
+            Local<Value> elements[201];
             uint32_t length = 0;
+            names->unusual = 0;
             auto header = req->begin();
             for (; length < 200 && header != req->end(); ++header) {
-                elements[length++] = names->get(isolate, (*header).first);
+                elements[length++] = names->get(isolate, (*header).first, header.capitals());
                 elements[length++] = newValue((*header).second);
             }
+            bool isWhole = !(header != req->end());
+            if (WITH_CAPITALS && isWhole && names->unusual) {
+                elements[length++] = names->getCapitals(isolate, req);
+            }
             Local<Array> headers = Array::New(isolate, elements, length);
-            for (Local<Context> context = isolate->GetCurrentContext(); header != req->end(); ++header) {
-                headers->Set(context, length++, names->get(isolate, (*header).first)).Check();
-                headers->Set(context, length++, newValue((*header).second)).Check();
+            if (!isWhole) [[unlikely]] {
+                Local<Context> context = isolate->GetCurrentContext();
+                for (; header != req->end(); ++header) {
+                    headers->Set(context, length++, names->get(isolate, (*header).first, header.capitals())).Check();
+                    headers->Set(context, length++, newValue((*header).second)).Check();
+                }
+                if (WITH_CAPITALS && names->unusual) {
+                    headers->Set(context, length, names->getCapitals(isolate, req)).Check();
+                }
             }
             args.GetReturnValue().Set(headers);
         }
@@ -251,18 +304,23 @@ struct HttpRequestWrapper {
     /* Takes nothing, returns the items of getHeaders() joined into one string with NUL between them:
      * "key0\0value0\0key1\0value1...", "" for no header. One string, where getHeaders() makes one per key
      * and value, for headers that are kept in case they are read later. uWS takes no NUL in a key or a
-     * value, so split('\0') gives the items back */
-    template <int QUIC>
+     * value, so split('\0') gives the items back. With capitals, the items are behind the number of keys in
+     * two characters, the lower one first, and the capitals of each key in 8. The highest bit of the number tells
+     * whether a key begins with if-, as those of a conditional request do */
+    template <int QUIC, bool WITH_CAPITALS>
     static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
             /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
              * takes up to 16 kB, UWS_HTTP_MAX_HEADERS_SIZE) one on the heap */
-            size_t length = 0;
+            size_t length = 0, count = 0;
             for (auto header = req->begin(); header != req->end(); ++header) {
                 length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
+                count++;
             }
+            size_t prefix = WITH_CAPITALS ? 2 + 8 * count : 0;
+            length += prefix;
             char stack[4096];
             std::string heap;
             char *joined = stack;
@@ -270,16 +328,28 @@ struct HttpRequestWrapper {
                 heap.resize(length);
                 joined = heap.data();
             }
-            char *at = joined;
+            char *at = joined + prefix;
+            char *capitals = joined + 2;
+            bool isConditional = false;
             for (auto header = req->begin(); header != req->end(); ++header) {
-                if (at != joined) {
+                if (at != joined + prefix) {
                     *at++ = '\0';
+                }
+                if constexpr (WITH_CAPITALS) {
+                    uint64_t ofName = header.capitals();
+                    memcpy(capitals, &ofName, 8);
+                    capitals += 8;
+                    isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
                 }
                 memcpy(at, (*header).first.data(), (*header).first.length());
                 at += (*header).first.length();
                 *at++ = '\0';
                 memcpy(at, (*header).second.data(), (*header).second.length());
                 at += (*header).second.length();
+            }
+            if constexpr (WITH_CAPITALS) {
+                joined[0] = (char) count;
+                joined[1] = (char) (count >> 8 | (isConditional ? 0x80 : 0));
             }
             args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked());
         }
@@ -339,6 +409,7 @@ struct HttpRequestWrapper {
     /* What req.onData() has uWS call: gives the parts to the handler in internal field 1 of the object req.onData()
      * returned, and takes the response out of its field 0 when there is no more to come, or the connection is gone.
      * 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
+    template <int SSL>
     struct BodyReceiver {
         NoexceptPersistent<Object> bodyObject;
         Isolate *isolate;
@@ -356,15 +427,22 @@ struct HttpRequestWrapper {
             HandleScope hs(isolate);
 
             Local<ArrayBuffer> dataArrayBuffer = ArrayBuffer_New(isolate, (void *) data.data(), data.length());
+            Local<Object> body = bodyObject.Get(isolate);
 
-            Local<Value> argv[] = {dataArrayBuffer, Boolean::New(isolate, maxRemainingBodyLength == 0)};
-            CallJS(isolate, bodyObject.Get(isolate)->GetInternalField(1).As<Value>().As<Function>(), 2, argv);
+            Local<Value> argv[3] = {dataArrayBuffer, Boolean::New(isolate, maxRemainingBodyLength == 0)};
+            int argc = 2;
+            if (maxRemainingBodyLength == 0) {
+                if (auto *trailers = ((uWS::HttpResponse<SSL> *) getInternalPointer(body))->getTrailers()) {
+                    argv[argc++] = fieldsArray(isolate, *trailers);
+                }
+            }
+            CallJS(isolate, body->GetInternalField(1).As<Value>().As<Function>(), argc, argv);
 
             dataArrayBuffer->Detach();
         }
     };
 
-    /* Takes function of data and isLast, which gets the body as with res.onData, also when the response is sent
+    /* Takes a function, which gets the body as with res.onData, also when the response is sent
      * already. Returns an object to pause and resume the body with, which the end of the response does not
      * invalidate. No part comes to the handler when the connection is closed or was upgraded */
     template <int SSL>
@@ -379,7 +457,7 @@ struct HttpRequestWrapper {
         if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
             setInternalPointer(bodyObject, res);
             bodyObject->SetInternalField(1, args[0]);
-            res->onDataV2(BodyReceiver(isolate, bodyObject));
+            res->onDataV2(BodyReceiver<SSL>(isolate, bodyObject));
         }
         args.GetReturnValue().Set(bodyObject);
     }
@@ -608,13 +686,16 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>, Local<Value>(), signature));
             HeaderNames *names = new HeaderNames;
             for (std::string_view name : HeaderNames::common) {
-                names->get(isolate, name);
+                names->get(isolate, name, 0);
             }
             node::AddEnvironmentCleanupHook(isolate, [](void *names) {
                 delete (HeaderNames *) names;
             }, names);
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC>, External::New(isolate, names), signature));
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC>, Local<Value>(), signature));
+            Local<External> namesData = External::New(isolate, names);
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, false>, namesData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, true>, namesData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, false>, Local<Value>(), signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));

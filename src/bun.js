@@ -1088,6 +1088,13 @@ class HttpResponse {
         return body.length > WHOLE_BODY_LIMIT && (this._stall ?? this._app._stallSeconds) !== this._app._idleSeconds;
     }
 
+    /* Bun.serve sends no trailers: they are checked as the addon checks them, and left out */
+    endWithTrailers(body, lines, closeConnection) {
+        this._open();
+        headerLines(lines);
+        return this.end(body, closeConnection);
+    }
+
     /* Status and header lines in one call, both read before any is taken */
     writeHead(status, lines, closeConnection) {
         this._open();

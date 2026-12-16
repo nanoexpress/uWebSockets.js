@@ -305,6 +305,17 @@ export interface HttpResponse {
      * See writeStatus and corking.
     */
     writeHead(status?: RecognizedString, headerLines?: RecognizedString, closeConnection?: boolean) : HttpResponse;
+    /** Ends this response as end does, with trailers behind its body: fields that are known only once the body is, as a
+     * checksum of it, given as respond takes header lines. The body goes in chunks for them, whole or after what write
+     * sent of it. A response without chunks is ended without them: one with a Content-Length (tryEnd writes it), one to
+     * an HTTP/1.0 request or to HEAD, and one with status 204 or 304. A client may drop trailers, and needs to be told of
+     * them ahead by a Trailer header to look for them. Under Bun they are left out.
+     *
+     *     res.writeHeader('Trailer', 'X-Checksum');
+     *     res.write(first);
+     *     res.endWithTrailers(last, `X-Checksum: ${checksum}\r\n`);
+    */
+    endWithTrailers(body: RecognizedString | undefined, trailerLines: RecognizedString | undefined, closeConnection?: boolean) : HttpResponse;
     /** Writes an interim (1xx) response ahead of the response: its status, such as "103 Early Hints", and header
      * lines as respond takes them. Any number of them, before anything of the response itself is written; after
      * that nothing is. Under Bun nothing is sent. See corking. A status other than 1xx, or 101, throws a RangeError.
@@ -349,7 +360,13 @@ export interface HttpResponse {
      * chunked or that comes twice, is answered with 400 and its connection closed, and no handler sees it. A chunked
      * body that breaks the rules of RFC 9112 (a line not ended by CRLF, a chunk without a size, a trailer that is no
      * field line) is found as it is read: then 400 is sent unless the response has begun, the connection is closed
-     * and onAborted is called.
+     * and onAborted is called. So it is, with 413, when a chunk has an extension of more than 16384 bytes.
+     *
+     * Behind a chunked body a client can send trailer fields, such as a checksum of it. They come with the last chunk, as
+     * trailers, [name0, value0, name1, value1, ...] in the order and spelling of the client; without any there is no
+     * third argument. As with a head, more than 16384 bytes of them, or 1000, are refused with 431; so are, with 400,
+     * Content-Length and Transfer-Encoding among them. Treat the others as what came late and unasked: do not merge them
+     * into the headers (RFC 9110 6.5.1). Not under Bun, which reads none.
      *
      * The body comes also when the response ends before it, once the handler of the request has returned:
      * HttpRequest.onData is for that.
@@ -359,7 +376,7 @@ export interface HttpResponse {
      * of it is there at once and it has no more than 1 MiB; a client that sends its next request behind it, without
      * waiting for the response, is disconnected by Bun. What is left of a body when the response ends is dropped, as
      * Bun.serve reads no body after its response: handler gets no more of it, and no last chunk. */
-    onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpResponse;
+    onData(handler: (chunk: ArrayBuffer, isLast: boolean, trailers?: string[]) => void) : HttpResponse;
     
     /** Holds the body of the request back: the connection is not read until resume, so that TCP makes the client wait.
      * For a body that comes faster than it is taken. Up to 512 kB that were on their way may still come to onData.
@@ -564,11 +581,23 @@ export interface HttpRequest {
      * character per byte, as Node.js gives header values (forEach decodes them as UTF-8). On Bun, the values
      * the runtime gives. */
     getHeaders() : string[];
+    /** Returns what getHeaders() returns, and the spelling of the keys for whoever needs it, as rawHeaders of Node.js
+     * has it. Most clients begin a key and each part of it behind a hyphen with a capital (Content-Type). Where a key did
+     * not come so, the array has one more item, which makes its length odd: "" if no key had a capital, else 8
+     * characters for each key in turn, where bit i & 7 of character 8 * n + (i >> 3) is set if character i of key n
+     * was one. Of a key with more than 64 characters, those behind them are not told. Not there on Bun, whose runtime
+     * gives the keys in lowercase. */
+    getHeadersWithCapitals() : string[];
     /** Returns what getHeaders() returns as one string, its items joined with NUL ("\0") between them:
      * "key0\0value0\0key1\0value1...", "" when there is no header. One string where getHeaders() makes one per key and
      * one per value, for headers kept in case they are read after the handler has returned: no key or value has a NUL
      * in it, so split("\0") gives the items back. */
     getJoinedHeaders() : string;
+    /** Returns what getJoinedHeaders() returns behind the spelling of its keys: the number of keys in two characters, the
+     * lower one first, then 8 characters for each key as in getHeadersWithCapitals(). The highest bit of the second
+     * character (0x80) is no part of the number: it is set if a key begins with "if-", which those that make a request a
+     * conditional one do. Not there on Bun. */
+    getJoinedHeadersWithCapitals() : string;
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
      * there is a query, in one call. A request may name an absolute URL (GET http://host/path, as clients send it to
      * a proxy): this is all of it then, as req.url in Node.js, and getUrl() its path. The host in it is not looked
@@ -594,7 +623,7 @@ export interface HttpRequest {
      * returns holds the body back, also then: for an upload that is accepted before it has come. Without any onData
      * what is left of the body after the response is read and dropped. Not on Bun, where nothing of a body comes after
      * the response. */
-    onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpRequestBody;
+    onData(handler: (chunk: ArrayBuffer, isLast: boolean, trailers?: string[]) => void) : HttpRequestBody;
     /** As HttpResponse.getConnection, also when the response has ended. */
     getConnection() : HttpConnection | undefined;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
@@ -732,7 +761,10 @@ export interface TemplatedApp {
     put(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP HEAD handler matching specified URL pattern. */
     head(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
-    /** Registers an HTTP CONNECT handler matching specified URL pattern. */
+    /** Registers an HTTP CONNECT handler matching specified URL pattern. A client that asks for a connection to another host
+     * names that in place of a path: req.getFullUrl() is "example.com:443", and the path is "/", so "/*" gets it.
+     * res.upgradeRaw gives the connection, for the tunnel. Only a handler registered here (or with use) gets such a request,
+     * and none of any: without one it is answered 400 and the connection closed. Under Bun it always is. */
     connect(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP TRACE handler matching specified URL pattern. */
     trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
@@ -1898,7 +1930,6 @@ interface NodeResponse extends NodeServerResponse {
     writeEarlyHints: never;
     writeInformation: never;
     writeProcessing: never;
-    addTrailers: never;
 }
 
 /* ---- Without Node's types: the part of them the layer has ---- */
@@ -2013,7 +2044,10 @@ interface OwnRequest extends OwnEmitter {
     rawHeaders: string[];
     /** Every value of each header, repeated ones not joined. */
     headersDistinct: { [name: string]: string[] | undefined };
+    /** The fields behind a chunked body, once it has ended. Not on Bun. */
     trailers: { [key: string]: string | undefined };
+    trailersDistinct: { [name: string]: string[] | undefined };
+    /** Names and values, one after the other, as they came. */
     rawTrailers: string[];
     method?: string | undefined;
     url?: string | undefined;
@@ -2072,6 +2106,9 @@ interface OwnResponse extends OwnEmitter {
     writeHead(statusCode: number, statusMessage?: string, headers?: OwnOutgoingHeaders | Array<string | string[]>): this;
     writeHead(statusCode: number, headers?: OwnOutgoingHeaders | Array<string | string[]>): this;
     flushHeaders(): void;
+    /** Sends these fields behind the body, in place of those of a call before, if it goes in chunks: when the head was sent
+     * before end() without a Content-Length, or has a Trailer field. Not under Bun. */
+    addTrailers(headers: OwnOutgoingHeaders | ReadonlyArray<[string, string]>): void;
     /** Writes a part of the body; false when uWS holds more than it can send, until 'drain'. */
     write(chunk: any, callback?: (error: Error | null | undefined) => void): boolean;
     write(chunk: any, encoding: string, callback?: (error: Error | null | undefined) => void): boolean;
@@ -2234,7 +2271,7 @@ interface OwnServer extends OwnEmitter {
     requestTimeout: number;
     /** Connections over it are closed at once. */
     maxConnections?: number;
-    /** The connections open, with those that 'upgrade' listeners have and without the WebSockets of an app the caller gave;
+    /** The connections open, with those that 'upgrade' and 'connect' listeners have and without the WebSockets of an app the caller gave;
      * on Bun, the requests in flight. */
     getConnections(callback: (error: Error | null, count: number) => void): this;
     /** Has the server keep the process going while it listens, as it does from the start. */
@@ -2249,12 +2286,15 @@ interface OwnServer extends OwnEmitter {
     /** A request for another protocol on its connection: socket is that connection, out of HTTP, and head what the client
      * sent behind the request. */
     on(event: 'upgrade', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
+    /** CONNECT, as of 'upgrade': req.url is the host and port the client asks to be connected to. Without a listener its
+     * connection is closed. */
+    on(event: 'connect', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     once(event: 'listening' | 'close', listener: () => void): this;
     once(event: 'error', listener: (err: Error) => void): this;
     once(event: 'request' | 'checkExpectation', listener: (req: express.Request, res: express.Response) => void): this;
     once(event: 'connection' | 'timeout', listener: (socket: express.Socket) => void): this;
-    once(event: 'upgrade', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
+    once(event: 'upgrade' | 'connect', listener: (req: OwnRequest, socket: OwnUpgradedSocket, head: Uint8Array) => void): this;
     once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 

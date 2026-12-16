@@ -37,7 +37,8 @@ size_t entityTag(std::string_view data, bool weak, char *tag);
 
 struct HttpResponseWrapper {
 
-    static void assumeCorked() {
+    /* Every write passes here: inline, however many methods call it */
+    static V8_INLINE void assumeCorked() {
         if (!insideCorkCallback) {
             std::cerr << "Warning: uWS.HttpResponse writes must be made from within a corked callback. See documentation for uWS.HttpResponse.cork and consult the user manual." << std::endl;
         }
@@ -182,7 +183,8 @@ struct HttpResponseWrapper {
         }
     }
 
-    /* Takes function of data and isLast. Expects nothing from callback, returns this */
+    /* Takes function of data, isLast and, with the last of them if there are any, the trailer fields. Expects nothing from
+     * callback, returns this */
     template <int SSL>
     static void res_onData(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -194,13 +196,20 @@ struct HttpResponseWrapper {
             /* Noexcept move keeps the 16 byte capture in MoveOnlyFunction's inline storage */
             NoexceptPersistent<Function> p(isolate, Local<Function>::Cast(args[0]));
 
-            res->onData([p = std::move(p), isolate](std::string_view data, bool last) {
+            res->onData([p = std::move(p), res](std::string_view data, bool last) {
+                Isolate *isolate = Isolate::GetCurrent();
                 HandleScope hs(isolate);
 
                 Local<ArrayBuffer> dataArrayBuffer = ArrayBuffer_New(isolate, (void *) data.data(), data.length());
 
-                Local<Value> argv[] = {dataArrayBuffer, Boolean::New(isolate, last)};
-                CallJS(isolate, Local<Function>::New(isolate, p.p), 2, argv);
+                Local<Value> argv[3] = {dataArrayBuffer, Boolean::New(isolate, last)};
+                int argc = 2;
+                if constexpr (SSL != 2) {
+                    if (last && res->getTrailers()) {
+                        argv[argc++] = fieldsArray(isolate, *res->getTrailers());
+                    }
+                }
+                CallJS(isolate, Local<Function>::New(isolate, p.p), argc, argv);
 
                 dataArrayBuffer->Detach();
             });
@@ -589,11 +598,12 @@ struct HttpResponseWrapper {
             return cached;
         }
 
-        /* Reads the status (args[0]) and the header lines (args[1]), "Name: value\r\n" each; either may be
-         * undefined. False when one is not text, or the lines do not end a line: an exception is thrown then */
-        bool read(const FunctionCallbackInfo<Value> &args) {
+        /* Reads the status (args[0], unless that is something else) and the header lines (args[1]), "Name: value\r\n"
+         * each; either may be undefined. False when one is not text, or the lines do not end a line: an exception is
+         * thrown then */
+        bool read(const FunctionCallbackInfo<Value> &args, bool withStatus = true) {
             Isolate *isolate = args.GetIsolate();
-            hasStatus = !args[0]->IsUndefined();
+            hasStatus = withStatus && !args[0]->IsUndefined();
             statusLength = 0;
             linesLength = 0;
             const char *error = hasStatus ? append(isolate, args[0], 0, statusLength) : nullptr;
@@ -793,6 +803,28 @@ struct HttpResponseWrapper {
         writeResponse<SSL>(res, head, true, body.getString(), closeConnection);
 
         args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
+    }
+
+    /* Takes the last of the body (may be undefined), trailers as header lines and closeConnection. Returns this */
+    template <int SSL>
+    static void res_endWithTrailers(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args, false)) {
+            return;
+        }
+        NativeString<true> data(isolate, args[0]);
+        if (data.isInvalid(args)) {
+            return;
+        }
+        bool closeConnection = args.Length() > 2 && args[2]->BooleanValue(isolate);
+
+        invalidateResObject(args);
+        assumeCorked();
+        res->endWithTrailers(data.getString(), head->getLines(), closeConnection);
+
+        args.GetReturnValue().Set(args.This());
     }
 
     /* Takes status and header lines, as respond() does, then path, offset, length, closeConnection and a callback.
@@ -1195,6 +1227,7 @@ struct HttpResponseWrapper {
             if constexpr (SSL != 2) {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithETag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithETag<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "endWithTrailers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_endWithTrailers<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithFile", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithFile<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>, Local<Value>(), signature));

@@ -1,7 +1,8 @@
 /* req.getHeaders(), req.getFullUrl() and req.getBody(): what forEach (with values as Node.js gives them),
  * getUrl with getQuery, and onData give, in one call each; header values with bytes from 0x80 up, raw and
  * through the Express layer. Requests are written byte for byte, so that their headers, and where a body
- * ends up in the packets that carry it, are known. And req.getJoinedHeaders(), getHeaders() in one string.
+ * ends up in the packets that carry it, are known. And req.getJoinedHeaders(), getHeaders() in one string, and
+ * both with the spelling of the keys: getHeadersWithCapitals() and getJoinedHeadersWithCapitals().
  * Run with both: node request.js, bun request.js */
 const uWS = require('../dist/index.js');
 const net = require('net');
@@ -59,6 +60,8 @@ app.any('/*', (res, req) => {
         headers,
         each,
         joined: typeof req.getJoinedHeaders === 'function' ? req.getJoinedHeaders() : null,
+        withCapitals: isBun ? null : req.getHeadersWithCapitals(),
+        joinedWithCapitals: isBun ? null : req.getJoinedHeadersWithCapitals(),
         fullUrl: req.getFullUrl(),
         url: query === undefined ? req.getUrl() : req.getUrl() + '?' + query,
         body: req.getBody(),
@@ -257,6 +260,59 @@ async function joinedHeaders() {
     check(`getJoinedHeaders of ${seen.length} requests, split at NUL, is getHeaders`, back.length, 0);
 }
 
+/* The keys as they came, from the items and the capitals that getHeadersWithCapitals() and getJoinedHeadersWithCapitals() give */
+function spelled(items, capitals) {
+    const capital = (n, i) => i < 64 && (capitals.charCodeAt(8 * n + (i >> 3)) >> (i & 7)) & 1;
+    return items.map((item, at) => (at % 2 !== 0 ? item : [...item].map((c, i) => (capital(at / 2, i) ? c.toUpperCase() : c)).join('')));
+}
+
+/* Keys in the spelling most clients use, in lower case, in capitals and mixed, in one packet and in more, and of a request
+ * with no header, with more than there is room for on the stack, and after another on the same connection */
+async function capitals() {
+    const usual = (key) => key.replace(/(^|-)([a-z])/g, (start) => start.toUpperCase());
+    const keys = ['host', 'user-agent', 'if-none-match', 'x-request-id', 'a', 'x_real_ip-a', 'x-0a-b', 'sec-ch-ua-platform-version',
+        `x-${'long-'.repeat(12)}ab`, `x-${'longer-'.repeat(12)}a`, 'connection'];
+    const spellings = {
+        usual,
+        'lower case': (key) => key,
+        capitals: (key) => key.toUpperCase(),
+        mixed: (key) => [...key].map((c, i) => ((i * 7 + key.length) % 3 === 0 ? c.toUpperCase() : c)).join(''),
+        'usual but for one': (key) => (key === 'x-request-id' ? 'X-Request-ID' : usual(key)),
+        'lower case but for two': (key) => (key === 'host' || key === 'connection' ? usual(key) : key),
+    };
+    const request = (spell, names, end) => `GET /capitals HTTP/1.1\r\n${names.map((key) => `${spell(key)}: ${key === 'connection' ? end : key}\r\n`).join('')}\r\n`;
+    const many = ['host', ...Array.from({ length: 150 }, (_, i) => `x-many-${i}`), 'connection'];
+    for (const [spelling, spell] of Object.entries(spellings)) {
+        for (const [what, names, cut] of [['', keys, 0], [', in two packets', keys, 25], [', in three packets', keys, 140], [' of 152 headers', many, 0]]) {
+            const bytes = request(spell, names, 'keep-alive') + request(spell, names, 'close');
+            const got = await send(cut === 0 ? [bytes] : [bytes.slice(0, cut), bytes.slice(cut, 2 * cut), bytes.slice(2 * cut)], 10);
+            check(`keys in ${spelling}${what}: requests`, got.length, 2);
+            for (const [n, r] of got.entries()) {
+                const value = (key) => (key === 'connection' ? ['keep-alive', 'close'][n] : key);
+                const sent = names.flatMap((key) => [spell(key).slice(0, 64) + key.slice(64), value(key)]);
+                const isUsual = names.every((key) => spell(key) === usual(key));
+                const list = r.withCapitals.slice(0, r.headers.length);
+                const mask = r.withCapitals[r.headers.length];
+                check(`getHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: the headers`, JSON.stringify(list), JSON.stringify(r.headers));
+                check(`getHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: one more item`, mask?.length,
+                    isUsual ? undefined : spelling === 'lower case' ? 0 : 8 * names.length);
+                if (!isUsual) check(`getHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: the spelling`, JSON.stringify(spelled(list, mask)), JSON.stringify(sent));
+                const text = r.joinedWithCapitals;
+                const items = 2 + 8 * names.length;
+                check(`getJoinedHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: the number of keys`,
+                    text.charCodeAt(0) + 256 * (text.charCodeAt(1) & 0x7f), names.length);
+                check(`getJoinedHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: whether one begins with if-`, text.charCodeAt(1) >= 0x80, names === keys);
+                check(`getJoinedHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: the headers`, text.slice(items), r.joined);
+                check(`getJoinedHeadersWithCapitals of keys in ${spelling}${what}, request ${n}: the spelling`,
+                    JSON.stringify(spelled(text.slice(items).split('\0'), text.slice(2, items))), JSON.stringify(sent));
+            }
+        }
+    }
+    const [none] = await send(['GET /none HTTP/1.0\r\n\r\n']);
+    check('getHeadersWithCapitals of a request with no header', JSON.stringify(none.withCapitals), '[]');
+    check('getJoinedHeadersWithCapitals of a request with no header', none.joinedWithCapitals, '\0\0');
+}
+
 async function bodies() {
     /* without a body: empty, on Bun too */
     const [get] = await send([head('GET', '/', [['Connection', 'close']])]);
@@ -328,6 +384,7 @@ app.listen(port, async (token) => {
         await highBytes();
         await bodies();
         await joinedHeaders();
+        if (!isBun) await capitals();
     } catch (e) {
         failures++;
         console.error('Test failed:', e);

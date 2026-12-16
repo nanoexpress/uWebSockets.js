@@ -15,7 +15,7 @@ const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
 /* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
- * middleware looks for "POST". CONNECT is for proxies, and Node serves it only to a 'connect' listener */
+ * middleware looks for "POST". CONNECT is for proxies: it goes to the 'connect' listeners */
 const METHODS = new Set(methods.map((method) => method.toUpperCase()));
 METHODS.delete('CONNECT');
 
@@ -87,6 +87,11 @@ class Server extends Listener {
             tracing.look();
             this._serveUpgrade(uwsRes, uwsReq, connection);
         };
+        this._onConnect = (uwsRes, uwsReq) => {
+            tracing.look();
+            if (this.listenerCount('connect') > 0) require('./upgrade')(this, uwsRes, uwsReq, 'CONNECT');
+            else uwsRes.close();
+        };
         /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
         this.shouldUpgradeCallback = function () {
             return this.listenerCount('upgrade') > 0;
@@ -114,11 +119,14 @@ class Server extends Listener {
     }
 
     /* The application is the catch-all route of the app, which counts its connections (Bun.serve has
-     * no filter, and nothing for upgrades: there they are requests as any other) */
+     * no filter, and nothing for upgrades and tunnels: there they are requests as any other) */
     _serveOn(app) {
         if (this._routed === app) return;
         app.any('/*', this._onRequest, this._onUpgrade);
-        if (typeof app.filter === 'function') app.filter(this._onConnection);
+        if (typeof app.filter === 'function') {
+            app.connect('/*', this._onConnect);
+            app.filter(this._onConnection);
+        }
         this._routed = app;
         this._setTimeouts();
     }
@@ -205,7 +213,7 @@ class Server extends Listener {
         /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
         /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
-         * what its parser refuses, or for CONNECT the connection closed, as with no 'connect' listener */
+         * what its parser refuses, or for CONNECT, which comes here on Bun only, the connection closed */
         if (!get && !METHODS.has(method)) {
             if (method === 'CONNECT') uwsRes.close();
             else uwsRes.omitDate().respond('400 Bad Request', undefined, undefined, true);

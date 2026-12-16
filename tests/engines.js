@@ -714,6 +714,10 @@ async function engineParity() {
         res.writeHead('202 Accepted', 'X-A: b\r\n');
         res.tryEnd('one ', 7);
         setTimeout(() => res.cork(() => res.tryEnd('two', 7)), 20);
+    }).get('/respond/trailers', (res) => {
+        const refused = [outcome(() => res.endWithTrailers('x', 'X-B: c')), outcome(() => res.endWithTrailers('x', {}))];
+        res.writeHeader('X-A', 'b').write('one ');
+        res.endWithTrailers(refused.join(' / '), 'X-B: c\r\n');
     }).get('/respond/interim', (res) => {
         const refused = [outcome(() => res.writeInterim()), outcome(() => res.writeInterim('103 Early Hints', 'Link: </a>'))];
         res.writeInterim('103 Early Hints', 'Link: </style.css>; rel=preload\r\n');
@@ -793,6 +797,8 @@ async function engineParity() {
     };
     check('writeHead: then write() and end()', await framed('/respond/head-write'), '202 b undefined chunked one two');
     check('writeHead: then tryEnd() in parts has the length', await framed('/respond/head-try-end'), '202 b 7 undefined one two');
+    check('endWithTrailers: what it refuses, and the body in chunks', await framed('/respond/trailers'),
+        '200 b undefined chunked one Header lines must each end with \\r\\n. / Status and header lines can only be passed by String, ArrayBuffer or ArrayBufferView.');
     const interim = await request('GET', '/respond/interim');
     check('writeInterim: what it refuses, and the response after it', `${interim.status} ${interim.headers['x-a']} ${interim.body}`,
         '200 b An interim response needs a status, as "103 Early Hints". / Header lines must each end with \\r\\n.');

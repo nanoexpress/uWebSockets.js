@@ -21,6 +21,14 @@ app.get('/', (req, res) => {
     res.shouldKeepAlive = false;
     res.send({ accepts, local, family, read, timeout });
 });
+app.post('/sum', (req, res) => {
+    const distinct: string[] | undefined = req.trailersDistinct['x-sum'];
+    const raw: string[] = req.rawTrailers;
+    res.set('Trailer', 'X-Sum').write('some data');
+    res.addTrailers({ 'X-Sum': req.trailers['x-sum'], 'X-List': distinct, 'X-Raw': raw.length });
+    res.addTrailers([['X-Sum', '9']]);
+    res.end();
+});
 
 const server = app.listen(0);
 server.setTimeout(1000);

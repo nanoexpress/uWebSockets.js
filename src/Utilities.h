@@ -23,6 +23,7 @@
 #include <bit>
 #include <map>
 #include <string>
+#include <vector>
 #include <v8.h>
 using namespace v8;
 
@@ -249,6 +250,17 @@ static inline bool notAFunction(const FunctionCallbackInfo<Value> &args, int ind
     }
     args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(args.GetIsolate(), "Passed callback is not a valid function.", NewStringType::kNormal).ToLocalChecked())));
     return true;
+}
+
+/* [name, value, ...] of header or trailer fields, as they came */
+static inline Local<Array> fieldsArray(Isolate *isolate, const std::vector<std::pair<std::string_view, std::string_view>> &fields) {
+    std::vector<Local<Value>> elements;
+    for (auto [name, value] : fields) {
+        for (std::string_view text : {name, value}) {
+            elements.push_back(String::NewFromOneByte(isolate, (const uint8_t *) text.data(), NewStringType::kNormal, (int) text.length()).ToLocalChecked());
+        }
+    }
+    return Array::New(isolate, elements.data(), elements.size());
 }
 
 struct Callback {

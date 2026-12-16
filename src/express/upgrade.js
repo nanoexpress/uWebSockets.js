@@ -1,8 +1,9 @@
 'use strict';
 
 /* The 'upgrade' event of the server: a request that asks for another protocol on its connection goes to the
- * listeners as (req, socket, head), and not to the application. uWS takes the connection out of HTTP then
- * (res.upgradeRaw()), and gives every byte that comes from there on.
+ * listeners as (req, socket, head), and not to the application; and its 'connect' event, the same for CONNECT, which asks
+ * for a connection to another host. uWS takes the connection out of HTTP then (res.upgradeRaw()), and gives every byte that
+ * comes from there on.
  *
  * The socket is a Duplex over that, and inherits the rest from net.Socket, or over TLS from tls.TLSSocket: the
  * methods of those that ask _getpeername() and _getsockname(), or only what a stream has, work on it as they are. It is
@@ -10,11 +11,80 @@
  * with it. Loaded with the first request of this kind */
 
 const { Duplex } = require('stream');
-const { IncomingMessage, ServerResponse, requestType, responseType, release, socketOn, addressOf, peerCertificate } = require('./http');
+const {
+    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
+} = require('./http');
 
-/* As the 'upgrade' listeners of node:http get it: not a request of the application */
+/* As the listeners of node:http get it: not a request of the application */
 const Request = requestType(IncomingMessage.prototype);
 const Response = responseType(ServerResponse.prototype);
+
+/* Node 26 reads the body of a request that asks for an upgrade, and gives the listener what is behind it. The versions
+ * before give it everything behind the headers */
+const READS_BODY = Number.parseInt(process.versions.node, 10) >= 26;
+const NO_BYTES = Buffer.alloc(0);
+/* As uWS limits the trailers of other requests */
+const MAX_TRAILERS = 16384;
+/* The size of a chunk, with the extensions that uWS takes in other requests */
+const CHUNK_SIZE = /^([0-9a-f]{1,8})(?:;[\w!#$%&'*+.^`|~-]+(?:=(?:"[^"\x00-\x08\x0a-\x1f]*"|[^";\x00-\x08\x0a-\x1f])*)?)*$/i;
+
+/* Takes what came behind the headers of req by next(), hands its body to it, and is done with what is behind that. uWS has
+ * checked the headers that say how long the body is. Throws at chunks that are none */
+function* bodyReader(req) {
+    let bytes = yield;
+    function* part(length) {
+        while (length > 0) {
+            if (bytes.length === 0) bytes = yield;
+            const taken = bytes.subarray(0, length);
+            bytes = bytes.subarray(taken.length);
+            length -= taken.length;
+            if (taken.length !== 0 && !req.push(taken) && !req._paused) {
+                req._paused = true;
+                req._bodyFlow.pause();
+            }
+        }
+    }
+    function* line() {
+        let end = bytes.indexOf('\r\n');
+        while (end < 0 && bytes.length <= MAX_TRAILERS) {
+            bytes = Buffer.concat([bytes, yield]);
+            end = bytes.indexOf('\r\n');
+        }
+        if (end < 0 || end > MAX_TRAILERS) throw new RangeError('The line is too long');
+        const text = bytes.latin1Slice(0, end);
+        bytes = bytes.subarray(end + 2);
+        return text;
+    }
+    if (req.headers['transfer-encoding'] === undefined) {
+        yield* part(Number(req.headers['content-length']));
+    } else {
+        for (;;) {
+            const [, size] = CHUNK_SIZE.exec(yield* line());
+            if (Number.parseInt(size, 16) === 0) break;
+            yield* part(Number.parseInt(size, 16));
+            if ((yield* line()) !== '') throw new SyntaxError('The chunk is longer than its size');
+        }
+        const trailers = [];
+        for (let field, length = 0; (field = yield* line()) !== '';) {
+            length += field.length + 2;
+            if (length > MAX_TRAILERS) throw new RangeError('The trailers are too long');
+            const [start, name] = /^([^:]*):[ \t]*/.exec(field);
+            let end = field.length;
+            while (end > start.length && (field[end - 1] === ' ' || field[end - 1] === '\t')) end--;
+            const value = field.slice(start.length, end);
+            validateHeaderName(name);
+            validateHeaderValue(name, value);
+            /* who merges the trailers into the headers must not find another length there */
+            if (/^(?:content-length|transfer-encoding)$/i.test(name)) throw new SyntaxError(`${name} is no trailer`);
+            trailers.push(name, value);
+        }
+        if (trailers.length !== 0) req.rawTrailers = trailers;
+    }
+    req.complete = true;
+    readOn(req);
+    if (req._streaming) req.push(null);
+    return bytes;
+}
 
 function systemError(syscall, code) {
     const err = new Error(`${syscall} ${code}`);
@@ -49,7 +119,7 @@ function socketType(Base) {
     class UpgradedSocket extends Duplex {
         /* Has uWS give the connection, and calls opened(head) when it has. In place of a constructor: called on the socket
          * the connection had, see http.js, whose fields for the server, the addresses, the timer and the bytes go on */
-        _upgrade(uwsRes, opened) {
+        _upgrade(uwsRes, req, opened) {
             const { _connection: connection, server } = this;
             /* as when a request comes: one set before the first goes on, else that of the server is set */
             const timeout = this._idle !== null && this._response === undefined ? this.timeout : server.timeout;
@@ -69,7 +139,7 @@ function socketType(Base) {
                     this.write = writeAfterEnd;
                 });
             }
-            /* the socket of uWS: from the 'upgrade' event on, until the connection is closed */
+            /* the socket of uWS: from the event on, until the connection is closed */
             this._connection = null;
             this._raw = null;
             /* reading stopped, as the stream has enough */
@@ -77,6 +147,16 @@ function socketType(Base) {
             /* what uWS did not take yet of a write, and the callback of an end that waits for it */
             this._writing = null;
             this._ending = null;
+            /* the request, while its body is read */
+            this._incoming = null;
+            this._body = null;
+            if (READS_BODY && req.method !== 'CONNECT' && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length']) > 0)) {
+                req.complete = false;
+                req._bodyFlow = { pause: () => this._raw?.pause(), resume: () => this._raw?.resume() };
+                this._incoming = req;
+                this._body = bodyReader(req);
+                this._body.next();
+            }
             uwsRes.upgradeRaw({
                 open: (raw, head) => {
                     /* since the handler returned, in a tick of shouldUpgradeCallback */
@@ -86,12 +166,14 @@ function socketType(Base) {
                     }
                     this._raw = raw;
                     if (timeout > 0) this.setTimeout(timeout);
-                    opened(Buffer.from(head));
+                    const rest = this._readBody(Buffer.from(head));
+                    if (!this.destroyed) opened(rest);
                 },
                 data: (raw, data) => {
                     this._bytesRead += data.byteLength;
                     this._unrefTimer();
-                    if (!this.push(Buffer.from(data)) && this._raw !== null) {
+                    const rest = this._readBody(Buffer.from(data));
+                    if (rest.length !== 0 && !this.push(rest) && this._raw !== null) {
                         this._held = true;
                         raw.pause();
                     }
@@ -114,6 +196,21 @@ function socketType(Base) {
             });
         }
 
+        /* What is behind the body of the request in what came, if that is read. What is no body closes the connection: the
+         * listener may have answered already */
+        _readBody(bytes) {
+            if (this._body === null) return bytes;
+            try {
+                const { done, value } = this._body.next(bytes);
+                if (!done) return NO_BYTES;
+                this._body = this._incoming = null;
+                return value;
+            } catch {
+                this.destroy();
+                return NO_BYTES;
+            }
+        }
+
         /* read(0) has 'end' emitted when there is nothing to read, also if nobody does */
         _readEnd() {
             this.push(null);
@@ -121,6 +218,8 @@ function socketType(Base) {
         }
 
         _read() {
+            /* as in Node, who reads the socket alone gets behind the body */
+            this._incoming?.resume();
             if (this._held && this._raw !== null) {
                 this._held = false;
                 this._raw.resume();
@@ -265,8 +364,8 @@ function socketType(Base) {
 let Socket = null;
 let TLSSocket = null;
 
-/* Emits 'upgrade' for a request that asks for one, once its handler returned: uWS has what came behind it then. Returns
- * false if shouldUpgradeCallback says that it goes to the application */
+/* Emits 'upgrade' for a request that asks for one, or 'connect' for CONNECT, once its handler returned: uWS has what came
+ * behind it then. Returns false if shouldUpgradeCallback says that it goes to the application */
 function upgrade(server, uwsRes, uwsReq, method) {
     const res = new Response(uwsRes, server, false);
     /* as in Node, it is not in flight on the socket */
@@ -274,7 +373,8 @@ function upgrade(server, uwsRes, uwsReq, method) {
     const req = new Request(uwsReq, res, method, uwsReq.getFullUrl());
     release(req);
     req.upgrade = true;
-    if (!server.shouldUpgradeCallback(req)) return false;
+    const event = method === 'CONNECT' ? 'connect' : 'upgrade';
+    if (event === 'upgrade' && !server.shouldUpgradeCallback(req)) return false;
     res._uwsDone = true;
     const connection = uwsReq.getConnection();
     /* shouldUpgradeCallback may have closed it */
@@ -288,8 +388,8 @@ function upgrade(server, uwsRes, uwsReq, method) {
         ? TLSSocket ??= socketType(require('tls').TLSSocket)
         : Socket ??= socketType(require('net').Socket);
     Object.setPrototypeOf(socket, Type.prototype);
-    socket._upgrade(uwsRes, (head) => {
-        if (!server.emit('upgrade', req, socket, head)) socket.destroy();
+    socket._upgrade(uwsRes, req, (head) => {
+        if (!server.emit(event, req, socket, head)) socket.destroy();
     });
     server._upgrades++;
     req.socket = socket;

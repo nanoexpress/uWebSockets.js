@@ -12,7 +12,6 @@ const assert = require('assert');
 
 const LAYER = 'the layer has its own';
 const OWN = 'set on each one';
-const WRITING = 'left to the writing of responses, which has none yet';
 const NODE_INTERNAL = "called by node:http's signal getter and server; the layer has a signal of its own";
 const BUN_INTERNAL = "Bun's state and helpers for its own writing, which the layer does not use";
 
@@ -37,7 +36,7 @@ const REQUEST = {
     _read: LAYER,
     _destroy: LAYER,
     joinDuplicateHeaders: (req) => assert.strictEqual(req.joinDuplicateHeaders, false),
-    trailersDistinct: (req) => assert.deepStrictEqual(Object.entries(req.trailersDistinct), []),
+    trailersDistinct: LAYER,
     _addHeaderLines: (req) => {
         req._addHeaderLines(['X-Added', 'yes'], 2);
         assert.deepStrictEqual(req.rawHeaders, ['X-Added', 'yes']);
@@ -155,7 +154,10 @@ const RESPONSE = {
     writeProcessing: LAYER,
     writeEarlyHints: LAYER,
     writeInformation: LAYER,
-    addTrailers: WRITING,
+    addTrailers: (req, res) => {
+        res.addTrailers({ 'X-Trailer': 't' });
+        assert.strictEqual(res._trailer, 'X-Trailer: t\r\n');
+    },
     _removedConnection: BUN_INTERNAL,
     _removedContLen: BUN_INTERNAL,
     _callPendingCallbacks: BUN_INTERNAL,

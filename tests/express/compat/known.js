@@ -25,7 +25,6 @@ const refused = (n, request, reference = 'HTTP/1.1 200 OK') => [status(n, reques
 /* The lines of the body of exchange n, and of the fields that follow from it */
 const body = (n, request) => new RegExp(`${at(n, request)}(header (etag|content-length): |body at \\d+ )`);
 
-const PARSER = 'The core (uWS) decides it, and its HTTP/1.1 items (c051727) left it so';
 const WRITING = 'The response path of the layer (how it writes a response to uWS, 240f8a17) does not cover it';
 const BUN = 'Under Bun the package serves with src/bun.js on Bun.serve, which decide it';
 const SSL_APP = "Over TLS the application is served from the SSLApp given to app.listen(express.SSLApp(...), ...), which stays the caller's";
@@ -35,50 +34,16 @@ const TLS_FINISH = 'node:https finishes a response once its TLS socket has writt
 module.exports = [
     /* The HTTP parser of uWS */
     {
-        difference: 'The 400 Bad Request to a request without Host has no Date and no empty chunked body',
-        reason: 'Both sides refuse it (RFC 9112 3.2); the answer of node:http has a Date and an empty chunked body, the one of the '
-            + `parser of uWS, and of Bun.serve under Bun, neither. ${PARSER}`,
-        engines: ['node', 'bun'],
-        scenarios: ['api/req-host-variants'],
-        lines: [
-            'exchange 9 (GET / HTTP/1.1) header date: reference "<date>" | target (absent)',
-            'exchange 9 (GET / HTTP/1.1) header transfer-encoding: reference "chunked" | target (absent)',
-        ],
-    },
-    {
-        difference: 'Request trailers are dropped',
-        reason: 'node:http gives the trailer section of a chunked request in req.trailers and req.rawTrailers; uWS reads and checks it '
-            + '(c051727) but has no API that hands it over, and Bun.serve drops it under Bun',
-        engines: ['node', 'bun'],
-        scenarios: ['patterns/body-chunked-trailers'],
-        lines: [
-            'record 2 "trailers after end".trailers.x-checksum: reference "abc123" | target (none)',
-            'record 2 "trailers after end".raw: reference ["X-Checksum","abc123"] | target []',
-        ],
-    },
-    {
-        difference: 'CONNECT gets 400 Bad Request',
-        reason: "node:http hands CONNECT to the server's 'connect' event and, with no listener, closes the connection without an "
-            + `answer; uWS answers 400, and so does src/bun.js under Bun, where Bun.serve would hand it over. ${PARSER}`,
-        engines: ['node', 'bun'],
-        scenarios: ['patterns/methods-invalid'],
-        lines: ['exchange 3 (CONNECT compat.test:443 HTTP/1.1) error: reference "closed without a response" | target (none)', exchange(3, 'CONNECT ')],
-    },
-    {
-        difference: "A body cut short by the client's half-close gets no answer",
-        reason: 'The client sends 5 of the 50 bytes it announced and shuts its side down: node:http answers 400 Bad Request on the '
-            + 'half-open connection, uWS (and Bun.serve under Bun) close the connection',
-        engines: ['node', 'bun'],
-        scenarios: ['middleware/raw-body'],
-        lines: ['exchange 5 (POST / HTTP/1.1) error: reference (none) | target "closed without a response"', exchange(5, 'POST / HTTP/1.1')],
-    },
-    {
-        difference: 'rawHeaders has the names in lower case',
-        reason: 'The parser of uWS lower-cases the field names as it reads them and keeps no other spelling: rawHeaders has them so, '
-            + 'in the order received, with their values. It stays so',
+        difference: "Over TLS a request cut short by the client's half-close gets no answer",
+        reason: 'A client that shuts its side down in the middle of a request gets 400 Bad Request, as from node:http. Over TLS it says so with a '
+            + 'close_notify, and uSockets closes the connection when it reads one, whatever the server still has to say: the core is not asked',
         engines: ['node'],
-        scenarios: ['patterns/headers-duplicate'],
-        lines: [/^record 2 "rawHeaders"\[\d+\]: reference "([^"]+)" \| target "\1"$/i],
+        tls: true,
+        scenarios: ['middleware/raw-body', 'patterns/request-cut-short'],
+        lines: [
+            /^exchange \d+ \(.*\) error: reference \(none\) \| target "closed without a response"$/,
+            /^exchange \d+ \(.*\) (status: reference "HTTP\/1\.1 400 Bad Request" \| target \(none\)|header connection: reference "close" \| target \(absent\)|body: reference {"text":""} \| target \(none\))$/,
+        ],
     },
 
     /* The layer, as the bindings of uWS let it be */
@@ -138,25 +103,15 @@ module.exports = [
         lines: ['exchange 8 (GET /up HTTP/1.1) interim: reference (none) | target [{"status":"HTTP/1.1 100 Continue","headers":[]}]'],
     },
     {
-        difference: "The body of a request that asks for an upgrade is the beginning of the listener's head",
-        reason: 'Node 26 reads the body into the request and gives what follows it as the head; Node 22 and 24 give everything behind '
-            + 'the request line and headers as the head, the body first, and so does the layer on every version: libraries that '
-            + 'upgrade a connection read neither',
-        engines: ['node'],
-        nodes: [26],
-        scenarios: ['upgrade/request-body'],
-        lines: ['record 1 "request".body: reference "body" | target ""', 'record 1 "request".head: reference "behind" | target "bodybehind"'],
-    },
-    {
-        difference: "The server emits no 'upgrade' event under Bun",
+        difference: "The server emits no 'upgrade' and no 'connect' event under Bun",
         reason: 'Bun.serve gives no connection to read and write: its server.upgrade() makes a WebSocket of Bun, and nothing else. A '
-            + "request that asks for an upgrade goes to the application, as on a server without an 'upgrade' listener; what "
-            + 'src/bun.js would need is in benchmark/optimizations/express-upgrade.md',
+            + "request that asks for an upgrade goes to the application, as on a server without an 'upgrade' listener, and CONNECT "
+            + 'gets 400; what src/bun.js would need is in benchmark/optimizations/express-upgrade.md',
         engines: ['bun'],
         scenarios: [
-            'upgrade/backpressure', 'upgrade/behind-file', 'upgrade/conditions', 'upgrade/connection-object', 'upgrade/destroy', 'upgrade/express-ws',
+            'upgrade/backpressure', 'upgrade/behind-file', 'upgrade/conditions', 'upgrade/connect', 'upgrade/connection-object', 'upgrade/destroy', 'upgrade/express-ws',
             'upgrade/faye-websocket', 'upgrade/half-close', 'upgrade/http-proxy-ws', 'upgrade/listeners',
-            'upgrade/max-connections', 'upgrade/proxy-middleware-ws', 'upgrade/raw-echo', 'upgrade/request-body',
+            'upgrade/max-connections', 'upgrade/proxy-middleware-ws', 'upgrade/raw-echo', 'upgrade/request-body', 'upgrade/request-body-forms',
             'upgrade/server-close', 'upgrade/server-connections', 'upgrade/should-upgrade-callback', 'upgrade/socket-io',
             'upgrade/socket-properties', 'upgrade/sockjs', 'upgrade/timeouts', 'upgrade/ws-deflate', 'upgrade/ws-frames',
             'upgrade/ws-many-clients', 'upgrade/ws-no-server', 'upgrade/ws-server', 'upgrade/ws-server-close',
@@ -182,10 +137,10 @@ module.exports = [
     },
     {
         difference: 'addTrailers() sends no trailers',
-        reason: `node:http sends them after a chunked body. ${WRITING}`,
-        engines: ['node', 'bun'],
-        scenarios: ['patterns/response-trailers'],
-        lines: ['exchange 1 (GET / HTTP/1.1) trailers: reference [["Content-MD5","7895bf4b8828b55ceaf47747b4bca667"],["X-Count","2"]] | target (none)'],
+        reason: `node:http sends them after a chunked body. ${BUN}`,
+        engines: ['bun'],
+        scenarios: ['patterns/response-trailers', 'patterns/response-trailers-rules'],
+        lines: [/^exchange \d+ \(GET \S+ HTTP\/1\.1\) trailers: reference \[\[.*\]\] \| target \(none\)$/],
     },
     {
         difference: 'write() does not return false while the client reads slowly',
@@ -201,37 +156,36 @@ module.exports = [
         ],
     },
 
-    /* Node 22 */
-    {
-        difference: 'writableFinished is true as soon as the body is written out, before the response emits finish',
-        reason: 'Under Node 22 node:http says so once nothing waits to be written, and end() called again then calls back at once '
-            + "with ERR_STREAM_ALREADY_FINISHED; from Node 24 on it is true with 'finish', and the layer does as Node 24 and 26 do. Over "
-            + 'TLS node:https of Node 22 finishes later, as all do (see below)',
-        engines: ['node'],
-        nodes: [22],
-        tls: false,
-        scenarios: ['patterns/response-node-properties', 'patterns/end-twice'],
-        lines: [
-            'record 4 "after end".writableFinished: reference true | target false',
-            'record 2: reference "third end callback (no data)" | target (none)',
-            'record 3 of the target: reference (none) | target "third end callback (no data)"',
-        ],
-    },
-    {
-        difference: "The response emits 'close' before the request",
-        reason: "Under Node 22 the server emits 'close' on the response and then on the request it read; from Node 24 on the other "
-            + 'way round, and the layer does as Node 24 and 26 do. Over TLS node:https of Node 22 emits them as the later ones do',
-        engines: ['node'],
-        nodes: [22],
-        tls: false,
-        scenarios: ['patterns/events-order'],
-        lines: [
-            'record 1 "order"[8]: reference "res close" | target "req close"',
-            'record 1 "order"[9]: reference "req close" | target "res close"',
-        ],
-    },
-
     /* Bun */
+    {
+        difference: 'Request trailers are dropped',
+        reason: 'node:http gives the trailer section of a chunked request in req.trailers, req.trailersDistinct and req.rawTrailers, uWS to the '
+            + `handler of its body. Bun.serve takes it for the next request, which it refuses. ${BUN}`,
+        engines: ['bun'],
+        scenarios: ['patterns/body-chunked-trailers'],
+        lines: [
+            'record 2 "trailers after end".trailers.x-checksum: reference "abc123" | target (none)',
+            'record 2 "trailers after end".raw: reference ["X-Checksum","abc123"] | target []',
+        ],
+    },
+    {
+        difference: 'CONNECT gets 400 Bad Request',
+        reason: "node:http hands CONNECT to the server's 'connect' event and, with no listener, closes the connection without an "
+            + 'answer; Bun.serve would hand it over as a request, without the connection, and src/bun.js answers 400',
+        engines: ['bun'],
+        scenarios: ['patterns/methods-invalid'],
+        lines: [exchange(3, 'CONNECT ')],
+    },
+    {
+        difference: 'A request that is refused or cut short is answered as Bun.serve does',
+        reason: 'node:http answers a request without Host with a Date and an empty chunked body, Bun.serve with neither, and 505 to a request '
+            + 'line that is no line of HTTP/1.1; it reads no trailer section, so there are no trailers and a bad one is not refused, and writes the 400 for a bad chunk '
+            + 'into an answer that has begun. It closes the connection of a client that shuts its side down, where node:http answers 400 to the '
+            + `request it cut short. ${BUN}`,
+        engines: ['bun'],
+        scenarios: ['api/req-host-variants', 'middleware/raw-body', 'patterns/refused-requests', 'patterns/request-cut-short', 'patterns/request-trailers'],
+        lines: [/^/],
+    },
     {
         difference: 'Pipelined requests behind an answer still pending get no answer: the connection is closed',
         reason: 'The client writes five requests at once, the first answered after 40 ms: node:http answers them in order, as uWS '
@@ -281,9 +235,10 @@ module.exports = [
             + 'writes one of the two in every answer to HEAD, a length of 0 where it has none, and src/bun.js says chunked, which '
             + `promises no length. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/head-method-changed', 'patterns/head-requests', 'software/angular-ssr', 'software/fetch-apps-mounted',
-            'software/react-router', 'software/tus-upload'],
+        scenarios: ['patterns/head-method-changed', 'patterns/head-requests', 'patterns/response-trailers-rules', 'software/angular-ssr',
+            'software/fetch-apps-mounted', 'software/react-router', 'software/tus-upload'],
         lines: [
+            'exchange 21 (HEAD /pairs HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 3 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 5 (HEAD /explicit HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
             'exchange 5 (HEAD /stream HTTP/1.1) header transfer-encoding: reference (absent) | target "chunked"',
@@ -313,7 +268,8 @@ module.exports = [
         scenarios: ['middleware/express-fileupload', 'middleware/on-headers-order', 'middleware/passport-callback', 'middleware/proxy-events-errors',
             'patterns/body-chunked-trailers', 'patterns/content-length-mismatch', 'patterns/end-twice', 'patterns/events-order', 'patterns/head-method-changed',
             'patterns/headers-non-ascii',
-            'patterns/response-internals', 'patterns/response-trailers', 'patterns/send-body-types', 'patterns/write-encodings', 'patterns/writehead-forms',
+            'patterns/response-internals', 'patterns/response-trailers', 'patterns/response-trailers-rules', 'patterns/send-body-types',
+            'patterns/write-encodings', 'patterns/writehead-forms',
             'software/connect-mounted', 'software/graphql-http', 'software/http-proxy', 'software/koa-mounted', 'software/mcp-sse',
             'software/passport-tokens', 'software/rate-limiter-flexible', 'software/request-ids', 'software/session-stores', 'software/static-servers',
             'software/swagger-stats', 'software/webhook-receivers'],
@@ -424,8 +380,13 @@ module.exports = [
         reason: 'node:http gives req.httpVersion 1.0, closes the connection unless asked to keep it and frames a body of unknown '
             + `length by closing; under Bun the request is 1.1 and is answered so. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/http10', 'patterns/large-files'],
-        lines: ['exchange 1 (GET / HTTP/1.0) header connection: reference "close" | target (absent)', /^exchange \d+ \(\w+ \S+ HTTP\/1\.0\) /],
+        scenarios: ['patterns/http10', 'patterns/large-files', 'patterns/response-trailers-rules'],
+        lines: [
+            'exchange 1 (GET / HTTP/1.0) header connection: reference "close" | target (absent)',
+            /^exchange \d+ \(\w+ \S+ HTTP\/1\.0\) /,
+            /^record \d+: reference "thrown" \["GET","\/announced",.* \| target \(none\)$/,
+            /^record \d+ of the target: reference \(none\) \| target "announced" \[true,true,false,true\]$/,
+        ],
     },
     {
         difference: "The request's fields given more than once are joined into one, and come in another order",
@@ -438,6 +399,20 @@ module.exports = [
             /^record 2 "rawHeaders": reference \["Host",/,
             /^record 4 "headersDistinct"\.[a-z-]+: reference \["[^"]*"(,"[^"]*")+\] \| target \["[^"]*"\]$/,
             /^record 1 "upstream received"\.headers\[[0-2]\]\[[01]\]: reference "[^"]*" \| target "[^"]*"$/,
+        ],
+    },
+    {
+        difference: 'rawHeaders has the names in lower case and sorted, and one value for each',
+        reason: 'node:http gives the lines as they came; Bun.serve hands over a Headers object, which keeps neither their order nor their '
+            + "spelling, and gives no connection for an 'upgrade' event. The requests are written by hand, so that the keep-alive announcement "
+            + `shows as well (lib/normalize.js). ${BUN}`,
+        engines: ['bun'],
+        scenarios: ['patterns/raw-headers'],
+        lines: [
+            /^exchange \d+ \(\(written by hand\)\) (header (connection|content-length|etag|keep-alive): |body at \d+ )/,
+            /^record \d+ "(finish|unread)"\.raw/,
+            'exchange 110 value: reference true | target false',
+            'record 31: reference "upgrade" ["HOST","a","connection","Upgrade","UpGrade","x","X-Last","1"] | target (none)',
         ],
     },
     {
@@ -495,8 +470,8 @@ module.exports = [
             + 'and the layer has it said only where the request\'s headers were read already (res.send() reads them), as reading them '
             + `for it would cost every answer. ${BUN}`,
         engines: ['bun'],
-        scenarios: ['patterns/head-method-changed'],
-        lines: ['exchange 16 (GET /head/end HTTP/1.1) header connection: reference "close" | target (absent)'],
+        scenarios: ['patterns/head-method-changed', 'patterns/response-trailers-rules'],
+        lines: [/^exchange \d+ \(GET \/(head\/end|pairs|announced) HTTP\/1\.1\) header connection: reference "close" \| target \(absent\)$/],
     },
     {
         difference: 'An upload of up to 1,460 bytes that is aborted hands over none of its body',

@@ -1,4 +1,4 @@
-/* res.upgradeRaw() and the upgrade handler of app.any(): the connection of a request taken out of HTTP, over TCP and
+/* res.upgradeRaw(), the upgrade handler of app.any() and CONNECT: the connection of a request taken out of HTTP, over TCP and
  * TLS. Run from this folder: node raw.js. The Bun adapter has no raw sockets */
 const uWS = require('../dist/index.js');
 const fs = require('fs');
@@ -458,6 +458,32 @@ async function run(secure) {
         last(raw);
         await until(() => log.length > 1);
         check(`${name}: ${what}`, log.join(), expected);
+    }
+
+    {
+        /* CONNECT to a host goes to connect() only: what any() answers would say that the tunnel is open */
+        const REQUEST = 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n';
+        const served = requests;
+        const refused = connect();
+        refused.write(REQUEST);
+        check(`${name}: CONNECT without a route for it`, (await receive(refused, Infinity)).toString(), 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        check(`${name}: any() did not get it`, requests, served);
+        refused.destroy();
+
+        let target;
+        app.connect('/*', (res, req) => {
+            target = [req.getMethod(), req.getUrl(), req.getFullUrl(), req.getQuery()].join(' ');
+            res.upgradeRaw(behavior);
+        });
+        const log = [];
+        behavior = echo(log);
+        const client = connect();
+        client.write(REQUEST + 'hello');
+        check(`${name}: a tunnel gives the bytes behind the request`, (await receive(client, ANSWER.length + 5)).toString(), ANSWER + 'hello');
+        check(`${name}: the target of CONNECT`, target, 'connect / example.com:443 ');
+        client.end(REQUEST);
+        check(`${name}: and those that follow`, (await receive(client, Infinity)).toString(), REQUEST);
+        check(`${name}: the events of a tunnel`, log.join(), 'open hello,end,close false,sent');
     }
 
     for (const way of ['alone', 'corked', 'paused']) {

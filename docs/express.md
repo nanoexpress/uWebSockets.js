@@ -26,12 +26,12 @@ compiles unchanged.
 ## What it is measured against
 
 - **Express's own tests** (tag `v5.3.0`): 1261 of 1261 pass on Node 22, 24 and 26.
-- **314 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
-  event (`tests/express/compat/`): the API (57), patterns of applications (80), middleware (83: body parsers,
+- **321 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
+  event (`tests/express/compat/`): the API (57), patterns of applications (85), middleware (83: body parsers,
   sessions, CORS, helmet, compression, multer, passport, proxies, loggers, rate limiters, …), programs built on
   Express (65: Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with Vite,
-  React Router and Angular, …) and what takes a connection over (29: `ws`, `socket.io`, SockJS, WebSocket proxies).
-  304 behave the same on Node 26, 305 on Node 24 and 302 on Node 22; the others differ as listed below and in
+  React Router and Angular, …) and what takes a connection over (31: `ws`, `socket.io`, SockJS, WebSocket proxies,
+  `CONNECT`). 318 behave the same on Node 22, 24 and 26; the others differ as listed below and in
   `tests/express/compat/known.js`, each with its reason.
 
 ## The server
@@ -45,6 +45,8 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   `new Server(server)` of socket.io). The WebSockets of uWS do the same for less: `app.listen(uwsApp, port)` serves
   the application from a uWS app that also has `uwsApp.ws(...)`, and socket.io can use it (`io.attachApp(uwsApp)`)
   ([express-upgrade.md](../benchmark/optimizations/express-upgrade.md)).
+- **`CONNECT`** goes to the `'connect'` listeners of the server, with its connection, as a proxy needs it, and without
+  one the connection is closed.
 - **Timeouts**: `server.keepAliveTimeout`, `headersTimeout`, `requestTimeout` and `timeout` do what they do on
   node:http, with its defaults. Behind a load balancer or proxy set `server.keepAliveTimeout` longer than it keeps its
   idle connections, as with Express (`server.keepAliveTimeout = 65000` for the usual 60 s)
@@ -69,29 +71,23 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
 - **Where the addon does not load** (a platform or Node version without a binary), `app.listen()` serves through
   node:http and warns once (`UWS_NO_ADDON`): the application runs, at Express's speed.
 - **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 200 of
-  the 314 scenarios behave the same; what `Bun.serve` decides differently is listed in
+  the 321 scenarios behave the same; what `Bun.serve` decides differently is listed in
   [bun-parity.md](../benchmark/optimizations/bun-parity.md).
 
 ## What differs from Express on node:http
 
-On Node, over plain TCP, in the 314 scenarios:
+On Node, over plain TCP, in the 321 scenarios:
 
-- A request that the server refuses by itself (one without `Host`) is answered 400 without a `Date`; `CONNECT` is
-  answered 400, where Node closes the connection.
-- `req.trailers` stays empty, and `res.addTrailers()` sends nothing.
-- `req.rawHeaders` has the names in lower case.
 - A `Content-Length` that the application sets and that is not the length of what it writes: the length of the body
   is sent. Node sends the header as it was set.
-- An upload that the client ends in its middle by closing its half of the connection gets no 400; the connection is
-  closed.
 - `res.write()` returns `false` when the kernel does not take a write whole. node:http returns it earlier, by how
   much was written in one turn of the loop. Backpressure works either way, and `'drain'` comes.
-- A request that asks for an upgrade and expects `100-continue` is sent the `100 Continue`. On Node 26 a body that
-  comes with such a request is the beginning of the `head` its listener gets.
-- On Node 22 only: the response emits `'close'` before the request does, and `writableFinished` is true before
-  `'finish'`.
+- A request that asks for an upgrade and expects `100-continue` is sent the `100 Continue`.
 
-Over TLS six more scenarios differ on Node 26 (298 of 314 behave the same), which `known.js` lists.
+Outside of the scenarios: some requests that Node serves are refused with 400, such as one with two `Host` fields
+([protocol-edges.md](../benchmark/optimizations/protocol-edges.md) has the list).
+
+Over TLS eight more scenarios differ on Node 26 (310 of 321 behave the same), which `known.js` lists.
 
 ## How fast
 

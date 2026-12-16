@@ -13,8 +13,12 @@ let failures = 0;
 
 /* ---- the apps: the same for each path on both ---- */
 
-/* method, the target as it came, the path, the version, Host and the body, as JSON */
-const echo = (m, u, p, v, h, b) => JSON.stringify({ m, u, p, v, h: h || null, b });
+/* method, the target as it came, the path, the version, Host, the body and the trailer fields, as JSON */
+const echo = (m, u, p, v, h, b, t) => JSON.stringify({ m, u, p, v, h: h || null, b, t });
+
+/* the trailers of the responses, the same for both */
+const TRAILERS = 'X-Sum: 1\r\nx-sum: caf\xe9\r\nEmpty: \r\n';
+const nodeTrailers = [['X-Sum', '1'], ['x-sum', 'caf\xe9'], ['Empty', '']];
 
 function uwsApp(served) {
     const app = uWS.App();
@@ -26,10 +30,10 @@ function uwsApp(served) {
         const chunks = [];
         let aborted = false;
         res.onAborted(() => { aborted = true; });
-        res.onData((chunk, isLast) => {
+        res.onData((chunk, isLast, trailers = []) => {
             chunks.push(Buffer.from(chunk.slice(0)));
             if (!isLast) return;
-            const respond = () => !aborted && res.cork(() => answer(res, path, info, Buffer.concat(chunks).toString('latin1')));
+            const respond = () => !aborted && res.cork(() => answer(res, path, info, Buffer.concat(chunks).toString('latin1'), trailers));
             if (path.startsWith('/slow')) setTimeout(respond, 20);
             else respond();
         });
@@ -37,7 +41,7 @@ function uwsApp(served) {
     return app;
 }
 
-function answer(res, path, info, body) {
+function answer(res, path, info, body, trailers) {
     switch (path) {
         case '/stream': res.write('one'); return res.end('two');
         case '/te': res.writeHeader('Transfer-Encoding', 'chunked'); return res.end('hello');
@@ -48,8 +52,13 @@ function answer(res, path, info, body) {
         case '/304-length': res.writeStatus('304 Not Modified'); return res.endWithoutBody(1234);
         case '/head-write': res.write('he'); return res.end('llo');
         case '/big': return res.end('x'.repeat(5000));
+        case '/trailers': return res.endWithTrailers('hello', TRAILERS);
+        case '/trailers-alone': return res.endWithTrailers(undefined, TRAILERS);
+        case '/trailers-length': res.writeHeader('Content-Length', '5'); return res.endWithTrailers('hello', TRAILERS);
+        case '/trailers-204': res.writeStatus('204 No Content'); return res.endWithTrailers('ignored', TRAILERS);
+        case '/trailers-none': return res.endWithTrailers('hello');
     }
-    res.end(echo(...info, body));
+    res.end(echo(...info, body, trailers));
 }
 
 function nodeServer() {
@@ -72,8 +81,14 @@ function nodeServer() {
                     case '/304': res.statusCode = 304; return res.end('ignored');
                     case '/304-length': res.statusCode = 304; res.setHeader('Content-Length', '1234'); return res.end();
                     case '/head-write': res.write('he'); return res.end('llo');
+                    /* in chunks, as the head is sent before the length of the body is known */
+                    case '/trailers': res.writeHead(200); res.addTrailers(nodeTrailers); return res.end('hello');
+                    case '/trailers-alone': res.writeHead(200); res.addTrailers(nodeTrailers); return res.end();
+                    case '/trailers-length': res.setHeader('Content-Length', '5'); res.addTrailers(nodeTrailers); return res.end('hello');
+                    case '/trailers-204': res.statusCode = 204; res.addTrailers(nodeTrailers); return res.end('ignored');
+                    case '/trailers-none': res.writeHead(200); res.addTrailers({}); return res.end('hello');
                 }
-                res.end(echo(req.method, url, path, req.httpVersion, req.headers.host, Buffer.concat(chunks).toString('latin1')));
+                res.end(echo(req.method, url, path, req.httpVersion, req.headers.host, Buffer.concat(chunks).toString('latin1'), req.rawTrailers));
             };
             if (path.startsWith('/slow')) setTimeout(respond, 20);
             else respond();
@@ -89,6 +104,9 @@ const post = (path, more, body) => `POST ${path} HTTP/1.1\r\n${H}${more}\r\n${bo
 const chunked = (body, path = '/echo') => post(path, 'Transfer-Encoding: chunked\r\n', body);
 const headers = (n) => Array.from({ length: n }, (_, i) => `x${i}: ${i}\r\n`).join('');
 const sized = (total) => { const start = `GET /echo HTTP/1.1\r\n${H}X: `; return start + 'v'.repeat(total - start.length - 4) + '\r\n\r\n'; };
+
+/* A part of a request that stands for the end of what the client sends: it shuts its side down */
+const END = null;
 
 /* The cases: [name, the request (or its parts, sent one by one), what is answered: the status codes ("200*3" for three) and
  * "open" or "closed", and why, where uWS differs from Node.js on purpose] */
@@ -176,7 +194,7 @@ cases.push(
     ['absolute URL with userinfo and port', get('http://u:p@example.com:8080/p'), '200 open'],
     ['absolute URL in pieces', ['GET http:', '//example.com/p HTTP/1.1\r\nHost: x\r\n\r\n'], '200 open'],
     ['absolute URL, empty Host', 'GET http://example.com/p HTTP/1.1\r\nHost:\r\n\r\n', '200 open'],
-    ['absolute URL without Host', 'GET http://example.com/p HTTP/1.1\r\n\r\n', '400 closed', 'Node.js answers with a response of its own, chunked'],
+    ['absolute URL without Host', 'GET http://example.com/p HTTP/1.1\r\n\r\n', '400 closed'],
     ['OPTIONS *', 'OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n', '200 open'],
     ['OPTIONS * in pieces', ['OPTIONS *', ' HTTP/1.1\r\nHost: x\r\n\r\n'], '200 open'],
     ['GET *', get('*'), '400 closed', '* is the target of OPTIONS alone (RFC 9112 3.2.4); Node.js takes it'],
@@ -185,7 +203,10 @@ cases.push(
     ['absolute URL with < in its host', get('http://exa<mple.com/p'), '400 closed'],
     ['no slash', get('noslash'), '400 closed'],
     ['empty Host', 'GET /echo HTTP/1.1\r\nHost:\r\n\r\n', '200 open'],
-    ['no Host', 'GET /echo HTTP/1.1\r\n\r\n', '400 closed', 'Node.js answers with a response of its own, chunked'],
+    ['no Host', 'GET /echo HTTP/1.1\r\n\r\n', '400 closed'],
+    ['no Host, HEAD', 'HEAD /echo HTTP/1.1\r\n\r\n', '400 closed'],
+    ['no Host, a body', 'POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello', '400 closed'],
+    ['no Host behind an answer', get('/echo') + 'GET /echo HTTP/1.1\r\n\r\n', '200 400 closed'],
     ['two Host', 'GET /echo HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n', '400 closed', 'a repeated Host is refused, as before (RFC 9112 3.2); Node.js takes the first'],
 );
 for (const name of ['OPTIONS *', 'OPTIONS * in pieces']) notOnBun.set(name, 'answers 400');
@@ -214,6 +235,19 @@ cases.push(
         'HTTP/1.0 has no chunked coding: the header of the app is left out and the length is said; Node.js sends chunks'],
 );
 for (const name of ['1.0 keep-alive, length set', '1.0 Transfer-Encoding of the app']) notOnBun.set(name, 'closes the connection after any answer to HTTP/1.0');
+
+/* the trailers of a response: behind chunks alone */
+cases.push(
+    ['trailers of the app', get('/trailers') + get('/echo'), '200 200 open'],
+    ['trailers of the app behind no body', get('/trailers-alone') + get('/echo'), '200 200 open'],
+    ['trailers of the app, none after all', get('/trailers-none') + get('/echo'), '200 200 open'],
+    ['trailers of the app, Content-Length of the app', get('/trailers-length') + get('/echo'), '200 200 open'],
+    ['trailers of the app in a 204', get('/trailers-204') + get('/echo'), '204 200 open'],
+    ['trailers of the app to HEAD', 'HEAD /trailers HTTP/1.1\r\nHost: x\r\n\r\n' + get('/echo'), '200 200 open'],
+    ['trailers of the app to HEAD, behind no body', 'HEAD /trailers-alone HTTP/1.1\r\nHost: x\r\n\r\n' + get('/echo'), '200 200 open'],
+    ['trailers of the app, then closed', get('/trailers', 'Connection: close\r\n'), '200 closed'],
+    ['1.0 trailers of the app', get('/trailers', '', '1.0'), '200 closed', 'the length is said, Node.js ends the body by closing'],
+);
 
 /* the raw API: a listen socket closed twice, after a turn of the loop, and after its app was closed; an HTTP/3 app
  * without the options it does not need */
@@ -281,11 +315,71 @@ cases.push(
     ['a trailer with a NUL', chunked('0\r\na: \0\r\n\r\n'), '400 closed'],
     ['a trailer folded', chunked('0\r\na: b\r\n c\r\n\r\n'), '400 closed'],
     ['a CR alone in a value', `GET /echo HTTP/1.1\r\n${H}X: a\rb\r\n\r\n`, '400 closed'],
+    ['trailers', chunked('3\r\nabc\r\n0\r\nX-Sum: 1 \r\nx-sum:\t2\r\nEmpty:\r\nHost: other\r\n\r\n') + get('/echo'), '200 200 open'],
+    ['trailers in pieces', [chunked('3\r\nabc\r\n0\r'), '\nX-Su', 'm: 1', '\r', '\na: ', 'b\r\n\r', '\n' + get('/echo')], '200 200 open'],
+    ['trailers behind a slow one', get('/slow') + chunked('0\r\na: b\r\n\r\n') + get('/echo'), '200*3 open'],
+    ['1000 trailers', chunked(`0\r\n${headers(1000)}\r\n`), '200 open'],
+    ['1001 trailers', chunked(`0\r\n${headers(1001)}\r\n`), '431 closed'],
+    ['trailers of 16 kB', chunked(`0\r\na: ${'b'.repeat(16384 - 7)}\r\n\r\n`), '200 open'],
+    ['trailers of more than that', chunked(`0\r\na: ${'b'.repeat(16384)}\r\n\r\n`), '431 closed'],
+    ['trailers of more than that in pieces', [chunked(`0\r\na: ${'b'.repeat(9000)}`), 'b'.repeat(9000), 'b\r\n\r\n'], '431 closed'],
+    ['Content-Length in the trailers', chunked('0\r\nContent-Length: 3\r\n\r\n') + get('/echo'), '400 closed'],
+    ['Transfer-Encoding in the trailers', chunked('0\r\nTransfer-Encoding: chunked\r\n\r\n'), '400 closed'],
+    ['DEL in a trailer', chunked('0\r\na: b\x7f\r\n\r\n'), '400 closed'],
 );
+for (const name of ['trailers', 'trailers in pieces', 'trailers behind a slow one', '1000 trailers', '1001 trailers', 'trailers of 16 kB', 'trailers of more than that',
+    'trailers of more than that in pieces', 'Content-Length in the trailers', 'Transfer-Encoding in the trailers', 'DEL in a trailer']) {
+    notOnBun.set(name, 'reads no trailers: they are the next request, which is refused');
+}
 for (const name of ['a trailer without a colon', 'a trailer with a space in its name', 'a trailer with a NUL', 'a trailer folded']) {
     notOnBun.set(name, 'answers the request before it reads the trailers, then refuses them');
 }
 notOnBun.set('Transfer-Encoding: gzip, CHUNKED', 'answers 400');
+
+checks.push(['req.onData gives the trailers too, also behind the response, and no third argument without any', async ({ app, uwsPort }) => {
+    const calls = [];
+    app.post('/trailers', (res, req) => {
+        res.end('early');
+        req.onData((chunk, ...rest) => calls.push([chunk.byteLength, ...rest]));
+    });
+    await send(uwsPort, chunked('3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n', '/trailers') + chunked('3\r\nabc\r\n0\r\n\r\n', '/trailers'));
+    const actual = JSON.stringify(calls);
+    return actual === '[[3,false],[0,true,["X-Sum","1"]],[3,false],[0,true]]' ? undefined : `  it gave ${actual}`;
+}]);
+notOnBun.set('req.onData gives the trailers too, also behind the response, and no third argument without any', 'reads no trailers');
+
+/* a request line that cannot become one, and what a chunk may say in its extension */
+cases.push(
+    ['a request line of one word', 'GARBAGE\r\n\r\n', '400 closed'],
+    ['a request line of one word, its LF in the next read', ['GARBAGE\r', '\n\r\n'], '400 closed'],
+    ['a request line without a version', `GET /echo\r\n${H}\r\n`, '400 closed', 'HTTP/0.9 is refused as a version; Node.js takes it and closes'],
+    ['a chunk extension of 16384 bytes', chunked(`5;${'a'.repeat(16384)}\r\nhello\r\n0\r\n\r\n`), '200 open'],
+    ['a chunk extension of 16385 bytes', chunked(`5;${'a'.repeat(16385)}\r\nhello\r\n0\r\n\r\n`), '413 closed'],
+    ['a chunk extension too long in pieces', [chunked(`5;${'a'.repeat(9000)}`), 'a'.repeat(9000), '\r\nhello\r\n0\r\n\r\n'], '413 closed'],
+    ['a chunk extension too long on the last chunk', chunked(`5\r\nhello\r\n0;${'a'.repeat(17000)}\r\n\r\n`), '413 closed'],
+    ['long chunk extensions, each below the limit', chunked(`5;${'a'.repeat(9000)}\r\nhello\r\n`.repeat(3) + '0\r\n\r\n'), '200 open'],
+);
+notOnBun.set('a request line without a version', 'answers 505');
+notOnBun.set('a chunk extension of 16384 bytes', 'takes one byte less');
+
+/* a client that shuts its side down: in the middle of a request it still reads the 400 */
+cases.push(
+    ['an end behind a whole request', [get('/echo'), END], '200 closed'],
+    ['an end behind nothing', [END], 'closed'],
+    ['an end behind empty lines', ['\r\n\r\n', END], 'closed'],
+    ['an end in a head', ['GET /echo HT', END], '400 closed'],
+    ['an end in a head behind an answer', [get('/echo') + 'GET /echo HTTP/1.1\r\nHo', END], '200 400 closed'],
+    ['an end in a body', [post('/echo', 'Content-Length: 50\r\n', 'short'), END], '400 closed'],
+    ['an end in a body answered before it came', [post('/early', 'Content-Length: 50\r\n', 'short'), END], '200 400 closed'],
+    ['an end in a chunk', [chunked('5\r\nhel'), END], '400 closed'],
+    ['an end in a trailer section', [chunked('5\r\nhello\r\n0\r\nX-A: b\r\n'), END], '400 closed'],
+    ['an end in front of the last chunk', [chunked('5\r\nhello\r\n'), END], '400 closed'],
+);
+for (const name of ['an end in a head', 'an end in a head behind an answer', 'an end in a body', 'an end in a body answered before it came',
+    'an end in a chunk', 'an end in a trailer section', 'an end in front of the last chunk']) {
+    notOnBun.set(name, 'closes the connection');
+}
+notOnBun.set('an end behind empty lines', 'answers 400');
 
 /* what stays refused */
 cases.push(
@@ -345,7 +439,8 @@ function send(port, request) {
         socket.on('error', () => finish(true));
         socket.on('connect', async () => {
             for (const part of parts) {
-                socket.write(part, 'latin1');
+                if (part === END) socket.end();
+                else socket.write(part, 'latin1');
                 await new Promise((r) => setTimeout(r, 5));
             }
             wait();
