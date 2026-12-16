@@ -14,6 +14,7 @@ app.post('/events', express.raw({ type: 'application/json', limit: '1mb' }), (re
 });
 
 const isEvent = express.json.compile({ type: 'object', required: ['kind'] });
+type Event = Expect<Equal<typeof isEvent, express.JsonValidator<{ [name: string]: unknown; kind: unknown }>>>;
 const checked = isEvent(Buffer.from('{"kind":"click"}'));
 type Checked = Expect<Equal<typeof checked, boolean>>;
 const kind = express.json.get(Buffer.from('{"kind":"click"}'), '/kind');

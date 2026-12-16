@@ -37,9 +37,9 @@ express.json.validate({ id: 1 });
 
 /* compile: a validator of JSON texts, with the first error of a failure */
 const isUser = express.json.compile({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } });
-type Validator = Expect<Equal<typeof isUser, express.JsonValidator>>;
+type Validator = Expect<Equal<typeof isUser, express.JsonValidator<{ name: string }>>>;
 type Takes = Expect<Equal<Parameters<typeof isUser>, [input: string | ArrayBuffer | SharedArrayBuffer | ArrayBufferView]>>;
-type Errors = Expect<Equal<typeof isUser.errors, [express.JsonValidationError] | null>>;
+type Errors = Expect<Equal<typeof isUser.errors, [express.JsonValidationError, ...express.JsonValidationError[]] | null>>;
 const verdict = isUser(text) && isUser(bytes);
 type Verdict = Expect<Equal<typeof verdict, boolean>>;
 if (!isUser(bytes) && isUser.errors !== null) {
@@ -48,10 +48,16 @@ if (!isUser(bytes) && isUser.errors !== null) {
     console.log(first.instancePath, first.schemaPath, first.keyword, first.message, first.params['missingProperty']);
 }
 const fits = isUser.parse(bytes);
-type Fits = Expect<Equal<typeof fits, unknown>>;
+type Fits = Expect<Equal<typeof fits, { name: string } | undefined>>;
 // @ts-expect-error: the parse of a validator takes a JSON text too
 isUser.parse({ name: 'a' });
 express.json.compile(true);
+const options: express.JsonCompileOptions = { allErrors: true, formats: { phone: true } };
+const isPhone = express.json.compile({ type: 'string', format: 'phone' }, options);
+type Phone = Expect<Equal<typeof isPhone, express.JsonValidator<string>>>;
+if (!isPhone('1')) console.log(isPhone.errors?.map((error) => error.propertyName ?? error.message));
+// @ts-expect-error: a format is named, its check is not given (a TypeError at run time)
+express.json.compile({ format: 'phone' }, { formats: { phone: /^\+/ } });
 // @ts-expect-error: a schema is an object or a boolean, not its text (a TypeError at run time)
 express.json.compile('{"type":"object"}');
 // @ts-expect-error: a validator takes a JSON text, not a value
@@ -86,7 +92,7 @@ uWS.App().post('/users', (res) => {
     });
 });
 const isPositive = uWSNamespace.json.compile({ type: 'number', exclusiveMinimum: 0 });
-type FromNamespace = Expect<Equal<typeof isPositive, uWSNamespace.JsonValidator>>;
-type NamespaceErrors = Expect<Equal<typeof isPositive.errors, [uWSNamespace.JsonValidationError] | null>>;
+type FromNamespace = Expect<Equal<typeof isPositive, uWSNamespace.JsonValidator<number>>>;
+type NamespaceErrors = Expect<Equal<typeof isPositive.errors, [uWSNamespace.JsonValidationError, ...uWSNamespace.JsonValidationError[]] | null>>;
 
 export default app;

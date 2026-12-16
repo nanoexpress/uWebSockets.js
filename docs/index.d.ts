@@ -903,7 +903,7 @@ export function getParts(body: RecognizedString, contentType: RecognizedString) 
  */
 export type JsonInput = string | ArrayBuffer | SharedArrayBuffer | ArrayBufferView;
 
-/** Why a validator of json.compile returned false: the first failure found, in the format of Ajv. */
+/** Why a validator of json.compile returned false, in the format of Ajv. */
 export interface JsonValidationError {
     /** JSON Pointer to the value that failed, "" for the whole text. */
     instancePath: string;
@@ -914,20 +914,23 @@ export interface JsonValidationError {
      * than 1,000,000 plus 64 per byte of the text (as anyOf in a recursive schema can take exponential time). */
     keyword: string;
     /** As in Ajv: { type }, { missingProperty }, { additionalProperty }, { propertyName }, { comparison, limit },
-     * { multipleOf }, { limit }, { failingKeyword }, or {}. */
+     * { multipleOf }, { limit }, { pattern }, { format }, { allowedValues }, { allowedValue }, { passingSchemas }, ...,
+     * or {}. */
     params: Record<string, unknown>;
     /** The message of Ajv for the same failure, as "must be integer". */
     message: string;
+    /** The name that propertyNames refused, where the failure is one of its schema. */
+    propertyName?: string;
 }
 
-/** A validator made by json.compile. */
-export interface JsonValidator {
+/** A validator made by json.compile. T is the type of the values that its schema takes. */
+export interface JsonValidator<T = unknown> {
     /** Whether the input is JSON (as JSON.parse takes it) and its value is valid against the schema. */
     (input: JsonInput): boolean;
-    /** null after a call that returned true. After one that returned false, the first failure found: one error, where
-     * Ajv with allErrors: false also reports one; with a key that repeats, the last of the same name counts, as in
-     * JSON.parse. */
-    errors: [JsonValidationError] | null;
+    /** null after a call that returned true. After one that returned false, the failure that Ajv stops at, the last of
+     * the list it gives: one error. Of a validator with allErrors all of them, in the order of Ajv. With a key that
+     * repeats, the last of the same name counts, as in JSON.parse. */
+    errors: [JsonValidationError, ...JsonValidationError[]] | null;
     /**
      * The value of the input, as json.parse makes it, when it is valid against the schema; else undefined, which no JSON
      * text has for its value, with the reason in errors. A text that is not JSON throws nothing here: its error has the
@@ -937,8 +940,33 @@ export interface JsonValidator {
      *     const user = isUser.parse(body);
      *     if (user === undefined) return res.writeStatus('400 Bad Request').end(isUser.errors[0].message);
      */
-    parse(input: JsonInput): unknown;
+    parse(input: JsonInput): T | undefined;
 }
+
+/** The options of json.compile and of express.validate. */
+export interface JsonCompileOptions {
+    /** The validator does not stop at the first failure: errors has all of them, as Ajv gives them with allErrors. A text
+     * that is refused takes longer then. A text has no more errors than bytes, and some 15,000: "maxSteps" is the last
+     * where there would be more. Default false. */
+    allErrors?: boolean;
+    /** The formats that the schema may name though they are not known here, as { phone: true }: they are not checked. A
+     * known one that is named here is not checked either. */
+    formats?: { readonly [name: string]: true };
+}
+
+/**
+ * The type of the values that a JSON Schema takes, from the type of the schema: what json.compile infers for a schema
+ * written in the call. Elsewhere give it the type of a constant:
+ *
+ *     const userSchema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } as const;
+ *     type User = FromJsonSchema<typeof userSchema>; // { name: string }
+ *
+ * It reads type (and nullable), const, enum, properties, required, additionalProperties, items, prefixItems, minItems
+ * beside it, allOf, anyOf, oneOf, and $ref to "#", "#/$defs/name" and "#/definitions/name". Every value that the schema
+ * takes is of the type; not the reverse, as the other keywords (minimum, pattern, not, if, ...) narrow it no further. It
+ * is unknown where a schema has no type: { properties: ... } alone takes a number too.
+ */
+export type FromJsonSchema<Schema> = JsonOf<Schema, Schema, []>;
 
 /**
  * JSON where the bytes are, before any of it is a JavaScript value: stage 1 of simdjson (SIMD, its kernel chosen for
@@ -970,26 +998,41 @@ export interface Json {
 
     /**
      * Compiles a JSON Schema (draft 2020-12) to a validator of JSON texts: it validates the value of the text where its
-     * bytes are, with the verdict and the first error of Ajv with ownProperties. Under Node.js (22 to 26) it is 1.2 to
+     * bytes are, with the verdict and the first error of Ajv with ownProperties. Under Node.js (22 to 26) it is 1.3 to
      * 6.3 times as fast as JSON.parse and an Ajv validator. Call it where the verdict is all you need of the text (a
      * request that fails costs no value); when you need the value too, its parse() gives both, 1.1 to 3.8 times as fast
      * as JSON.parse and an Ajv validator, but for arrays of numbers, where it takes up to 1.1 times as long on Node.js
      * 24 and 26. Under Bun it is JavaScript on JSON.parse and mostly slower than Ajv: it is there for the same results
      * on both engines.
      *
-     * The keywords: type, enum, const, the numbers (minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf),
-     * the strings (minLength, maxLength, in code points), the arrays (items, prefixItems, minItems, maxItems), the
-     * objects (properties, required, additionalProperties, propertyNames, minProperties, maxProperties), allOf, anyOf,
-     * oneOf, not, if/then/else, $ref to "#..." in the same schema ($defs, definitions), $schema of 2020-12 and $id at
-     * the root, and the annotations. Any other keyword (pattern, format, patternProperties, uniqueItems, contains,
-     * dependentRequired, unevaluatedProperties, ...), a $ref that loops without a value in between, and a property
-     * named "__proto__" throw an Error here, never a wrong verdict later. A schema that is not an object or a boolean
-     * throws a TypeError.
+     * It takes what z.toJSONSchema() (Zod) and TypeBox write, and the schemas of OpenAPI documents. The keywords: type,
+     * enum, const; minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf; minLength and maxLength (in code
+     * points), pattern, format; items, prefixItems, minItems, maxItems, contains, minContains, maxContains,
+     * uniqueItems, unevaluatedItems; properties, required, additionalProperties, patternProperties, propertyNames,
+     * minProperties, maxProperties, dependentRequired, dependentSchemas, unevaluatedProperties; allOf, anyOf, oneOf,
+     * not, if/then/else; $ref to "#..." or to the $id of a schema in the same document, relative to the $id around it,
+     * $defs, definitions; $schema of 2020-12; nullable beside a type; and the annotations, with those of OpenAPI and any
+     * x-... . Any other keyword ($anchor, $dynamicRef, dependencies, an array of items, ...), a $ref that leads to
+     * nothing or loops without a value in between, and a property named "__proto__" throw an Error here, never a wrong
+     * verdict later. A schema that is not an object or a boolean throws a TypeError.
      *
-     *     const isUser = uWS.json.compile({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } });
+     * format is checked, with the verdicts of ajv-formats: date-time, date, time, duration, email, hostname, ipv4,
+     * ipv6, uri, uri-reference, uri-template, uuid, json-pointer, regex, byte, int32, int64 (float, double, password
+     * and binary say nothing about a value). One that is not known throws, but where the option formats names it, or
+     * where the schema has a pattern beside it.
+     *
+     * A pattern has the verdict of new RegExp(pattern, 'u'). Most are decided on the bytes, with a step per character,
+     * so no text takes long. One with \p{...}, \b, a backreference, a lookbehind or a lookahead that is not at its
+     * start, and one that would need too large a table, is the engine's: it needs a string of each value, and as in any
+     * JavaScript a text may be made to take it very long, if the pattern backtracks. Under Bun, and where express.validate
+     * checks a req.body that was read or set before, that is so of every pattern.
+     *
+     *     const isUser = uWS.json.compile({ type: 'object', required: ['email'], properties: { email: { type: 'string', format: 'email' } } });
      *     if (!isUser(body)) res.writeStatus('400 Bad Request').end(isUser.errors[0].message);
+     *
+     * The validator has the type of the values its schema takes, FromJsonSchema, where the schema is written in the call.
      */
-    compile(schema: object | boolean): JsonValidator;
+    compile<const Schema extends object | boolean>(schema: Schema, options?: JsonCompileOptions): JsonValidator<FromJsonSchema<Schema>>;
 
     /**
      * The value a JSON Pointer (RFC 6901) points to, as JSON.parse makes it, or undefined where there is none: the
@@ -1906,7 +1949,8 @@ export function urlencoded(options?: UrlencodedOptions): RequestHandler;
  * A middleware that lets a request pass when its body is valid against a JSON Schema, in any route or router, after the
  * body parser. Else it calls next() with an error as those of the body parsers: status 400, type
  * "entity.validate.failed", a message as "body/age must be >= 18", and errors, those of the validator
- * (JsonValidationError). Express does not have it.
+ * (JsonValidationError): the first failure, or with the option allErrors all of them, the message being that of the
+ * first. The options are those of json.compile. Express does not have it.
  *
  *     app.use(express.json());
  *     app.post('/users', express.validate({ body: userSchema }), (req, res) => res.json(createUser(req.body)));
@@ -1916,7 +1960,7 @@ export function urlencoded(options?: UrlencodedOptions): RequestHandler;
  * gets it, in JavaScript, with the same verdicts. Once a program has made a middleware of this kind, req.body is an
  * accessor on the prototype of the requests, not a property of each request.
  */
-export function validate(schemas: ValidateSchemas): RequestHandler;
+export function validate(schemas: ValidateSchemas, options?: JsonCompileOptions): RequestHandler;
 /**
  * A middleware that compresses responses, in place of the npm package compression: with the same options it compresses the
  * same ones, with the same encoding (br, gzip or deflate). Express does not have it.
@@ -2527,6 +2571,64 @@ interface GlobalRequest extends Express.Request {}
 interface GlobalResponse extends Express.Response {}
 interface GlobalLocals extends Express.Locals {}
 interface GlobalApplication extends Express.Application {}
+
+/* FromJsonSchema: what each keyword says of a value, unknown where the schema S does not have it. Root is the whole
+ * schema, where a $ref starts. Depth counts the $ref followed since the last object: types inside an object are looked
+ * at when they are asked for, so a schema may go round there, but an array in itself without end has no type */
+type JsonOf<S, Root, Depth extends 0[]> = S extends boolean
+    ? S extends false ? never : unknown
+    : JsonOfType<S, Root, Depth>
+        & (S extends { readonly const: infer Value } ? JsonWritable<Value> : unknown)
+        & (S extends { readonly enum: readonly (infer Value)[] } ? JsonWritable<Value> : unknown)
+        & (S extends { readonly $ref: infer Ref } ? JsonOfRef<Ref, Root, Depth> : unknown)
+        & (S extends { readonly allOf: infer Schemas } ? JsonOfAll<Schemas, Root, Depth> : unknown)
+        & (S extends { readonly anyOf: infer Schemas extends readonly unknown[] } ? JsonOfEach<Schemas, Root, Depth>[number] : unknown)
+        & (S extends { readonly oneOf: infer Schemas extends readonly unknown[] } ? JsonOfEach<Schemas, Root, Depth>[number] : unknown);
+type JsonOfType<S, Root, Depth extends 0[]> = S extends { readonly type: infer Type }
+    ? JsonOfName<Type extends readonly unknown[] ? Type[number] : Type, S, Root, Depth> | (S extends { readonly nullable: true } ? null : never)
+    : unknown;
+type JsonOfName<Type, S, Root, Depth extends 0[]> = Type extends 'object' ? JsonObject<S, Root>
+    : Type extends 'array' ? JsonArray<S, Root, Depth>
+    : Type extends 'string' ? string
+    : Type extends 'number' | 'integer' ? number
+    : Type extends 'boolean' ? boolean
+    : Type extends 'null' ? null
+    : unknown;
+type JsonOfRef<Ref, Root, Depth extends 0[]> = Depth['length'] extends 2 ? unknown
+    : Ref extends '#' ? JsonOf<Root, Root, [...Depth, 0]>
+    : Ref extends `#/${infer Section extends '$defs' | 'definitions'}/${infer Name}`
+        ? Root extends { readonly [K in Section]: infer Schemas } ? Name extends keyof Schemas ? JsonOf<Schemas[Name], Root, [...Depth, 0]> : unknown : unknown
+    : unknown;
+type JsonOfEach<Schemas extends readonly unknown[], Root, Depth extends 0[]> = { -readonly [K in keyof Schemas]: JsonOf<Schemas[K], Root, Depth> };
+type JsonOfAll<Schemas, Root, Depth extends 0[], All = unknown> = Schemas extends readonly [infer First, ...infer Others]
+    ? JsonOfAll<Others, Root, Depth, All & JsonOf<First, Root, Depth>>
+    : All;
+type JsonRequired<S> = S extends { readonly required: readonly (infer Name extends string)[] } ? string extends Name ? never : Name : never;
+/* the members that properties does not name */
+type JsonOthers<S, Root> = S extends { readonly patternProperties: unknown } ? unknown
+    : S extends { readonly additionalProperties: infer Others } ? JsonOf<Others, Root, []>
+    : unknown;
+type JsonObject<S, Root> = S extends { readonly properties: infer Properties }
+    ? JsonFlat<
+        & { -readonly [K in keyof Properties as `${K & (string | number)}` extends JsonRequired<S> ? K : never]: JsonOf<Properties[K], Root, []> }
+        & { -readonly [K in keyof Properties as `${K & (string | number)}` extends JsonRequired<S> ? never : K]?: JsonOf<Properties[K], Root, []> }
+        & { [K in Exclude<JsonRequired<S>, `${keyof Properties & (string | number)}`>]: JsonOthers<S, Root> }
+    >
+    : JsonFlat<{ [name: string]: JsonOthers<S, Root> } & { [K in JsonRequired<S>]: JsonOthers<S, Root> }>;
+type JsonArray<S, Root, Depth extends 0[]> = S extends { readonly items: infer Items } ? JsonList<S, JsonOf<Items, Root, Depth>, Root, Depth> : JsonList<S, unknown, Root, Depth>;
+type JsonList<S, Item, Root, Depth extends 0[]> = S extends { readonly prefixItems: infer Schemas }
+    ? JsonTuple<Schemas, S extends { readonly minItems: infer Length } ? Length : 0, Root, Depth> extends infer First extends unknown[]
+        ? [Item] extends [never] ? First : [...First, ...Item[]]
+        : never
+    : Item[];
+/* the first Length of them, which are there, then those that may be */
+type JsonTuple<Schemas, Length, Root, Depth extends 0[], First extends unknown[] = []> = Schemas extends readonly [infer Schema, ...infer Others]
+    ? First['length'] extends Length
+        ? [...First, ...Partial<JsonOfEach<Schemas, Root, Depth>>]
+        : JsonTuple<Others, Length, Root, Depth, [...First, JsonOf<Schema, Root, Depth>]>
+    : First;
+type JsonWritable<T> = T extends object ? { -readonly [K in keyof T]: JsonWritable<T[K]> } : T;
+type JsonFlat<T> = { [K in keyof T]: T[K] };
 
 /* The name of a route parameter: up to a "/", "-" or "." */
 type Before<S extends string, Tail extends string> = S extends `${infer Head}${Tail}` ? Head : S;

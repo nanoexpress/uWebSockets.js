@@ -18,8 +18,9 @@
 // slower than the next: in each of [starts] rounds every candidate is started, warmed up for 1.5 s, loaded for
 // [seconds] and stopped, in an order that alternates. Printed: the medians (min–max) over the starts.
 //
-// Servers are pinned to BENCH_SERVER_CPU, the generator to BENCH_CLIENT_CPU, when they are set. Ajv and Zod are looked up
-// from JSON_BENCH_MODULES=<a node_modules>. The generator is built by `node benchmark/express/run.js`.
+// Servers are pinned to BENCH_SERVER_CPU, the generator to BENCH_CLIENT_CPU, when they are set. Ajv with ajv-formats and
+// Zod are looked up from JSON_BENCH_MODULES=<a node_modules>. The generator is built by `node benchmark/express/run.js`.
+// SHAPE=users: records with formats and patterns, as in benchmark/json-e2e.js.
 
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -42,7 +43,7 @@ function serve(candidate, target, port) {
     json: () => [],
     validate: () => [express.validate({ body: schema })],
     ajv: () => {
-      const check = new (load('ajv/dist/2020'))({ ownProperties: true }).compile(schema);
+      const check = load('ajv-formats')(new (load('ajv/dist/2020'))({ ownProperties: true })).compile(schema);
       return [(req, res, next) => next(check(req.body) ? undefined : new Error('invalid'))];
     },
     zod: () => {

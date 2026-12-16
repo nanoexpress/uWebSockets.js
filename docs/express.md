@@ -331,8 +331,14 @@ app.post('/users', express.validate({ body: userSchema }), (req, res) => res.jso
 
 - A body that does not fit goes to `next()` as an error of the kind the body parsers make: `status` 400, `type`
   `'entity.validate.failed'`, a message (`body/age must be >= 18`) and `errors`, as Ajv describes them.
+- The schema may be one that Zod (`z.toJSONSchema()`) or TypeBox makes, or one of an OpenAPI document; `format` and
+  `pattern` are checked. With `{ allErrors: true }` as the second argument `errors` has every failure, not the first
+  alone. A format of your own is named there, `{ formats: { phone: true } }`, and is not checked.
 - The verdict comes from what `express.json()` found out about the bytes, not from the value. Once something has read or
   set `req.body`, it is the value that is checked, as the handler gets it.
+- A `pattern` that backtracks, as `^(a+)+$`, takes no longer than others on the bytes. On a value, and under Bun always,
+  it is a regular expression of the engine, for which 30 characters can take seconds: put `express.validate()` before what
+  reads `req.body`, or do not write such patterns.
 - With a first `express.validate()` in the process, `req.body` is an accessor on the prototype of the requests, not a
   property of each: `req.body` and `'body' in req` as before, `Object.keys(req)` without it. Without one, nothing differs
   from Express.

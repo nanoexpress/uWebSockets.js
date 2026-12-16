@@ -3,6 +3,7 @@
  *
  *   curl -d '{"id":7,"items":[{"sku":"A1","quantity":2}]}' localhost:9001/orders   200 order 7: 2 pieces
  *   curl -d '{"id":7,"items":[]}' localhost:9001/orders                             400 /items must NOT have fewer than 1 items
+ *   curl -d '{"id":7,"email":"you","items":[]}' localhost:9001/orders               400 /email must match format "email"
  *   curl -d '{"id":7,' localhost:9001/orders                                         400 must be JSON
  */
 
@@ -16,6 +17,7 @@ const isOrder = uWS.json.compile({
   additionalProperties: false,
   properties: {
     id: { type: 'integer', minimum: 1 },
+    email: { type: 'string', format: 'email' },
     note: { type: 'string', maxLength: 200 },
     items: {
       type: 'array',
@@ -25,7 +27,7 @@ const isOrder = uWS.json.compile({
         type: 'object',
         required: ['sku', 'quantity'],
         additionalProperties: false,
-        properties: { sku: { type: 'string', minLength: 1, maxLength: 32 }, quantity: { type: 'integer', minimum: 1 } }
+        properties: { sku: { type: 'string', pattern: '^[A-Z]+[0-9]+$' }, quantity: { type: 'integer', minimum: 1 } }
       }
     }
   }

@@ -14,7 +14,11 @@ app.put('/users/:id', validate({ body: schema }), uWS.validate({ body: true }), 
 });
 express.Router().use('/all', validate({ body: schema }));
 type Middleware = Expect<Equal<ReturnType<typeof express.validate>, express.RequestHandler>>;
-type Schemas = Expect<Equal<Parameters<typeof express.validate>, [schemas: express.ValidateSchemas]>>;
+type Arguments = Parameters<typeof express.validate>;
+type Schemas = Expect<Equal<Arguments[0], express.ValidateSchemas>>;
+type Options = Expect<Equal<Arguments[1], express.JsonCompileOptions | undefined>>;
+type OneOrTwo = Expect<Equal<Arguments['length'], 1 | 2>>;
+app.patch('/users/:id', validate({ body: { format: 'phone' } }, { allErrors: true, formats: { phone: true } }));
 
 // @ts-expect-error: the schema is that of the body
 validate(schema);
@@ -22,5 +26,7 @@ validate(schema);
 validate({});
 // @ts-expect-error: other parts of a request have no schema
 validate({ body: schema, query: schema });
+// @ts-expect-error: a format is named, its check is not given
+validate({ body: schema }, { formats: { phone: /^\+/ } });
 
 export default app;

@@ -174,6 +174,17 @@ test('a body that came compressed, in parts, in another charset or larger than w
     }
 });
 
+test('a large body that a handler set again is validated for as long as its value takes, however it came', async () => {
+    const app = express().use(express.json({ limit: '50mb' }), (req, res, next) => { req.body = req.body.map((x) => x); next(); });
+    app.post('/', express.validate({ body: { items: { type: 'number' } } }), (req, res) => res.json(req.body.length)).use(onError);
+    const send = await serve(app), text = JSON.stringify(Array(1500001).fill(1)), wrong = text.slice(0, -2) + '""]';
+    for (const [body, status] of [[text, 200], [wrong, 400]]) {
+        for (const sent of [await send('/', body), await send('/', [body.slice(0, 9), body.slice(9)]), await send('/', zlib.gzipSync(body), { 'content-encoding': 'gzip' })]) {
+            assert.deepStrictEqual([sent.status, sent.body.message ?? sent.body], [status, status === 200 ? 1500001 : 'body/1500000 must be number']);
+        }
+    }
+});
+
 test('a request of node:http that the middleware are called with by themselves', async () => {
     const parse = express.json(), check = express.validate({ body: user });
     const bare = (req, res) => parse(req, res, (error) => {
@@ -191,6 +202,20 @@ test('a request of node:http that the middleware are called with by themselves',
     assert.deepStrictEqual(await sendApp('/', young), refused('body/age must be >= 18', tooYoung));
 });
 
+test('the options of json.compile(): all errors, and formats of its own', async () => {
+    const app = express().use(express.json()), order = { ...user, properties: { ...user.properties, phone: { format: 'phone' }, mail: { format: 'email' } } };
+    assert.throws(() => express.validate({ body: order }), /"phone"/);
+    for (const bad of [5, { formats: { phone: /^\+/ } }]) assert.throws(() => express.validate({ body: user }, bad), TypeError);
+    const check = express.validate({ body: order }, { allErrors: true, formats: { phone: true } });
+    app.post('/', check, answer).post('/read', (req, res, next) => { req.body; next(); }, check, answer).use(onError);
+    const send = await serve(app), fits = '{"name":"Anna","age":30,"phone":"none","mail":"a@b.cc"}';
+    const notMail = { instancePath: '/mail', schemaPath: '#/properties/mail/format', keyword: 'format', params: { format: 'email' }, message: 'must match format "email"' };
+    for (const path of ['/', '/read']) {
+        assert.deepStrictEqual(await send(path, fits), { status: 200, body: { handled: JSON.parse(fits) } });
+        assert.deepStrictEqual(await send(path, '{"name":"Anna","mail":"x","age":5}'), refused('body/age must be >= 18', tooYoung, notMail));
+    }
+});
+
 /* ---- random bodies: the verdict and the errors of json.compile(), the value of JSON.parse ---- */
 
 const SCHEMAS = [
@@ -198,6 +223,8 @@ const SCHEMAS = [
     { type: 'array', items: { type: 'object', required: ['id'], additionalProperties: false, properties: { id: { type: 'integer' }, tags: { type: 'array', maxItems: 2, items: { type: 'string' } }, at: { $ref: '#/$defs/at' } } }, $defs: { at: { type: 'object', properties: { x: { type: 'number' }, at: { $ref: '#/$defs/at' } } } } },
     { anyOf: [{ type: 'object', required: ['id'], properties: { id: { type: 'string' } } }, { type: 'object', required: ['id', 'at'], properties: { id: { type: 'number' } } }, { type: 'array' }] },
     { additionalProperties: { type: ['integer', 'null', 'object'] }, maxProperties: 4 },
+    { items: { patternProperties: { '^[0-9]': { minimum: 2 }, d$: { type: ['integer', 'string'], pattern: '^[0-9A-Z]' } }, dependentRequired: { tags: ['id'] }, properties: { tags: { uniqueItems: true, contains: { minLength: 3 } } } } },
+    { anyOf: [{ properties: { id: true, tags: { items: { format: 'regex' } } } }, { properties: { name: { type: 'string', nullable: true } }, required: ['name'] }], dependentSchemas: { at: { required: ['id'] } }, unevaluatedProperties: { type: 'object' } },
 ];
 const word = () => pick(['"Anna"', '""', '"café"', '"a\\nb"', '"\\ud800"', '"\u{1f600}"', '"EUR"']);
 const scalar = () => pick([() => String(int(50)), () => '1.5', () => '-0', () => '1e400', word, word, () => 'null', () => 'true'])();
@@ -207,14 +234,14 @@ const randomBody = () => pick([() => `{"name":${random() < 0.8 ? word() : scalar
 
 test(`${BODIES} random bodies, several requests at a time`, async () => {
     const app = express().use(express.json());
-    const storage = new AsyncLocalStorage(), validators = SCHEMAS.map((schema) => express.json.compile(schema)), counts = { taken: 0, refused: 0, broken: 0 };
+    const storage = new AsyncLocalStorage(), options = [undefined, { allErrors: true }], validators = SCHEMAS.map((schema) => options.map((o) => express.json.compile(schema, o))), counts = { taken: 0, refused: 0, broken: 0 };
     const between = [(req, res, next) => next(), (req, res, next) => setImmediate(next), (req, res, next) => { req.body; next(); }, (req, res, next) => setTimeout(() => { req.body; next(); }, 1)];
-    SCHEMAS.forEach((schema, s) => between.forEach((middleware, b) => app.post(`/${s}/${b}`, middleware, (req, res, next) => storage.run(1, next), express.validate({ body: schema }), (req, res) => res.json({ value: storage.getStore() && Object.is(req.body, req.body) && require('util').inspect(req.body, { depth: 20 }) }))));
+    SCHEMAS.forEach((schema, s) => between.forEach((middleware, b) => options.forEach((o, k) => app.post(`/${s}/${b}/${k}`, middleware, (req, res, next) => storage.run(1, next), express.validate({ body: schema }, o), (req, res) => res.json({ value: storage.getStore() && Object.is(req.body, req.body) && require('util').inspect(req.body, { depth: 20 }) })))));
     app.use(onError);
     const send = await serve(app);
     const one = async () => {
-        const text = randomBody(), s = int(SCHEMAS.length), valid = validators[s](text), errors = structuredClone(validators[s].errors);
-        const { status, body } = await send(`/${s}/${int(between.length)}`, text);
+        const text = randomBody(), s = int(SCHEMAS.length), k = int(2), valid = validators[s][k](text), errors = structuredClone(validators[s][k].errors);
+        const { status, body } = await send(`/${s}/${int(between.length)}/${k}`, text);
         let value, syntax;
         try { value = JSON.parse(text.toWellFormed()); } catch (error) { syntax = error.message; }
         const what = `${text} by ${JSON.stringify(SCHEMAS[s])}`;

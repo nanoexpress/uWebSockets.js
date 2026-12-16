@@ -17,11 +17,16 @@
 //   /json-value       the parse() of that validator: both in one pass
 //   /json             uWS.json.compile's validator on the body only: what needs the verdict, not the value
 //
+// SHAPE=users: the records have formats and patterns (as the users shape of benchmark/json.js), their JSON Schema is
+// the one Zod makes of a schema of its own, and there is one more route:
+//
+//   /parse-zod        JSON.parse, then safeParse of that Zod schema
+//
 // In each round each route is loaded for [seconds] after a warm-up of 0.5 s, in an order that alternates. Printed per
 // route: requests per second (median, min–max) and, on Linux, from /proc, the cpu time of the server per request and
 // how busy it was (medians): when the server is not near 100% busy, the load set the pace, and the cpu per request is
 // what to read (/proc counts in ticks of 10 ms: over 2 s, within 1%).
-// Ajv is looked up from JSON_BENCH_MODULES=<a node_modules>; /parse-ajv is skipped without it.
+// Ajv, ajv-formats and Zod are looked up from JSON_BENCH_MODULES=<a node_modules>; /parse-ajv is skipped without them.
 
 const path = require('path');
 const net = require('net');
@@ -51,7 +56,22 @@ const record = (id) => ({
   id, name: phrase(2), email: word() + id + '@example.com', active: rnd() < 0.5, score: Math.round(rnd() * 100000) / 100,
   tags: Array.from({ length: 1 + int(3) }, word), address: { street: phrase(3), city: word(), zip: String(10000 + int(89999)) },
 });
-const schema = {
+const hex = (n) => Array.from({ length: n }, () => int(16).toString(16)).join('');
+const date = () => new Date(1e12 + int(7e11)).toISOString();
+const user = () => ({
+  id: `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`, email: word() + '.' + word() + '@example.com', name: phrase(2), handle: word() + '-' + int(1e4), website: 'https://example.com/' + word() + '?ref=' + hex(6),
+  createdAt: date(), birthday: date().slice(0, 10), ip: [int(256), int(256), int(256), int(256)].join('.'), role: ['admin', 'member', 'guest'][int(3)], age: int(100),
+});
+const z = process.env.SHAPE === 'users' ? load('zod') : null;
+if (process.env.SHAPE && !z) {
+  console.error('SHAPE=users is the only one to name, and needs zod (JSON_BENCH_MODULES=<a node_modules>)');
+  process.exit(2);
+}
+const users = z && z.array(z.strictObject({
+  id: z.uuid(), email: z.email(), name: z.string().min(1).max(100), handle: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), website: z.url(),
+  createdAt: z.iso.datetime(), birthday: z.iso.date(), ip: z.ipv4(), role: z.enum(['admin', 'member', 'guest']), age: z.int().min(0).max(150),
+}));
+const schema = z ? z.toJSONSchema(users) : {
   type: 'array',
   items: {
     type: 'object', additionalProperties: false, required: ['id', 'name', 'email', 'active', 'score', 'tags', 'address'],
@@ -66,7 +86,7 @@ const schema = {
 const SIZES = { '100B': 100, '1kB': 1000, '2kB': 2000, '16kB': 16000, '100kB': 100000 };
 function body(size) {
   const value = [];
-  while (JSON.stringify(value).length < SIZES[size]) value.push(record(value.length));
+  while (JSON.stringify(value).length < SIZES[size]) value.push((z ? user : record)(value.length));
   return JSON.stringify(value);
 }
 
@@ -74,8 +94,8 @@ function body(size) {
 
 function server(port) {
   const uWS = require('../dist/index.js');
-  const Ajv2020 = load('ajv/dist/2020');
-  const ajv = Ajv2020 && new Ajv2020({ ownProperties: true }).compile(schema);
+  const Ajv2020 = load('ajv/dist/2020'), addFormats = load('ajv-formats');
+  const ajv = Ajv2020 && addFormats && addFormats(new Ajv2020({ ownProperties: true })).compile(schema);
   const validate = uWS.json.compile(schema);
   const parse = (body) => {
     try {
@@ -92,6 +112,7 @@ function server(port) {
     '/json': (body) => validate(body),
   };
   if (ajv) routes['/parse-ajv'] = (body) => { const value = parse(body); return value !== undefined && ajv(value); };
+  if (z) routes['/parse-zod'] = (body) => { const value = parse(body); return value !== undefined && users.safeParse(value).success; };
   const app = uWS.App();
   for (const [route, check] of Object.entries(routes)) {
     app.post(route, (res) => {
@@ -185,7 +206,7 @@ async function main() {
     child.stdout.once('data', (line) => (String(line).startsWith('listening') ? resolve(String(line).trim().split(' ').slice(1)) : reject(new Error(String(line)))));
     child.once('exit', () => reject(new Error('the server exited')));
   });
-  const order = ['/parse', '/value', '/parse-ajv', '/json-parse', '/json-value', '/json'].filter((route) => routes.includes(route));
+  const order = ['/parse', '/value', '/parse-ajv', '/parse-zod', '/json-parse', '/json-value', '/json'].filter((route) => routes.includes(route));
   console.log(`## e2e: ${engine}, ${CONNECTIONS} connections × ${PIPELINE} pipelined, ${rounds} rounds of ${seconds} s, median (min–max)`);
   try {
     for (const size of sizes) {
