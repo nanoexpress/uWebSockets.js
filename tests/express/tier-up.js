@@ -1,0 +1,200 @@
+'use strict';
+
+/* Functions of the layer that V8 never gets to optimize.
+ *
+ * A server that is sent the same request again and again, as a benchmark sends it and as an application with one
+ * kind of client gets it, can keep an inline cache from settling: each call changes its feedback, and after each
+ * change V8 puts the optimization of the function off (lastKey in src/express/lib/qs.js has the case that was
+ * found so). A function can also be optimized and thrown back to the interpreter in a loop. Neither shows in a
+ * test of behaviour, and both cost a multiple of the function's time.
+ *
+ * Each request below goes REQUESTS times to a server of its own, which runs with --trace-opt-verbose and
+ * --trace-deopt, and what V8 prints is counted by function. A function that is put off for more than half of the
+ * requests, or deoptimized more than DEOPTS times, fails. (A function of Node counts like one of the layer: the
+ * lines have names only.)
+ *
+ *   node tier-up.js [--target <dist/index.js>] [--only <text in the name>] [--verbose]
+ * Node only: the flags are V8's. */
+
+const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+
+const argument = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
+const target = path.resolve(argument('--target') ?? path.join(__dirname, '..', '..', 'dist', 'index.js'));
+const REQUESTS = 6000;
+const DEOPTS = 20;
+const SECRET = 'tier-up';
+
+const json = (value) => (req, res) => res.json(value(req, res));
+const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
+const browser = { Accept: 'text/html,application/json;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.5', 'Accept-Encoding': 'gzip, deflate, br', 'Accept-Charset': 'utf-8' };
+
+/* name, request, and the application that answers it (express, app, the folder of files) */
+const CASES = [
+    ['res.send() of text', { path: '/' }, (e, app) => app.get('/', (req, res) => res.type('text').send('Hello, world'))],
+    ['res.json()', { path: '/' }, (e, app) => app.get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
+    ['one route parameter', { path: '/users/42' }, (e, app) => app.get('/users/:id', json((req) => req.params))],
+    ['one query key, simple parser', { path: '/?q=express' }, (e, app) => app.get('/', json((req) => req.query))],
+    ['one bracketed query key, extended parser', { path: '/?filter[id]=42' }, (e, app) => app.set('query parser', 'extended').get('/', json((req) => req.query))],
+    ['one array query key, extended parser', { path: '/?ids[]=7&ids[]=8' }, (e, app) => app.set('query parser', 'extended').get('/', json((req) => req.query))],
+    ['one flat query key, extended parser', { path: '/?q=express' }, (e, app) => app.set('query parser', 'extended').get('/', json((req) => req.query))],
+    ['one cookie read, one set', { path: '/', headers: { Cookie: 'session=4f2a9c1e7b3d' } },
+        (e, app) => app.use(require('cookie-parser')()).get('/', (req, res) => res.cookie('seen', '1', { httpOnly: true }).json(req.cookies))],
+    ['one signed cookie', { path: '/', headers: { Cookie: `session=${encodeURIComponent('s:' + require('cookie-signature').sign('4f2a9c1e7b3d', SECRET))}` } },
+        (e, app) => app.use(require('cookie-parser')(SECRET)).get('/', (req, res) => res.cookie('seen', '1', { signed: true }).json(req.signedCookies))],
+    ['express.json()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":36}' },
+        (e, app) => app.use(e.json()).post('/', json((req) => ({ name: req.body.name })))],
+    ['express.urlencoded(), one key', { method: 'POST', path: '/', headers: form, body: 'name=Ada' },
+        (e, app) => app.use(e.urlencoded({ extended: false })).post('/', json((req) => req.body))],
+    ['express.urlencoded({ extended }), one bracketed key', { method: 'POST', path: '/', headers: form, body: 'filter[id]=42' },
+        (e, app) => app.use(e.urlencoded({ extended: true })).post('/', json((req) => req.body))],
+    ['express.text()', { method: 'POST', path: '/', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: 'some text' },
+        (e, app) => app.use(e.text()).post('/', json((req) => ({ length: req.body.length })))],
+    ['express.raw()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/octet-stream' }, body: 'some bytes' },
+        (e, app) => app.use(e.raw()).post('/', json((req) => ({ length: req.body.length })))],
+    ['req.is()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: '{}' },
+        (e, app) => app.post('/', json((req) => ({ is: req.is('json'), many: req.is(['html', 'json']) })))],
+    ['express.static(), a file', { path: '/file.txt' }, (e, app, dir) => app.use(e.static(dir))],
+    ['express.static(), the index of a folder', { path: '/' }, (e, app, dir) => app.use(e.static(dir))],
+    ['express.static(), not modified', { path: '/file.txt', headers: { 'If-Modified-Since': 'Fri, 01 Jan 2100 00:00:00 GMT' }, status: 304 }, (e, app, dir) => app.use(e.static(dir))],
+    ['res.sendFile()', { path: '/' }, (e, app, dir) => app.get('/', (req, res) => res.sendFile(path.join(dir, 'file.txt')))],
+    ['res.download()', { path: '/' }, (e, app, dir) => app.get('/', (req, res) => res.download(path.join(dir, 'file.txt')))],
+    ['res.redirect()', { path: '/', status: 302 }, (e, app) => app.get('/', (req, res) => res.redirect('/elsewhere'))],
+    ['res.format()', { path: '/', headers: browser }, (e, app) => app.get('/', (req, res) => res.format({ html: () => res.send('<p>hi</p>'), json: () => res.json({ hi: true }) }))],
+    ['res.jsonp()', { path: '/?callback=cb' }, (e, app) => app.get('/', (req, res) => res.jsonp({ id: 1 }))],
+    ['res.render()', { path: '/' }, (e, app, dir) => app.set('views', dir).set('view engine', 'tpl').engine('tpl', (file, options, done) => done(null, `<p>${options.name}</p>`))
+        .get('/', (req, res) => res.render('view', { name: 'Ada' }))],
+    ['request fields read, response fields set', { path: '/', headers: { 'X-Request-Id': '7f3c2a9e-1b4d-4c8a-9e2f-5d6b7a8c9d0e', ...browser } },
+        (e, app) => app.get('/', (req, res) => res.set('X-Request-Id', req.get('X-Request-Id')).set({ 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' }).append('Warning', '199 misc')
+            .vary('Accept-Encoding').links({ next: 'http://localhost/?page=2' }).location('/here').json({ agent: req.get('User-Agent') ?? null, language: req.get('Accept-Language') }))],
+    ['content negotiation', { path: '/', headers: browser },
+        (e, app) => app.get('/', json((req) => [req.accepts('json', 'html'), req.acceptsLanguages('fr', 'en'), req.acceptsEncodings('br', 'gzip'), req.acceptsCharsets('utf-8')]))],
+    ['the fields of a proxy', { path: '/', headers: { 'X-Forwarded-For': '203.0.113.7, 198.51.100.2', 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'api.example.com', 'X-Requested-With': 'XMLHttpRequest' } },
+        (e, app) => app.set('trust proxy', true).get('/', json((req) => [req.ip, req.ips, req.hostname, req.protocol, req.secure, req.subdomains, req.xhr]))],
+    ['req.range()', { path: '/', headers: { Range: 'bytes=0-99' } }, (e, app) => app.get('/', json((req) => req.range(1000)))],
+    ['the address of a request', { path: '/a/b?c=d' }, (e, app) => app.get('/a/b', json((req) => [req.path, req.originalUrl, req.baseUrl, req.get('host') !== undefined, req.fresh, req.stale, req.socket.remoteAddress]))],
+    ['an error handler', { path: '/', status: 500 }, (e, app) => app.get('/', (req, res, next) => next(new Error('no'))).use((err, req, res, next) => res.status(500).json({ error: err.message }))],
+    ['the 404 of the final handler', { path: '/missing', status: 404 }, (e, app) => app.get('/', json(() => 1))],
+    ['res.status(404).json()', { path: '/', status: 404 }, (e, app) => app.get('/', (req, res) => res.status(404).json({ error: 'none' }))],
+    ['res.sendStatus(204)', { path: '/', status: 204 }, (e, app) => app.get('/', (req, res) => res.sendStatus(204))],
+    ['res.attachment()', { path: '/' }, (e, app) => app.get('/', (req, res) => res.attachment('report.txt').send('a report'))],
+    ['OPTIONS answered by the router', { method: 'OPTIONS', path: '/' }, (e, app) => app.get('/', json(() => 1)).post('/', json(() => 2))],
+    ['HEAD', { method: 'HEAD', path: '/' }, (e, app) => app.get('/', (req, res) => res.type('text').send('Hello, world'))],
+    ['two res.write() and res.end()', { path: '/' }, (e, app) => app.get('/', (req, res) => { res.write('one, '); res.write('two'); res.end(); })],
+    ['five middlewares', { path: '/' }, (e, app) => { for (let i = 0; i < 5; i++) app.use((req, res, next) => next()); app.get('/', json(() => 1)); }],
+    ['a router in a router, mergeParams, app.param()', { path: '/api/v1/items/7' }, (e, app) => {
+        const items = e.Router({ mergeParams: true });
+        items.param('item', (req, res, next, id) => { req.item = Number(id); next(); });
+        items.get('/items/:item', json((req) => ({ ...req.params, item: req.item })));
+        app.use('/api', e.Router().use('/:version', items));
+    }],
+    ['a RegExp route', { path: '/re/abc' }, (e, app) => app.get(/^\/re\/(\w+)$/, json((req) => req.params))],
+    ['a wildcard route', { path: '/files/a/b/c' }, (e, app) => app.get('/files/*rest', json((req) => req.params))],
+    ['an optional segment', { path: '/opt' }, (e, app) => app.get('/opt{/:x}', json((req) => req.params))],
+];
+
+/* the server of one case */
+if (process.argv[2] === '--serve') {
+    const express = require(target);
+    const app = express();
+    CASES[Number(process.argv[3])][2](express, app, argument('--files'));
+    const server = app.listen(0, '127.0.0.1', () => console.log(`listening ${server.address().port}`));
+    /* exit() writes out what V8 printed last, a signal alone would lose it */
+    process.on('SIGTERM', () => process.exit(0));
+    return;
+}
+
+if (process.versions.bun) {
+    console.log("tier-up: skipped, the flags are V8's");
+    return;
+}
+
+/* the request, REQUESTS times over eight connections: rejects on an answer with another status than the first */
+function load(port, { method = 'GET', path: url, headers = {}, body, status = 200 }) {
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+    return new Promise((resolve, reject) => {
+        let sent = 0, answered = 0;
+        const next = () => {
+            if (sent === REQUESTS) return;
+            sent++;
+            const req = http.request({ agent, port, host: '127.0.0.1', method, path: url, headers: body === undefined ? headers : { ...headers, 'Content-Length': Buffer.byteLength(body) } }, (res) => {
+                res.resume();
+                res.on('end', () => {
+                    if (res.statusCode !== status) return reject(new Error(`answered ${res.statusCode}, not ${status}`));
+                    if (++answered === REQUESTS) resolve();
+                    else next();
+                });
+            });
+            req.on('error', reject);
+            req.end(body);
+        };
+        for (let i = 0; i < 8; i++) next();
+    }).finally(() => agent.destroy());
+}
+
+async function one(index, files) {
+    const [name, request] = CASES[index];
+    const child = spawn(process.execPath, ['--trace-opt-verbose', '--trace-deopt', __filename, '--serve', String(index), '--target', target, '--files', files], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const delayed = new Map(), deoptimized = new Map();
+    const count = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
+    let rest = '';
+    const listening = new Promise((resolve, reject) => {
+        child.stdout.on('data', (chunk) => {
+            const lines = (rest + chunk).split('\n');
+            rest = lines.pop();
+            for (const line of lines) {
+                let m;
+                if ((m = /^\[delaying optimization of (\S*), IC changed\]/.exec(line))) count(delayed, m[1] || '(anonymous)');
+                else if ((m = /^\[bailout \(kind: [^,]*, reason: ([^)]*)\): begin\. deoptimizing \S+ <JSFunction (\S*)/.exec(line))) count(deoptimized, `${m[2] || '(anonymous)'} (${m[1]})`);
+                else if ((m = /^listening (\d+)$/.exec(line))) resolve(Number(m[1]));
+            }
+        });
+        child.on('exit', (code) => reject(new Error(`the server ended (${code})`)));
+    });
+    const worst = (map) => [...map].sort((a, b) => b[1] - a[1])[0] ?? ['none', 0];
+    let error;
+    try {
+        await load(await listening, request);
+    } catch (err) {
+        error = err.message;
+    }
+    child.removeAllListeners('exit');
+    child.kill('SIGTERM');
+    const kill = setTimeout(() => child.kill('SIGKILL'), 5000);
+    await new Promise((resolve) => child.on('close', resolve));
+    clearTimeout(kill);
+    const [slow, times] = worst(delayed), [thrown, deopts] = worst(deoptimized);
+    const problems = [];
+    if (error) problems.push(error);
+    if (times > REQUESTS / 2) problems.push(`${slow} was put off ${times} times in ${REQUESTS} requests`);
+    if (deopts > DEOPTS) problems.push(`${thrown} was deoptimized ${deopts} times`);
+    return { name, problems, note: `most put off: ${slow} ${times}, most deoptimized: ${thrown} ${deopts}` };
+}
+
+(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tier-up-'));
+    fs.writeFileSync(path.join(dir, 'file.txt'), 'x'.repeat(1000));
+    fs.writeFileSync(path.join(dir, 'index.html'), '<p>index</p>');
+    fs.writeFileSync(path.join(dir, 'view.tpl'), '');
+    const only = argument('--only');
+    const queue = CASES.map((entry, index) => index).filter((index) => !only || CASES[index][0].includes(only));
+    const results = [];
+    /* four servers at a time */
+    await Promise.all(Array.from({ length: 4 }, async () => {
+        while (queue.length) {
+            const index = queue.shift();
+            results[index] = await one(index, dir);
+        }
+    }));
+    fs.rmSync(dir, { recursive: true, force: true });
+    let failed = 0;
+    for (const result of results.filter(Boolean)) {
+        if (result.problems.length) failed++;
+        if (result.problems.length || process.argv.includes('--verbose')) console.log(`${result.problems.length ? 'FAIL' : 'ok  '} ${result.name}: ${result.problems.join('; ') || result.note}`);
+    }
+    console.log(`tier-up: ${failed ? 'FAIL' : 'PASS'}, ${results.filter(Boolean).length} requests ${REQUESTS} times each, ${failed} with a function that V8 does not get to optimize, node ${process.version}`);
+    process.exit(failed ? 1 : 0);
+})();

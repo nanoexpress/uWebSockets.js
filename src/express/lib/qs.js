@@ -530,6 +530,14 @@ const QUERY_PREFIX = /^\?/;
 const DOT_ESCAPE_LOWER = /%2e/g;
 const DOT_ESCAPE = /%2E/gi;
 
+/* The key of the last string that had one key only, as the string V8 keeps for the name of that property
+ * (Object.keys() gives it). A new property is stored into a prototype-less object through a cache that
+ * knows one key by identity: a key cut from the string is never that one, the cache is filled again, and
+ * each time V8 puts the optimization of the function off. A server whose requests all bring the same one
+ * key (filter[id]=42) would keep parseValues() out of optimized code for good; given this string, the
+ * cache holds. With a second key V8 stops comparing, and there is nothing to do */
+let lastKey = '';
+
 /* the pairs, decoded, duplicates combined (or the first or last kept), into a prototype-less object */
 function parseValues(str, options) {
     const obj = { __proto__: null };
@@ -614,6 +622,7 @@ function parseValues(str, options) {
             val = combine([], val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
         }
 
+        if (key === lastKey) key = lastKey;
         const existing = has.call(obj, key);
         if (existing && (options.duplicates === 'combine' || isEmptyBracketKey)) {
             if (made === undefined) made = new Set();
@@ -794,6 +803,7 @@ function parseString(str, options) {
     const tempObj = parseValues(str, options);
     let obj = options.plainObjects ? { __proto__: null } : {};
     const keys = Object.keys(tempObj);
+    if (keys.length === 1 && keys[0].length <= 128) lastKey = keys[0];
     for (let i = 0; i < keys.length; ++i) {
         const key = keys[i];
         if (isFlatKey(key, options)) obj[key] = has.call(obj, key) ? merge(obj[key], tempObj[key], options) : tempObj[key];

@@ -414,6 +414,24 @@ for (let i = 0; i < rounds / 3; i++) {
 check.ok('Object.prototype untouched', Object.getOwnPropertyNames(Object.prototype).every((key) => !/polluted|^[0-9]+$|^x$|^b$/.test(key))
     && ({}).polluted === undefined && [].polluted === undefined && Object.prototype.toString.call({}) === '[object Object]');
 
+/* A server whose requests all bring the same string: V8 must not put the optimization of a function of the
+ * parser off with every call (parseValues was, see lastKey in qs.js). Each string in a process of its own,
+ * where V8 prints a line each time it puts a function off */
+if (!process.versions.bun) {
+    const { spawnSync } = require('child_process');
+    const file = require.resolve('../../../src/express/lib/qs');
+    const CALLS = 20000;
+    for (const str of ['filter[id]=42', 'ids[]=7', 'ids[]=7&ids[]=8', 'a[b][c]=d', 'a.b=c', 'q=express']) {
+        const script = `const { parse } = require(${JSON.stringify(file)}); let n = 0;
+            for (let i = 0; i < ${CALLS}; i++) n += Object.keys(parse(${JSON.stringify(str)}, { allowPrototypes: true, allowDots: ${str.includes('.')} })).length;`;
+        const { stdout } = spawnSync(process.execPath, ['--trace-opt-verbose', '-e', script], { encoding: 'utf8', maxBuffer: 1 << 28 });
+        const delayed = new Map();
+        for (const [, name] of stdout.matchAll(/^\[delaying optimization of (\S+), IC changed\]$/gm)) delayed.set(name, (delayed.get(name) ?? 0) + 1);
+        const [name, times] = [...delayed].sort((a, b) => b[1] - a[1])[0] ?? ['none', 0];
+        check.ok(`${str}: no function put off with every call (the most: ${name}, ${times} times in ${CALLS} calls)`, times < CALLS / 100);
+    }
+}
+
 check.done();
 
 /* qs@6.17.2's test/parse.js: the qs.parse calls that take a literal string and literal options */
