@@ -17,6 +17,7 @@
 
 const fs = require('fs');
 const { AsyncResource } = require('async_hooks');
+const { constants } = require('os');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
@@ -287,9 +288,11 @@ class Socket extends SocketEvents {
         }
         if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
         if (typeof callback === 'function') this.once('close', () => callback());
-        if (this._response || this._connection === null) return this.destroy();
+        const res = this._response;
+        if ((res && !res._ended) || this._connection === null) return this.destroy();
         this._ended = true;
-        this._connection.end();
+        /* what waits of the response goes first, see onWritable() */
+        if (!res) this._connection.end();
         return this;
     }
 
@@ -1199,7 +1202,7 @@ function corked(res, fn, chunk, encoding) {
     return corkedResult;
 }
 
-/* The whole response at once: status, headers, body */
+/* The whole response at once: status, headers, body. True, as none of it has to wait, see writeKept() */
 function writeEnd(res, chunk, encoding) {
     leaveTimeout(res);
     const uws = res._uws;
@@ -1216,6 +1219,21 @@ function writeEnd(res, chunk, encoding) {
     }
     /* only now: a response that failed half way is still closed by socket.destroy() */
     res._uwsDone = true;
+    return true;
+}
+
+/* Bytes of this length are not handed over as a whole, which has uWS copy what the client does not take at once: they
+ * are sent from where they are, and the rest waits here until it can be sent, as with Node. Less than that goes
+ * whole nearly always. Under Bun uWS keeps no copy, and tells of nothing to wait for */
+const KEPT_BODY_MIN = isBun ? Infinity : 128 * 1024;
+const isKept = (chunk) => typeof chunk !== 'string' && chunk?.byteLength >= KEPT_BODY_MIN;
+
+/* The same with a body that isKept(). False when a part of it has to wait */
+function writeKept(res, chunk, encoding) {
+    if (!res._hasBody() || (res._headers !== null && res._headers['transfer-encoding'] !== undefined)) return writeEnd(res, chunk, encoding);
+    writeHead(res, res._uws);
+    res._stream = newStream(chunk.byteLength);
+    return sendRaw(res, chunk);
 }
 
 /* The end of a body in chunks, and the trailers as Node's addTrailers() rendered them */
@@ -1243,13 +1261,15 @@ function respond(res, uws, body) {
     }
 }
 
-/* res.send() can leave the ETag of Express to uWS, which makes it of the body as it writes it, in the call that
- * sends the response: the body is written once, whatever its length. Only for a response of uWS that goes out
- * whole, in one respond() with a body, and that nothing sees go: end() and writeHead() as they are, and no
- * conditional request, whose freshness needs the tag before the status is chosen */
+/* res.send() can leave the ETag of Express, or of fastETag, and the Content-Length to uWS, which makes them of the body
+ * as it writes it, in the call that sends the response: the body is written once, whatever its length, and counted
+ * nowhere else. Only for a response of uWS that goes out whole, in one respond() with a body, and that nothing sees go:
+ * end(), writeHead() and setHeader() as they are, and no conditional request, whose freshness needs the tag before the
+ * status is chosen */
 const NOT_TAGGING = 0;
 const WEAK_TAG = 1;
 const STRONG_TAG = 2;
+const FAST_TAG = 3;
 let tagging = NOT_TAGGING;
 
 function sendsTagged(res) {
@@ -1257,7 +1277,8 @@ function sendsTagged(res) {
     const req = res.req;
     const code = res.statusCode;
     if (uws === undefined || res._aborted || res._uwsDone) return false;
-    if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead) return false;
+    if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
+        || res.setHeader !== ServerResponse.prototype.setHeader) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
     if (res._headers !== null && (res._headers['transfer-encoding'] !== undefined || res._headers.trailer !== undefined)) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
@@ -1278,9 +1299,9 @@ function sendsTagged(res) {
 }
 
 /* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
-function endTagged(res, chunk, encoding, weak) {
-    if (!sendsTagged(res)) return false;
-    tagging = weak ? WEAK_TAG : STRONG_TAG;
+function endTagged(res, chunk, encoding, weak, fast) {
+    if (!sendsTagged(res) || isKept(chunk)) return false;
+    tagging = fast ? FAST_TAG : weak ? WEAK_TAG : STRONG_TAG;
     try {
         res.end(chunk, encoding);
     } finally {
@@ -1291,11 +1312,15 @@ function endTagged(res, chunk, encoding, weak) {
 
 /* The tag is the last of the fields, as res.set() would have put it */
 function respondTagged(res, uws, body) {
-    const weak = tagging === WEAK_TAG;
+    const weak = tagging !== STRONG_TAG;
+    const fast = tagging === FAST_TAG;
     tagging = NOT_TAGGING;
     const tag = res._utf8Head === true
-        ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res))
-        : uws.respondWithETag(statusLine(res), headerLines(res, uws, true), body, weak, closesConnection(res));
+        ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast)
+        : uws.respondWithETag(statusLine(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast);
+    /* the tag has the length of the body in front, in hexadecimal */
+    res._headers['content-length'] = String(parseInt(tag.slice(weak ? 3 : 1), 16));
+    res._headerNames['content-length'] = 'Content-Length';
     res._headers.etag = tag;
     res._headerNames.etag = 'ETag';
 }
@@ -1317,7 +1342,7 @@ function streamLength(res) {
 const FILE = Buffer.alloc(0);
 
 function newStream(length) {
-    return { length, offset: 0, pending: null, queue: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined };
+    return { length, offset: 0, pending: null, queue: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined, endCallback: null };
 }
 
 /* Returns false when uWS holds more than it can send, until 'drain' */
@@ -1389,6 +1414,8 @@ function waitWritable(res) {
 function onWritable(res) {
     const stream = res._stream;
     stream.waiting = false;
+    /* the client takes what it is sent */
+    if (res._timeout !== null) res._timeout.refresh();
     if (res._uwsDone && stream.pending === null) return true;
     if (stream.pending !== null) {
         const pending = stream.pending;
@@ -1400,9 +1427,14 @@ function onWritable(res) {
         if (!writePart(res, chunk, encoding)) return true;
     }
     if (stream.ending) {
-        stream.ending = false;
-        if (!endParts(res, stream.endChunk, stream.endEncoding)) return true;
-        finished(res);
+        const chunk = stream.endChunk;
+        stream.endChunk = undefined;
+        /* or once the rest of that has gone */
+        if (!endParts(res, chunk, stream.endEncoding)) return true;
+        settle(res);
+        finish(res);
+        /* socket.end() waited for this */
+        if (res._socket !== null && res._socket._ended) res._socket._connection?.end();
         return true;
     }
     res._needDrain = false;
@@ -1903,20 +1935,28 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (this.req !== undefined) readOn(this.req);
     const stream = this._stream;
     if (stream === null) {
-        if (!this._uwsDone) corked(this, writeEnd, chunk, encoding);
+        if (!this._uwsDone && !corked(this, isKept(chunk) ? writeKept : writeEnd, chunk, encoding)) return endLater(this, callback);
     } else if (stream.pending !== null || stream.queue.length !== 0) {
         /* the rest goes when uWS has sent what it holds */
-        stream.ending = true;
         stream.endChunk = chunk;
         stream.endEncoding = encoding;
-        return this;
+        return endLater(this, callback);
     } else if (!this._uwsDone && !corked(this, endParts, chunk, encoding)) {
-        stream.ending = true;
-        return this;
+        return endLater(this, callback);
     }
     finished(this);
     return this;
 };
+
+/* end() with a part of the body still to go: onWritable() ends it. 'prefinish' is emitted now, as Node's end() emits it.
+ * When the client leaves before that, there is no 'finish', but the callback of end() is told, see aborted() */
+function endLater(res, callback) {
+    res._stream.ending = true;
+    if (typeof callback === 'function') res._stream.endCallback = AsyncResource.bind(callback);
+    /* of a file that is being sent by fileSent() */
+    if (res._stream.pending !== FILE && res._events !== undefined && res._events.prefinish !== undefined) res.emit('prefinish');
+    return res;
+}
 
 /* Under Bun nothing more comes of a body once the response is complete. The end of the response waits for one with a
  * Content-Length of up to 1 MB, when the stream of the request is there, or may be when its handler returns: so much
@@ -2072,6 +2112,8 @@ function aborted(res) {
     settle(res);
     const socket = res._socket;
     if (socket !== null) socket._destroyed = true;
+    const endCallback = res._stream === null ? null : res._stream.endCallback;
+    if (endCallback !== null) endCallback(Object.assign(new Error('write ECANCELED'), { errno: -constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' }));
     const req = res.req;
     if (req !== undefined && req._response === res) {
         if (req._streaming) {

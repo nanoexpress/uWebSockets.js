@@ -195,13 +195,62 @@ function referenceTag(data, weak) {
     return `${weak ? 'W/' : ''}"${bytes.length.toString(16)}-${crypto.createHash('sha1').update(bytes).digest('base64').slice(0, 27)}"`;
 }
 
+/* XXH64 with a seed of 0 by its specification (doc/xxhash_spec.md of github.com/Cyan4973/xxHash), slowly */
+function xxHash64(bytes) {
+    const u64 = (value) => BigInt.asUintN(64, value);
+    const rotl = (value, bits) => u64(value << bits | value >> 64n - bits);
+    const primes = [0x9E3779B185EBCA87n, 0xC2B2AE3D27D4EB4Fn, 0x165667B19E3779F9n, 0x85EBCA77C2B2AE63n, 0x27D4EB2F165667C5n];
+    const [prime1, prime2, prime3, prime4, prime5] = primes;
+    const round = (sum, lane) => u64(rotl(u64(sum + lane * prime2), 31n) * prime1);
+    let at = 0;
+    let hash = prime5;
+    if (bytes.length >= 32) {
+        const sums = [u64(prime1 + prime2), prime2, 0n, u64(-prime1)];
+        for (; at + 32 <= bytes.length; at += 32) {
+            for (let i = 0; i < 4; i++) sums[i] = round(sums[i], bytes.readBigUInt64LE(at + 8 * i));
+        }
+        hash = u64(rotl(sums[0], 1n) + rotl(sums[1], 7n) + rotl(sums[2], 12n) + rotl(sums[3], 18n));
+        for (const sum of sums) hash = u64((hash ^ round(0n, sum)) * prime1 + prime4);
+    }
+    hash = u64(hash + BigInt(bytes.length));
+    for (; at + 8 <= bytes.length; at += 8) hash = u64(rotl(hash ^ round(0n, bytes.readBigUInt64LE(at)), 27n) * prime1 + prime4);
+    if (at + 4 <= bytes.length) {
+        hash = u64(rotl(hash ^ u64(BigInt(bytes.readUInt32LE(at)) * prime1), 23n) * prime2 + prime3);
+        at += 4;
+    }
+    for (; at < bytes.length; at++) hash = u64(rotl(hash ^ u64(BigInt(bytes[at]) * prime5), 11n) * prime1);
+    hash = u64((hash ^ hash >> 33n) * prime2);
+    hash = u64((hash ^ hash >> 29n) * prime3);
+    return hash ^ hash >> 32n;
+}
+
+function referenceFastTag(data, weak) {
+    const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+    return `${weak ? 'W/' : ''}"${bytes.length.toString(16)}-${xxHash64(bytes).toString(16).padStart(16, '0')}"`;
+}
+
 function checkTags() {
     const entities = ['', 'Hello World!', 'café ☃', 'x'.repeat(70000), Buffer.from('bytes'), new Uint8Array([1, 2, 3]).buffer];
     for (const entity of entities) {
         const what = typeof entity === 'string' ? JSON.stringify(entity.slice(0, 12)) : entity.constructor.name;
         check(`etag of ${what}`, uWS.etag(entity), referenceTag(entity, false));
         check(`weak etag of ${what}`, uWS.etag(entity, true), referenceTag(entity, true));
+        check(`fast etag of ${what}`, uWS.etag(entity, false, true), referenceFastTag(entity, false));
+        check(`weak fast etag of ${what}, as fastETag gives it`, [uWS.etag(entity, true, true), uWS.fastETag(entity)].join(' '),
+            [referenceFastTag(entity, true), referenceFastTag(entity, true)].join(' '));
     }
+    /* what the xxhsum of its authors prints for nothing */
+    check('fast etag of nothing', uWS.etag('', false, true), '"0-ef46db3751d8e999"');
+    /* each way a body can end (32, 8, 4 and 1 bytes at a time), from addresses that are not aligned */
+    const bytes = Buffer.from(Array.from({ length: 400 }, (_, i) => i * i * 31 + i));
+    let wrong = 0;
+    for (let start = 0; start < 8; start++) {
+        for (let end = start; end <= bytes.length; end++) {
+            const part = bytes.subarray(start, end);
+            if (uWS.etag(part, true, true) !== referenceFastTag(part, true)) wrong++;
+        }
+    }
+    check('fast etag of every length up to 400 at every alignment', wrong, 0);
     for (const invalid of [undefined, null, 5, {}]) {
         let thrown = false;
         try {
@@ -211,6 +260,8 @@ function checkTags() {
         }
         check(`etag of ${invalid === null ? 'null' : typeof invalid} throws`, thrown, true);
     }
+    check('fastETag reads a string in its encoding', [uWS.fastETag('café', 'latin1'), uWS.fastETag('636166', 'hex'), uWS.fastETag('café', 'utf8'), uWS.fastETag('café', 'utf-8')].join(' '),
+        [Buffer.from('café', 'latin1'), 'caf', 'café', 'café'].map((data) => referenceFastTag(data, true)).join(' '));
 }
 
 /* respondWithETag(): the bytes of respond() with the line of the tag that etag() makes, the last of the
@@ -223,12 +274,12 @@ const TAGGED_BODIES = ['', BODY, 'café ☃', 'x'.repeat(70000), Buffer.from('by
 let taggedMissing = false;
 let taggedReturned = true;
 app.any('/tagged', (res, req) => {
-    const [kind, head, body, weak, close] = req.getQuery().split(',').map(Number);
+    const [kind, head, body, weak, fast, close] = req.getQuery().split(',').map(Number);
     const [status, lines] = TAGGED_HEADS[head];
     const data = TAGGED_BODIES[body];
-    const tag = uWS.etag(data, weak === 1);
+    const tag = uWS.etag(data, weak === 1, fast === 1);
     if (kind === 1 && typeof res.respondWithETag === 'function') {
-        if (res.respondWithETag(status, lines, data, weak === 1, close === 1) !== tag) taggedReturned = false;
+        if (res.respondWithETag(status, lines, data, weak === 1, close === 1, fast === 1) !== tag) taggedReturned = false;
     } else {
         if (kind === 1) taggedMissing = true;
         res.respond(status, lines + 'ETag: ' + tag + '\r\n', data, close === 1);
@@ -260,9 +311,10 @@ async function checkTagged() {
         for (const [version, fields] of [['HTTP/1.1', ''], ['HTTP/1.0', ''], ['HTTP/1.0', 'Connection: keep-alive\r\n']]) {
             for (let head = 0; head < TAGGED_HEADS.length; head++) {
                 for (let body = 0; body < TAGGED_BODIES.length; body++) {
-                    for (const weak of [0, 1]) {
+                    /* weak and fast */
+                    for (const tag of ['0,0', '1,0', '1,1']) {
                         for (const close of [0, 1]) {
-                            const query = `${head},${body},${weak},${close}`;
+                            const query = `${head},${body},${tag},${close}`;
                             const [one, two] = await Promise.all([1, 2].map((kind) =>
                                 exchange(`${method} /tagged?${kind},${query} ${version}\r\nHost: localhost\r\n${fields}\r\n`)));
                             cases++;

@@ -444,17 +444,18 @@ public:
             Local<String> string = Local<String>::Cast(value);
 
         #ifdef NATIVE_STRING_ENCODER
-            /* Up to 2 bytes per Latin-1 unit and 3 per two-byte unit: when that fits in the pool, write
-             * straight into it from the characters in place. The view lives only while we copy out of
-             * it, nothing in that time allocates on the V8 heap */
-            bool fits;
+            /* Written from the characters in place, in one pass, into room for the most it can take: up to 2 bytes per
+             * Latin-1 unit and 3 per two-byte unit. What is left of it in the pool is given back; from malloc, for a long
+             * string, it is memory that is never touched. The view lives only while we copy out of it, nothing in that
+             * time allocates on the V8 heap */
             {
                 String::ValueView view(isolate, string);
                 size_t n = view.length();
-                fits = n * (view.is_one_byte() ? 2 : 3) < pool->buffer.size() - pool->offset;
-                if (fits) {
-                    length = view.is_one_byte() ? toUtf8(view.data8(), n, pool->buffer.data() + pool->offset)
-                                                : toUtf8(view.data16(), n, pool->buffer.data() + pool->offset);
+                size_t offset = pool->offset;
+                data = alloc(n * (view.is_one_byte() ? 2 : 3));
+                length = view.is_one_byte() ? toUtf8(view.data8(), n, data) : toUtf8(view.data16(), n, data);
+                if (pool->offset != offset) {
+                    pool->offset = offset + ((length + 7) & ~(size_t) 7);
                 }
             }
         #else
@@ -477,7 +478,6 @@ public:
                 fits = capacity && processed == string->Length();
             #endif
             }
-        #endif
 
             if (fits) {
                 data = pool->buffer.data() + pool->offset;
@@ -493,8 +493,7 @@ public:
                     string->WriteUtf8(isolate, data, length, nullptr, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
                 #endif
             }
-
-
+        #endif
         } else if (value->IsArrayBufferView()) { /* DataView or TypedArray */
             Local<ArrayBufferView> arrayBufferView = Local<ArrayBufferView>::Cast(value);
             length = arrayBufferView->ByteLength();

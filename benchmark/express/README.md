@@ -41,6 +41,7 @@ node run.js --tables                       # the tables of what results/ holds
 node run.js --generator-check --subjects uws --scenarios text,middleware
 node run.js --profile uws,uws-express text,json
 BENCH_NO_ETAG=1 node run.js --scenarios text,json,buffer,json-100k   # with app.disable('etag') in app.js
+BENCH_FAST_ETAG=1 node run.js --subjects uws-express --scenarios text,json,buffer,json-100k   # with fastETag
 ```
 
 An unknown argument prints all options. `--target <file>` measures another build of the package (default:

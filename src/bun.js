@@ -1182,12 +1182,12 @@ class HttpResponse {
 
     /* respond() with the entity tag of the body as the last of the header lines; returns the tag. The head
      * is read first, then the body, as the addon reads them: undefined is no body to tag */
-    respondWithETag(status, lines, body, weak, closeConnection) {
+    respondWithETag(status, lines, body, weak, closeConnection, fast) {
         this._open();
         const code = status === undefined ? undefined : headText(status);
         const pairs = headerLines(lines);
         if (code !== undefined) statusOf(code, STATUS_INVALID);
-        const tag = etag(body ?? null, weak);
+        const tag = etag(body ?? null, weak, fast);
         if (typeof body !== 'string') body = bytes(body);
         pairs.push(['ETag', tag]);
         this._writeHead(code, pairs, closeConnection);
@@ -2343,12 +2343,13 @@ const getParts = (body, contentType) => {
     return parts;
 };
 
-/* The entity tag Express gives a body, as the addon makes it */
-const etag = (entity, weak) => {
+/* The entity tag Express gives a body, or with fast the one of XXH64, as the addon makes them */
+const etag = (entity, weak, fast) => {
     const length = typeof entity === 'string' ? Buffer.byteLength(entity)
         : ArrayBuffer.isView(entity) || entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? entity.byteLength : -1;
     if (length < 0) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
-    return `${weak ? 'W/' : ''}"${length.toString(16)}-${Bun.SHA1.hash(entity, 'base64').slice(0, 27)}"`;
+    const hash = fast ? Bun.hash.xxHash64(entity).toString(16).padStart(16, '0') : Bun.SHA1.hash(entity, 'base64').slice(0, 27);
+    return `${weak ? 'W/' : ''}"${length.toString(16)}-${hash}"`;
 };
 
 /* uWS.readFile of the addon, on the fs of Bun: the stat of a file and, when it is a regular file of at most maxSize

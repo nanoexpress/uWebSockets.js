@@ -54,7 +54,8 @@ function withoutAddon(cause, libc) {
 	/* the warning comes once in the process, whatever copies of the package it loads */
 	const warned = Symbol.for('uWS.noAddonWarning');
 	const api = {
-		/* the entity tag of the addon (bun.js makes it on Bun.SHA1) */
+		/* the entity tag of the addon (bun.js makes it on Bun.SHA1). Not its fast one: node has no such hash, and one in
+		 * JavaScript takes 20 times as long as the SHA-1 of node */
 		etag(entity, weak) {
 			const data = entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? new Uint8Array(entity) : entity;
 			if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
@@ -100,6 +101,13 @@ const loadLayer = () => (layer ??= require('./express/index.js'));
 module.exports = Object.assign(function express() {
   return loadLayer()();
 }, uWS);
+
+/* For app.set('etag', fastETag): the tag of etag(body, true, true). The layer knows it and has uWS make that tag as it
+ * sends the body (express/response.js); this is what anyone else calls, Express with it too */
+module.exports.fastETag = function fastETag(body, encoding) {
+  const asItIs = typeof body !== 'string' || !encoding || encoding === 'utf8' || encoding === 'utf-8';
+  return uWS.etag(asItIs ? body : Buffer.from(body, encoding), true, true);
+};
 
 /* An SSLApp is marked, for app.listen(sslApp, ...) of Express to serve it as TLS: on Bun an App and an
  * SSLApp are of one class */

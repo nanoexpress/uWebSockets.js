@@ -169,6 +169,8 @@ module.exports = function createApp(scenario) {
   const app = express();
   // BENCH_NO_ETAG=1: as an application that turns the ETag of res.send() off, which Express puts on every answer
   if (process.env.BENCH_NO_ETAG) app.disable('etag');
+  // BENCH_FAST_ETAG=1: as one that chooses the faster ETag of this package, which the other packages do not have
+  if (process.env.BENCH_FAST_ETAG) app.set('etag', express.fastETag);
   scenarios[scenario](app);
   return app;
 };

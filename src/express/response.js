@@ -12,6 +12,7 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { ServerResponse, endTagged } = require('./http');
+const { fastETag } = require('../index.js');
 
 /* What few responses use is loaded on first use: send for files, the cookie modules and the deprecations of
  * res.redirect() here, content-disposition and http-errors where they are called */
@@ -22,10 +23,12 @@ let deprecate;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
 const plainEnd = ServerResponse.prototype.end;
-/* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 on a pool of
- * its own, for the ETag and again for the body. A longer one is made a Buffer once, as Express does: the
- * pool would not hold it, and two writes of it cost more than one */
-const STRING_BODY_MAX = 16384;
+/* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 once for the ETag and
+ * the body. There is no limit under Bun, and on x64 from Node 24 on, where the addon writes any string in one pass of
+ * its own: no Buffer is as cheap. Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a
+ * longer string is made a Buffer once, as Express does */
+const STRING_BODY_MAX = process.versions.bun !== undefined || (process.arch === 'x64' && parseInt(process.versions.v8) >= 13)
+    ? Infinity : 16384;
 const WEAK = { weak: true };
 const STRONG = { weak: false };
 
@@ -106,35 +109,33 @@ res.send = function send(body) {
 
     const etagFn = app.get('etag fn');
     const generateETag = !this.get('ETag') && typeof etagFn === 'function';
-    /* the built-in ETag functions take a string as it is: no Buffer of it is made for them */
-    const builtInETag = generateETag && (etagFn === weakETag || etagFn === strongETag);
+    /* the ETag functions of the package take a string as it is: no Buffer of it is made for them */
+    const fast = etagFn === fastETag;
+    const builtInETag = generateETag && (etagFn === weakETag || etagFn === strongETag || fast);
     let len;
     if (chunk !== undefined) {
-        if (Buffer.isBuffer(chunk)) {
-            len = chunk.length;
-        } else if (!generateETag && chunk.length < 1000) {
-            len = Buffer.byteLength(chunk, encoding);
-        } else if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
-            && this.end === plainEnd && chunk.isWellFormed()) {
-            /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
-             * the same bytes; 'utf-8' has its head written as Node writes the head of a Buffer, in Latin-1 (see
-             * _utf8Head in http.js) */
-            len = Buffer.byteLength(chunk, encoding);
-            encoding = 'utf-8';
-        } else {
-            chunk = Buffer.from(chunk, encoding);
-            encoding = undefined;
-            len = chunk.length;
+        if (!Buffer.isBuffer(chunk) && (generateETag || !(chunk.length < 1000))) {
+            if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
+                && this.end === plainEnd && chunk.isWellFormed()) {
+                /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
+                 * the same bytes; 'utf-8' has its head written as Node writes the head of a Buffer, in Latin-1 (see
+                 * _utf8Head in http.js) */
+                encoding = 'utf-8';
+            } else {
+                chunk = Buffer.from(chunk, encoding);
+                encoding = undefined;
+            }
         }
+        /* or uWS makes the tag, and counts the body, as it sends it, where nothing can tell (see endTagged) */
+        if (builtInETag && endTagged(this, chunk, encoding, etagFn === weakETag, fast)) return this;
+
+        len = Buffer.byteLength(chunk, encoding);
         /* Content-Length and Transfer-Encoding do not go together */
         if (!this.get('Transfer-Encoding')) this.set('Content-Length', len);
     }
 
-    /* or uWS makes it as it sends the body, where nothing can tell (see endTagged) */
-    if (builtInETag && len !== undefined && endTagged(this, chunk, encoding, etagFn === weakETag)) return this;
-
     if (generateETag && len !== undefined) {
-        const tag = builtInETag ? etag(chunk, etagFn === weakETag ? WEAK : STRONG) : etagFn(chunk, encoding);
+        const tag = builtInETag && !fast ? etag(chunk, etagFn === weakETag ? WEAK : STRONG) : etagFn(chunk, encoding);
         if (tag) this.set('ETag', tag);
     }
 

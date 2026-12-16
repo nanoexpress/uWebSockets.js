@@ -102,6 +102,7 @@ async function observe(spec) {
     seen.thrown = Object.fromEntries(spec.needsAddon.map((name) => [name, thrownBy(() => express[name]())]));
     if (withoutAddon) seen.sslApp = thrownBy(() => express.SSLApp({}));
     seen.helpers = helpers(express);
+    seen.fastETag = express.fastETag('hello');
     seen.readFile = await readFiles(express);
     const app = express();
     app.get('/json', (req, res) => res.json({ hello: 'world' }));
@@ -172,6 +173,7 @@ function checkWithoutAddon(name, { seen, stderr }, withAddon, message, reason, d
     check(`${name}: SSLApp() throws why`, seen.sslApp, message);
     check(`${name}: app.listen(uwsApp, ...) throws why`, seen.listenUwsApp, message);
     check(`${name}: etag, getParts, the JSON functions and DeclarativeResponse give what they give with the addon`, seen.helpers, withAddon.helpers);
+    check(`${name}: fastETag gives the tag of etag, the faster there`, seen.fastETag, withAddon.helpers.etag[3]);
     check(`${name}: readFile reads, stats and fails as with the addon`, seen.readFile, withAddon.readFile);
     check(`${name}: http.createServer(app) answers as the addon's server`, seen.createServer, withAddon.server.answers);
     check(`${name}: supertest(app)`, seen.supertest, withAddon.supertest);
@@ -192,6 +194,7 @@ function main() {
     const { needsAddon } = withAddon.seen;
     check('with the addon: nothing of the fallback, no warning', [withAddon.seen.withoutAddon, withAddon.seen.warnings, withAddon.stderr], [false, [], '']);
     check('with the addon: app.listen() is the layer\'s server', withAddon.seen.server && withAddon.seen.server.nodeHttp, false);
+    check('with the addon: fastETag', withAddon.seen.fastETag, 'W/"5-26c7827d889f6da3"');
     check('with the addon: its uWS functions are there', needsAddon.length > 20 && needsAddon.includes('App') && needsAddon.includes('us_listen_socket_close'), true);
     check('with the addon: http.createServer(app) answers as app.listen()', withAddon.seen.createServer, withAddon.seen.server.answers);
 

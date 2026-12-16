@@ -41,14 +41,14 @@ const CASES = {
     /* past the 128 KB pool in NativeString, so the copy takes the malloc fallback */
     'past the pool, ascii': 'x'.repeat(200 * 1024),
     'past the pool, latin1': 'x'.repeat(200 * 1024) + 'é',
-    /* two-byte past a third of the pool: measured first, then malloc or the pool */
+    /* two-byte past a third of the pool: malloc for the most it can take, or where V8 encodes, measured first */
     'two-byte past the pool': '€'.repeat(50 * 1024),
     'two-byte in the pool': 'x'.repeat(100 * 1024) + '€'
 };
 
 /* Half a surrogate pair goes out as U+FFFD, as Buffer.from() writes it: the three bytes of its code unit are no UTF-8,
  * and a browser closes a WebSocket that gets them in a text message. The encoder of the addon takes 32 and 16 units
- * a step, its pool 128 KB: a two-byte string of 43690 units is the longest it encodes in place */
+ * a step, its pool 128 KB: a two-byte string of 43690 units is the longest it encodes into that */
 const LONE = {
     'high surrogate': '\ud800',
     'low surrogate': '\udfff',
@@ -86,6 +86,21 @@ for (let i = 0; i < 20000; i++) {
     }
 }
 check('20000 random strings', wrong.slice(0, 3).join(' | '), '');
+
+/* and long ones, of which the pool holds some, some not and some not for sure */
+const wrongLong = [];
+for (let i = 0; i < 300; i++) {
+    const kinds = 1 + below(KINDS.length);
+    let text = '';
+    while (text.length < 500) {
+        text += KINDS[below(kinds)]();
+    }
+    text = text.repeat(1 + below(400)) + KINDS[below(kinds)]();
+    if (uWS.etag(text) !== uWS.etag(Buffer.from(text))) {
+        wrongLong.push(`${text.length} units of ${kinds} kinds`);
+    }
+}
+check('300 long random strings', wrongLong.slice(0, 3).join(' | '), '');
 
 for (const [name, text] of Object.entries(LONE)) {
     check(`lone surrogate in etag(), ${name}`, uWS.etag(text), uWS.etag(Buffer.from(text)));

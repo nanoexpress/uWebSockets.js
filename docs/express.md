@@ -56,7 +56,10 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   opens ([express-connection.md](../benchmark/optimizations/express-connection.md)).
 - **ETag**: on by default, as in Express, and switched as in Express: `app.disable('etag')`,
   `app.set('etag', 'strong')` or a function, `express.static(dir, { etag: false })`,
-  `res.sendFile(path, { etag: false })`.
+  `res.sendFile(path, { etag: false })`. The tag of a body has its SHA-1, as in Express. With
+  `app.set('etag', express.fastETag)` it has a hash that costs a fourteenth of that and is not cryptographic (XXH64):
+  enough to tell whether what the server makes has changed
+  ([express-large-responses.md](../benchmark/optimizations/express-large-responses.md)).
 - **Files**: `express.static()`, `res.sendFile()` and `res.download()` let the kernel send a file above 64 kB
   (`sendfile(2)`), and read a smaller one without a thread where the kernel has it in memory
   ([express-sendfile.md](../benchmark/optimizations/express-sendfile.md),
@@ -109,7 +112,7 @@ Responses per second on Node 26, the same application on each, 100 connections, 
 Against Express that is 2.3 to 3.8 times the responses, 8.6 to 9.3 times for the files the kernel sends, and 1.2
 times for 100 kB of JSON: a third of that response is the SHA-1 of the `ETag` that Express sends by default. With
 `app.disable('etag')` it is answered 4,140 times a second (Express 3,019, ultimate-express 4,096, hyper-express
-4,137).
+4,137), and nearly as often with a tag of `express.fastETag`.
 
 V8 keeps its young generation small where nothing survives it, and collects it often. A server of small answers
 that has the memory can give it a larger one from the start, `node --min-semi-space-size=16 server.js`: 1 to 3 %

@@ -19,6 +19,7 @@
 #include "App.h"
 #include "Http3App.h"
 
+#include <bit>
 #include <iostream>
 #include <vector>
 #include <type_traits>
@@ -115,12 +116,57 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
 #include <openssl/sha.h>
 #include <openssl/base64.h>
 
-/* The entity tag Express gives a body: "<length in hex>-<SHA-1 in base64 without its padding>", quoted, W/ before
- * it when weak. Written to tag (ENTITY_TAG_MAX bytes), returns its length */
-size_t entityTag(std::string_view data, bool weak, char *tag) {
-    uint8_t digest[SHA_DIGEST_LENGTH];
-    SHA1(data.length() ? (const uint8_t *) data.data() : (const uint8_t *) "", data.length(), digest);
+/* XXH64 with a seed of 0, by its specification (doc/xxhash_spec.md of github.com/Cyan4973/xxHash). Not cryptographic.
+ * Bun has the same, as Bun.hash.xxHash64 */
+static uint64_t xxHash64(std::string_view data) {
+    constexpr uint64_t PRIME_1 = 0x9E3779B185EBCA87, PRIME_2 = 0xC2B2AE3D27D4EB4F, PRIME_3 = 0x165667B19E3779F9,
+        PRIME_4 = 0x85EBCA77C2B2AE63, PRIME_5 = 0x27D4EB2F165667C5;
+    auto read = [](const char *from) {
+        uint64_t lane;
+        memcpy(&lane, from, 8);
+        return lane;
+    };
+    auto round = [](uint64_t sum, uint64_t lane) {
+        return std::rotl(sum + lane * PRIME_2, 31) * PRIME_1;
+    };
 
+    const char *p = data.data(), *end = p + data.length();
+    uint64_t hash = PRIME_5;
+    if (data.length() >= 32) {
+        uint64_t a = PRIME_1 + PRIME_2, b = PRIME_2, c = 0, d = 0 - PRIME_1;
+        for (; end - p >= 32; p += 32) {
+            a = round(a, read(p));
+            b = round(b, read(p + 8));
+            c = round(c, read(p + 16));
+            d = round(d, read(p + 24));
+        }
+        hash = std::rotl(a, 1) + std::rotl(b, 7) + std::rotl(c, 12) + std::rotl(d, 18);
+        for (uint64_t sum : {a, b, c, d}) {
+            hash = (hash ^ round(0, sum)) * PRIME_1 + PRIME_4;
+        }
+    }
+    hash += data.length();
+    for (; end - p >= 8; p += 8) {
+        hash = std::rotl(hash ^ round(0, read(p)), 27) * PRIME_1 + PRIME_4;
+    }
+    if (end - p >= 4) {
+        uint32_t lane;
+        memcpy(&lane, p, 4);
+        hash = std::rotl(hash ^ lane * PRIME_1, 23) * PRIME_2 + PRIME_3;
+        p += 4;
+    }
+    for (; p < end; p++) {
+        hash = std::rotl(hash ^ (uint8_t) *p * PRIME_5, 11) * PRIME_1;
+    }
+    hash = (hash ^ hash >> 33) * PRIME_2;
+    hash = (hash ^ hash >> 29) * PRIME_3;
+    return hash ^ hash >> 32;
+}
+
+/* The entity tag Express gives a body: "<length in hex>-<SHA-1 in base64 without its padding>", quoted, W/ before
+ * it when weak. With fast the hash is XXH64, in hex. Written to tag (ENTITY_TAG_MAX bytes), returns its length */
+size_t entityTag(std::string_view data, bool weak, bool fast, char *tag) {
+    static constexpr char HEX[] = "0123456789abcdef";
     /* W/" 16 hex digits - and the 28 base64 characters with the zero EVP_EncodeBlock ends them with */
     size_t length = 0;
     if (weak) {
@@ -133,17 +179,26 @@ size_t entityTag(std::string_view data, bool weak, char *tag) {
         digits++;
     }
     for (int i = digits - 1; i >= 0; i--) {
-        tag[length++] = "0123456789abcdef"[(data.length() >> (4 * i)) & 15];
+        tag[length++] = HEX[(data.length() >> (4 * i)) & 15];
     }
     tag[length++] = '-';
-    EVP_EncodeBlock((uint8_t *) tag + length, digest, SHA_DIGEST_LENGTH);
-    /* the closing quote goes where the padding was */
-    length += 27;
+    if (fast) {
+        uint64_t hash = xxHash64(data);
+        for (int i = 15; i >= 0; i--) {
+            tag[length++] = HEX[(hash >> (4 * i)) & 15];
+        }
+    } else {
+        uint8_t digest[SHA_DIGEST_LENGTH];
+        SHA1(data.length() ? (const uint8_t *) data.data() : (const uint8_t *) "", data.length(), digest);
+        EVP_EncodeBlock((uint8_t *) tag + length, digest, SHA_DIGEST_LENGTH);
+        /* the closing quote goes where the padding was */
+        length += 27;
+    }
     tag[length++] = '"';
     return length;
 }
 
-/* Takes data and weak, returns the entity tag Express gives a body. A string is hashed as the UTF-8 that end() sends */
+/* Takes data, weak and fast, returns the entity tag of the data. A string is hashed as the UTF-8 that end() sends */
 void uWS_etag(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     /* NativeString takes undefined for nothing, which is no body to tag */
@@ -152,7 +207,7 @@ void uWS_etag(const FunctionCallbackInfo<Value> &args) {
         return;
     }
     char tag[ENTITY_TAG_MAX];
-    size_t length = entityTag(entity.getString(), args[1]->BooleanValue(isolate), tag);
+    size_t length = entityTag(entity.getString(), args[1]->BooleanValue(isolate), args[2]->BooleanValue(isolate), tag);
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
 }
 

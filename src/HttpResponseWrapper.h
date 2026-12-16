@@ -26,10 +26,10 @@ using namespace v8;
 
 thread_local int insideCorkCallback = 0;
 
-/* The entity tag Express gives a body, as uWS.etag returns it (addon.cpp), into tag, which has room for
- * ENTITY_TAG_MAX bytes. Returns its length */
+/* The entity tag of a body, as uWS.etag returns it (addon.cpp), into tag, which has room for ENTITY_TAG_MAX bytes.
+ * Returns its length */
 static constexpr size_t ENTITY_TAG_MAX = 2 + 1 + 16 + 1 + 29;
-size_t entityTag(std::string_view data, bool weak, char *tag);
+size_t entityTag(std::string_view data, bool weak, bool fast, char *tag);
 
 /* PROTOCOL is 0 = TCP, 1 = TLS, 2 = QUIC, 3 = CACHE */
 
@@ -777,9 +777,9 @@ struct HttpResponseWrapper {
         });
     }
 
-    /* Takes status, header lines, body, weak and closeConnection: respond() with the ETag of the body, as
-     * uWS.etag(body, weak) makes it, as the last of the header lines. The body is read once, for the tag and
-     * for the response. Returns the tag */
+    /* Takes status, header lines, body, weak, closeConnection and fast: respond() with the ETag of the body, as
+     * uWS.etag(body, weak, fast) makes it, as the last of the header lines. The body is read once, for the tag
+     * and for the response. Returns the tag */
     template <int SSL>
     static void res_respondWithETag(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -795,7 +795,7 @@ struct HttpResponseWrapper {
             return;
         }
         char tag[ENTITY_TAG_MAX];
-        size_t tagLength = entityTag(body.getString(), args[3]->BooleanValue(isolate), tag);
+        size_t tagLength = entityTag(body.getString(), args[3]->BooleanValue(isolate), args[5]->BooleanValue(isolate), tag);
         head->appendLine("ETag", {tag, tagLength});
         bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
 
