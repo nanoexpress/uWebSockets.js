@@ -17,7 +17,7 @@ of the loop is begun together in the next, on every system.
 How much of this a file gets depends on its file system:
 
 - **The stat alone** (a 304, a HEAD, a route behind `express.static()` that has no such file) needs no thread on a local
-  file system. (On tmpfs a file that does not exist still does.)
+  file system. (On tmpfs a file that does not exist still did, until [express-static-miss.md](express-static-miss.md).)
 - **The bytes** need none where the file system reads without waiting: ext4, XFS, Btrfs and F2FS. overlayfs (the files of a
   container image), tmpfs and ZFS refuse. There a small file is read on the pool as before, and gains only from its
   jobs being handed over together.
