@@ -6,9 +6,11 @@
 
 const { resolve } = require('path');
 const url = require('url');
+const { cachePolicy } = require('./cache-policy');
 const encodeUrl = require('./encodeurl');
 const escapeHtml = require('./escape-html');
 const parseUrl = require('./parseurl');
+const { precompressedOption } = require('./precompressed');
 
 /* Not null itself: V8 keeps an object without a prototype as a hash table, slow to ask for an option that is not there */
 const NO_OPTIONS = Object.create(null);
@@ -24,8 +26,10 @@ function serveStatic(root, options) {
     if (setHeaders && typeof setHeaders !== 'function') {
         throw new TypeError('option setHeaders must be function');
     }
-    opts.maxage = opts.maxage || opts.maxAge || 0;
+    if (opts.cache !== undefined) opts.cache = cachePolicy(opts);
+    else opts.maxage = opts.maxage || opts.maxAge || 0;
     opts.root = resolve(root);
+    precompressedOption(opts.precompressed);
     const onDirectory = opts.redirect !== false ? redirectDirectory : notFoundDirectory;
     /* loaded by the first middleware made, not with the module */
     const send = require('./send');

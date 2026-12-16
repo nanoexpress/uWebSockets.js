@@ -8,6 +8,9 @@ const express = require('express');
 const cookieParser = require('cookie-parser');
 const data = require('./data');
 
+// BENCH_CACHE=immutable (or '1h'): files with the option `cache` of this package, which the other packages do not have
+const cache = process.env.BENCH_CACHE || undefined;
+
 const scenarios = {
   text(app) {
     app.get('/text', (req, res) => {
@@ -91,32 +94,32 @@ const scenarios = {
   },
 
   static(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   'static-304'(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   'static-64k'(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   'static-1m'(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   'static-32m'(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   'static-range'(app) {
-    app.use('/static', express.static(data.staticDir));
+    app.use('/static', express.static(data.staticDir, { cache }));
   },
 
   sendfile(app) {
     app.get('/sendfile', (req, res) => {
-      res.sendFile(data.staticName, { root: data.staticDir });
+      res.sendFile(data.staticName, cache === undefined ? { root: data.staticDir } : { root: data.staticDir, cache });
     });
   },
 

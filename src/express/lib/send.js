@@ -7,35 +7,18 @@
 const fs = require('fs');
 const { extname, join, normalize, resolve, sep, toNamespacedPath } = require('path');
 const Stream = require('stream');
+const { cachePolicy, durationOf, MAX_MAXAGE } = require('./cache-policy');
 const createError = require('./http-errors');
 const encodeUrl = require('./encodeurl');
 const escapeHtml = require('./escape-html');
 const etag = require('./etag');
 const fresh = require('./fresh');
 const mime = require('./mime-types');
+const { EXTENSION_OF, precompressedOption, rankedEncodings } = require('./precompressed');
 const parseRange = require('./range-parser');
 const statuses = require('./statuses');
+const vary = require('./vary');
 const { hasValidators } = require('../http');
-
-const MAX_MAXAGE = 365 * 24 * 60 * 60 * 1000;
-
-/* maxAge strings are durations of the ms module: '500', '1d', '2.5 hrs' */
-const DURATION = /^(-?(?:\d+)?\.?\d+) *(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|years?|yrs?|y)?$/i;
-const SECOND = 1000;
-const MINUTE = 60 * SECOND;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-const WEEK = 7 * DAY;
-const YEAR = 365.25 * DAY;
-const DURATION_UNITS = {
-    ms: 1, msec: 1, msecs: 1, millisecond: 1, milliseconds: 1,
-    s: SECOND, sec: SECOND, secs: SECOND, second: SECOND, seconds: SECOND,
-    m: MINUTE, min: MINUTE, mins: MINUTE, minute: MINUTE, minutes: MINUTE,
-    h: HOUR, hr: HOUR, hrs: HOUR, hour: HOUR, hours: HOUR,
-    d: DAY, day: DAY, days: DAY,
-    w: WEEK, week: WEEK, weeks: WEEK,
-    y: YEAR, yr: YEAR, yrs: YEAR, year: YEAR, years: YEAR,
-};
 
 /* a ".." segment, between either separator */
 const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
@@ -210,6 +193,9 @@ class Settings {
         this.lastModified = opts.lastModified !== undefined ? Boolean(opts.lastModified) : true;
         this.maxAge = maxAgeOption(opts.maxAge || opts.maxage);
         this.root = opts.root ? resolveRoot(opts.root) : null;
+        this.precompressed = precompressedOption(opts.precompressed);
+        this.cache = opts.cache !== undefined ? cachePolicy(opts) : null;
+        if (this.cache !== null && !this.cache.stored) this.etag = this.lastModified = false;
     }
 }
 
@@ -226,9 +212,7 @@ function maxAgeOption(value) {
     if (typeof value === 'string') {
         /* what ms throws for the one string it does not take */
         if (value === '') throw new Error('val is not a non-empty string or a valid number. val=""');
-        const match = value.length <= 100 ? DURATION.exec(value) : null;
-        ms = match === null ? NaN
-            : parseFloat(match[1]) * DURATION_UNITS[match[2] === undefined ? 'ms' : match[2].toLowerCase()];
+        ms = durationOf(value);
     } else {
         ms = Number(value);
     }
@@ -255,6 +239,11 @@ class SendStream extends Stream {
         /* next() of serve-static with its option fallthrough, until a file is found, else null: called in the place of
          * 'error' for a status below 500, for which no error is made then */
         this.fallThrough = null;
+        /* the encodings to look for a compressed file with, and the one of the file that is sent; null for none */
+        this.encodings = null;
+        this.encoding = null;
+        /* Cache-Control says what the option `cache` does */
+        this.policySet = false;
     }
 
     /* Emits the error when there are listeners, else answers with a page of the status */
@@ -264,10 +253,13 @@ class SendStream extends Stream {
             next();
             return;
         }
+        const res = this.res;
+        /* the policy is of the file: a cache would keep a 416 or a 500 as long */
+        if (this.policySet && !res.headersSent) res.setHeader('Cache-Control', 'no-store');
+        if (this.encoding !== null && !res.headersSent) res.removeHeader('Content-Encoding');
         if (this.listenerCount('error') !== 0) {
             return this.emit('error', httpError(status, err));
         }
-        const res = this.res;
         const doc = htmlDocument('Error', escapeHtml(statuses.message[status] || String(status)));
         for (const name of res.getHeaderNames()) res.removeHeader(name);
         if (err && err.headers) {
@@ -290,6 +282,7 @@ class SendStream extends Stream {
         this.res = res;
         const path = root === null || root === '/' || UNUSUAL_PATH.test(this.path) ? this.unusualPath(root) : root + this.path;
         if (path === null) return res;
+        if (this.settings.precompressed !== null) this.encodings = this.acceptedEncodings();
         if (this.settings.index.length !== 0 && this.hasTrailingSlash()) {
             this.sendIndex(path, 0, null);
         } else {
@@ -331,14 +324,39 @@ class SendStream extends Stream {
         return path;
     }
 
-    /* From here on errors are told when falling through too */
-    sendFound(path, stat) {
-        this.fallThrough = null;
-        this.emit('file', path, stat);
-        this.send(path, stat);
+    /* Which compressed files to look for, best first; null for none. Not for a part that the application chose, nor for
+     * what it says is encoded already */
+    acceptedEncodings() {
+        const header = this.req.headers['accept-encoding'];
+        if (!header || this.options.start !== undefined || this.options.end !== undefined || this.res.getHeader('Content-Encoding')) return null;
+        const encodings = rankedEncodings(header, this.settings.precompressed);
+        return encodings.length === 0 ? null : encodings;
     }
 
-    /* Sends the file found at `path`; the 'file' listeners may replace this method */
+    /* A file is found at `path`: sends it, or in its place the first file beside it with one of this.encodings. From here
+     * on errors are told when falling through too */
+    found(path, stat) {
+        this.fallThrough = null;
+        this.emit('file', path, stat);
+        if (this.encodings === null) this.send(path, stat);
+        else this.sendCompressed(path, stat, 0);
+    }
+
+    sendCompressed(path, stat, i) {
+        if (i === this.encodings.length) {
+            this.encoding = null;
+            this.send(path, stat);
+            return;
+        }
+        this.encoding = this.encodings[i];
+        this.lookup(path + EXTENSION_OF[this.encoding], (err, compressed) => {
+            if (compressed !== undefined && compressed.isFile()) this.send(path, compressed);
+            else this.sendCompressed(path, stat, i + 1);
+        });
+    }
+
+    /* Sends the file found at `path`, or the one of this.encoding beside it, whose stat it is then; the 'file' listeners
+     * may replace this method */
     send(path, stat) {
         const res = this.res;
         const req = this.req;
@@ -398,8 +416,9 @@ class SendStream extends Stream {
             res.end();
             return;
         }
+        const file = this.encoding === null ? path : path + EXTENSION_OF[this.encoding];
         /* a 'stream' listener gets the read stream there is then. A 'file' listener may have send() send another path */
-        if (this.listenerCount('stream') === 0 && path === this.foundPath) {
+        if (this.listenerCount('stream') === 0 && file === this.foundPath) {
             if (this.content !== undefined) {
                 this.sendContent(offset, len);
                 return;
@@ -410,16 +429,16 @@ class SendStream extends Stream {
             }
             if (isRegularFile(this.statValues)) {
                 if (this.statValues[8] <= WHOLE_MAX) {
-                    this.readAndSend(path, offset, len);
+                    this.readAndSend(file, offset, len);
                     return;
                 }
-                if (res._sendFile(path, offset, len, () => this.emit('end'))) {
+                if (res._sendFile(file, offset, len, () => this.emit('end'))) {
                     this.streaming = true;
                     return;
                 }
             }
         }
-        this.stream(path, this.readOptions(offset, len));
+        this.stream(file, this.readOptions(offset, len));
     }
 
     /* The read stream gets the options too, own and inherited, as the reference passes them on */
@@ -447,7 +466,7 @@ class SendStream extends Stream {
             } else if (endsWithSep) {
                 this.error(404);
             } else {
-                this.sendFound(path, stat);
+                this.found(path, stat);
             }
         });
     }
@@ -467,7 +486,7 @@ class SendStream extends Stream {
             } else if (stat.isDirectory()) {
                 this.sendWithExtension(path, i + 1, null);
             } else {
-                this.sendFound(file, stat);
+                this.found(file, stat);
             }
         });
     }
@@ -487,7 +506,7 @@ class SendStream extends Stream {
             } else if (stat.isDirectory()) {
                 this.sendIndex(path, i + 1, null);
             } else {
-                this.sendFound(file, stat);
+                this.found(file, stat);
             }
         });
     }
@@ -519,9 +538,10 @@ class SendStream extends Stream {
     }
 
     /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
-     * validators, which mostly is answered 304 Not Modified: when it is not, the file is read then (readAndSend) */
+     * validators, which mostly is answered 304 Not Modified, nor while a compressed file may take its place: when it is
+     * sent all the same, the file is read then (readAndSend) */
     wholeMax() {
-        return this.req.method === 'HEAD' || hasValidators(this.req) ? 0 : WHOLE_MAX;
+        return this.req.method === 'HEAD' || (this.encodings !== null && this.encoding === null) || hasValidators(this.req) ? 0 : WHOLE_MAX;
     }
 
     /* The file was stated without being read: read it now, and send it when it is the file the head was made of (the
@@ -603,12 +623,19 @@ class SendStream extends Stream {
         const res = this.res;
         const settings = this.settings;
         this.emit('headers', res, path, stat);
+        if (settings.precompressed !== null) vary(res, 'Accept-Encoding');
+        if (this.encoding !== null) res.setHeader('Content-Encoding', this.encoding);
         if (settings.acceptRanges && !res.getHeader('Accept-Ranges')) {
             res.setHeader('Accept-Ranges', 'bytes');
         }
         if (settings.cacheControl && !res.getHeader('Cache-Control')) {
-            const cacheControl = 'public, max-age=' + Math.floor(settings.maxAge / 1000);
-            res.setHeader('Cache-Control', settings.immutable ? cacheControl + ', immutable' : cacheControl);
+            if (settings.cache !== null) {
+                res.setHeader('Cache-Control', settings.cache.control);
+                this.policySet = true;
+            } else {
+                const cacheControl = 'public, max-age=' + Math.floor(settings.maxAge / 1000);
+                res.setHeader('Cache-Control', settings.immutable ? cacheControl + ', immutable' : cacheControl);
+            }
         }
         /* the time of stat.mtime, which a 'headers' listener may have read or set: the reference's way then */
         const time = mtimeOf === null || Object.hasOwn(stat, 'mtime') ? undefined : mtimeOf(stat.mtimeMs);

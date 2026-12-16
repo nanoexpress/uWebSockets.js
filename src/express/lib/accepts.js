@@ -201,4 +201,15 @@ Accepts.prototype.lang = Accepts.prototype.langs = Accepts.prototype.language = 
     return best(entries, values, prepareLanguage, languageSpecificity) || false;
 };
 
+/* Not of the accepts package: those of the encodings (in lower case) that an Accept-Encoding header takes rather than
+ * the bytes as they are, the highest quality first, of one quality in the order given */
+Accepts.rankEncodings = function rankEncodings(header, values) {
+    const entries = encodings(header);
+    const qualityOf = (name) => (entries.find((entry) => entry.lower === name) ?? entries.find((entry) => entry.value === '*') ?? { q: 0 }).q;
+    const least = qualityOf('identity');
+    const qualities = new Map(values.map((name) => [name, qualityOf(name)]));
+    return values.filter((name) => qualities.get(name) > 0 && qualities.get(name) >= least)
+        .sort((a, b) => qualities.get(b) - qualities.get(a));
+};
+
 module.exports = Accepts;

@@ -156,6 +156,11 @@ const CASES = [
         (e, app) => app.use((e.compression ?? require('compression'))()).get('/', (req, res) => { res.type('text').write('one '.repeat(500)); res.end('two'); })],
     ['express.compression(), not asked for, behind morgan', { path: '/' },
         (e, app) => app.use(require('morgan')('tiny', { stream: { write() {} } }), (e.compression ?? require('compression'))()).get('/', json(() => ({ id: 1, text: 'as it is '.repeat(150) })))],
+    /* the object is a new one at each request */
+    ['res.sendFile() with cache', { path: '/' }, (e, app, dir) => app.get('/', (req, res) => res.sendFile(path.join(dir, 'file.txt'), { cache: { maxAge: '1h', staleWhileRevalidate: '1m' } }))],
+    ['express.static() with cache, not modified', { path: '/file.txt', headers: { 'If-Modified-Since': 'Fri, 01 Jan 2100 00:00:00 GMT' }, status: 304 }, (e, app, dir) => app.use(e.static(dir, { cache: '1h' }))],
+    ['express.static() with precompressed', { path: '/file.txt', headers: browser }, (e, app, dir) => app.use(e.static(dir, { precompressed: true }))],
+    ['express.static() with precompressed, no such file', { path: '/', headers: browser }, (e, app, dir) => app.use(e.static(dir, { precompressed: true }))],
     ['express.fastETag', { path: '/' }, (e, app) => app.set('etag', e.fastETag ?? 'weak').get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
     /* a key of one character is the same string to V8 wherever it comes from: the parser of node needs two to miss */
     ['one query key of several characters, simple parser', { path: '/?name=express' }, (e, app) => app.get('/', json((req) => req.query))],
@@ -290,6 +295,7 @@ function missed(log) {
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tier-up-'));
     fs.writeFileSync(path.join(dir, 'file.txt'), 'x'.repeat(1000));
+    fs.writeFileSync(path.join(dir, 'file.txt.gz'), require('zlib').gzipSync('x'.repeat(1000)));
     fs.writeFileSync(path.join(dir, 'index.html'), '<p>index</p>');
     fs.writeFileSync(path.join(dir, 'view.tpl'), '');
     const only = argument('--only');

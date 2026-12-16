@@ -63,7 +63,8 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
 - **Files**: `express.static()`, `res.sendFile()` and `res.download()` let the kernel send a file above 64 kB
   (`sendfile(2)`), and read a smaller one without a thread where the kernel has it in memory
   ([express-sendfile.md](../benchmark/optimizations/express-sendfile.md),
-  [express-files-in-memory.md](../benchmark/optimizations/express-files-in-memory.md)).
+  [express-files-in-memory.md](../benchmark/optimizations/express-files-in-memory.md)). How browsers and CDNs may keep
+  them is the [option `cache`](#beyond-express-files-in-caches).
 - **Tracing**: OpenTelemetry, dd-trace and Sentry get their server spans, the context in handlers and the metrics as
   with Express, when they are loaded first. For the names of routes (`GET /users/:id`) they need one line to a few,
   as they look for a module that is Express by name and version
@@ -118,6 +119,73 @@ V8 keeps its young generation small where nothing survives it, and collects it o
 that has the memory can give it a larger one from the start, `node --min-semi-space-size=16 server.js`: 1 to 3 %
 fewer instructions for a request, for 23 MB
 ([express-young-generation.md](../benchmark/optimizations/express-young-generation.md)).
+
+## Beyond Express: files in caches
+
+The option `cache` of `res.sendFile()`, `res.download()` and `express.static()` says how long a browser, and a proxy or CDN
+before the server, may use a file without asking for it:
+
+```js
+app.use('/assets', express.static('dist/assets', { cache: 'immutable' }));   // app.3f9a1c.js: the name changes with the content
+app.use(express.static('public', { cache: true }));                          // index.html: the next deployment shows at once
+app.get('/report', (req, res) => res.sendFile(report, { cache: { private: true, maxAge: '10m' } }));
+```
+
+| `cache` | `Cache-Control` | what a browser does when it needs the file again | for |
+| --- | --- | --- | --- |
+| `'immutable'` | `public, max-age=31536000, immutable` | Uses its copy, for a year. It does not ask on a reload either, only on a forced one | Names that change with the content, as bundlers make them. **Never an `index.html`**: who has it does not see the next one |
+| `'1h'`, `3600000` | `public, max-age=3600` | Uses its copy for an hour. Then, and mostly on a reload, it asks: 304 if the file is the same, which starts the hour again | Images, fonts, documents that may be an hour old |
+| `true` | `public, no-cache` | Keeps a copy and asks every time: 304 without the file, or the new file | Pages, and everything that has to be current |
+| `false` | `no-store` | Keeps nothing and downloads the file every time | What must not be on a disk |
+| `{ maxAge, sMaxAge }` | `public, max-age=…, s-maxage=…` | As with `'1h'`, by `maxAge`. A shared cache goes by `sMaxAge` | A CDN that you can purge: `{ sMaxAge: '1d' }` has browsers ask the CDN each time, and the CDN once a day |
+| `{ maxAge, staleWhileRevalidate }` | `…, stale-while-revalidate=…` | After `maxAge`, for that long: uses the old copy at once and asks behind it. The use after that has the answer | What may be one use behind and should never be waited for |
+| `{ maxAge, staleIfError }` | `…, stale-if-error=…` | After `maxAge`, for that long: asks, and uses the old copy if the server answers 500, 502, 503 or 504, or not at all | To get through an outage. Mostly CDNs heed it |
+| `{ maxAge, mustRevalidate: true }` | `…, must-revalidate` | After `maxAge` it never uses the old copy, not even offline: an error is shown instead | Where an old file does harm |
+| `{ private: true, … }` | `private, …` | The same as without it. A shared cache keeps no copy | Files of one user |
+
+The table is what RFC 9111, 5861 and 8246 say. A browser that does not know `immutable` or one of the stale times goes by
+`max-age` alone, and one that goes back in its history may show the copy it has without asking (RFC 9111, 6).
+
+- **Times** are those of `maxAge` in Express: milliseconds, or a string as `'10m'`, `'1.5h'`, `'30 days'`. A year at most.
+- **The other directives** by name: `public: false` leaves `public` out, so that no shared cache keeps the answer to a request
+  with `Authorization`; `noCache`, `noStore`, `proxyRevalidate` and `noTransform` are what the field has under these names.
+  Without `maxAge`, `max-age=0` is sent: a cache that is told nothing makes up a time.
+- **Mistakes throw** a `TypeError`, when `express.static()` is called or at the first `res.sendFile()`: a name there is not, a
+  time that is none (Express reads `'1 hors'` as 0), directives that rule each other out (`noStore` with `maxAge`, `private`
+  with `sMaxAge`, `mustRevalidate` with `staleIfError`), and `cache` beside `maxAge`, `immutable` or `cacheControl`, which say
+  the same thing.
+- **`sMaxAge` with a stale time**: by RFC 9111 `s-maxage` forbids a shared cache to use an old copy, so the stale times are for
+  browsers then. Some CDNs go by them all the same: see the documentation of yours.
+- **The application has the last word**: a `Cache-Control`, `ETag` or `Last-Modified` set before the call, by `headers` or by
+  `setHeaders` stays.
+- **Errors are not cached.** When a file is found and then cannot be sent (412, 416, 500), the error says `no-store`. With
+  Express's `maxAge` and `immutable` it has the `Cache-Control` of the file, with which a CDN may keep it as long.
+
+**Is the `ETag` needed when there is `Last-Modified`?** Either of them gets a 304, and both are on. `Last-Modified` has whole
+seconds: a file written twice within one is seen as unchanged; the `ETag` has the size and the time to the millisecond, and
+browsers send it back along with the date. With `'immutable'` neither is used for a year, with `false` neither is sent.
+
+**Why not `Transfer-Encoding: chunked`?** A file has a length. With `Content-Length` the browser shows how far it is and goes
+on with `Range` where a download broke off, and the kernel can send the file. Chunked is for a body whose length is not known
+when it begins: `res.write()` without a `Content-Length` sends that by itself.
+
+`Expires` is not sent, as every client of today goes by `max-age`, and neither is `Age`, which only a cache can know.
+
+**Files compressed beforehand.** With `precompressed: true` a client that takes it (`Accept-Encoding`) is sent `app.js.br`,
+`app.js.zst` or `app.js.gz` in place of `app.js`, where there is such a file beside it:
+
+```js
+app.use('/assets', express.static('dist/assets', { cache: 'immutable', precompressed: true }));
+```
+
+- The quality the client gives decides, then the order `br`, `zstd`, `gzip`, or that of a list: `precompressed: ['zstd', 'gzip']`.
+- The answer has the type of `app.js`, the `Content-Encoding`, and the `ETag`, `Last-Modified`, `Content-Length` and ranges of
+  the file that is sent. Every answer has `Vary: Accept-Encoding`, so that a cache keeps the two apart.
+- The bundler or a build step makes the files (`brotli -k app.js`, `gzip -k app.js`), each time with the file itself: the server
+  does not look whether one is older.
+- Each encoding that is looked for and not there costs a lookup of a file. Where all files have the same ones, name them.
+
+Measurements: [express-file-cache.md](../benchmark/optimizations/express-file-cache.md).
 
 ## Beyond Express: JSON
 

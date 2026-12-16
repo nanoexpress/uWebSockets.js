@@ -1573,10 +1573,53 @@ export interface CookieOptions {
     partitioned?: boolean | undefined;
 }
 
+/** The directives of the Cache-Control field of a file, for the option cache: what RFC 9111, RFC 5861 and RFC 8246 have
+ * for a server to say. A time is a number of milliseconds or a string as "1h", a year at most, sent in whole seconds. A
+ * name that is not here, a time that is none and directives that contradict each other throw a TypeError. */
+export interface FileCacheDirectives {
+    /** How long a copy is used without asking: max-age. Default 0: the client asks at each use, and gets a 304. */
+    maxAge?: number | string | undefined;
+    /** The same for shared caches (a CDN, a proxy), in place of maxAge: s-maxage. */
+    sMaxAge?: number | string | undefined;
+    /** For how long after that a copy is still used at once, while the cache asks for a new one behind it. */
+    staleWhileRevalidate?: number | string | undefined;
+    /** For how long after that a copy is still used when the server answers with a 500, 502, 503 or 504, or not at all. */
+    staleIfError?: number | string | undefined;
+    /** The file is for one user: only their browser keeps it, no shared cache. Default false. */
+    private?: boolean | undefined;
+    /** Shared caches may keep it also when the request had an Authorization field. Default true, unless private. */
+    public?: boolean | undefined;
+    /** A copy is kept, and never used without asking. Not with a time. */
+    noCache?: boolean | undefined;
+    /** No copy is kept. Sent without ETag and Last-Modified; not with any other directive but noTransform. */
+    noStore?: boolean | undefined;
+    /** A copy whose time is over is not used, not even when the server cannot be reached. */
+    mustRevalidate?: boolean | undefined;
+    /** The same for shared caches only. */
+    proxyRevalidate?: boolean | undefined;
+    /** A proxy may not change the file, as by making an image smaller. */
+    noTransform?: boolean | undefined;
+    /** The file never changes under this name: no asking when the user reloads the page either. Needs a maxAge. */
+    immutable?: boolean | undefined;
+}
+
+/** How a file may be cached, for the option cache of res.sendFile(), res.download() and express.static():
+ *
+ * - 'immutable': for a year, and never asked for again. For names that change with the content (app.3f9a1c.js).
+ * - a time, in milliseconds or as '1h': used for so long without asking, then asked for, and answered 304 if unchanged.
+ * - true: kept, and asked for at each use: 304 if unchanged.
+ * - false: not kept.
+ * - an object: the directives of Cache-Control by name.
+ */
+export type FileCache = boolean | number | 'immutable' | (string & {}) | FileCacheDirectives;
+
 /** The options of a file response (res.sendFile(), res.download()). */
 export interface SendOptions {
     /** Lets the client ask for byte ranges. Default true. */
     acceptRanges?: boolean | undefined;
+    /** How browsers, proxies and CDNs may cache the file. In place of maxAge, immutable and cacheControl: with one of them
+     * it throws. A Cache-Control set on the response before is left as it is. Express does not have this option. */
+    cache?: FileCache | undefined;
     /** Sends Cache-Control. Default true. */
     cacheControl?: boolean | undefined;
     /** Files and directories whose name starts with a dot: 'allow', 'deny' (403), 'ignore' (404, the default). */
@@ -1595,6 +1638,11 @@ export interface SendOptions {
     lastModified?: boolean | undefined;
     /** Milliseconds of max-age, or a string as "1d". Default 0. */
     maxAge?: string | number | undefined;
+    /** Sends app.js.br, app.js.zst or app.js.gz in place of app.js where there is such a file beside it and the client
+     * takes it (Accept-Encoding), with Content-Encoding and Vary. With true, br goes before zstd and gzip where the client
+     * has no preference; a list names the encodings to look for, in that order. Default false. Express does not have this
+     * option. */
+    precompressed?: boolean | readonly ('br' | 'zstd' | 'gzip')[] | undefined;
     /** The directory a relative path is in. */
     root?: string | undefined;
     /** The first byte to send. */
@@ -1694,6 +1742,9 @@ export interface ValidateSchemas {
 export interface ServeStaticOptions<R = core.Response> {
     /** Lets the client ask for byte ranges. Default true. */
     acceptRanges?: boolean | undefined;
+    /** How browsers, proxies and CDNs may cache the files. In place of maxAge, immutable and cacheControl: with one of
+     * them it throws. A Cache-Control set before or by setHeaders is left as it is. Express does not have this option. */
+    cache?: FileCache | undefined;
     /** Sends Cache-Control. Default true. */
     cacheControl?: boolean | undefined;
     /** Files and directories whose name starts with a dot: 'allow', 'deny' (403), 'ignore' (404, the default). */
@@ -1712,6 +1763,11 @@ export interface ServeStaticOptions<R = core.Response> {
     lastModified?: boolean | undefined;
     /** Milliseconds of max-age, or a string as "1d". Default 0. */
     maxAge?: number | string | undefined;
+    /** Sends app.js.br, app.js.zst or app.js.gz in place of app.js where there is such a file beside it and the client
+     * takes it (Accept-Encoding), with Content-Encoding and Vary. With true, br goes before zstd and gzip where the client
+     * has no preference; a list names the encodings to look for, in that order. Default false. Express does not have this
+     * option. */
+    precompressed?: boolean | readonly ('br' | 'zstd' | 'gzip')[] | undefined;
     /** Redirects a directory to its path with a trailing slash. Default true. */
     redirect?: boolean | undefined;
     /** Called to set headers on a file response: the response, the path of the file and its fs.Stats. */

@@ -141,6 +141,7 @@ async function one(index, files) {
     let results = [];
     try {
         fs.writeFileSync(path.join(dir, 'file.txt'), 'x'.repeat(1000));
+        fs.writeFileSync(path.join(dir, 'file.txt.gz'), require('zlib').gzipSync('x'.repeat(1000)));
         fs.writeFileSync(path.join(dir, 'index.html'), '<p>index</p>');
         fs.writeFileSync(path.join(dir, 'view.tpl'), '');
         const only = argument('--only');
