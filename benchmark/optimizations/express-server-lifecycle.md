@@ -263,8 +263,7 @@ to 142): the addon frees no app before its thread ends, which is older than this
   a socket object each: who counts connections by it counts requests in flight. No 'drop' event. No connection
   becomes a socket of Node (`tests/express/compat/known.js`).
 - A socket that is ended after its answer, on a server that closes, closes all idle connections of that server,
-  not its own alone. http-terminator's answers do not say `Connection: close`: it asks that of sockets that name
-  their server (`socket.server`), which these do not.
+  not its own alone.
 - Requests pipelined behind the one that is answered with `Connection: close` are dropped; the client asks again.
 - TLS session tickets: each worker has its own keys, so a client that comes to another worker makes a full
   handshake. node:cluster gives its workers common ones; an app of uWS has no way to set them yet.
