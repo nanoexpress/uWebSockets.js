@@ -39,10 +39,11 @@ public:
     }
 
     /* Needs a HandleScope and a context. What process.nextTick and promises have queued runs afterwards, unless this is
-     * called from JavaScript, which an exception then goes on to; else it is uncaught */
-    void call(int argc, v8::Local<v8::Value> *argv) {
+     * called from JavaScript, which an exception then goes on to; else it is uncaught. Calls instead, when given, in the
+     * place of the callback */
+    void call(int argc, v8::Local<v8::Value> *argv, v8::Local<v8::Function> instead = v8::Local<v8::Function>()) {
         v8::Local<v8::Object> resource = async.get_resource();
-        v8::Local<v8::Function> callback = resource.As<v8::Function>();
+        v8::Local<v8::Function> callback = instead.IsEmpty() ? resource.As<v8::Function>() : instead;
 #if NODE_MAJOR_VERSION < 26
         /* What AsyncResource::MakeCallback does, in the frame of the call, which MakeCallback of Node 22 and 24 leaves
          * out. CallbackScope takes every exception for uncaught: one that goes on to JavaScript is kept from it */

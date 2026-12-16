@@ -10,12 +10,15 @@ const encodeUrl = require('./encodeurl');
 const escapeHtml = require('./escape-html');
 const parseUrl = require('./parseurl');
 
+/* Not null itself: V8 keeps an object without a prototype as a hash table, slow to ask for an option that is not there */
+const NO_OPTIONS = Object.create(null);
+
 function serveStatic(root, options) {
     if (!root) throw new TypeError('root path required');
     if (typeof root !== 'string') throw new TypeError('root path must be a string');
 
     /* send reads its options from here; the ones not set here are looked up in `options` */
-    const opts = Object.create(options || null);
+    const opts = Object.create(options || NO_OPTIONS);
     const fallthrough = opts.fallthrough !== false;
     const setHeaders = opts.setHeaders;
     if (setHeaders && typeof setHeaders !== 'function') {
@@ -37,8 +40,6 @@ function serveStatic(root, options) {
             return;
         }
 
-        /* a file that is found has its errors forwarded, when falling through too */
-        let forwardError = !fallthrough;
         let path = parseUrl(req).pathname;
         /* the mount point itself redirects to its path with a slash */
         if (path === '/' && parseUrl.original(req).pathname.slice(-1) !== '/') path = '';
@@ -46,11 +47,8 @@ function serveStatic(root, options) {
         const stream = send(req, path, opts);
         stream.on('directory', onDirectory);
         if (setHeaders) stream.on('headers', setHeaders);
-        if (fallthrough) stream.on('file', () => { forwardError = true; });
-        stream.on('error', (err) => {
-            if (forwardError || !(err.statusCode < 500)) next(err);
-            else next();
-        });
+        if (fallthrough) stream.fallThrough = next;
+        stream.on('error', (err) => next(err));
         stream.pipe(res);
     };
 }

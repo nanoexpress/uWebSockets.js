@@ -646,18 +646,16 @@ function hasNo(req, headers) {
     return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;
 }
 
-/* The list of readHeaders: what it gave before, what it gives now, or made of what keepHeaders kept */
-function lowerHeaders(req) {
-    if (req._lowerHeaders !== null) return req._lowerHeaders;
-    return req._uwsReq === null ? splitHeaders(req) : readHeaders(req, req._uwsReq);
-}
-
 /* One field, as req.headers has it, whose values are joined with ", ": from the string of keepHeaders when nobody read the
  * headers yet, as reading them takes ten times as long */
 function requestField(req, name) {
     if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req)) return req.headers[name];
     keepHeaders(req);
-    const joined = req._joinedHeaders;
+    return fieldIn(req._joinedHeaders, name);
+}
+
+/* The same of the string itself; name in lowercase, as the keys are in it */
+function fieldIn(joined, name) {
     let value;
     for (let start = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x3f) << 8), end; start < joined.length; start = end + 1) {
         const middle = joined.indexOf('\0', start);
@@ -668,6 +666,32 @@ function requestField(req, name) {
         value = value === undefined ? item : value + ', ' + item;
     }
     return value;
+}
+
+/* Whether a request has If-None-Match or If-Modified-Since, for who asks where Express does not read req.headers: they are
+ * not made for it, nor count as read. The string of keepHeaders says whether any field begins with "if-". Not under Bun,
+ * which says close where the headers were read (closesConnection) */
+function hasValidators(req) {
+    if (isBun || req._headers !== null || req._rawHeaders !== null) {
+        const headers = req.headers;
+        return headers['if-none-match'] !== undefined || headers['if-modified-since'] !== undefined;
+    }
+    if (req._lowerHeaders === null) {
+        keepHeaders(req);
+        const joined = req._joinedHeaders;
+        return (joined.charCodeAt(1) & CONDITIONAL) !== 0 && (fieldIn(joined, 'if-none-match') !== undefined || fieldIn(joined, 'if-modified-since') !== undefined);
+    }
+    const list = req._lowerHeaders;
+    for (let i = 0; i < list.length - 1; i += 2) {
+        if (list[i] === 'if-none-match' || list[i] === 'if-modified-since') return true;
+    }
+    return false;
+}
+
+/* The list of readHeaders: what it gave before, what it gives now, or made of what keepHeaders kept */
+function lowerHeaders(req) {
+    if (req._lowerHeaders !== null) return req._lowerHeaders;
+    return req._uwsReq === null ? splitHeaders(req) : readHeaders(req, req._uwsReq);
 }
 
 /* The headers of a request that has no list of them yet, made by the addon of the string of keepHeaders. Undefined for the
@@ -2801,4 +2825,5 @@ module.exports = {
     endTagged,
     requestField,
     plain,
+    hasValidators,
 };

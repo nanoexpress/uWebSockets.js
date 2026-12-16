@@ -15,6 +15,7 @@ const fresh = require('./fresh');
 const mime = require('./mime-types');
 const parseRange = require('./range-parser');
 const statuses = require('./statuses');
+const { hasValidators } = require('../http');
 
 const MAX_MAXAGE = 365 * 24 * 60 * 60 * 1000;
 
@@ -38,6 +39,9 @@ const DURATION_UNITS = {
 
 /* a ".." segment, between either separator */
 const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+/* Any path but one like /a/b.c, which only has to be put behind the root: normalize() and join() change nothing in it,
+ * and there is nothing to decode or to refuse */
+const UNUSUAL_PATH = sep === '/' ? /^[^/]|[%\\\0]|\/[/.]/ : /^/;
 const BYTES_RANGE = /^ *bytes=/;
 
 /* uWS.readFile of the addon (of src/bun.js under Bun): the stat of a file and, up to a size, its bytes, in one trip
@@ -54,6 +58,9 @@ const readFile = (() => {
 /* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is sent from the
  * file by uWS, or streamed */
 const WHOLE_MAX = 64 * 1024;
+
+/* The error of a path that does not exist when falling through, where nobody gets to see it */
+const NOT_FOUND = { code: 'ENOENT' };
 
 /* fs.Stats as this engine makes them, from the numbers of uWS.readFile (dev, mode, nlink, uid, gid, rdev, blksize,
  * ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within their
@@ -175,6 +182,18 @@ function send(req, path, options) {
     return new SendStream(req, path, options);
 }
 
+/* Roots that resolve() leaves as they are, as it does that of express.static(), for which it takes a microsecond each
+ * time (100 characters). ROOTS_MAX of them at most */
+const ROOTS_MAX = 256;
+const resolvedRoots = new Set();
+
+function resolveRoot(root) {
+    if (resolvedRoots.has(root)) return root;
+    const resolved = resolve(root);
+    if (resolvedRoots.size < ROOTS_MAX) resolvedRoots.add(resolved);
+    return resolved;
+}
+
 /* The options as the methods use them. Invalid ones throw here, so on each send() call */
 class Settings {
     constructor(opts) {
@@ -190,7 +209,7 @@ class Settings {
         this.index = opts.index !== undefined ? listOption(opts.index, 'index option') : ['index.html'];
         this.lastModified = opts.lastModified !== undefined ? Boolean(opts.lastModified) : true;
         this.maxAge = maxAgeOption(opts.maxAge || opts.maxage);
-        this.root = opts.root ? resolve(opts.root) : null;
+        this.root = opts.root ? resolveRoot(opts.root) : null;
     }
 }
 
@@ -233,10 +252,18 @@ class SendStream extends Stream {
         /* true from where the reference emits 'stream', also when uWS sends the file: res.sendFile() tells an aborted
          * request by it */
         this.streaming = false;
+        /* next() of serve-static with its option fallthrough, until a file is found, else null: called in the place of
+         * 'error' for a status below 500, for which no error is made then */
+        this.fallThrough = null;
     }
 
     /* Emits the error when there are listeners, else answers with a page of the status */
     error(status, err) {
+        if (this.fallThrough !== null && status < 500) {
+            const next = this.fallThrough;
+            next();
+            return;
+        }
         if (this.listenerCount('error') !== 0) {
             return this.emit('error', httpError(status, err));
         }
@@ -261,11 +288,22 @@ class SendStream extends Stream {
     pipe(res) {
         const root = this.settings.root;
         this.res = res;
+        const path = root === null || root === '/' || UNUSUAL_PATH.test(this.path) ? this.unusualPath(root) : root + this.path;
+        if (path === null) return res;
+        if (this.settings.index.length !== 0 && this.hasTrailingSlash()) {
+            this.sendIndex(path, 0, null);
+        } else {
+            this.sendFile(path);
+        }
+        return res;
+    }
 
+    /* The path in the file system, or null once an error is told */
+    unusualPath(root) {
         let path = decode(this.path);
         if (path === -1 || path.indexOf('\0') !== -1) {
             this.error(400);
-            return res;
+            return null;
         }
 
         let parts;
@@ -273,14 +311,14 @@ class SendStream extends Stream {
             if (path) path = normalize('.' + sep + path);
             if (UP_PATH.test(path)) {
                 this.error(403);
-                return res;
+                return null;
             }
             parts = path.split(sep);
             path = join(root, path);
         } else {
             if (UP_PATH.test(path)) {
                 this.error(403);
-                return res;
+                return null;
             }
             parts = normalize(path).split(sep);
             path = resolve(path);
@@ -288,15 +326,16 @@ class SendStream extends Stream {
 
         if (this.settings.dotfiles !== 'allow' && containsDotFile(parts)) {
             this.error(this.settings.dotfiles === 'deny' ? 403 : 404);
-            return res;
+            return null;
         }
+        return path;
+    }
 
-        if (this.settings.index.length !== 0 && this.hasTrailingSlash()) {
-            this.sendIndex(path, 0, null);
-        } else {
-            this.sendFile(path);
-        }
-        return res;
+    /* From here on errors are told when falling through too */
+    sendFound(path, stat) {
+        this.fallThrough = null;
+        this.emit('file', path, stat);
+        this.send(path, stat);
     }
 
     /* Sends the file found at `path`; the 'file' listeners may replace this method */
@@ -408,8 +447,7 @@ class SendStream extends Stream {
             } else if (endsWithSep) {
                 this.error(404);
             } else {
-                this.emit('file', path, stat);
-                this.send(path, stat);
+                this.sendFound(path, stat);
             }
         });
     }
@@ -429,8 +467,7 @@ class SendStream extends Stream {
             } else if (stat.isDirectory()) {
                 this.sendWithExtension(path, i + 1, null);
             } else {
-                this.emit('file', file, stat);
-                this.send(file, stat);
+                this.sendFound(file, stat);
             }
         });
     }
@@ -450,8 +487,7 @@ class SendStream extends Stream {
             } else if (stat.isDirectory()) {
                 this.sendIndex(path, i + 1, null);
             } else {
-                this.emit('file', file, stat);
-                this.send(file, stat);
+                this.sendFound(file, stat);
             }
         });
     }
@@ -467,9 +503,9 @@ class SendStream extends Stream {
             fs.stat(path, (err, stat) => found(err, stat));
             return;
         }
-        readFile(toNamespacedPath(path), this.wholeMax(), (err, data, values) => {
+        const answer = (err, data, values) => {
             if (values === undefined) {
-                found(err, undefined);
+                found(err === undefined ? NOT_FOUND : err, undefined);
                 return;
             }
             this.foundPath = path;
@@ -477,16 +513,15 @@ class SendStream extends Stream {
             this.content = data === undefined ? undefined : Buffer.from(data);
             this.contentError = err;
             found(null, statsOf(values));
-        });
+        };
+        /* with nothing to tell but that there is no such file, it is called with nothing */
+        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null ? undefined : answer);
     }
 
     /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
      * validators, which mostly is answered 304 Not Modified: when it is not, the file is read then (readAndSend) */
     wholeMax() {
-        const req = this.req;
-        if (req.method === 'HEAD') return 0;
-        const headers = req.headers;
-        return headers['if-none-match'] || headers['if-modified-since'] ? 0 : WHOLE_MAX;
+        return this.req.method === 'HEAD' || hasValidators(this.req) ? 0 : WHOLE_MAX;
     }
 
     /* The file was stated without being read: read it now, and send it when it is the file the head was made of (the

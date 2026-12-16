@@ -333,4 +333,4 @@ function listen(server) {
     return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-module.exports = { random, makeTree, removeTree, randomRequest, compareServers, abortDownloads, listen };
+module.exports = { random, makeTree, removeTree, randomRequest, requestHead, exchange, unchunked, compareServers, abortDownloads, listen };

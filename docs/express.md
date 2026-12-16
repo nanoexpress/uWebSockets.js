@@ -26,8 +26,8 @@ compiles unchanged.
 ## What it is measured against
 
 - **Express's own tests** (tag `v5.3.0`): 1261 of 1261 pass on Node 22, 24 and 26.
-- **321 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
-  event (`tests/express/compat/`): the API (57), patterns of applications (85), middleware (83: body parsers,
+- **322 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
+  event (`tests/express/compat/`): the API (58), patterns of applications (85), middleware (83: body parsers,
   sessions, CORS, helmet, compression, multer, passport, proxies, loggers, rate limiters, …), programs built on
   Express (65: Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with Vite,
   React Router and Angular, …) and what takes a connection over (31: `ws`, `socket.io`, SockJS, WebSocket proxies,
@@ -73,13 +73,13 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   ([express-node-http.md](../benchmark/optimizations/express-node-http.md)).
 - **Where the addon does not load** (a platform or Node version without a binary), `app.listen()` serves through
   node:http and warns once (`UWS_NO_ADDON`): the application runs, at Express's speed.
-- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 200 of
-  the 321 scenarios behave the same; what `Bun.serve` decides differently is listed in
+- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 201 of
+  the 322 scenarios behave the same; what `Bun.serve` decides differently is listed in
   [bun-parity.md](../benchmark/optimizations/bun-parity.md).
 
 ## What differs from Express on node:http
 
-On Node, over plain TCP, in the 321 scenarios:
+On Node, over plain TCP, in the 322 scenarios:
 
 - A `Content-Length` that the application sets and that is not the length of what it writes: the length of the body
   is sent. Node sends the header as it was set.

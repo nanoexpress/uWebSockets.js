@@ -15,10 +15,11 @@
 #ifndef ADDON_FILE_READER_H
 #define ADDON_FILE_READER_H
 
-/* uWS.readFile(path, maxSize, callback): the stat of a file and, when it is a regular file of at most maxSize bytes,
- * its bytes, from one job on libuv's thread pool (stat, open, fstat, read, close) and one callback, in the async
- * context of the call. fs.stat() and a read stream take a trip to the pool for each step. src/bun.js has the same
- * function on the fs of Bun. On Linux, what the kernel has in memory is answered on the event loop (fromMemory).
+/* uWS.readFile(path, maxSize, callback, missing): the stat of a file and, when it is a regular file of at most maxSize
+ * bytes, its bytes, from one job on libuv's thread pool (stat, open, fstat, read, close) and one callback, in the async
+ * context of the call. fs.stat() and a read stream take a trip to the pool for each step. missing, if there is one, is
+ * called instead when there is nothing at the path: the error takes longer to make than to find that out. src/bun.js has
+ * the same function on the fs of Bun. On Linux, what the kernel has in memory is answered on the event loop (fromMemory).
  *
  * What it never does: open what its stat does not say is a regular file (a FIFO would block the thread, a device may
  * act on being opened), wait in open() for what was put at the path after the stat, read what is not a regular
@@ -37,9 +38,11 @@
 #ifdef __linux__
 #include <cerrno>
 #include <fcntl.h>
+#include <mntent.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #endif
 
@@ -74,6 +77,13 @@ struct State {
     /* For fromMemory(): whether the kernel looks up a path without waiting, and the devices it does not read so */
     bool cachedLookup = true;
     std::vector<uint64_t> refusing;
+    /* For isMissing(): the folders where a tmpfs is mounted, with a slash at the end, once that was asked, and the one of
+     * them that is open during begin(), if it still is a tmpfs */
+    std::vector<std::string> mounts;
+    bool mountsRead = false;
+    const std::string *openMount = nullptr;
+    int openMountFd = -1;
+    bool isTmpfs = false;
     /* The jobs, and the environment itself */
     unsigned int running = 1;
     /* The environment is being torn down: what still runs is dropped, done(doneArg) after the last of it */
@@ -88,6 +98,7 @@ struct Job {
     uv_work_t work;
     uv_loop_t *loop;
     AsyncCallback *callback;
+    Global<Function> missing;
     std::string path;
     uint64_t maxSize;
     /* written by fromMemory(), then on the thread pool */
@@ -181,20 +192,85 @@ static void work(uv_work_t *work) {
 }
 
 #ifdef __linux__
-/* The numbers of SYS_openat2, RESOLVE_CACHED, RWF_NOWAIT and STATX_ATTR_IMMUTABLE, which the headers of an older kernel
- * or another C library do not have */
+/* The numbers of SYS_openat2, RESOLVE_CACHED, RESOLVE_NO_XDEV | RESOLVE_BENEATH, RWF_NOWAIT, STATX_ATTR_IMMUTABLE and
+ * TMPFS_MAGIC, which the headers of an older kernel or another C library do not have */
 constexpr long OPENAT2 = 437;
 constexpr uint64_t CACHED_LOOKUP = 0x20;
+constexpr uint64_t LOOKUP_WITHIN = 0x01 | 0x08;
 constexpr int NO_WAIT = 0x8;
 constexpr uint64_t IMMUTABLE = 0x10;
+constexpr uint64_t TMPFS = 0x01021994;
 
 /* A larger file is read on the thread pool also when it is in memory: the copy holds the event loop */
 constexpr uint64_t IN_MEMORY_MAX = 64 * 1024;
 
+static int openIn(int folder, const char *path, int flags, uint64_t resolve) {
+    struct { uint64_t flags, mode, resolve; } how = {(uint64_t) (flags | O_CLOEXEC), 0, resolve};
+    return (int) syscall(OPENAT2, folder, path, &how, sizeof(how));
+}
+
 /* open() of what the kernel finds without waiting for a disk (Linux 5.12) */
 static int openCached(const std::string &path, int flags) {
-    struct { uint64_t flags, mode, resolve; } how = {(uint64_t) (flags | O_CLOEXEC), 0, CACHED_LOOKUP};
-    return (int) syscall(OPENAT2, AT_FDCWD, path.c_str(), &how, sizeof(how));
+    return openIn(AT_FDCWD, path.c_str(), flags, CACHED_LOOKUP);
+}
+
+static void closeMount(State *state) {
+    if (state->openMountFd >= 0) {
+        close(state->openMountFd);
+    }
+    state->openMountFd = -1;
+    state->openMount = nullptr;
+}
+
+/* Whether there is nothing at a path on a tmpfs, of which openCached() does not tell: a tmpfs has all its names in
+ * memory, but does not note which ones it was asked for in vain. So a lookup that does not leave it does not wait
+ * either. False when that is not known, as for a tmpfs that was mounted since the first call */
+static bool isMissing(State *state, const std::string &path) {
+    if (!state->mountsRead) {
+        state->mountsRead = true;
+        if (FILE *file = setmntent("/proc/self/mounts", "re")) {
+            struct mntent mount;
+            char line[2 * PATH_MAX];
+            while (getmntent_r(file, &mount, line, sizeof(line))) {
+                std::string folder = mount.mnt_dir;
+                if (folder != "/") {
+                    folder += '/';
+                }
+                if (!strcmp(mount.mnt_type, "tmpfs")) {
+                    state->mounts.push_back(folder);
+                } else if (!strcmp(mount.mnt_type, "autofs")) {
+                    /* None with this in it: a lookup may have the automounter mount there, and wait for that */
+                    std::erase_if(state->mounts, [&folder](const std::string &tmpfs) {
+                        return folder.starts_with(tmpfs);
+                    });
+                }
+            }
+            endmntent(file);
+        }
+    }
+    /* From the last one on, which may be mounted in another */
+    auto mount = std::find_if(state->mounts.rbegin(), state->mounts.rend(), [&path](const std::string &mount) {
+        return path.size() > mount.size() && !path.compare(0, mount.size(), mount);
+    });
+    if (mount == state->mounts.rend()) {
+        return false;
+    }
+    if (state->openMount != &*mount) {
+        closeMount(state);
+        state->openMount = &*mount;
+        state->openMountFd = openCached(*mount, O_PATH);
+        struct statfs s;
+        state->isTmpfs = state->openMountFd >= 0 && fstatfs(state->openMountFd, &s) == 0 && (uint64_t) s.f_type == TMPFS;
+    }
+    if (!state->isTmpfs) {
+        return false;
+    }
+    int fd = openIn(state->openMountFd, path.c_str() + mount->size(), O_PATH, LOOKUP_WITHIN);
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    return errno == ENOENT;
 }
 
 /* The stat of an open file as uv_fs_fstat() gives it, or false where that, or opening the file, may wait for another
@@ -252,13 +328,14 @@ static bool fromMemory(State *state, Job *job) {
     /* Stated without opening it: O_PATH */
     int fd = openCached(job->path, O_PATH);
     if (fd < 0) {
-        if (errno == ENOENT) {
+        int error = errno;
+        if (error == ENOENT || (error == EAGAIN && isMissing(state, job->path))) {
             job->error = UV_ENOENT;
             job->syscall = "stat";
             return true;
         }
         /* An older kernel, or a container that does not allow the call */
-        if (errno == ENOSYS || errno == EINVAL || errno == EPERM) {
+        if (error == ENOSYS || error == EINVAL || error == EPERM) {
             state->cachedLookup = false;
         }
         return false;
@@ -280,6 +357,9 @@ static bool fromMemory(State *state, Job *job) {
     return true;
 }
 #else
+static void closeMount(State *) {
+}
+
 static bool fromMemory(State *, Job *) {
     return false;
 }
@@ -342,8 +422,11 @@ static void after(uv_work_t *work, int) {
     if (!state->closing) {
         Local<Context> context = state->context.Get(isolate);
         Context::Scope contextScope(context);
+        Local<Function> instead;
         Local<Value> argv[3] = {Null(isolate), Undefined(isolate), Undefined(isolate)};
-        if (job->error) {
+        if (job->error == UV_ENOENT && !job->stated && !job->missing.IsEmpty()) {
+            instead = job->missing.Get(isolate);
+        } else if (job->error) {
             argv[0] = node::UVException(isolate, job->error, job->syscall, nullptr, job->path.c_str(), nullptr);
         }
         if (job->read) {
@@ -360,7 +443,7 @@ static void after(uv_work_t *work, int) {
         if (job->stated) {
             argv[2] = statOf(isolate, job->stat);
         }
-        job->callback->call(3, argv);
+        job->callback->call(instead.IsEmpty() ? 3 : 0, argv, instead);
     }
     free(job->data);
     delete job->callback;
@@ -379,6 +462,7 @@ static void begin(uv_idle_t *idle) {
     auto rest = std::stable_partition(jobs.begin(), jobs.end(), [state](Job *job) {
         return fromMemory(state, job);
     });
+    closeMount(state);
     for (auto job = rest; job != jobs.end(); ++job) {
         uv_queue_work(state->loop, &(*job)->work, work, after);
     }
@@ -405,7 +489,7 @@ static void throwTypeError(Isolate *isolate, const char *message) {
     isolate->ThrowException(Exception::TypeError(String::NewFromUtf8(isolate, message).ToLocalChecked()));
 }
 
-/* readFile(path: string, maxSize: number, callback) */
+/* readFile(path: string, maxSize: number, callback, missing?) */
 static void readFile(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     if (!args[0]->IsString()) {
@@ -416,6 +500,9 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     }
     if (!args[2]->IsFunction()) {
         return throwTypeError(isolate, "readFile: callback must be a function");
+    }
+    if (!args[3]->IsUndefined() && !args[3]->IsFunction()) {
+        return throwTypeError(isolate, "readFile: missing must be a function");
     }
     String::Utf8Value path(isolate, args[0]);
     if (strlen(*path) != (size_t) path.length()) {
@@ -429,6 +516,9 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     job->path.assign(*path, (size_t) path.length());
     job->maxSize = maxSize < 9007199254740992.0 ? (uint64_t) maxSize : UINT64_MAX;
     job->callback = new AsyncCallback(isolate, args[2].As<Function>(), "uWS.readFile");
+    if (args[3]->IsFunction()) {
+        job->missing.Reset(isolate, args[3].As<Function>());
+    }
     state->running++;
     state->asked.push_back(job);
     uv_idle_start(&state->idle, begin);

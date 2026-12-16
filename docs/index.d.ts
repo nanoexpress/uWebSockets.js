@@ -1050,9 +1050,9 @@ export interface ReadFileError extends Error {
 /** Stats a file and, when it is a regular file of at most maxSize bytes, reads it: one trip to libuv's thread pool,
  * which stats, opens, stats what it opened, reads and closes, and one callback on the loop, in the async context of
  * the call (AsyncLocalStorage). fs.stat() and fs.readFile() take a trip for each of these steps. On Linux 5.12 and later
- * what the kernel has in memory takes none: the stat, that there is no such file, and the bytes of up to 64 kB where the
- * file system reads without waiting (ext4, XFS, Btrfs, F2FS, but not overlayfs, tmpfs, ZFS). The callback always comes in
- * a later turn of the loop. It gets:
+ * what the kernel has in memory takes none: the stat, that there is no such file (on a disk, where that path was asked for
+ * before), and the bytes of up to 64 kB where the file system reads without waiting (ext4, XFS, Btrfs, F2FS, but not
+ * overlayfs, tmpfs, ZFS). The callback always comes in a later turn of the loop. It gets:
  *  - error: null, or the error of the step that failed. A stat that fails gives neither data nor stat; a file that
  *    cannot be opened or read gives its stat all the same.
  *  - data: the bytes, when the file was read: as many as its stat says, fewer when it was cut short meanwhile. Else
@@ -1062,9 +1062,12 @@ export interface ReadFileError extends Error {
  *    blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within
  *    their second. Of a file that was opened, the stat of what was opened (another file may have replaced it at the path
  *    meanwhile), taken before the read.
+ * With missing, that is called in the place of the callback, with nothing, when there is nothing at the path (the stat
+ * gives ENOENT): for a caller that goes on then whatever the error says, which takes longer to make than the stat.
  * maxSize is a number of bytes, 0 or more; Infinity reads a file of any size, all of it in memory. No descriptor is
  * left open, whatever happens; reads in flight when the process or worker ends call back no more. Throws a TypeError
- * when the path is not a string or has a null byte, maxSize is not such a number, or the callback not a function.
+ * when the path is not a string or has a null byte, maxSize is not such a number, or the callback or missing is not a
+ * function.
  * Under Bun the same steps are those of its fs, a trip each, and the nanoseconds are taken from the milliseconds.
  *
  *     uWS.readFile(file, 64 * 1024, (error, data, stat) => {
@@ -1072,7 +1075,7 @@ export interface ReadFileError extends Error {
  *         res.cork(() => data ? res.writeHeader('Last-Modified', new Date(stat[11]).toUTCString()).end(data) : ...);
  *     });
  */
-export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined) => void) : void;
+export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined) => void, missing?: () => void) : void;
 
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;

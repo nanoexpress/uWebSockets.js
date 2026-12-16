@@ -63,7 +63,7 @@ function withoutAddon(cause, libc) {
 			return `${weak ? 'W/' : ''}"${length.toString(16)}-${(crypto ??= require('crypto')).hash('sha1', data, 'base64').slice(0, 27)}"`;
 		},
 		getParts: (body, contentType) => require('./bun.js').getParts(body, contentType),
-		readFile: (path, maxSize, callback) => require('./bun.js').readFile(path, maxSize, callback),
+		readFile: (path, maxSize, callback, missing) => require('./bun.js').readFile(path, maxSize, callback, missing),
 		DISABLED: 0, SHARED_COMPRESSOR: 1, SHARED_DECOMPRESSOR: 256, DEDICATED_COMPRESSOR: 248, DEDICATED_DECOMPRESSOR: 3840,
 		DEDICATED_COMPRESSOR_3KB: 145, DEDICATED_COMPRESSOR_4KB: 146, DEDICATED_COMPRESSOR_8KB: 163, DEDICATED_COMPRESSOR_16KB: 180,
 		DEDICATED_COMPRESSOR_32KB: 197, DEDICATED_COMPRESSOR_64KB: 214, DEDICATED_COMPRESSOR_128KB: 231, DEDICATED_COMPRESSOR_256KB: 248,

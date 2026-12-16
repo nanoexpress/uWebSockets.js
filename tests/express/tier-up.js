@@ -72,6 +72,8 @@ const CASES = [
     ['express.static(), a file', { path: '/file.txt' }, (e, app, dir) => app.use(e.static(dir))],
     ['express.static(), the index of a folder', { path: '/' }, (e, app, dir) => app.use(e.static(dir))],
     ['express.static(), not modified', { path: '/file.txt', headers: { 'If-Modified-Since': 'Fri, 01 Jan 2100 00:00:00 GMT' }, status: 304 }, (e, app, dir) => app.use(e.static(dir))],
+    ['a route behind an express.static() that has no file for it', { path: '/api/users/42' },
+        (e, app, dir) => app.use(e.static(dir)).get('/api/users/:id', json((req) => req.params))],
     ['res.sendFile()', { path: '/' }, (e, app, dir) => app.get('/', (req, res) => res.sendFile(path.join(dir, 'file.txt')))],
     ['res.download()', { path: '/' }, (e, app, dir) => app.get('/', (req, res) => res.download(path.join(dir, 'file.txt')))],
     ['res.redirect()', { path: '/', status: 302 }, (e, app) => app.get('/', (req, res) => res.redirect('/elsewhere'))],

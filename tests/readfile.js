@@ -1,9 +1,9 @@
-/* uWS.readFile(path, maxSize, callback): the stat of a file and, when it is a regular file of at most maxSize bytes,
- * its bytes, from one trip to the thread pool. Its errors are those the engine's fs gives for the same step (stat,
- * open), its stat the numbers of fs.Stats. Run with both engines: node readfile.js, bun readfile.js. On Linux it
- * also counts the descriptors of the process around 100,000 calls, errors among them, and its memory; and as Node
- * takes no trip there for what the kernel has in memory, all of this runs again with the answers of other kernels and
- * file systems (kernels below), where there is a C compiler */
+/* uWS.readFile(path, maxSize, callback, missing): the stat of a file and, when it is a regular file of at most maxSize
+ * bytes, its bytes, from one trip to the thread pool. Its errors are those the engine's fs gives for the same step (stat,
+ * open), its stat the numbers of fs.Stats. missing is called instead where there is no file. Run with both engines:
+ * node readfile.js, bun readfile.js. On Linux it also counts the descriptors of the process around 100,000 calls, errors
+ * among them, and its memory; and as Node takes no trip there for what the kernel has in memory, all of this runs again
+ * with the answers of other kernels and file systems (kernels below), where there is a C compiler */
 const uWS = require('../dist/index.js');
 const fs = require('fs');
 const os = require('os');
@@ -187,17 +187,30 @@ async function main() {
         throws('maxSize NaN', [at('hello.txt'), NaN, () => {}], 'readFile: maxSize must be a number, 0 or more');
         throws('maxSize as a string', [at('hello.txt'), '10', () => {}], 'readFile: maxSize must be a number, 0 or more');
         throws('no callback', [at('hello.txt'), 10], 'readFile: callback must be a function');
+        throws('missing that is not a function', [at('hello.txt'), 10, () => {}, null], 'readFile: missing must be a function');
 
         const als = new AsyncLocalStorage();
         const stores = await Promise.all(['a', 'b', 'c'].map((store) => als.run(store, () => new Promise((resolve) => {
             uWS.readFile(at('hello.txt'), 1024, () => resolve(als.getStore()));
         }))));
         check('the callback runs in the async context of the call (AsyncLocalStorage)', stores.join(), 'a,b,c');
+        const called = (file) => new Promise((resolve) => {
+            let sync = true;
+            uWS.readFile(file, 1024, (...args) => resolve(['callback', args[0] ? args[0].code : null].join()),
+                (...args) => resolve(['missing', args.length, sync, als.getStore()].join()));
+            sync = false;
+        });
+        for (const [what, file, expected] of [['a missing file', at('missing'), 'missing,0,false,b'], ['a dangling symbolic link', at('dangling'), 'missing,0,false,b'],
+            ['a file', at('hello.txt'), 'callback,'], ['a directory', at('dir'), 'callback,'], ['a path through a file', at('hello.txt/x'), 'callback,ENOTDIR'],
+            ['a name too long', at('x'.repeat(300)), 'callback,ENAMETOOLONG']]) {
+            check(`${what}, with missing: the one of the two that is called, and how`, await als.run('b', called, file), expected);
+        }
 
         const many = await Promise.all(Array.from({ length: 1000 }, (_, i) => read(at(i % 2 ? 'hello.txt' : 'big.bin'), Infinity)));
         check('1000 at once: each its own file', many.every((r, i) => (i % 2 ? text(r.data) === 'Hello, World!' : r.data.byteLength === big.length)), true);
 
         await turns(at);
+        await shapes(dir);
         await leaks(at);
         await exits(dir);
         await contexts(dir);
@@ -232,7 +245,11 @@ async function leaks(at) {
     const batch = async (count) => {
         let left = count;
         await Promise.all(Array.from({ length: 64 }, async (_, lane) => {
-            while (left-- > 0) await read(paths[(left + lane) % paths.length], 64 * 1024);
+            while (left-- > 0) {
+                const file = paths[(left + lane) % paths.length];
+                if (left % 4) await read(file, 64 * 1024);
+                else await new Promise((resolve) => uWS.readFile(file, 64 * 1024, resolve, resolve));
+            }
         }));
     };
     await batch(20000);
@@ -252,13 +269,15 @@ async function leaks(at) {
 /* A handler goes on after readFile() and may count on the callback not having run before it and what it queued are
  * through, also when the file is in memory. Asked from a callback of the poll phase, as the handlers of a server are */
 async function turns(at) {
-    for (const [what, file, maxSize] of [['a small file', 'hello.txt', 1024], ['its stat alone', 'hello.txt', 0], ['a missing file', 'missing', 1024]]) {
+    for (const [what, file, maxSize, missing] of [['a small file', 'hello.txt', 1024], ['its stat alone', 'hello.txt', 0], ['a missing file', 'missing', 1024],
+        ['a missing file, with missing', 'missing', 1024, true]]) {
         const order = await new Promise((resolve) => fs.stat(at(file), () => {
             const seen = [];
-            uWS.readFile(at(file), maxSize, () => {
+            const callback = () => {
                 seen.push('callback');
                 resolve(seen);
-            });
+            };
+            uWS.readFile(at(file), maxSize, callback, missing && callback);
             process.nextTick(() => seen.push('tick'));
             Promise.resolve().then(() => seen.push('promise'));
             setImmediate(() => seen.push('immediate'));
@@ -266,6 +285,45 @@ async function turns(at) {
         }));
         check(`${what}: called back after what the caller did next`, order.join(), bun ? order.join() : 'caller,tick,promise,immediate,callback');
     }
+}
+
+/* What there is and is not at paths of all shapes, as fs.stat says it: on the file system of the temporary files, and on a
+ * tmpfs, which keeps in memory what it has but not what it does not have */
+async function shapes(dir) {
+    const folders = [dir];
+    try {
+        if (linux) folders.push(fs.mkdtempSync('/dev/shm/uws-readfile-'));
+    } catch {
+        console.log('  no tmpfs at /dev/shm that can be written to');
+    }
+    for (const folder of folders) {
+        const tree = path.join(folder, 'tree');
+        fs.mkdirSync(path.join(tree, 'a/b/c'), { recursive: true });
+        fs.writeFileSync(path.join(tree, 'a/file'), 'x');
+        for (const [target, name] of [['file', 'a/link'], ['b', 'a/links'], ['nowhere', 'a/dangling'], ['loop', 'a/loop'], [folder, 'a/b/up'], ['/', 'a/b/root']]) {
+            fs.symlinkSync(target, path.join(tree, name));
+        }
+        const names = ['a', 'b', 'c', 'file', 'link', 'links', 'dangling', 'loop', 'up', 'root', 'tree', 'missing', '..', '.', '', 'x'.repeat(256)];
+        let seed = 1;
+        const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+        let wrong = 0, missed = 0;
+        const start = folder.split('/');
+        await Promise.all(Array.from({ length: 64 }, async () => {
+            for (let i = 0; i < 100; i++) {
+                /* below the folder, or from somewhere above it on */
+                const parts = random(8) ? [tree, 'a'].slice(0, 1 + random(2)) : [start.slice(0, 2 + random(start.length - 1)).join('/')];
+                for (let n = random(5); n >= 0; n--) parts.push(names[random(names.length)]);
+                const file = parts.join('/');
+                const expected = await new Promise((resolve) => fs.stat(file, (error, stat) => resolve(error ? error.code : stat.ino)));
+                const actual = await new Promise((resolve) => uWS.readFile(file, 0, (error, data, stat) => resolve(error ? error.code : stat[7]), () => resolve('ENOENT')));
+                if (actual === 'ENOENT') missed++;
+                if (actual !== expected && wrong++ < 5) console.error(`  ${file}: ${actual}, fs.stat ${expected}`);
+            }
+        }));
+        check(`6,400 paths in ${folder === dir ? 'the temporary folder' : 'a tmpfs'}: what fs.stat says`, wrong, 0);
+        check('  among them some of what is there and some of what is not', missed > 1000 && missed < 6000, true);
+    }
+    for (const folder of folders.slice(1)) fs.rmSync(folder, { recursive: true, force: true });
 }
 
 /* The process or a worker ending while reads are in flight: no crash, no callback after its end */
@@ -406,28 +464,28 @@ async function way(file, maxSize) {
     return taken;
 }
 
-/* The ways of a small file, its stat alone and a large file, by the kernel and file system that the environment variable
- * KERNEL names */
+/* The ways of a small file, its stat alone, a large file and a missing one that was asked for before, by the kernel and file
+ * system that the environment variable KERNEL names */
 const KERNELS = {
-    'all in memory': ['loop', 'loop', 'pool'],
-    'file not in memory': ['pool', 'loop', 'pool'],
-    'half of the file in memory': ['pool', 'loop', 'pool'],
-    'no reads without waiting': ['pool', 'loop', 'pool'],
-    'path not in memory': ['pool', 'pool', 'pool'],
-    'file system of another machine': ['pool', 'pool', 'pool'],
-    'before 5.6': ['pool', 'pool', 'pool'],
-    'before 5.12': ['pool', 'pool', 'pool'],
-    'openat2 not allowed': ['pool', 'pool', 'pool'],
+    'all in memory': ['loop', 'loop', 'pool', 'loop'],
+    'file not in memory': ['pool', 'loop', 'pool', 'loop'],
+    'half of the file in memory': ['pool', 'loop', 'pool', 'loop'],
+    'no reads without waiting': ['pool', 'loop', 'pool', 'loop'],
+    'path not in memory': ['pool', 'pool', 'pool', 'pool'],
+    'file system of another machine': ['pool', 'pool', 'pool', 'loop'],
+    'before 5.6': ['pool', 'pool', 'pool', 'pool'],
+    'before 5.12': ['pool', 'pool', 'pool', 'pool'],
+    'openat2 not allowed': ['pool', 'pool', 'pool', 'pool'],
 };
 
 async function ways(at) {
     if (!linux || bun) return;
-    const taken = [await way(at('hello.txt'), 1024), await way(at('hello.txt'), 0), await way(at('big.bin'), Infinity)];
+    const taken = [await way(at('hello.txt'), 1024), await way(at('hello.txt'), 0), await way(at('big.bin'), Infinity), await way(at('missing'), 1024)];
     if (process.env.KERNEL !== undefined) {
-        check('a small file, its stat alone, a large file: the way each takes', taken.join(), KERNELS[process.env.KERNEL].join());
+        check('a small file, its stat alone, a large file, a missing one: the way each takes', taken.join(), KERNELS[process.env.KERNEL].join());
         return;
     }
-    console.log(`  here a small file takes the ${taken[0]}, its stat alone the ${taken[1]}, a large file the ${taken[2]}`);
+    console.log(`  here a small file takes the ${taken[0]}, its stat alone the ${taken[1]}, a large file the ${taken[2]}, a missing one the ${taken[3]}`);
     /* GNU dd, which tells the kernel that it needs the file no more. Not a check: whether it left memory is up to the
      * file system, and a disk may be quick enough to have it back in time */
     if (taken[0] === 'loop' && spawnSync('dd', [`of=${at('hello.txt')}`, 'oflag=nocache', 'conv=notrunc,fdatasync', 'count=0']).status === 0) {
@@ -436,11 +494,12 @@ async function ways(at) {
 }
 
 /* The answers that KERNEL names to what src/FileReader.h asks of the kernel: openat2() (437) with RESOLVE_CACHED,
- * statx() and preadv2() with RWF_NOWAIT (8). Written to the file COUNTS at the end: how often the first and the last
- * were called */
+ * statx() and preadv2() with RWF_NOWAIT (8). The table of the mounts is the file MOUNTS, if that is set. Written to the
+ * file COUNTS at the end: how often the first and the last were called */
 const OTHER_KERNEL = `#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <mntent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -481,6 +540,11 @@ int statx(int dir, const char *restrict path, int flags, unsigned mask, struct s
     return result;
 }
 
+FILE *setmntent(const char *file, const char *type) {
+    FILE *(*real)(const char *, const char *) = (FILE *(*)(const char *, const char *)) dlsym(RTLD_NEXT, "setmntent");
+    return real(getenv("MOUNTS") ? getenv("MOUNTS") : file, type);
+}
+
 __attribute__((destructor)) static void count(void) {
     FILE *file = getenv("COUNTS") ? fopen(getenv("COUNTS"), "w") : NULL;
     if (file) fprintf(file, "%d %d", lookups, reads), fclose(file);
@@ -510,15 +574,23 @@ async function kernels(dir) {
             check(`as on another kernel (${name}): all of this ran`, passed.includes('All readFile tests passed'), true);
         }
     }));
-    const counts = path.join(dir, 'counts');
-    const asked = (name) => {
+    const counts = path.join(dir, 'counts'), mounts = path.join(dir, 'mounts');
+    const asked = (name, file = path.join(dir, 'hello.txt')) => {
         spawnSync(process.execPath, ['-e', `const uWS = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'index.js'))});
             let left = 10;
-            (function next() { if (left--) uWS.readFile(${JSON.stringify(path.join(dir, 'hello.txt'))}, 1024, next); })();`], { env: { ...environment(name), COUNTS: counts } });
+            (function next() { if (left--) uWS.readFile(${JSON.stringify(file)}, 1024, next); })();`], { env: { ...environment(name), COUNTS: counts, MOUNTS: mounts } });
         return fs.readFileSync(counts, 'utf8');
     };
     check('a kernel without openat2(): asked once for ten files', asked('before 5.6'), '1 0');
     check('a file system that does not read without waiting: asked to once for ten files', asked('no reads without waiting').split(' ')[1], '1');
+    if (!fs.existsSync('/dev/shm') || fs.statfsSync('/dev/shm').type !== 0x01021994) return;
+    /* each in a turn of its own: the lookup in memory, that of the folder where the tmpfs is, and the one in it */
+    for (const [what, file, table, lookups] of [['on a tmpfs', '/dev/shm/missing', 'x /dev/shm tmpfs rw 0 0\n', 30],
+        ['on a tmpfs in which an automounter has a folder, and a lookup could wait for it', '/dev/shm/missing', 'x /dev/shm tmpfs rw 0 0\nx /dev/shm/a autofs rw 0 0\n', 10],
+        ['where a tmpfs was', '/proc/missing', 'x /proc tmpfs rw 0 0\n', 20]]) {
+        fs.writeFileSync(mounts, table);
+        check(`ten missing files ${what}: the lookups on the loop`, asked('all in memory', file), `${lookups} 0`);
+    }
 }
 
 main().catch((error) => {

@@ -22,5 +22,7 @@ App().get('/index.html', (res: HttpResponse) => {
                 res.writeStatus('404 Not Found').end();
             }
         });
+    }, () => {
+        if (!aborted) res.cork(() => res.writeStatus('404 Not Found').end());
     });
 });

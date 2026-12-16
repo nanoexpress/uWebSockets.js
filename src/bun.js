@@ -2363,15 +2363,17 @@ const statValues = (stat) => {
         ...times, ...nanoseconds].map(Number);
 };
 
-const readFile = (path, maxSize, callback) => {
+const readFile = (path, maxSize, callback, missing) => {
     if (typeof path !== 'string') throw new TypeError('readFile: path must be a string');
     if (typeof maxSize !== 'number' || !(maxSize >= 0)) throw new TypeError('readFile: maxSize must be a number, 0 or more');
     if (typeof callback !== 'function') throw new TypeError('readFile: callback must be a function');
+    if (missing !== undefined && typeof missing !== 'function') throw new TypeError('readFile: missing must be a function');
     if (path.includes('\0')) throw new TypeError('readFile: path must not contain null bytes');
     const fs = require('fs');
     /* this is the callback, as with the addon, whose async resource it is */
     const tell = (err, data, values) => Reflect.apply(callback, callback, [err, data, values]);
     fs.stat(path, (err, stat) => {
+        if (err && err.code === 'ENOENT' && missing) return Reflect.apply(missing, callback, []);
         if (err) return tell(err, undefined, undefined);
         if (!stat.isFile() || stat.size > maxSize) return tell(null, undefined, statValues(stat));
         /* not blocking, as the addon: a FIFO put at the path since the stat would hold a thread in open() */
