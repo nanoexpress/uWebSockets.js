@@ -269,6 +269,7 @@ class Socket extends SocketEvents {
 
     get bytesWritten() {
         if (isBun) return undefined;
+        if (this._response) flushGathered(this._response);
         return this._connection === null ? this._bytesWritten : this._connection.getBytesWritten();
     }
 
@@ -325,6 +326,8 @@ class Socket extends SocketEvents {
         if (this._destroyed) return this;
         const res = this._response;
         if (res && res._heldEnd) endHeld(res);
+        /* what the handler has written since it returned is out, see below */
+        if (res && current !== res) flushGathered(res);
         const uws = this._uws;
         this._destroyed = true;
         this._error = err ?? null;
@@ -752,6 +755,7 @@ function IncomingMessage() {}
 IncomingMessage.prototype = Object.create(Readable.prototype, { constructor: { value: IncomingMessage, writable: true, configurable: true } });
 
 const readableGetter = Object.getOwnPropertyDescriptor(Readable.prototype, 'readable');
+const readableAborted = Object.getOwnPropertyDescriptor(Readable.prototype, 'readableAborted');
 
 /* What an accessor stores when it is set, or keeps once it made it: an own property in its place */
 function ownProperty(target, name, value) {
@@ -782,6 +786,15 @@ Object.defineProperties(IncomingMessage.prototype, {
         },
         set(value) {
             readableGetter.set.call(this, value);
+        },
+    },
+    /* What pino-http asks of every request: a stream that was not made yet is none that was aborted unless its client left
+     * before anyone looked, see startReadable() */
+    readableAborted: {
+        configurable: true,
+        get() {
+            if (!this._streaming && !this.aborted) return false;
+            return readableAborted.get.call(this);
         },
     },
     headers: {
@@ -916,6 +929,14 @@ IncomingMessage.prototype._bodyFlow = null;
 IncomingMessage.prototype._scope = null;
 /* the reader of a request that looks like a stream, and is none yet, see _awaitBody() */
 IncomingMessage.prototype._awaited = null;
+
+/* A listener of 'timeout' (connect-timeout's, req.setTimeout()) is no reader: the state of the Readable, which its on()
+ * asks for whatever the event, is not made for it */
+IncomingMessage.prototype.on = function on(name, listener) {
+    const { on: add } = name === 'timeout' && !this._streaming ? Stream.prototype : Object.getPrototypeOf(IncomingMessage.prototype);
+    return add.call(this, name, listener);
+};
+IncomingMessage.prototype.addListener = IncomingMessage.prototype.on;
 
 function startReadable(req) {
     req._streaming = true;
@@ -1079,7 +1100,9 @@ IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, d
     return true;
 };
 
-const { on, emit, push, read, resume, destroy, removeListener, listenerCount } = Readable.prototype;
+const { emit, push, read, resume, destroy, removeListener, listenerCount } = Readable.prototype;
+/* (the layer's own on(), see above: that of Readable for every event but a 'timeout' of a request that is no stream) */
+const { on } = IncomingMessage.prototype;
 
 /* Whether the methods that the stream of a request calls are its own: a tool may have put others in their place, on the
  * request or on a prototype, to see what is read */
@@ -1356,8 +1379,9 @@ const DATE = 32;
 const INDEX = 64;
 /* not a name: two of the fields are still in _tag, see respondTagged() */
 const TAGGED = 128;
+const ETAG = 256;
 const NAME_BITS = new Map([['content-length', CONTENT_LENGTH], ['transfer-encoding', TRANSFER_ENCODING], ['trailer', TRAILER],
-    ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE]]);
+    ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE], ['etag', ETAG]]);
 const isIndex = (key) => String(key >>> 0) === key && key !== '4294967295';
 
 /* As the name of a property, which V8 keeps once and in one piece: two of them are compared by their address */
@@ -1620,11 +1644,14 @@ function ownConnection(res, uws, bit) {
  * closes it once the body is out, whatever ends it, and says Connection: close if the application did
  * not set Connection */
 function writeHead(res, uws) {
-    if (res._utf8Head === true) {
-        uws.writeHead(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), closesConnection(res));
-    } else {
-        uws.writeHead(statusLine(res), headerLines(res, uws, true), closesConnection(res));
-    }
+    const [status, lines, closes] = headOf(res, uws);
+    uws.writeHead(status, lines, closes);
+}
+
+function headOf(res, uws) {
+    const status = statusLine(res);
+    const lines = headerLines(res, uws, true);
+    return res._utf8Head === true ? [utf8(status), utf8(lines), closesConnection(res)] : [status, lines, closesConnection(res)];
 }
 
 /* Node writes a head in Latin-1, one byte per character, as uws.respond() and uws.writeHead() write a
@@ -1801,7 +1828,8 @@ function sendsTagged(res) {
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
         || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
-    if (res._fieldNames & (TRANSFER_ENCODING | TRAILER)) return false;
+    /* (an ETag there is one of no value, '' or 0: Express's send() sets its own in the place of it) */
+    if (res._fieldNames & (TRANSFER_ENCODING | TRAILER | ETAG)) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
     if (req === undefined || res._forHead || req.method === 'HEAD') return false;
     /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
@@ -1856,7 +1884,52 @@ function streamLength(res) {
 const FILE = Buffer.alloc(0);
 
 function newStream(length) {
-    return { length, offset: 0, pending: null, queue: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined, endCallback: null };
+    return { length, offset: 0, head: null, gathered: null, gatheredLength: 0, pending: null, queue: [], callbacks: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined, endCallback: null };
+}
+
+/* Outside the handler of uWS, which corks what it writes, every write() would be a send() of its own, dearer than all else
+ * here. So the parts of a body wait for each other, with the head as it was at the first, until the end of the response or
+ * of the turn of the loop: what compression or express-session write goes out together, the end too. (With Node the parts
+ * of one tick go together.) Not under Bun, which sends what a turn has written in one go, nor while uWS holds more than
+ * it can send */
+const GATHERED_MAX = 16 * 1024;
+const isGathered = (res, chunk) => !isBun && current !== res && chunk.length < GATHERED_MAX && (res._stream === null || !res._stream.waiting);
+
+function gatherPart(res, chunk, encoding) {
+    /* a copy: the bytes are the caller's again once the callback of write() is called */
+    const part = typeof chunk === 'string' ? bodyOf(chunk, encoding) : Buffer.from(chunk);
+    if (res._stream === null) {
+        const head = headOf(res, res._uws);
+        res._stream = newStream(streamLength(res));
+        res._stream.head = head;
+    }
+    const stream = res._stream;
+    if (stream.gathered === null) {
+        stream.gathered = [];
+        stream.gatheredLength = 0;
+        setImmediate(flushGathered, res);
+    }
+    stream.gathered.push(part);
+    stream.gatheredLength += part.length;
+    return stream.gatheredLength < GATHERED_MAX || corked(res, sendGathered);
+}
+
+function flushGathered(res) {
+    if (res._stream !== null && res._stream.gathered !== null && !res._uwsDone) corked(res, sendGathered);
+}
+
+/* Returns false when uWS holds more than it can send */
+function sendGathered(res) {
+    const stream = res._stream;
+    const { head, gathered } = stream;
+    stream.head = stream.gathered = null;
+    if (head !== null) res._uws.writeHead(head[0], head[1], head[2]);
+    let ok = true;
+    for (let i = 0; i < gathered.length && !res._uwsDone; i++) {
+        if (stream.pending !== null) stream.queue.push([gathered[i], undefined]);
+        else ok = writePart(res, gathered[i], undefined);
+    }
+    return ok;
 }
 
 /* Returns false when uWS holds more than it can send, until 'drain' */
@@ -1866,6 +1939,13 @@ function writePart(res, chunk, encoding) {
     if (stream === null) {
         writeHead(res, uws);
         stream = res._stream = newStream(streamLength(res));
+    } else if (stream.gathered !== null) {
+        sendGathered(res);
+        if (stream.pending !== null) {
+            stream.queue.push([chunk, encoding]);
+            return false;
+        }
+        if (res._uwsDone) return true;
     }
     if (stream.length < 0) {
         const ok = uws.write(bodyOf(chunk, encoding));
@@ -1896,6 +1976,14 @@ function sendRaw(res, data) {
 /* The end of a body written in parts */
 function endParts(res, chunk, encoding) {
     const stream = res._stream;
+    if (stream.gathered !== null) {
+        sendGathered(res);
+        if (stream.pending !== null) {
+            stream.endChunk = chunk;
+            stream.endEncoding = encoding;
+            return false;
+        }
+    }
     if (stream.length < 0) {
         /* throws on an encoding there is not, and then the response is still open */
         const body = chunk ? bodyOf(chunk, encoding) : undefined;
@@ -1922,6 +2010,11 @@ function waitWritable(res) {
     /* in the AsyncLocalStorage of the write that waits, as the write of a socket of Node */
     const scope = new AsyncResource('uWS.HttpResponse');
     res._uws.onWritable(() => scope.runInAsyncScope(onWritable, undefined, res));
+}
+
+/* The callbacks of the parts that had to wait: when they are sent, or with the end of the response */
+function callBack(res) {
+    for (const callback of res._stream.callbacks.splice(0)) process.nextTick(callback);
 }
 
 /* uWS can send again: the rest of the part it did not take, what was queued meanwhile, the end */
@@ -1955,8 +2048,13 @@ function onWritable(res) {
         if (res._socket !== null && res._socket._ended) res._socket._connection?.end();
         return true;
     }
-    res._needDrain = false;
-    res.emit('drain');
+    /* before 'drain', whose listeners may write more */
+    callBack(res);
+    /* a part that was gathered is not waited for */
+    if (res._needDrain) {
+        res._needDrain = false;
+        res.emit('drain');
+    }
     return true;
 }
 
@@ -2367,13 +2465,14 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     const stream = this._stream;
     if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
         stream.queue.push([chunk, encoding]);
-        if (typeof callback === 'function') this.once('drain', callback);
+        this._needDrain = true;
+        if (typeof callback === 'function') stream.callbacks.push(callback);
         return false;
     }
-    const ok = corked(this, writePart, chunk, encoding);
+    const ok = isGathered(this, chunk) ? gatherPart(this, chunk, encoding) : corked(this, writePart, chunk, encoding);
     if (typeof callback === 'function') {
         if (ok) process.nextTick(callback);
-        else this.once('drain', callback);
+        else this._stream.callbacks.push(callback);
     }
     if (!ok) this._needDrain = true;
     return ok;
@@ -2565,6 +2664,7 @@ function finished(res) {
 /* 'finish', then 'close' on a later tick, as Node's server emits them, after it dropped what the
  * application did not read of the request. With no one listening, all at once */
 function finish(res) {
+    if (res._stream !== null) callBack(res);
     if (res._events === undefined) {
         res._finished = true;
         res._closed = true;

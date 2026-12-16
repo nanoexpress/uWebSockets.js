@@ -190,6 +190,24 @@ const CASES = [
     ['app.param()', { path: '/items/7' }, (e, app) => app.param('item', (req, res, next, id) => { req.item = Number(id); next(); }).get('/items/:item', json((req) => req.item))],
     ['DELETE, res.sendStatus(204)', { method: 'DELETE', path: '/users/42', headers: browser, status: 204 }, (e, app) => app.delete('/users/:id', (req, res) => res.sendStatus(204))],
     ['mergeParams', { path: '/v1/items/7' }, (e, app) => app.use('/:version', e.Router({ mergeParams: true }).get('/items/:item', json((req) => req.params)))],
+    /* 20 fields, more than an object of V8 has room for as it comes, and one of them taken off again */
+    ['helmet, cors and a rate limiter', { path: '/', headers: { Origin: 'https://app.example.com' } }, (e, app) => app.use(require('helmet')(), require('cors')({ origin: ['https://app.example.com'], credentials: true }),
+        require('express-rate-limit').rateLimit({ windowMs: 60000, limit: 1e9, standardHeaders: 'draft-7', legacyHeaders: true })).get('/', json(() => ({ id: 1, name: 'Ada' })))],
+    /* as express-session does it: all of the body but a byte after the handler returned, that byte a turn of the loop later */
+    ['a body in two parts, later', { path: '/' }, (e, app) => app.use((req, res, next) => {
+        const { write, end } = res;
+        /* (the session's own function is written straight into the property, see garbage.js) */
+        const ends = function (chunk, encoding) {
+            const body = Buffer.from(chunk, encoding);
+            setImmediate(() => end.call(res, body.subarray(-1)));
+            write.call(res, body.subarray(0, -1));
+        };
+        res.end = ends;
+        setImmediate(next);
+    }).get('/', json(() => ({ id: 1, name: 'Ada' })))],
+    ['chunks after the handler returned', { path: '/' }, (e, app) => app.get('/', (req, res) => setImmediate(() => { res.write('one, '); res.write(Buffer.from('two, ')); res.end('three'); }))],
+    ['pino-http', { path: '/' }, (e, app) => app.use(require('pino-http')({}, { write() {} })).get('/', json(() => ({ id: 1, name: 'Ada' })))],
+    ["a listener of 'timeout' on the request", { path: '/' }, (e, app) => app.use((req, res, next) => { req.on('timeout', () => {}); next(); }).get('/', json(() => ({ id: 1, name: 'Ada' })))],
 ];
 
 /* the requests, for garbage.js */

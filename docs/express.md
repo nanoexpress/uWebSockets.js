@@ -187,6 +187,31 @@ app.use('/assets', express.static('dist/assets', { cache: 'immutable', precompre
 - Each encoding that is looked for and not there costs a lookup of a file. Where all files have the same ones, name them.
 
 Measurements: [express-file-cache.md](../benchmark/optimizations/express-file-cache.md).
+### With middleware
+
+Middleware costs its own code, and that is the same on every engine. So the more of it stands before a route, the nearer
+the two come. CPU per request on Node 26, a route that answers 1.6 kB of JSON, the packages unchanged
+([express-middleware-stacks.md](../benchmark/optimizations/express-middleware-stacks.md) has 42 cases):
+
+| in front of the route | this package, µs | Express, µs | |
+| --- | ---: | ---: | ---: |
+| nothing | 34 | 120 | 3.5 × |
+| helmet | 44 | 153 | 3.5 × |
+| cors and `express.json()` | 41 | 127 | 3.1 × |
+| morgan | 63 | 158 | 2.5 × |
+| express-rate-limit | 73 | 159 | 2.2 × |
+| express-session, a visitor who returns | 115 | 234 | 2.0 × |
+| helmet, cors, morgan, compression, `express.json()`, express-rate-limit | 165 | 277 | 1.7 × |
+| the same, the answer compressed with gzip | 528 | 679 | 1.3 × |
+| helmet, morgan, compression, cookie-parser, express-session, `express.urlencoded()`, `express.static()` | 230 | 435 | 1.9 × |
+
+What follows from it:
+
+- Give a package only the routes that need it. A session or a rate limiter before `express.static()` or a health check
+  costs more than the answer.
+- Use `express.json()` and `express.urlencoded()`, not `body-parser` by itself: 23 µs for a small body, not 56.
+- gzip for each answer costs more than all else together. A proxy in front can do it, or the `threshold` of compression
+  can keep it to large answers.
 
 ## Beyond Express: JSON
 
