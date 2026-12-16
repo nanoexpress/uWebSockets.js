@@ -698,6 +698,30 @@ const probes = {
         return seen;
     },
 
+    /* Cut inside a handler by terminate() and by process.exit(), and an exception that nothing catches: the second
+     * request of the packet comes to a thread that calls no handler any more */
+    'a worker thread that ends while it serves: the process goes on': async () => {
+        const seen = [];
+        for (const end of ['for (;;);', 'process.exit(3);', 'process.nextTick(() => { throw new Error("later"); }); res.send("answer");']) {
+            const thread = new Worker(`
+                const { parentPort } = require('worker_threads');
+                const app = require(${JSON.stringify(expressPath)})().get('/', (req, res) => { parentPort.postMessage('in'); ${end} });
+                const server = app.listen(0, '${host}', () => parentPort.postMessage(server.address().port));
+            `, { eval: true });
+            const errors = [];
+            thread.on('error', (err) => errors.push(err.message));
+            const [port] = await event(thread, 'message');
+            const ended = event(thread, 'exit');
+            const open = connection(port);
+            await open.opened;
+            open.write(`GET / HTTP/1.1\r\nHost: ${host}\r\n\r\n`.repeat(2));
+            await event(thread, 'message');
+            if (end === 'for (;;);') thread.terminate();
+            seen.push((await ended)[0], errors.join(), await open.closes());
+        }
+        return seen;
+    },
+
     'a worker thread that ends with upgraded connections open: the process goes on': async () => {
         const seen = [];
         for (const end of ['', 'process.exit(3);']) {

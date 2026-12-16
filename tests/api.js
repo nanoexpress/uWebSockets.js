@@ -522,6 +522,29 @@ const upgrade = 'GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConn
     }
     console.log(...codes);
 })();`, '1 3 0');
+    /* The thread calls no handler any more, and cuts the one that runs: the request stays without a response and without
+     * an abort handler, which ended the whole process. Two requests in one packet: the second comes after the end */
+    inChild('worker threads that end inside a handler, or throw there: the process goes on', `
+const { Worker } = require('worker_threads');
+const net = require('net');
+const addon = ${JSON.stringify(require.resolve('../dist/index.js'))};
+(async () => {
+    const seen = [];
+    for (const end of ['for (;;);', 'process.exit(3);', 'throw new Error("thrown");']) {
+        const thread = new Worker('const uWS = require(' + JSON.stringify(addon) + '); const { parentPort } = require("worker_threads");'
+            + 'uWS.App().get("/*", (res) => { parentPort.postMessage("in"); ' + end + ' }).listen("127.0.0.1", 0, (token) => parentPort.postMessage(uWS.us_socket_local_port(token)));', { eval: true });
+        thread.on('error', (err) => seen.push(err.message));
+        const port = await new Promise((resolve) => thread.once('message', resolve));
+        const ended = new Promise((resolve) => thread.once('exit', resolve));
+        const socket = net.connect(port, '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'.repeat(2)); }).on('error', () => {}).resume();
+        const closed = new Promise((resolve) => socket.once('close', resolve));
+        await new Promise((resolve) => thread.once('message', resolve));
+        if (end.startsWith('for')) thread.terminate();
+        seen.push(await ended);
+        await closed;
+    }
+    console.log(...seen);
+})();`, '1 3 thrown 1');
     inChild('us_listen_socket_unref of a closed listen socket does nothing, of none throws', `
 uWS.App().listen('127.0.0.1', 0, (token) => {
     uWS.us_listen_socket_close(token);

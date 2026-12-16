@@ -150,6 +150,15 @@ static inline void keepIfYielded(PerContextData *perContextData, Isolate *isolat
         if (getInternalPointer(resObject) && us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res)) {
             setInternalPointer(resObject, nullptr);
         }
+        /* A thread that is ending calls no handler any more and cuts the one that runs: after worker.terminate(), and
+         * after process.exit() or an uncaught exception in a worker thread. The request is then as µWS ends the whole
+         * process for. It is the thread that ends: the connection is closed, as all of its connections soon are */
+        if (!req->getYield() && getInternalPointer(resObject) && res->isUnanswered()) [[unlikely]] {
+            if (cannotCallJS(isolate)) {
+                setInternalPointer(resObject, nullptr);
+                res->close();
+            }
+        }
     }
 }
 

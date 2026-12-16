@@ -75,6 +75,21 @@ static inline void RunPendingTicks(Isolate *isolate) {
     node::CallbackScope scope(isolate, isolate->GetCurrentContext()->Global(), {0, 0});
 }
 
+/* Whether Node.js has stopped calling into JS on this thread: after worker.terminate(), and after process.exit() or an
+ * uncaught exception in a worker thread. Node.js has no function that tells it, but inside a callback scope
+ * MakeCallback returns nothing, and calls nothing, when it may not call. Not for the path of a request: it costs a
+ * function and a scope */
+static inline bool cannotCallJS(Isolate *isolate) {
+    HandleScope hs(isolate);
+    Local<Context> context = isolate->GetCurrentContext();
+    Local<Function> nothing;
+    if (!Function::New(context, [](const FunctionCallbackInfo<Value> &) {}).ToLocal(&nothing)) {
+        return true;
+    }
+    node::CallbackScope scope(isolate, context->Global(), {0, 0});
+    return node::MakeCallback(isolate, context->Global(), nothing, 0, nullptr, {0, 0}).IsEmpty();
+}
+
 Local<v8::ArrayBuffer> ArrayBuffer_New(Isolate *isolate, void *data, size_t length) {
     std::unique_ptr<BackingStore> backingStore = ArrayBuffer::NewBackingStore(data, length, [](void* data, size_t length, void* deleter_data) {}, nullptr);
     return ArrayBuffer::New(isolate, std::shared_ptr<BackingStore>(backingStore.release()));
