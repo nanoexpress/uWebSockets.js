@@ -25,6 +25,7 @@ const { constants } = require('os');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
+const { getHeadersObject } = require('../index.js');
 
 const isBun = process.versions.bun !== undefined;
 const BEFORE_NODE_24 = Number.parseInt(process.versions.node, 10) < 24;
@@ -609,19 +610,40 @@ function readHeaders(req, uwsReq) {
     return req._lowerHeaders = isBun ? uwsReq.getHeaders() : uwsReq.getHeadersWithCapitals();
 }
 
-/* The headers of a request whose handler returned, for whoever asks later: one string, which the
- * list is made of when asked for (splitHeaders); on Bun, whose getJoinedHeaders joins that list, the list */
-function keepHeaders(req, uwsReq) {
-    if (isBun) readHeaders(req, uwsReq);
-    else req._joinedHeaders = uwsReq.getJoinedHeadersWithCapitals();
+/* Keeps the headers of a request while uWS has it, for whoever asks later: one string, which the object and the
+ * list are made of when asked for; on Bun, whose getJoinedHeaders joins that list, the list */
+function keepHeaders(req) {
+    if (req._joinedHeaders !== null || req._lowerHeaders !== null) return;
+    if (isBun) readHeaders(req, req._uwsReq);
+    else req._joinedHeaders = req._uwsReq.getJoinedHeadersWithCapitals();
 }
 
 function splitHeaders(req) {
     const joined = req._joinedHeaders;
-    const items = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x7f) << 8);
+    const items = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x3f) << 8);
     const list = items === 2 ? [] : joined.slice(items).split('\0');
     if (items !== 2) list.push(joined.slice(2, items));
     return req._lowerHeaders = list;
+}
+
+/* What the string of keepHeaders tells of the headers, in its second character: one begins with "if-", as those of a
+ * conditional request do, or is Content-Length or Transfer-Encoding */
+const CONDITIONAL = 0x80;
+const WITH_BODY = 0x40;
+
+/* Whether req.headers need not be made where Express reads it: nobody has, so the headers are as they came. They count as
+ * read from here on, see the accessor. Not under Bun, which says close where they were read (closesConnection) */
+function skipHeaders(req) {
+    if (isBun || req._headers !== null || req._rawHeaders !== null) return false;
+    req._headersSkipped = true;
+    return true;
+}
+
+/* Whether a request has none of those headers, where that is known without req.headers */
+function hasNo(req, headers) {
+    if (!skipHeaders(req)) return false;
+    keepHeaders(req);
+    return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;
 }
 
 /* The list of readHeaders: what it gave before, what it gives now, or made of what keepHeaders kept */
@@ -632,12 +654,12 @@ function lowerHeaders(req) {
 
 /* One field, as req.headers has it, whose values are joined with ", ": from the string of keepHeaders when nobody read the
  * headers yet, as reading them takes ten times as long */
-function fieldOf(req, name) {
-    if (isBun || req._uwsReq === undefined || req._headers !== null || req._rawHeaders !== null || req._lowerHeaders !== null) return req.headers[name];
-    if (req._joinedHeaders === null) keepHeaders(req, req._uwsReq);
+function requestField(req, name) {
+    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req)) return req.headers[name];
+    keepHeaders(req);
     const joined = req._joinedHeaders;
     let value;
-    for (let start = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x7f) << 8), end; start < joined.length; start = end + 1) {
+    for (let start = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x3f) << 8), end; start < joined.length; start = end + 1) {
         const middle = joined.indexOf('\0', start);
         end = joined.indexOf('\0', middle + 1);
         if (end === -1) end = joined.length;
@@ -646,6 +668,14 @@ function fieldOf(req, name) {
         value = value === undefined ? item : value + ', ' + item;
     }
     return value;
+}
+
+/* The headers of a request that has no list of them yet, made by the addon of the string of keepHeaders. Undefined for the
+ * few whose names need a look (one that comes twice), and on Bun */
+function keptHeaders(req) {
+    if (isBun || req._lowerHeaders !== null) return undefined;
+    keepHeaders(req);
+    return getHeadersObject(req._joinedHeaders);
 }
 
 /* The same with the keys as they came */
@@ -706,8 +736,9 @@ Object.defineProperties(IncomingMessage.prototype, {
         enumerable: true,
         get() {
             if (this._headers == null) {
-                /* as in Node, of rawHeaders if that was handed out, which may have been changed */
-                this._headers = this._rawHeaders === null ? headersOf(lowerHeaders(this), false) : headersOf(this._rawHeaders, true);
+                /* as in Node, of rawHeaders if that was handed out before, which may have been changed */
+                this._headers = this._rawHeaders === null || this._headersSkipped ? keptHeaders(this) ?? headersOf(lowerHeaders(this), false)
+                    : headersOf(this._rawHeaders, true);
             }
             return this._headers;
         },
@@ -1249,12 +1280,209 @@ function onBody(req, chunk, isLast, trailers) {
 }
 
 /* A request whose headers say it has a body */
-function hasBody(rawHeaders) {
+function hasBody(req) {
+    if (req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & WITH_BODY) === 0) return false;
+    const rawHeaders = lowerHeaders(req);
     for (let i = 0; i < rawHeaders.length; i += 2) {
         const key = rawHeaders[i];
         if ((key === 'content-length' && rawHeaders[i + 1] !== '0') || key === 'transfer-encoding') return true;
     }
     return false;
+}
+
+/* ---- the header fields of a response ---- */
+
+/* The names the layer looks for among them, a bit for each in _fieldNames, and one for a name that is an index of an
+ * array: an object lists such a property first, and so Node writes the field */
+const CONTENT_LENGTH = 1;
+const TRANSFER_ENCODING = 2;
+const TRAILER = 4;
+const CONNECTION = 8;
+const KEEP_ALIVE = 16;
+const DATE = 32;
+const INDEX = 64;
+/* not a name: two of the fields are still in _tag, see respondTagged() */
+const TAGGED = 128;
+const NAME_BITS = new Map([['content-length', CONTENT_LENGTH], ['transfer-encoding', TRANSFER_ENCODING], ['trailer', TRAILER],
+    ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE]]);
+const isIndex = (key) => String(key >>> 0) === key && key !== '4294967295';
+
+/* As the name of a property, which V8 keeps once and in one piece: two of them are compared by their address */
+const asKey = (text) => Object.keys({ [text]: 0 })[0];
+
+/* A name, its key, how its line begins in a head, and the last text that was valid for it */
+class HeaderName {
+    constructor(name) {
+        this.name = name;
+        this.key = asKey(name.toLowerCase());
+        this.start = asKey(`${name}: `);
+        this.bit = NAME_BITS.get(this.key) ?? (isIndex(this.key) ? INDEX : 0);
+        this.value = null;
+    }
+}
+
+/* The names known to be valid: an application sets the same few on every response, which then are neither checked nor
+ * lower-cased again. Bounded, for an application that makes up names */
+const NAMES = new Map();
+const NAMES_MAX = 256;
+
+/* What is known of any name, for a lookup: a valid one is kept, since the same few are asked for on every request, set
+ * or not (res.send() asks for ETag and Transfer-Encoding, finalhandler removes Content-Encoding, req.get() the fields
+ * of a request) */
+function nameOf(name) {
+    let known = NAMES.get(name);
+    if (known === undefined) {
+        known = new HeaderName(name);
+        if (NAMES.size < NAMES_MAX && TOKEN.test(name)) NAMES.set(name, known);
+    }
+    return known;
+}
+
+/* The same of a name to set, which throws if it is not valid */
+function validName(name) {
+    const known = NAMES.get(name);
+    if (known !== undefined) return known;
+    validateHeaderName(name);
+    return nameOf(name);
+}
+
+const keyOf = (name) => nameOf(name).key;
+
+/* The value of a field in a list when each response has its own, and that of a step which took a field away */
+const OWN = Symbol('own');
+const REMOVED = Symbol('removed');
+
+/* The fields of a response, a list from the last one set to the first, behind which is an empty one. A list never changes:
+ * each response begins with the empty one of its application, and a field that is set or removed makes another list. As
+ * nearly all responses set the same fields in the same order, each list keeps the last step from it: a response that takes
+ * that step again has compared two strings where there were a check of the value and two stores, and in the end the lines
+ * of the head are there already. A value that is another one than the response before had (a date, the id of a request), or
+ * is no text (the cookies), is not in the list but in _ownValues of the response: so the steps behind it are the same */
+class Fields {
+    constructor(before = null, known = null, value, slot = 0) {
+        this.before = before;
+        this.known = known;
+        this.value = value;
+        /* where in _ownValues the value is when it is OWN, and how many places the fields up to this one take there */
+        this.slot = slot;
+        this.slots = 0;
+        /* the list that ends with the last field that is OWN, and the lines of those behind it in a head whose body uWS
+         * frames: without Content-Length and Transfer-Encoding */
+        this.own = null;
+        this.lines = '';
+        this.uses = 0;
+        this.stepName = undefined;
+        this.stepValue = REMOVED;
+        this.step = null;
+        if (before === null) return;
+        if (value === OWN) {
+            this.slots = Math.max(before.slots, slot + 1);
+            this.own = this;
+        } else {
+            this.slots = before.slots;
+            this.own = before.own;
+            this.lines = known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING) ? before.lines : before.lines + linesOf(known, value);
+        }
+    }
+}
+
+/* A field in a head: a line, or one for each value of a list */
+function linesOf(known, value) {
+    if (!Array.isArray(value)) return `${known.start}${value}\r\n`;
+    let lines = '';
+    for (let i = 0; i < value.length; i++) lines += `${known.start}${value[i]}\r\n`;
+    return lines;
+}
+
+/* The list that ends with the field of a key, null when there is none */
+function fieldOf(fields, key) {
+    for (let at = fields; at.before !== null; at = at.before) if (at.known.key === key) return at;
+    return null;
+}
+
+const valueIn = (res, field) => (field.value === OWN ? res._ownValues[field.slot] : field.value);
+
+/* The list with what follows `at` behind another list */
+function moveOnto(fields, at, onto) {
+    const following = [];
+    for (let each = fields; each !== at; each = each.before) following.push(each);
+    let list = onto;
+    while (following.length !== 0) {
+        const { known, value, slot } = following.pop();
+        list = new Fields(list, known, value, slot);
+    }
+    return list;
+}
+
+/* The response to set a field of: the one that had the first. An object made of a response (Object.create(res)) that has one
+ * shares its fields, and has its own if it is the first, as with node:http */
+const ownerOf = (res) => res._owner ??= res;
+
+/* A field takes the place of the one of its key, else it goes behind the others */
+function setField(response, known, value) {
+    const res = ownerOf(response);
+    const fields = res._fields;
+    if (fields.stepName !== known.name || (fields.stepValue !== OWN && fields.stepValue !== value)) {
+        const at = fieldOf(fields, known.key);
+        if (at !== null && at.known === known && (at.value === OWN || at.value === value)) {
+            if (at.value === OWN) res._ownValues[at.slot] = value;
+            return;
+        }
+        const isOwn = typeof value !== 'string' || (fields.stepName === known.name && fields.stepValue !== REMOVED);
+        const field = new Fields(at === null ? fields : at.before, known, isOwn ? OWN : value, fields.slots);
+        keepStep(fields, known.name, field.value, at === null ? field : moveOnto(fields, at, field));
+    }
+    if (fields.stepValue === OWN) {
+        if (fields.slots === 0) res._ownValues = [value];
+        else res._ownValues[fields.slots] = value;
+    }
+    res._fields = fields.step;
+    res._fieldNames |= known.bit;
+}
+
+function removeField(response, known) {
+    const fields = response._fields;
+    if (fields.stepName !== known.name || fields.stepValue !== REMOVED) {
+        const at = fieldOf(fields, known.key);
+        if (at === null) return;
+        keepStep(fields, known.name, REMOVED, moveOnto(fields, at, at.before));
+    }
+    const res = ownerOf(response);
+    res._fields = fields.step;
+    /* there may be another index */
+    res._fieldNames &= ~known.bit | INDEX;
+}
+
+function keepStep(fields, name, value, list) {
+    fields.stepName = name;
+    fields.stepValue = value;
+    fields.step = list;
+}
+
+/* The fields of a response in the order they go out, as lists that end with each */
+function listed(res) {
+    const list = [];
+    for (let at = fieldsOf(res); at.before !== null; at = at.before) list.push(at);
+    list.reverse();
+    return res._fieldNames & INDEX ? Object.values(Object.fromEntries(list.map((field) => [field.known.key, field]))) : list;
+}
+
+/* The fields of a response, with the two that uWS made as it sent the body, see respondTagged() */
+function fieldsOf(res) {
+    if (res._fieldNames & TAGGED) {
+        const owner = ownerOf(res);
+        const tag = owner._tag;
+        owner._fieldNames &= ~TAGGED;
+        /* the length of the body is in front in the tag, in hexadecimal */
+        setField(res, nameOf('Content-Length'), String(parseInt(tag.slice(tag.indexOf('"') + 1), 16)));
+        setField(res, nameOf('ETag'), tag);
+    }
+    return res._fields;
+}
+
+function valueOf(res, key) {
+    const field = fieldOf(fieldsOf(res), key);
+    return field === null ? undefined : valueIn(res, field);
 }
 
 /* ---- the response ---- */
@@ -1286,31 +1514,47 @@ function statusLine(res) {
  * sendDate is off; its Connection goes instead of uWS's Connection and Keep-Alive, and its Keep-Alive instead of
  * the latter. One string crosses to the addon faster than an array of names and values */
 function headerLines(res, uws, framed) {
-    const headers = res._headers;
+    const names = res._fieldNames;
+    if (!res.sendDate || names & DATE) uws.omitDate();
+    const apart = framed ? CONNECTION | KEEP_ALIVE | INDEX : CONNECTION | KEEP_ALIVE | INDEX | CONTENT_LENGTH | TRANSFER_ENCODING;
+    if (!(names & apart)) return keptLines(res);
     let lines = '';
-    if (headers !== null) {
-        const names = res._headerNames;
-        for (const key in headers) {
-            if (framed && (key === 'content-length' || key === 'transfer-encoding')) continue;
-            if (key === 'connection' || key === 'keep-alive') lines += ownConnection(res, uws, key);
-            const value = headers[key];
-            const name = names[key];
-            if (Array.isArray(value)) {
-                for (let i = 0; i < value.length; i++) lines += name + ': ' + String(value[i]) + '\r\n';
-            } else {
-                lines += name + ': ' + (typeof value === 'string' ? value : String(value)) + '\r\n';
-            }
-        }
+    for (const field of listed(res)) {
+        const { known } = field;
+        if (framed && known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING)) continue;
+        if (known.bit & (CONNECTION | KEEP_ALIVE)) lines += ownConnection(res, uws, known.bit);
+        lines += linesOf(known, valueIn(res, field));
     }
-    if (!res.sendDate || (headers !== null && headers.date !== undefined)) uws.omitDate();
     return lines;
+}
+
+/* The same when none of them is told to uWS apart: its lists have the lines already, but for those of its own values */
+function keptLines(res) {
+    let fields = res._fields;
+    let lines = inOnePiece(fields);
+    while (fields.own !== null) {
+        const { own } = fields;
+        fields = own.before;
+        if (!(own.known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING))) lines = linesOf(own.known, valueIn(res, own)) + lines;
+        lines = inOnePiece(fields) + lines;
+    }
+    return lines;
+}
+
+/* The lines of a list that responses come to again and again are made one string, which V8 would put together from the
+ * parts each time */
+const KEPT_USES = 8;
+
+function inOnePiece(fields) {
+    if (fields.uses < KEPT_USES && ++fields.uses === KEPT_USES) fields.lines = Buffer.from(fields.lines, 'latin1').toString('latin1');
+    return fields.lines;
 }
 
 /* The application's Connection goes instead of uWS's Connection and Keep-Alive, its Keep-Alive instead of the latter
  * alone: then the former is the line this returns */
-function ownConnection(res, uws, key) {
+function ownConnection(res, uws, bit) {
     uws.omitKeepAlive();
-    return key === 'keep-alive' && res._headers.connection === undefined && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
+    return bit === KEEP_ALIVE && !(res._fieldNames & CONNECTION) && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
 }
 
 /* The head of a body that follows in parts, or chunked. When the response closes the connection uWS
@@ -1334,21 +1578,16 @@ const utf8 = (text) => (Buffer.byteLength(text, 'utf8') !== text.length ? Buffer
 /* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or none of its
  * lengths and no length known when the head was stored (when not stored by end()), or trailers announced */
 function nodeChunked(res, lengthKnown) {
-    const headers = res._headers;
-    if (headers !== null) {
-        const te = headers['transfer-encoding'];
-        if (te !== undefined) return CHUNKED.test(te);
-        if (headers['content-length'] !== undefined) return false;
-        if (headers.trailer !== undefined) return true;
-    }
-    return !lengthKnown;
+    const names = res._fieldNames;
+    if (names & TRANSFER_ENCODING) return CHUNKED.test(valueOf(res, 'transfer-encoding'));
+    if (names & CONTENT_LENGTH) return false;
+    return !lengthKnown || (names & TRAILER) !== 0;
 }
 
 /* Whether a body that end() gives whole goes in chunks, not with its length: the application said so, or it has
  * trailers, which Node sends behind chunks alone */
 function endsChunked(res) {
-    const headers = res._headers;
-    return (headers !== null && (headers['transfer-encoding'] !== undefined || headers.trailer !== undefined))
+    return (res._fieldNames & (TRANSFER_ENCODING | TRAILER)) !== 0
         || (res._trailer !== '' && nodeChunked(res, res._endChunk !== undefined));
 }
 
@@ -1357,13 +1596,13 @@ function checkTrailer(res) {
     const ancient = res.req !== undefined && isAncient(res.req);
     const code = res.statusCode;
     if (code !== 204 && code !== 304 && nodeChunked(res, false)
-        && (res._headers['transfer-encoding'] !== undefined || (res._hasBody() && !ancient))) return;
+        && (res._fieldNames & TRANSFER_ENCODING || (res._hasBody() && !ancient))) return;
     throw nodeError(Error, 'ERR_HTTP_TRAILER_INVALID', 'Trailers are invalid with this transfer encoding');
 }
 
 /* Node's tests of the values of Connection and Transfer-Encoding */
 const CONNECTION_CLOSE = /(?:^|\W)close(?:$|\W)/i;
-const KEEP_ALIVE = /(?:^|\W)keep-alive(?:$|\W)/i;
+const CONNECTION_KEPT = /(?:^|\W)keep-alive(?:$|\W)/i;
 const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
 
 /* Whether the connection closes after the response, as Node decides it: the application said close in
@@ -1372,16 +1611,15 @@ const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
  * too but says so only when told: the layer tells it where it has read the request's headers already, as
  * reading them costs where nothing else does (res.write()) */
 function closesConnection(res) {
-    const headers = res._headers;
-    const connection = headers === null ? undefined : headers.connection;
-    if (connection !== undefined) return CONNECTION_CLOSE.test(connection);
+    const names = res._fieldNames;
+    if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection'));
     if (isBun && res.req !== undefined && res.req._headers != null) {
         const asked = res.req._headers.connection;
         if (asked !== undefined && CONNECTION_CLOSE.test(asked)) return true;
     }
-    if (headers === null) return false;
+    if (!(names & TRANSFER_ENCODING)) return false;
     const code = res.statusCode;
-    return (code === 204 || code === 304) && headers['transfer-encoding'] !== undefined && CHUNKED.test(headers['transfer-encoding']);
+    return (code === 204 || code === 304) && CHUNKED.test(valueOf(res, 'transfer-encoding'));
 }
 
 /* The same with what the request asks for. To HTTP/1.0 Node keeps the connection only when it was asked to and the
@@ -1390,7 +1628,7 @@ function closesAsAsked(res) {
     if (closesConnection(res)) return true;
     if (res.req === undefined) return false;
     const asked = res.req.headers.connection;
-    if (isAncient(res.req)) return asked === undefined || !KEEP_ALIVE.test(asked) || res._headers === null || res._headers['content-length'] === undefined;
+    if (isAncient(res.req)) return asked === undefined || !CONNECTION_KEPT.test(asked) || !(res._fieldNames & CONTENT_LENGTH);
     return asked !== undefined && CONNECTION_CLOSE.test(asked);
 }
 
@@ -1454,7 +1692,7 @@ const isKept = (chunk) => typeof chunk !== 'string' && chunk?.byteLength >= KEPT
 
 /* The same with a body that isKept(). False when a part of it has to wait */
 function writeKept(res, chunk, encoding) {
-    if (!res._hasBody() || (res._headers !== null && res._headers['transfer-encoding'] !== undefined)) return writeEnd(res, chunk, encoding);
+    if (!res._hasBody() || res._fieldNames & TRANSFER_ENCODING) return writeEnd(res, chunk, encoding);
     writeHead(res, res._uws);
     res._stream = newStream(chunk.byteLength);
     return sendRaw(res, chunk);
@@ -1469,7 +1707,7 @@ function endChunks(res, uws, body) {
 /* A GET that middleware made HEAD: Express's send() ends it without the body, and node:http sends the length
  * it set as set. uWS, which goes by the method that came, would write the length of no body */
 function headLength(res) {
-    return res.req !== undefined && res.req.method === 'HEAD' && res._headers !== null && res._headers['content-length'] !== undefined;
+    return res.req !== undefined && res.req.method === 'HEAD' && (res._fieldNames & CONTENT_LENGTH) !== 0;
 }
 
 /* Status, headers and body in one call to uWS, which corks it. Without a body (undefined) uWS writes
@@ -1504,20 +1742,12 @@ function sendsTagged(res) {
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
         || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
     if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
-    if (res._headers !== null && (res._headers['transfer-encoding'] !== undefined || res._headers.trailer !== undefined)) return false;
+    if (res._fieldNames & (TRANSFER_ENCODING | TRAILER)) return false;
     /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
     if (req === undefined || res._forHead || req.method === 'HEAD') return false;
     /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
     if ((req.method !== 'GET' && req.method !== 'QUERY') || code > 299) return true;
-    /* while uWS has the request and nobody read its headers, they are kept now as release() keeps them, and the
-     * fields are read only where that string says that the name of one begins with "if-": where one of the two is
-     * there (or another field of a conditional request). Not under Bun, which says close where the headers
-     * were read (closesConnection) */
-    const uwsReq = req._uwsReq;
-    if (!isBun && uwsReq !== null && req._headers === null && req._rawHeaders === null && req._lowerHeaders === null) {
-        if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
-        if (req._joinedHeaders.charCodeAt(1) < 0x80) return true;
-    }
+    if (hasNo(req, CONDITIONAL)) return true;
     const headers = req.headers;
     return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
 }
@@ -1538,28 +1768,23 @@ function endTagged(res, chunk, encoding, weak, fast) {
     return true;
 }
 
-/* The tag is the last of the fields, as res.set() would have put it */
+/* The tag is the last of the fields, as res.set() would have put it, behind the length: fieldsOf() puts them there for who asks */
 function respondTagged(res, uws, body) {
     const weak = tagging !== STRONG_TAG;
     const fast = tagging === FAST_TAG;
+    const owner = ownerOf(res);
     tagging = NOT_TAGGING;
-    const tag = res._utf8Head === true
+    owner._tag = res._utf8Head === true
         ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast)
         : uws.respondWithETag(statusLine(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast);
-    /* the tag has the length of the body in front, in hexadecimal */
-    res._headers['content-length'] = String(parseInt(tag.slice(weak ? 3 : 1), 16));
-    res._headerNames['content-length'] = 'Content-Length';
-    res._headers.etag = tag;
-    res._headerNames.etag = 'ETag';
+    owner._fieldNames |= CONTENT_LENGTH | TAGGED;
 }
 
 /* The length of the body as the application declared it, -1 for none. A Transfer-Encoding from the
  * application makes the body chunked, as uWS sends a body of unknown length */
 function streamLength(res) {
-    const headers = res._headers;
-    if (headers === null || headers['transfer-encoding'] !== undefined) return -1;
-    const value = headers['content-length'];
-    if (value === undefined) return -1;
+    if ((res._fieldNames & (CONTENT_LENGTH | TRANSFER_ENCODING)) !== CONTENT_LENGTH) return -1;
+    const value = valueOf(res, 'content-length');
     const length = Number(Array.isArray(value) ? value[0] : value);
     return Number.isSafeInteger(length) && length >= 0 ? length : -1;
 }
@@ -1672,6 +1897,7 @@ function onWritable(res) {
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
 function responseType(proto) {
+    const noFields = new Fields();
     function Response(uws, server, forHead) {
         this._events = undefined;
         this._eventsCount = 0;
@@ -1685,8 +1911,12 @@ function responseType(proto) {
         this._server = server;
         /* no body for a HEAD request: node:http decides when the request comes in, req.method may change */
         this._forHead = forHead;
-        this._headers = null;
-        this._headerNames = null;
+        this._owner = null;
+        this._fields = noFields;
+        this._fieldNames = 0;
+        this._ownValues = null;
+        /* the ETag that uWS made of the body, until it is one of them */
+        this._tag = null;
         this._headerSent = false;
         this._ended = false;
         this._finished = false;
@@ -1731,6 +1961,7 @@ function requestType(proto) {
         this._ancient = false;
         this._response = res;
         this._headers = null;
+        this._headersSkipped = false;
         /* the list of uWS, see readHeaders */
         this._lowerHeaders = null;
         /* the headers kept when nobody read them in the handler, see keepHeaders */
@@ -1753,103 +1984,69 @@ ServerResponse.prototype._hasBody = function _hasBody() {
     return !this._forHead;
 };
 
-/* Header names known to be valid, and their keys: an application sets the same few names on every
- * response, which then are neither checked nor lower-cased again. Bounded, for an application that
- * makes up names */
-const HEADER_KEYS = new Map();
-const HEADER_KEYS_MAX = 256;
-
-function headerKey(name) {
-    let key = HEADER_KEYS.get(name);
-    if (key === undefined) {
-        validateHeaderName(name);
-        key = name.toLowerCase();
-        if (HEADER_KEYS.size < HEADER_KEYS_MAX) HEADER_KEYS.set(name, key);
-    }
-    return key;
-}
-
-/* The key of any name, for a lookup: a valid one is kept, as headerKey() keeps it, since the same few are asked for
- * on every request, set or not (res.send() asks for ETag and Transfer-Encoding, finalhandler removes
- * Content-Encoding, req.get() the fields of a request) */
-function keyOf(name) {
-    let key = HEADER_KEYS.get(name);
-    if (key === undefined) {
-        key = name.toLowerCase();
-        if (HEADER_KEYS.size < HEADER_KEYS_MAX && TOKEN.test(name)) HEADER_KEYS.set(name, key);
-    }
-    return key;
-}
-
-/* _headers ({ key: value }) and _headerNames ({ key: name }) of a response. What Object.create(null) makes is a
- * hash table in V8, slower to fill, read and list; objects of a constructor are not, and with a prototype that
- * has nothing on it, nothing is inherited either */
-function Fields() {}
-Fields.prototype = Object.create(null);
-
 ServerResponse.prototype.setHeader = function setHeader(name, value) {
     if (this._headerSent) throw headersSentError('set');
-    const key = headerKey(name);
-    validateHeaderValue(name, value);
-    if (this._headers === null) {
-        this._headers = new Fields();
-        this._headerNames = new Fields();
+    const fields = this._fields;
+    if (name === fields.stepName && value === fields.stepValue) {
+        const res = ownerOf(this);
+        res._fields = fields.step;
+        res._fieldNames |= fields.step.known.bit;
+    } else {
+        const known = validName(name);
+        if (known.value !== value) {
+            validateHeaderValue(name, value);
+            if (typeof value === 'string') known.value = value;
+        }
+        setField(this, known, value);
     }
-    this._headers[key] = value;
-    this._headerNames[key] = name;
     return this;
 };
 
 ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     if (this._headerSent) throw headersSentError('append');
-    const key = headerKey(name);
+    const { key } = validName(name);
     validateHeaderValue(name, value);
-    const previous = this._headers === null ? undefined : this._headers[key];
-    if (previous === undefined) return this.setHeader(name, value);
-    const list = Array.isArray(previous) ? previous : [previous];
-    this._headers[key] = list.concat(value);
+    const field = fieldOf(this._fields, key);
+    if (field === null) return this.setHeader(name, value);
+    const previous = valueIn(this, field);
+    setField(this, field.known, (Array.isArray(previous) ? previous : [previous]).concat(value));
     return this;
 };
 
-ServerResponse.prototype.getHeader = function getHeader(name) {
+function validateLookup(name) {
     if (typeof name !== 'string') {
         throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
     }
-    return this._headers === null ? undefined : this._headers[keyOf(name)];
+}
+
+ServerResponse.prototype.getHeader = function getHeader(name) {
+    validateLookup(name);
+    return valueOf(this, keyOf(name));
 };
 
 ServerResponse.prototype.hasHeader = function hasHeader(name) {
-    if (typeof name !== 'string') {
-        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
-    }
-    return this._headers !== null && this._headers[keyOf(name)] !== undefined;
+    validateLookup(name);
+    return valueOf(this, keyOf(name)) !== undefined;
 };
 
 ServerResponse.prototype.removeHeader = function removeHeader(name) {
-    if (typeof name !== 'string') {
-        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
-    }
+    validateLookup(name);
     if (this._headerSent) throw headersSentError('remove');
-    if (this._headers === null) return;
-    const key = keyOf(name);
-    /* delete makes a hash table of an object it takes a field off, and is slow on one that has not that field */
-    if (!(key in this._headers)) return;
-    delete this._headers[key];
-    delete this._headerNames[key];
+    removeField(this, nameOf(name));
 };
 
 ServerResponse.prototype.getHeaders = function getHeaders() {
     const copy = Object.create(null);
-    if (this._headers !== null) Object.assign(copy, this._headers);
+    for (const field of listed(this)) copy[field.known.key] = valueIn(this, field);
     return copy;
 };
 
 ServerResponse.prototype.getHeaderNames = function getHeaderNames() {
-    return this._headers === null ? [] : Object.keys(this._headers);
+    return listed(this).map((field) => field.known.key);
 };
 
 ServerResponse.prototype.getRawHeaderNames = function getRawHeaderNames() {
-    return this._headerNames === null ? [] : Object.values(this._headerNames);
+    return listed(this).map((field) => field.known.name);
 };
 
 /* Node's setHeader asks this before it checks a value: strictly, as uWS does */
@@ -1868,41 +2065,33 @@ class OutHeader {
     }
 
     get 0() {
-        return this.res._headerNames[this.key];
+        return fieldOf(this.res._fields, this.key).known.name;
     }
 
     get 1() {
-        return this.res._headers[this.key];
+        return valueOf(this.res, this.key);
     }
 
     set 1(value) {
-        this.res._headers[this.key] = value;
+        setField(this.res, fieldOf(this.res._fields, this.key).known, value);
     }
 }
 
 /* The handler of the view; its target is the response */
 const outHeaders = {
     get(res, key) {
-        return res._headers !== null && typeof key === 'string' && res._headers[key] !== undefined ? new OutHeader(res, key) : undefined;
+        return typeof key === 'string' && fieldOf(fieldsOf(res), key) !== null ? new OutHeader(res, key) : undefined;
     },
     set(res, key, entry) {
-        if (res._headers === null) {
-            res._headers = new Fields();
-            res._headerNames = new Fields();
-        }
-        res._headers[key] = entry[1];
-        res._headerNames[key] = entry[0];
+        setField(res, nameOf(entry[0]), entry[1]);
         return true;
     },
     deleteProperty(res, key) {
-        if (res._headers !== null) {
-            delete res._headers[key];
-            delete res._headerNames[key];
-        }
+        removeField(res, nameOf(key));
         return true;
     },
     ownKeys(res) {
-        return res._headers === null ? [] : Object.keys(res._headers);
+        return res.getHeaderNames();
     },
     getOwnPropertyDescriptor(res, key) {
         const value = outHeaders.get(res, key);
@@ -1940,6 +2129,10 @@ function linkNodeHttp() {
         get() {
             return new Proxy(this, outHeaders);
         },
+        /* res._headers = null does this on Node 22 */
+        set() {
+            for (const name of this.getHeaderNames()) removeField(this, nameOf(name));
+        },
     });
 }
 
@@ -1949,10 +2142,11 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
     if (code < 100 || code > 999) {
         throw nodeError(RangeError, 'ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${statusCode}`);
     }
+    const standard = statuses.message[code];
     if (typeof reason === 'string') {
         this.statusMessage = reason;
     } else {
-        this.statusMessage ||= statuses.message[code] || 'unknown';
+        this.statusMessage ||= standard || 'unknown';
         headers ??= reason;
     }
     this.statusCode = code;
@@ -1965,10 +2159,10 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
     } else if (headers) {
         for (const key of Object.keys(headers)) if (key) this.setHeader(key, headers[key]);
     }
-    if (INVALID_HEADER_CHAR.test(this.statusMessage)) {
+    if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
         throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
     }
-    if (this._headers !== null && this._headers.trailer !== undefined) checkTrailer(this);
+    if (this._fieldNames & TRAILER) checkTrailer(this);
     this._headerSent = true;
     return this;
 };
@@ -2408,9 +2602,10 @@ for (const name of ['_send', '_writeRaw', '_storeHeader', '_flush', '_flushOutpu
 ServerResponse.prototype.writable = true;
 ServerResponse.prototype.useChunkedEncodingByDefault = true;
 ServerResponse.prototype.strictContentLength = false;
-/* set on each response: in front of the accessors of Node 22 and Bun, which the constructor would call */
-ServerResponse.prototype._headers = null;
-ServerResponse.prototype._headerNames = null;
+/* set on each response; here for an object made of express.response alone */
+ServerResponse.prototype._owner = null;
+ServerResponse.prototype._fields = new Fields();
+ServerResponse.prototype._fieldNames = 0;
 /* where Node's addTrailers() puts the lines it makes */
 ServerResponse.prototype._trailer = '';
 
@@ -2420,23 +2615,19 @@ ServerResponse.prototype._trailer = '';
  * HTTP/1.0 Node frames nothing */
 function renderHead(res) {
     let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
-    const headers = res._headers;
-    for (const key in headers) {
-        const name = res._headerNames[key];
-        for (const value of [].concat(headers[key])) head += `${name}: ${value}\r\n`;
-    }
-    const has = (key) => headers !== null && headers[key] !== undefined;
-    if (res.sendDate && !has('date')) head += `Date: ${new Date().toUTCString()}\r\n`;
-    if (!has('connection')) {
+    for (const field of listed(res)) head += linesOf(field.known, valueIn(res, field));
+    const names = res._fieldNames;
+    if (res.sendDate && !(names & DATE)) head += `Date: ${new Date().toUTCString()}\r\n`;
+    if (!(names & CONNECTION)) {
         const close = closesAsAsked(res);
         head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\n';
-        const value = close || has('keep-alive') || res._server === null ? '' : keepAlive(res._server);
+        const value = close || names & KEEP_ALIVE || res._server === null ? '' : keepAlive(res._server);
         if (value !== '') head += `Keep-Alive: ${value}\r\n`;
     }
     const ancient = res.req !== undefined && isAncient(res.req);
-    if (!ancient && !has('content-length') && !has('transfer-encoding') && res._hasBody()) {
+    if (!ancient && !(names & (CONTENT_LENGTH | TRANSFER_ENCODING)) && res._hasBody()) {
         const chunk = res._endChunk;
-        if (chunk === undefined || has('trailer')) head += 'Transfer-Encoding: chunked\r\n';
+        if (chunk === undefined || names & TRAILER) head += 'Transfer-Encoding: chunked\r\n';
         else head += `Content-Length: ${typeof chunk === 'number' ? chunk : typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length}\r\n`;
     }
     return head + '\r\n';
@@ -2507,8 +2698,8 @@ function attachLate(req, res, uwsReq) {
         return;
     }
     req._ancient = uwsReq.isAncient();
+    keepHeaders(req);
     req._uwsReq = null;
-    if (req._lowerHeaders === null) readHeaders(req, uwsReq);
     if (res._uwsDone) return;
     const uws = res._uws;
     if (closedDuring === res && uws.getConnection() === undefined) {
@@ -2523,7 +2714,7 @@ function attachLate(req, res, uwsReq) {
         if (res._socket === null || res._socket._error === undefined) aborted(res);
     });
     if (!req.complete) {
-        if (hasBody(req._lowerHeaders)) {
+        if (hasBody(req)) {
             receive(req, uwsReq);
         } else {
             req.complete = true;
@@ -2533,16 +2724,12 @@ function attachLate(req, res, uwsReq) {
 }
 
 /* Called when the uWS handler returns with the response sent, which it is if it ended there. uWS has the
- * request until then only: headers nobody read yet are read now, for a listener of 'finish' (a logger) or a
- * timer that asks later. With a listener of the response they are read as a list, which it reads soon and
- * which is the quicker to read; else they are kept as one string, the quicker to keep */
+ * request until then only: headers nobody read yet are kept now, for a listener of 'finish' (a logger) or a
+ * timer that asks later */
 function release(req) {
     const uwsReq = req._uwsReq;
     req._ancient = uwsReq.isAncient();
-    if (req._lowerHeaders === null) {
-        if (req._response._events !== undefined) readHeaders(req, uwsReq);
-        else if (req._joinedHeaders === null) keepHeaders(req, uwsReq);
-    }
+    keepHeaders(req);
     req._uwsReq = null;
     const res = deferred;
     deferred = null;
@@ -2594,6 +2781,10 @@ module.exports = {
     IncomingMessage,
     ServerResponse,
     keyOf,
+    CONDITIONAL,
+    WITH_BODY,
+    skipHeaders,
+    hasNo,
     requestType,
     responseType,
     attachLate,
@@ -2608,6 +2799,6 @@ module.exports = {
     noteClose,
     linkNodeHttp,
     endTagged,
-    fieldOf,
+    requestField,
     plain,
 };

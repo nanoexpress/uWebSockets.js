@@ -9,6 +9,7 @@ const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');
 const parseUrl = require('./lib/parseurl');
 const statuses = require('./lib/statuses');
+const { hasNo, WITH_BODY } = require('./http');
 
 function htmlDocument(message) {
     const body = escapeHtml(message).replaceAll('\n', '<br>').replaceAll('  ', ' &nbsp;');
@@ -32,6 +33,7 @@ function resourceName(req) {
 
 /* Whether a request has a body, as RFC 9112 6.3 says: a Transfer-Encoding, or a Content-Length but 0 */
 function hasBody(req) {
+    if (hasNo(req, WITH_BODY)) return false;
     const headers = req.headers;
     const length = headers['content-length'];
     return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');

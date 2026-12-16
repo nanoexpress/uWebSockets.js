@@ -86,7 +86,7 @@ function withoutAddon(cause, libc) {
 	};
 	for (const name of ['App', 'SSLApp', 'H3App', 'us_listen_socket_close', 'us_socket_local_port', 'getString', 'setString', 'getInteger',
 		'setInteger', 'incInteger', 'getIntegerKeys', 'getStringKeys', 'deleteString', 'deleteInteger', 'deleteStringCollection',
-		'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout', 'arm', '_cfg', 'us_listen_socket_ref', 'us_listen_socket_unref']) {
+		'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout', 'arm', '_cfg', 'us_listen_socket_ref', 'us_listen_socket_unref', 'getHeadersObject']) {
 		api[name] = unavailable;
 	}
 	return api;

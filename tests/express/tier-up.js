@@ -37,6 +37,7 @@ const SECRET = 'tier-up';
 const json = (value) => (req, res) => res.json(value(req, res));
 const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
 const browser = { Accept: 'text/html,application/json;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.5', 'Accept-Encoding': 'gzip, deflate, br', 'Accept-Charset': 'utf-8' };
+const FIELDS = Array.from({ length: 13 }, (unused, i) => `X-Field-${i}`);
 const USER = { type: 'object', properties: { name: { type: 'string' }, age: { type: 'integer', minimum: 0 } }, required: ['name'] };
 
 /* name, request, and the application that answers it (express, app, the folder of files) */
@@ -107,6 +108,35 @@ const CASES = [
     ['an optional segment', { path: '/opt' }, (e, app) => app.get('/opt{/:x}', json((req) => req.params))],
     /* as on-finished does it: listeners on the socket for as long as the request takes */
     ['morgan', { path: '/' }, (e, app) => app.use(require('morgan')('tiny', { stream: { write() {} } })).get('/', (req, res) => res.type('text').send('Hello, world'))],
+    /* what middleware in front of a route does to a request and its response */
+    ['thirteen fields set and one removed, as helmet() does it', { path: '/' },
+        (e, app) => app.use((req, res, next) => { for (let i = 0; i < 13; i++) res.setHeader(FIELDS[i], 'the same on each response'); res.removeHeader('X-Powered-By'); next(); }).get('/', json(() => 1))],
+    ['a field of another value on each response in front of them', { path: '/' }, (e, app) => {
+        let n = 0;
+        app.use((req, res, next) => { res.setHeader('X-Request-Id', `request-${n++}`); for (let i = 0; i < 13; i++) res.setHeader(FIELDS[i], 'the same on each response'); next(); }).get('/', json(() => 1));
+    }],
+    ['three cookies set', { path: '/' }, (e, app) => app.get('/', (req, res) => res.cookie('a', '1').cookie('b', '2').cookie('c', '3').json(1))],
+    ['listeners of "finish" and "close" that read the headers', { path: '/', headers: browser }, (e, app) => {
+        const seen = [];
+        app.use((req, res, next) => {
+            res.on('finish', () => { seen[0] = `${req.headers.accept} ${res.getHeader('content-length')}`; }).on('close', () => { seen[1] = res.getHeaderNames().length; });
+            next();
+        }).get('/', json(() => 1));
+    }],
+    ['res.end() and res.writeHead() replaced', { path: '/' }, (e, app) => app.use((req, res, next) => {
+        const { end, writeHead } = res;
+        const replacedEnd = function (...args) { return end.apply(this, args); };
+        const replacedWriteHead = function (...args) { return writeHead.apply(this, args); };
+        res.end = replacedEnd;
+        res.writeHead = replacedWriteHead;
+        next();
+    }).get('/', json(() => 1))],
+    ['one field of req.headers', { path: '/', headers: browser }, (e, app) => app.get('/', json((req) => req.headers.accept))],
+    ['req.headers of a request with a field that comes twice', { path: '/', headers: { 'X-Forwarded-For': ['203.0.113.7', '198.51.100.2'], ...browser } }, (e, app) => app.get('/', json((req) => req.headers['x-forwarded-for']))],
+    ['req.ip', { path: '/', headers: browser }, (e, app) => app.get('/', json((req) => req.ip))],
+    ['express.json() and express.urlencoded() in front of a GET', { path: '/', headers: browser }, (e, app) => app.use(e.json()).use(e.urlencoded({ extended: false })).get('/', json((req) => req.body ?? null))],
+    ['req.headers, and an answer once the handler has returned', { path: '/', headers: browser }, (e, app) => app.get('/', (req, res) => { const { accept } = req.headers; setImmediate(() => res.json(accept)); })],
+    ['an answer once the handler has returned, to a body that nobody reads', { method: 'POST', path: '/', headers: form, body: 'name=Ada' }, (e, app) => app.post('/', (req, res) => { setImmediate(() => res.json(1)); })],
     ['res.addTrailers()', { path: '/' }, (e, app) => app.get('/', (req, res) => { res.setHeader('Trailer', 'X-Sum'); res.write('a body'); res.addTrailers({ 'X-Sum': '6' }); res.end(); })],
     /* a body that is sent from where it is */
     ['res.send() of a Buffer of 128 kB', { path: '/' }, (e, app) => { const body = Buffer.alloc(128 * 1024, 'a'); app.get('/', (req, res) => res.type('text').send(body)); }],

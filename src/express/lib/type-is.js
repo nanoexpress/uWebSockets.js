@@ -4,6 +4,7 @@
 
 const contentType = require('./content-type.js');
 const mime = require('./mime-types.js');
+const { hasNo, WITH_BODY } = require('../http.js');
 
 const TYPE_ONLY = { parameters: false };
 
@@ -77,7 +78,7 @@ function is(value, types) {
     return types && types.length ? firstMatch(val, types, 0) : val;
 }
 
-const hasBody = (req) => req.headers['transfer-encoding'] !== undefined || !isNaN(req.headers['content-length']);
+const hasBody = (req) => !hasNo(req, WITH_BODY) && (req.headers['transfer-encoding'] !== undefined || !isNaN(req.headers['content-length']));
 
 /* null for a request without a body */
 function typeofrequest(req, types) {

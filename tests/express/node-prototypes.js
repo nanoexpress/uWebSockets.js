@@ -73,8 +73,17 @@ const RESPONSE = {
     constructor: LAYER,
     statusCode: OWN,
     statusMessage: OWN,
-    _headers: OWN,
-    _headerNames: OWN,
+    _headers: (req, res) => {
+        res.setHeader('X-Kept', 'k');
+        assert.strictEqual(res._headers['x-kept'], 'k');
+        assert.match(JSON.stringify(res._headers), /"x-kept":"k"/);
+        res._headers = null;
+        assert.deepStrictEqual(res.getHeaderNames(), []);
+    },
+    _headerNames: (req, res) => {
+        res.setHeader('X-Named', 'n');
+        assert.strictEqual(res._headerNames['x-named'], 'X-Named');
+    },
     _ended: OWN,
     _finish: LAYER,
     _implicitHeader: LAYER,

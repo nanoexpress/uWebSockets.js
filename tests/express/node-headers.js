@@ -82,6 +82,17 @@ app.get('/first', (req, res) => {
     res.end('first');
 });
 
+/* an object made of a response that has no header yet: its first is its own, also once the response is sent */
+app.get('/derived', (req, res) => {
+    const derived = Object.create(res);
+    derived.setHeader('X-Derived', 'derived');
+    res.send('sent');
+    check('an object made of a response has the headers it had first', () => {
+        assert.deepStrictEqual(derived.getHeaderNames(), ['x-derived']);
+        assert.deepStrictEqual(res.getHeaderNames(), ['content-type', 'content-length', 'etag']);
+    });
+});
+
 const server = app.listen(0, '127.0.0.1', async () => {
     const { port } = server.address();
     try {
@@ -94,6 +105,8 @@ const server = app.listen(0, '127.0.0.1', async () => {
         });
         const first = await request(port, '/first');
         check('a header set by node:http first is sent', () => assert.strictEqual(first.headers['content-type'], 'text/plain'));
+        const derived = await request(port, '/derived');
+        check('what an object made of the response had first is not sent', () => assert.strictEqual(derived.headers['x-derived'], undefined));
     } finally {
         server.close();
     }

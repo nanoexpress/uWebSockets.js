@@ -6,7 +6,7 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
-const { IncomingMessage, keyOf } = require('./http');
+const { IncomingMessage, keyOf, hasNo, CONDITIONAL } = require('./http');
 
 /* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
 let accepts;
@@ -135,7 +135,8 @@ defineGetter('fresh', function () {
     const status = res.statusCode;
     if (method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') return false;
     if ((status >= 200 && status < 300) || status === 304) {
-        return fresh(this.headers, { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') });
+        const validators = { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') };
+        return !hasNo(this, CONDITIONAL) && fresh(this.headers, validators);
     }
     return false;
 });

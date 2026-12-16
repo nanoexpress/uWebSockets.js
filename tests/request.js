@@ -2,7 +2,8 @@
  * getUrl with getQuery, and onData give, in one call each; header values with bytes from 0x80 up, raw and
  * through the Express layer. Requests are written byte for byte, so that their headers, and where a body
  * ends up in the packets that carry it, are known. And req.getJoinedHeaders(), getHeaders() in one string, and
- * both with the spelling of the keys: getHeadersWithCapitals() and getJoinedHeadersWithCapitals().
+ * both with the spelling of the keys: getHeadersWithCapitals() and getJoinedHeadersWithCapitals(). And
+ * uWS.getHeadersObject(), the object that Node.js makes of them, of what the latter gave.
  * Run with both: node request.js, bun request.js */
 const uWS = require('../dist/index.js');
 const net = require('net');
@@ -313,6 +314,76 @@ async function capitals() {
     check('getJoinedHeadersWithCapitals of a request with no header', none.joinedWithCapitals, '\0\0');
 }
 
+/* What getJoinedHeadersWithCapitals() of every request so far tells of its headers next to their number */
+function joinedBits() {
+    const named = (r, test) => r.headers.some((item, i) => i % 2 === 0 && test(item));
+    const second = (r) => r.joinedWithCapitals.charCodeAt(1);
+    const wrong = (tells) => seen.filter((r) => !tells(r)).length;
+    check(`getJoinedHeadersWithCapitals of ${seen.length} requests: the number of keys`,
+        wrong((r) => r.joinedWithCapitals.charCodeAt(0) + 256 * (second(r) & 0x3f) === r.headers.length / 2), 0);
+    check('getJoinedHeadersWithCapitals of them: whether one begins with if-', wrong((r) => second(r) >= 0x80 === named(r, (key) => key.startsWith('if-'))), 0);
+    const tellsOfBody = (key) => key === 'content-length' || key === 'transfer-encoding';
+    check('getJoinedHeadersWithCapitals of them: whether one tells of a body', wrong((r) => (second(r) & 0x40) !== 0 === named(r, tellsOfBody)), 0);
+    check('some of them have a body', seen.some((r) => named(r, tellsOfBody)) && !seen.every((r) => named(r, tellsOfBody)), true);
+}
+
+/* uWS.getHeadersObject() next to an object made here, of lists of headers made up from a few names, of the headers of all
+ * requests so far, and of strings that no request gave */
+function headersObjects() {
+    const { getHeadersObject } = uWS;
+    const text = (items) => `${String.fromCharCode(items.length / 2 & 0xff, items.length >> 9)}${'\0'.repeat(4 * items.length)}${items.join('\0')}`;
+    const keysOf = (items) => items.filter((item, i) => i % 2 === 0);
+    const isRefused = (key) => /^\d/.test(key) || key === '__proto__' || key === 'set-cookie' || key.length > 47;
+    const refused = (items) => items.length === 0 || items.length > 128 || new Set(keysOf(items)).size !== items.length / 2 || keysOf(items).some(isRefused);
+    const isRight = (object, items) => Object.getPrototypeOf(object) === Object.prototype && JSON.stringify(Object.entries(object).flat()) === JSON.stringify(items);
+
+    const first = ['host', 'localhost', 'x-empty', '', 'constructor', 'c', 'x-high', 'Jos\xc3\xa9 \xff', 'a', 'a'.repeat(5000)];
+    const object = getHeadersObject(text(first));
+    check('getHeadersObject of five headers', object !== undefined && isRight(object, first), true);
+    object.host = 'another';
+    object.added = 'added';
+    delete object.a;
+    check('getHeadersObject once more: an object of its own', isRight(getHeadersObject(text(first)), first), true);
+    const many = Array.from({ length: 64 }, (_, i) => [`k${i}`, `v${i}`]).flat();
+    check('getHeadersObject of 64 headers', isRight(getHeadersObject(text(many)) ?? {}, many), true);
+    check('getHeadersObject of 65 headers', getHeadersObject(text([...many, 'host', 'localhost'])), undefined);
+    check('getHeadersObject of none', getHeadersObject('\0\0'), undefined);
+
+    /* the same numbers on every run */
+    let state = 1;
+    const random = (below) => (state = (state * 48271) % 0x7fffffff) % below;
+    const names = ['host', 'accept', 'cookie', 'user-agent', 'x-request-id', 'constructor', 'k1', 'k2', 'set-cookie', '__proto__', '12', '0a', `x-${'long-'.repeat(10)}`];
+    const values = ['', 'v', '\xff\x80', 'value, of some length; q=0.5', 'l'.repeat(300)];
+    let made = 0, wrong = 0;
+    for (let i = 0; i < 20000; i++) {
+        const items = Array.from({ length: random(7) }, () => [names[random(random(2) ? 8 : names.length)], values[random(values.length)]]).flat();
+        const given = getHeadersObject(text(items));
+        if (given !== undefined) made++;
+        if (given === undefined ? !refused(items) && i < 100 : refused(items) || !isRight(given, items)) wrong++;
+    }
+    check(`getHeadersObject of 20000 lists of headers, an object for ${made}: wrong ones`, wrong, 0);
+    check('getHeadersObject made some of them, and once there was no more room the known ones', made > 1000 && isRight(getHeadersObject(text(first)), first), true);
+
+    let ofRequests = 0;
+    for (const { headers, joinedWithCapitals } of seen) {
+        const given = getHeadersObject(joinedWithCapitals);
+        if (given !== undefined && (refused(headers) || !isRight(given, headers))) ofRequests++;
+    }
+    check(`getHeadersObject of the headers of ${seen.length} requests: wrong ones`, ofRequests, 0);
+
+    /* cut off, with other numbers in front, with more than a byte for a character, or no string: undefined or some object */
+    let strings = 0;
+    const whole = text(first.slice(0, 8));
+    const broken = [...Array.from(whole, (_, i) => whole.slice(0, i)), ...Array.from({ length: 256 * 4 }, (_, i) => String.fromCharCode(i & 0xff, i >> 8) + whole.slice(2)),
+        '', '\x01', '\x01\0', '\xff\xff', '\x01\0\0', '\u0100\0', `${whole}\u0100`, '\0'.repeat(100), `\x05\0${'\0'.repeat(100)}`];
+    for (const string of broken) {
+        const given = getHeadersObject(string);
+        if (given !== undefined && Object.values(given).some((value) => typeof value !== 'string')) strings++;
+    }
+    check(`getHeadersObject of ${broken.length} strings that no request gave: values that are no string`, strings, 0);
+    check('getHeadersObject of what is no string', [undefined, null, 1, {}, [], Symbol('s')].every((value) => getHeadersObject(value) === undefined) && getHeadersObject() === undefined, true);
+}
+
 async function bodies() {
     /* without a body: empty, on Bun too */
     const [get] = await send([head('GET', '/', [['Connection', 'close']])]);
@@ -384,7 +455,13 @@ app.listen(port, async (token) => {
         await highBytes();
         await bodies();
         await joinedHeaders();
-        if (!isBun) await capitals();
+        if (isBun) {
+            check('no getHeadersObject on Bun', uWS.getHeadersObject, undefined);
+        } else {
+            await capitals();
+            joinedBits();
+            headersObjects();
+        }
     } catch (e) {
         failures++;
         console.error('Test failed:', e);

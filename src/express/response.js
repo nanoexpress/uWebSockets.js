@@ -3,6 +3,8 @@
 /* The prototype of responses: what lib/response.js of Express defines, over http.js */
 
 const path = require('path');
+/* the global of this name is an accessor in Node: a call for each use */
+const { Buffer } = require('buffer');
 const encodeUrl = require('./lib/encodeurl');
 const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');

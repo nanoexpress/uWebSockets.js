@@ -608,6 +608,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "json", NewStringType::kNormal).ToLocalChecked(), Json::init(isolate)).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "etag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_etag)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "readFile", NewStringType::kNormal).ToLocalChecked(), FileReader::init(isolate)).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), HttpRequestWrapper::initHeadersObject(isolate)).ToChecked();
     /* For express.compression(), not part of the API */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
     

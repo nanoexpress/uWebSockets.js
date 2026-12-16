@@ -10,7 +10,7 @@ const { getDefaultHighWaterMark } = require('stream');
 const zlib = require('zlib');
 const bytes = require('./bytes');
 const vary = require('./vary');
-const { ServerResponse, fieldOf, plain } = require('../http');
+const { ServerResponse, requestField, plain } = require('../http');
 
 /* compress(body, done, codec, ...parameters) of the addon, see src/Compressor.h. Not there on Bun, nor without an addon */
 const { [Symbol.for('uWS.compress')]: compress, etag } = require('../../index.js');
@@ -255,7 +255,7 @@ class Encoder {
     /* What the request accepts of it, null for nothing */
     accepted() {
         const { codecs, negotiate, enforced } = this.settings;
-        const accept = fieldOf(this.req, 'accept-encoding');
+        const accept = requestField(this.req, 'accept-encoding');
         return codecs[accept ? negotiate(accept) : enforced] ?? null;
     }
 

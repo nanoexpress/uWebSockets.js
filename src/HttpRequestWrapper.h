@@ -202,12 +202,12 @@ struct HttpRequestWrapper {
             return capitals;
         }
 
-        Local<String> get(Isolate *isolate, std::string_view name, uint64_t capitals) {
+        /* The entry of a name, made while there is room, or nullptr */
+        Entry *find(Isolate *isolate, std::string_view name) {
             size_t length = name.length();
             /* An empty name counts as too long, so that a length of 0 marks a free entry */
             if (length - 1 >= MAX_LENGTH) {
-                unusual |= capitals ^ usualCapitals(name);
-                return newUtf8String(isolate, name, NewStringType::kInternalized);
+                return nullptr;
             }
             /* From the first and the last 8 bytes and the length, which tell apart the names that
              * begin alike (sec-fetch-dest, sec-fetch-mode) */
@@ -222,23 +222,29 @@ struct HttpRequestWrapper {
             for (unsigned i = (unsigned) (hash >> (64 - SIZE_LOG2)); ; i = (i + 1) & (SIZE - 1)) {
                 Entry &entry = entries[i];
                 if (entry.length == length && !memcmp(entry.bytes, name.data(), length)) {
-                    unusual |= capitals ^ entry.usualCapitals;
-                    return entry.string.Get(isolate);
+                    return &entry;
                 }
                 if (!entry.length) {
-                    uint64_t usual = usualCapitals(name);
-                    unusual |= capitals ^ usual;
-                    Local<String> string = newUtf8String(isolate, name, NewStringType::kInternalized);
-                    if (count < SIZE / 2) {
-                        count++;
-                        entry.length = (uint8_t) length;
-                        entry.usualCapitals = usual;
-                        memcpy(entry.bytes, name.data(), length);
-                        entry.string.Reset(isolate, string);
+                    if (count == SIZE / 2) {
+                        return nullptr;
                     }
-                    return string;
+                    count++;
+                    entry.length = (uint8_t) length;
+                    entry.usualCapitals = usualCapitals(name);
+                    memcpy(entry.bytes, name.data(), length);
+                    entry.string.Reset(isolate, newUtf8String(isolate, name, NewStringType::kInternalized));
+                    return &entry;
                 }
             }
+        }
+
+        Local<String> get(Isolate *isolate, std::string_view name, uint64_t capitals) {
+            if (Entry *entry = find(isolate, name)) {
+                unusual |= capitals ^ entry->usualCapitals;
+                return entry->string.Get(isolate);
+            }
+            unusual |= capitals ^ usualCapitals(name);
+            return newUtf8String(isolate, name, NewStringType::kInternalized);
         }
 
         /* The capitals of all names of a request: 8 characters for each, or none at all if no name has any */
@@ -306,8 +312,9 @@ struct HttpRequestWrapper {
      * "key0\0value0\0key1\0value1...", "" for no header. One string, where getHeaders() makes one per key
      * and value, for headers that are kept in case they are read later. uWS takes no NUL in a key or a
      * value, so split('\0') gives the items back. With capitals, the items are behind the number of keys in
-     * two characters, the lower one first, and the capitals of each key in 8. The highest bit of the number tells
-     * whether a key begins with if-, as those of a conditional request do */
+     * two characters, the lower one first, and the capitals of each key in 8. The two highest bits of the number tell
+     * whether a key begins with if-, as those of a conditional request do (0x80 of the second character), and whether one
+     * is content-length or transfer-encoding, as of a request with a body (0x40) */
     template <int QUIC, bool WITH_CAPITALS>
     static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -331,7 +338,7 @@ struct HttpRequestWrapper {
             }
             char *at = joined + prefix;
             char *capitals = joined + 2;
-            bool isConditional = false;
+            bool isConditional = false, hasBody = false;
             for (auto header = req->begin(); header != req->end(); ++header) {
                 if (at != joined + prefix) {
                     *at++ = '\0';
@@ -341,6 +348,7 @@ struct HttpRequestWrapper {
                     memcpy(capitals, &ofName, 8);
                     capitals += 8;
                     isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
+                    hasBody |= (*header).first == "content-length" || (*header).first == "transfer-encoding";
                 }
                 memcpy(at, (*header).first.data(), (*header).first.length());
                 at += (*header).first.length();
@@ -350,10 +358,134 @@ struct HttpRequestWrapper {
             }
             if constexpr (WITH_CAPITALS) {
                 joined[0] = (char) count;
-                joined[1] = (char) (count >> 8 | (isConditional ? 0x80 : 0));
+                joined[1] = (char) (count >> 8 | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
             }
             args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked());
         }
+    }
+
+    /* The objects that getHeadersObject() makes. The requests of a client, and of all clients of a kind, have the same keys
+     * in the same order: each such list is kept with a template of V8, which makes an object that has them in one go,
+     * where adding them one by one takes twice as long as the strings of the values. Open addressing in a table per
+     * isolate, never filled beyond half, as HeaderNames, which tells the keys apart */
+    struct HeaderObjects {
+        static constexpr unsigned SIZE_LOG2 = 8;
+        static constexpr unsigned SIZE = 1 << SIZE_LOG2;
+        static constexpr size_t MAX_KEYS = 64;
+        struct Kind {
+            Global<DictionaryTemplate> object;
+            uint8_t length = 0;
+            /* By their entries in names */
+            uint8_t keys[MAX_KEYS];
+        };
+        HeaderNames names;
+        Kind kinds[SIZE];
+        unsigned count = 0;
+
+        /* Whether an object has these keys each once and in this order: an index of an array goes in front of others, and
+         * __proto__ is no property. Node.js makes an array of set-cookie */
+        bool isPlain(const uint8_t *keys, size_t length) {
+            bool seen[HeaderNames::SIZE] = {};
+            for (size_t i = 0; i < length; i++) {
+                HeaderNames::Entry &entry = names.entries[keys[i]];
+                std::string_view key(entry.bytes, entry.length);
+                if (seen[keys[i]] || (key[0] >= '0' && key[0] <= '9') || key == "__proto__" || key == "set-cookie") {
+                    return false;
+                }
+                seen[keys[i]] = true;
+            }
+            return true;
+        }
+
+        /* The template for a list of keys, made while there is room, or nullptr */
+        Global<DictionaryTemplate> *find(Isolate *isolate, const uint8_t *keys, size_t length, uint64_t hash) {
+            for (unsigned i = (unsigned) (hash >> (64 - SIZE_LOG2)); ; i = (i + 1) & (SIZE - 1)) {
+                Kind &kind = kinds[i];
+                if (kind.length == length && !memcmp(kind.keys, keys, length)) {
+                    return &kind.object;
+                }
+                if (!kind.length) {
+                    if (count == SIZE / 2 || !isPlain(keys, length)) {
+                        return nullptr;
+                    }
+                    std::string_view texts[MAX_KEYS];
+                    for (size_t k = 0; k < length; k++) {
+                        HeaderNames::Entry &entry = names.entries[keys[k]];
+                        texts[k] = std::string_view(entry.bytes, entry.length);
+                    }
+                    count++;
+                    kind.length = (uint8_t) length;
+                    memcpy(kind.keys, keys, length);
+                    kind.object.Reset(isolate, DictionaryTemplate::New(isolate, MemorySpan<const std::string_view>(texts, length)));
+                    return &kind.object;
+                }
+            }
+        }
+    };
+
+    /* Takes what getJoinedHeadersWithCapitals returned, returns the headers in it as an object, { key: value } in the order
+     * they came. Or undefined, where there are none, more than 64 or one that the object would not have as it came, and
+     * for one more list of keys than there is room for */
+    static void getHeadersObject(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        if (!args[0]->IsString() || !args[0].As<String>()->IsOneByte()) {
+            return;
+        }
+        Local<String> joined = args[0].As<String>();
+        size_t length = joined->Length();
+        char stack[4096];
+        std::string heap;
+        char *bytes = stack;
+        if (length > sizeof(stack)) {
+            heap.resize(length);
+            bytes = heap.data();
+        }
+#if (V8_MAJOR_VERSION >= 13)
+        joined->WriteOneByteV2(isolate, 0, (uint32_t) length, (uint8_t *) bytes);
+#else
+        joined->WriteOneByte(isolate, (uint8_t *) bytes, 0, (int) length, String::NO_NULL_TERMINATION);
+#endif
+        size_t count = length < 2 ? 0 : (uint8_t) bytes[0] | ((uint8_t) bytes[1] & 0x3f) << 8;
+        if (!count || count > HeaderObjects::MAX_KEYS) {
+            return;
+        }
+        HeaderObjects *objects = (HeaderObjects *) Local<External>::Cast(args.Data())->Value();
+        MaybeLocal<Value> values[HeaderObjects::MAX_KEYS];
+        uint8_t keys[HeaderObjects::MAX_KEYS];
+        uint64_t hash = 0;
+        size_t at = 2 + 8 * count;
+        for (size_t i = 0; i < count; i++) {
+            /* Each item up to the next NUL, the last one up to the end */
+            const char *keyEnd = at < length ? (const char *) memchr(bytes + at, 0, length - at) : nullptr;
+            if (!keyEnd) {
+                return;
+            }
+            HeaderNames::Entry *entry = objects->names.find(isolate, std::string_view(bytes + at, keyEnd - bytes - at));
+            if (!entry) {
+                return;
+            }
+            keys[i] = (uint8_t) (entry - objects->names.entries);
+            hash = (hash ^ keys[i]) * 0x9E3779B97F4A7C15ull;
+            at = keyEnd - bytes + 1;
+            const char *valueEnd = (const char *) memchr(bytes + at, 0, length - at);
+            size_t end = valueEnd ? valueEnd - bytes : length;
+            values[i] = String::NewFromOneByte(isolate, (const uint8_t *) bytes + at, NewStringType::kNormal, (int) (end - at)).ToLocalChecked();
+            at = end + 1;
+        }
+        if (Global<DictionaryTemplate> *object = objects->find(isolate, keys, count, hash)) {
+            args.GetReturnValue().Set(object->Get(isolate)->NewInstance(isolate->GetCurrentContext(), MemorySpan<MaybeLocal<Value>>(values, count)));
+        }
+    }
+
+    static Local<Function> initHeadersObject(Isolate *isolate) {
+        HeaderObjects *objects = new HeaderObjects;
+        for (std::string_view name : HeaderNames::common) {
+            objects->names.find(isolate, name);
+        }
+        node::AddEnvironmentCleanupHook(isolate, [](void *objects) {
+            delete (HeaderObjects *) objects;
+        }, objects);
+        return FunctionTemplate::New(isolate, getHeadersObject, External::New(isolate, objects))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked();
     }
 
     /* Takes nothing, returns the URL with its query as it came, getUrl() + '?' + getQuery() in one */

@@ -34,7 +34,7 @@ function membersInFront(proto, layerClass, nodeClass, layerType, layerField) {
         /* for...in lists what it lists on node:http's objects */
         const enumerable = node.enumerable === true;
         /* a field the layer's constructor sets: a setter would make each construction call it, so it is node:http's
-         * value, unless node:http has an accessor there (_headers of Node 22, aborted of Bun). And the constructor:
+         * value, unless node:http has an accessor there (aborted of Bun). And the constructor:
          * V8's messages name an object by it ("Cannot set property query of #<IncomingMessage>") */
         if (key === 'constructor' || (fields.includes(key) && node.get === undefined && node.set === undefined)) {
             Object.defineProperty(members, key, { configurable: true, enumerable, writable: true, value: node.value });

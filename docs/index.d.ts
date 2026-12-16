@@ -594,9 +594,10 @@ export interface HttpRequest {
      * in it, so split("\0") gives the items back. */
     getJoinedHeaders() : string;
     /** Returns what getJoinedHeaders() returns behind the spelling of its keys: the number of keys in two characters, the
-     * lower one first, then 8 characters for each key as in getHeadersWithCapitals(). The highest bit of the second
-     * character (0x80) is no part of the number: it is set if a key begins with "if-", which those that make a request a
-     * conditional one do. Not there on Bun. */
+     * lower one first, then 8 characters for each key as in getHeadersWithCapitals(). The two highest bits of the second
+     * character are no part of the number: 0x80 is set if a key begins with "if-", which those that make a request a
+     * conditional one do, and 0x40 if a key is "content-length" or "transfer-encoding", one of which a request with a body
+     * has. Not there on Bun. */
     getJoinedHeadersWithCapitals() : string;
     /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when
      * there is a query, in one call. A request may name an absolute URL (GET http://host/path, as clients send it to
@@ -1027,6 +1028,15 @@ export function etag(entity: RecognizedString, weak?: boolean, fast?: boolean) :
  * That is no matter where a tag tells whether the server's own content has changed since. For anything else keep the
  * default. Where the addon does not load, this returns the tag of the default: no hash there is faster. */
 export function fastETag(body: RecognizedString, encoding?: string) : string;
+
+/** Returns the headers in a string that req.getJoinedHeadersWithCapitals() gave as an object, { key0: value0, key1: value1,
+ * ... } in the order they came, as req.headers of Node.js has them. For whoever keeps that string and makes the object when
+ * it is asked for: in one go, from a template kept for each list of keys, which the requests of a client have in common.
+ * Returns undefined, and leaves it to the caller, where the object of Node.js is another one than this, or its keys are
+ * not worth a template: for a key that comes twice, set-cookie, __proto__, a key that begins with a digit or has more
+ * than 47 characters, no key at all or more than 64, and once 128 lists of keys or some 70 names of an application's own
+ * have their place. Not there on Bun. */
+export function getHeadersObject(joined: string) : { [key: string]: string } | undefined;
 
 /** The error readFile() calls back with: the one the engine's fs gives for the step that failed ("stat", "open" or
  * "read"), message, errno, code, syscall and path as fs has them. */

@@ -10,6 +10,8 @@
  * 0x) and a zone index ('%' and letters or digits) is ignored. An IPv4-mapped IPv6 address is matched as
  * its IPv4 address. */
 
+const { skipHeaders } = require('../http.js');
+
 const DIGIT_REGEXP = /^[0-9]+$/;
 
 const IP_RANGES = {
@@ -282,11 +284,12 @@ function parseList(header) {
     return list;
 }
 
+const socketAddress = (req) => (req.socket ? req.socket.remoteAddress : req.connection.remoteAddress);
+
 /* the socket address, then X-Forwarded-For right to left */
 function forwarded(req, header) {
     const proxyAddrs = parseList(header);
-    const socketAddr = req.socket ? req.socket.remoteAddress : req.connection.remoteAddress;
-    return [socketAddr].concat(proxyAddrs);
+    return [socketAddress(req)].concat(proxyAddrs);
 }
 
 /* the list cut after the first address not trusted; trust(addr, i) is asked of all but the last */
@@ -310,12 +313,13 @@ function alladdrs(req, trust) {
 function proxyaddr(req, trust) {
     if (!req) throw new TypeError('req argument is required');
     if (!trust) throw new TypeError('trust argument is required');
+    if (trust === trustNone && skipHeaders(req)) return socketAddress(req);
     const header = req.headers['x-forwarded-for'] || '';
     if (typeof header !== 'string') {
         const addrs = untilUntrusted(forwarded(req, header), trust);
         return addrs[addrs.length - 1];
     }
-    const socketAddr = req.socket ? req.socket.remoteAddress : req.connection.remoteAddress;
+    const socketAddr = socketAddress(req);
     if (typeof trust !== 'function') trust = compile(trust);
     if (trust === trustNone) return socketAddr;
 
