@@ -624,6 +624,24 @@ export interface HttpRequest {
      * what is left of the body after the response is read and dropped. Not on Bun, where nothing of a body comes after
      * the response. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean, trailers?: string[]) => void) : HttpRequestBody;
+    /** Has uWS put the body together, and calls handler once, without arguments, when all of it is here: HttpRequestBody.take
+     * of what this returns gives it then. For a body that is of use only whole, such as JSON: however many parts it comes in,
+     * JavaScript runs once for it. Of one that never becomes whole handler is not told, see HttpResponse.onAborted. It takes
+     * no more than twice the memory of what has come.
+     *
+     * Returns undefined, and does nothing, unless the request has a Content-Length, of no more than maxSize bytes: the way to
+     * any other body is onData. In all else it is as onData, whose place it takes. Not on Bun.
+     *
+     * ```
+     * const body = req.collectBody(1024 * 1024, () => {
+     *   const value = JSON.parse(Buffer.from(body.take()).toString());
+     *   ...
+     * });
+     * // longer, or of no declared length
+     * if (!body) res.writeStatus('413 Content Too Large').end();
+     * ```
+     */
+    collectBody(maxSize: number, handler: () => void) : HttpRequestBody | undefined;
     /** As HttpResponse.getConnection, also when the response has ended. */
     getConnection() : HttpConnection | undefined;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
@@ -632,8 +650,8 @@ export interface HttpRequest {
     setYield(_yield: boolean) : HttpRequest;
 }
 
-/** The body of a request that HttpRequest.onData gives to its handler, to hold it back with. It stays valid: once the last chunk has
- * come, or the connection is gone, its methods do nothing. */
+/** The body of a request that HttpRequest.onData gives to its handler, or HttpRequest.collectBody collects for it. It stays valid: once
+ * the handler was called with the last of the body, or the connection is gone, its methods do nothing. */
 export interface HttpRequestBody {
     /** As HttpResponse.pause. After the response it holds the rest of the body back for 60 seconds at most: the
      * connection is closed when it is not resumed by then, as nobody else would find out that the client has left. With
@@ -641,6 +659,15 @@ export interface HttpRequestBody {
     pause() : HttpRequestBody;
     /** As HttpResponse.resume. */
     resume() : HttpRequestBody;
+    /** Returns what was collected of the body since the last call, all of it in the handler of HttpRequest.collectBody, as a new
+     * ArrayBuffer. Returns undefined when nothing is collected: for HttpRequest.onData, and once that handler has returned. */
+    take() : ArrayBuffer | undefined;
+    /** Copies it into target instead, and returns its length; returns undefined, and leaves it to be taken, when it does not fit.
+     * Cheaper than a new ArrayBuffer for a small body, as with HttpRequest.getBody. */
+    take(target: ArrayBufferView) : number | undefined;
+    /** Gives what comes of the body from now on to handler, as HttpRequest.onData does, in place of the handler it had. What was
+     * collected is dropped: take it before. */
+    onData(handler: (chunk: ArrayBuffer, isLast: boolean, trailers?: string[]) => void) : HttpRequestBody;
 }
 
 /** A structure holding settings and handlers for a WebSocket URL route handler. */

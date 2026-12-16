@@ -13,9 +13,13 @@
  * Once a server listens, req and res inherit from node:http's IncomingMessage and ServerResponse
  * (node:http is loaded then, not with the layer): instanceof holds, and the methods of Node that are
  * not overridden here work on them (tests/express/node-prototypes.js says which is which). The state
- * of a Readable is only made when the body is read; a response does not use Node's writing at all */
+ * of a Readable is only made when somebody else than a body parser reads the body; a response does not
+ * use Node's writing at all */
 
 const fs = require('fs');
+/* in Node the globals are accessors, which cost a call each time */
+const process = require('process');
+const { Buffer } = require('buffer');
 const { AsyncResource } = require('async_hooks');
 const { constants } = require('os');
 const { Readable, Stream } = require('stream');
@@ -517,6 +521,8 @@ function setIdleTimeout(res, msecs) {
     if (msecs > 0 && !res._settled) {
         res._timeout = setTimeout(timedOut, msecs, res);
         res._timeout.unref?.();
+        /* each part of the body starts it anew */
+        if (res.req !== undefined && res.req._awaited !== null) takeParts(res.req);
     }
 }
 
@@ -668,9 +674,10 @@ Object.defineProperties(IncomingMessage.prototype, {
     readable: {
         configurable: true,
         get() {
+            if (this._taken !== NOT_TAKEN) return false;
             if (this._streaming) return readableGetter.get.call(this);
             const res = this._response;
-            return this._taken === NOT_TAKEN && !res._finished && !res._aborted;
+            return !res._finished && !res._aborted;
         },
         set(value) {
             readableGetter.set.call(this, value);
@@ -805,9 +812,15 @@ IncomingMessage.prototype._received = 0;
 IncomingMessage.prototype._bodyFlow = null;
 /* what its events run in where uWS causes them, see inScope() */
 IncomingMessage.prototype._scope = null;
+/* the reader of a request that looks like a stream, and is none yet, see _awaitBody() */
+IncomingMessage.prototype._awaited = null;
 
 function startReadable(req) {
     req._streaming = true;
+    if (req._awaited !== null) {
+        startAwaited(req);
+        return;
+    }
     /* only its end is to come: what reads it has another, see _read(), and so has who ends the response, see finished() */
     if (req._taken !== NOT_TAKEN || req._response._ended) req._scope = new AsyncResource('uWS.HttpRequest');
     Readable.call(req);
@@ -846,22 +859,30 @@ const NOT_TAKEN = 0;
 const TAKEN = 1;
 /* taken, and the reader is done with it: as a stream that ended and was destroyed and closed */
 const TAKEN_DONE = 2;
+/* the same until its "close", which comes in a tick of its own */
+const TAKEN_CLOSING = 3;
+/* destroyed, and not closed yet: for a tick more where _destroy() takes one */
+const TAKEN_DESTROYED = 4;
+
+/* _streaming is true with a stream, false without, and this for a request that only looks like one, see _awaitBody() */
+const UNMADE = 'unmade';
 
 /* The state of a stream that body-parser read to its end, for a request whose body it took whole */
 function endTaken(req) {
     const state = req._readableState;
-    /* what its "data" listener left */
+    /* what its "data" listener left; one that was awaited began to flow long ago, see isPlain() */
     state.flowing = true;
-    req.resume();
+    if (req._consuming) resume.call(req);
+    else req.resume();
     state.dataEmitted = true;
     /* the body came by onData, so the stream was read once before it ended */
     state.sync = false;
     state.ended = true;
     state.endEmitted = true;
-    if (req._taken === TAKEN_DONE) {
+    if (req._taken !== TAKEN) {
         state.destroyed = true;
-        state.closed = true;
-        state.closeEmitted = true;
+        state.closed = req._taken !== TAKEN_DESTROYED;
+        state.closeEmitted = req._taken === TAKEN_DONE;
     }
 }
 
@@ -922,12 +943,160 @@ function deliverTaken(req, body, deliver, a, b) {
     if (req._streaming) inScope(req, () => req.destroy());
 }
 
-IncomingMessage.prototype._read = function _read() {
+/* The reader of a body that is still to come, as _awaitBody() got it, and the listeners of the request as it left them */
+function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose) {
+    this.length = length;
+    this.scope = scope;
+    this.add = add;
+    this.deliver = deliver;
+    this.onData = onData;
+    this.onEnd = onEnd;
+    this.onAborted = onAborted;
+    this.onClose = onClose;
+    this.events = { close: onClose, error: onEnd, data: onData, end: onEnd, readable: undefined, aborted: onAborted };
+    /* where uWS collects the body: what it does that with, and what takes the parts instead, see receive() */
+    this.collector = null;
+    this.onPart = null;
+}
+
+/* For a reader as that of _takeBody(), of a body that is not all here: one that listens to "data", "end" and "error" (onEnd),
+ * "aborted" and "close" from now on and to the end. To make a stream of the request, which emits and is destroyed, costs a
+ * good part of what all the rest of a small request does. So while nobody but this reader looks there is none: the request has
+ * the listeners, add() gets the parts, and deliver() is called where "end" would have come. The first who does look gets the
+ * stream as it would be by then, see startAwaited(), and from there it goes on as any other. Returns false, with nothing
+ * changed, where that is not known to come to the same */
+IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, deliver, onData, onEnd, onAborted, onClose) {
+    if (length === 0 || this._response._uwsDone || this._streaming || this.complete || this._events !== undefined || !isPlain(this)) return false;
+    const awaited = new Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose);
+    this._awaited = awaited;
+    this._streaming = UNMADE;
+    this._events = awaited.events;
+    this._eventsCount = 5;
+    if (kShapeMode !== undefined) this[kShapeMode] = true;
+    process.nextTick(resumeAwaited, this);
+    return true;
+};
+
+const { on, emit, push, read, resume, destroy, removeListener, listenerCount } = Readable.prototype;
+
+/* Whether the methods that the stream of a request calls are its own: a tool may have put others in their place, on the
+ * request or on a prototype, to see what is read */
+const isPlain = (req) => req.on === on && req.emit === emit && req.push === push && req.read === read && req.resume === resume &&
+    req.destroy === destroy && req.removeListener === removeListener && req.listenerCount === listenerCount &&
+    req._read === _read && req._destroy === _destroy;
+
+/* Whether the reader still is the only one */
+function isAlone(req) {
+    const awaited = req._awaited;
+    const events = req._events;
+    return events === awaited.events && req._eventsCount === 5 && events.data === awaited.onData && events.end === awaited.onEnd &&
+        events.error === awaited.onEnd && events.aborted === awaited.onAborted && events.close === awaited.onClose && isPlain(req);
+}
+
+/* The other methods that change the listeners look at the state, which makes the stream */
+for (const name of ['prependListener', 'removeAllListeners']) {
+    IncomingMessage.prototype[name] = function (...args) {
+        if (this._streaming === UNMADE) startReadable(this);
+        return Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
+    };
+}
+
+/* The tick in which a stream starts to flow, as the listener for "data" asked for: with one, as resume_() of Node does it */
+function resumeAwaited(req) {
+    if (req._awaited !== null && isAlone(req)) {
+        req._consuming = true;
+        return;
+    }
+    const state = req._readableState;
+    if (!state.reading) req.read(0);
+    state.resumeScheduled = false;
+    req.emit('resume');
+    while (state.flowing && req.read() !== null);
+    if (state.flowing && !state.reading) req.read(0);
+}
+
+const noop = () => {};
+
+/* Makes the stream that the reader would have had all along, for who else wants one */
+function startAwaited(req) {
+    takeParts(req);
+    const awaited = req._awaited;
+    req._awaited = null;
+    /* on another object: here it would call and emit what the reader has behind it */
+    const stream = new Readable({ read: noop });
+    const state = stream._readableState;
+    state.flowing = true;
+    stream.on('data', noop);
+    if (req._consuming) {
+        stream.read(0);
+        state.dataEmitted = req._bodyStarted;
+        req._scope = awaited.scope;
+    } else {
+        state.resumeScheduled = true;
+    }
+    req._readableState = state;
+    if (req.complete) req.push(null);
+}
+
+/* Has uWS give the body in parts from now on, where it collected it: the reader gets what there is */
+function takeParts(req) {
+    const awaited = req._awaited;
+    const { collector } = awaited;
+    if (collector === null) return;
+    awaited.collector = null;
+    const part = collector.take();
+    if (part !== undefined && part.byteLength !== 0) addPart(req, Buffer.from(part));
+    collector.onData(awaited.onPart);
+}
+
+function addPart(req, part) {
+    req._received += part.length;
+    req._bodyStarted = true;
+    req._awaited.add(part);
+}
+
+/* "end" for the one reader, after which the stream of any other request is destroyed, see autoDestroy */
+function endAwaited(req) {
+    const awaited = req._awaited;
+    if (awaited === null) return;
+    if (!isAlone(req)) {
+        startReadable(req);
+        return;
+    }
+    req._awaited = null;
+    req._taken = TAKEN;
+    const { events } = awaited;
+    events.close = events.error = events.data = events.end = events.aborted = undefined;
+    req._eventsCount = 0;
+    awaited.deliver();
+    if (req._streaming !== UNMADE || !isPlain(req)) {
+        req.destroy();
+    } else {
+        req._taken = finishesFirst(req._response) ? TAKEN_DESTROYED : TAKEN_CLOSING;
+        process.nextTick(closeAwaited, req);
+    }
+}
+
+function closeAwaited(req) {
+    const state = req._streaming === UNMADE ? null : req._readableState;
+    if (req._taken === TAKEN_DESTROYED) {
+        req._taken = TAKEN_CLOSING;
+        if (state !== null) state.closed = true;
+        process.nextTick(closeAwaited, req);
+        return;
+    }
+    req._taken = TAKEN_DONE;
+    if (state !== null) state.closeEmitted = true;
+    req.emit('close');
+}
+
+IncomingMessage.prototype._read = _read;
+function _read() {
     if (!this._consuming && !this.complete) this._scope = new AsyncResource('uWS.HttpRequest');
     /* someone reads: Node's server leaves the rest of the body to them when the response is out */
     this._consuming = true;
     readOn(this);
-};
+}
 
 /* uWS reads the body on, which onBody paused, unless the socket is paused: until the response is out */
 function readOn(req) {
@@ -939,7 +1108,8 @@ function readOn(req) {
 }
 
 /* As Node's: a request that did not end is aborted, and the connection closed */
-IncomingMessage.prototype._destroy = function _destroy(err, callback) {
+IncomingMessage.prototype._destroy = _destroy;
+function _destroy(err, callback) {
     if (!this.readableEnded || !this.complete) {
         this.aborted = true;
         this.emit('aborted');
@@ -952,7 +1122,7 @@ IncomingMessage.prototype._destroy = function _destroy(err, callback) {
         /* as in Node, an error is only passed on to listeners there are */
         process.nextTick(() => callback(this.listenerCount('error') === 0 ? null : err));
     }
-};
+}
 
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
     if (callback) this.on('timeout', callback);
@@ -979,19 +1149,55 @@ const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
  * as the parser of Node does (AsyncResource.bind() would do that for 25 times the price) */
 function receive(req, uwsReq) {
     const scope = BEFORE_NODE_24 ? new AsyncResource('uWS.HttpRequest') : null;
-    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast, trailers) => {
+    const onPart = (chunk, isLast, trailers) => {
         if (scope === null) onBody(req, chunk, isLast, trailers);
         else scope.runInAsyncScope(onBody, undefined, req, chunk, isLast, trailers);
-    });
+    };
+    const awaited = req._awaited;
+    /* uWS collects it, and runs this once for all of its parts; but for a timer, which wants to know of each */
+    if (awaited !== null && !isBun && req._response._timeout === null) {
+        const collector = uwsReq.collectBody(awaited.length, () => {
+            const body = takeWhole(collector, awaited.length);
+            awaited.collector = null;
+            onPart(body, true);
+        });
+        if (collector !== undefined) {
+            awaited.collector = req._bodyFlow = collector;
+            awaited.onPart = onPart;
+            return;
+        }
+    }
+    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData(onPart);
 }
 
-const push = (req, part) => req.push(part);
+/* All of a body that uWS collected, a small one into the pool as in _takeBody(). It is shorter than length where the
+ * application has changed the header */
+function takeWhole(collector, length) {
+    if (length >= Buffer.poolSize >>> 1) return Buffer.from(collector.take());
+    const body = Buffer.allocUnsafe(length);
+    const taken = collector.take(body);
+    return taken === length ? body : body.subarray(0, taken);
+}
 
-/* A part of the body from uWS, and with the last one the trailer fields, if any came. The ArrayBuffer is gone when this
+const pushPart = (req, part) => req.push(part);
+
+/* A part of the body from uWS, and with the last one the trailer fields, if any came. An ArrayBuffer is gone when this
  * returns, so it is copied */
 function onBody(req, chunk, isLast, trailers) {
     const res = req._response;
     if (res._timeout !== null) res._timeout.refresh();
+    if (req._awaited !== null) {
+        const received = req._received + chunk.byteLength;
+        if (trailers === undefined && !res._heldEnd && (isLast ? received === req._awaited.length : received <= req._awaited.length) && isAlone(req)) {
+            if (chunk.byteLength !== 0) addPart(req, chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk);
+            if (isLast) {
+                req.complete = true;
+                process.nextTick(endAwaited, req);
+            }
+            return;
+        }
+        startReadable(req);
+    }
     const late = res._ended || res._uwsDone;
     /* as in Node, what arrives after the response is dropped when nobody reads the body */
     if (chunk.byteLength !== 0 && !(late && (req.readableFlowing === null || req.destroyed))) {
@@ -999,9 +1205,9 @@ function onBody(req, chunk, isLast, trailers) {
         req._received += chunk.byteLength;
         req._bodyStarted = true;
         /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
-        const part = Buffer.from(new Uint8Array(chunk));
+        const part = chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk;
         /* who reads the body has its own AsyncLocalStorage in Node for what came with the head */
-        const takesMore = isFirst ? inScope(req, push, req, part) : req.push(part);
+        const takesMore = isFirst ? inScope(req, pushPart, req, part) : req.push(part);
         if (!takesMore && !isLast) {
             if (isBun && res._uwsDone) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
@@ -2042,6 +2248,8 @@ let deferred = null;
  * is running and no one listens, the rest when the handler returns, for what listens by then */
 function finished(res) {
     settle(res);
+    /* nobody is told of a client that leaves after the response: who waits for the body reads it as a stream then */
+    if (res.req !== undefined && res.req._awaited !== null) startReadable(res.req);
     if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
     const events = res._events;
     if (events === undefined) {
@@ -2267,6 +2475,8 @@ function attachLate(req, res, uwsReq) {
         return;
     }
     uws.onAborted(() => {
+        /* while uWS has what it collected */
+        if (req._awaited !== null) startReadable(req);
         /* that of a socket that was destroyed comes with its 'close', see socketClosed() */
         if (res._socket === null || res._socket._error === undefined) aborted(res);
     });

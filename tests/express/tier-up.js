@@ -54,6 +54,10 @@ const CASES = [
         (e, app) => app.use(require('cookie-parser')(SECRET)).get('/', (req, res) => res.cookie('seen', '1', { signed: true }).json(req.signedCookies))],
     ['express.json()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":36}' },
         (e, app) => app.use(e.json()).post('/', json((req) => ({ name: req.body.name })))],
+    ['express.json(), a body that comes after its head', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json', Expect: '100-continue' }, body: '{"name":"Ada","age":36}' },
+        (e, app) => app.use(e.json()).post('/', json((req) => ({ name: req.body.name })))],
+    ['express.json(), and somebody listens to a body that comes after its head', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json', Expect: '100-continue' }, body: '{"name":"Ada","age":36}' },
+        (e, app) => app.use((req, res, next) => { next(); req.on('end', () => { res.locals.ended = true; }); }, e.json()).post('/', json((req) => ({ name: req.body.name })))],
     ['express.urlencoded(), one key', { method: 'POST', path: '/', headers: form, body: 'name=Ada' },
         (e, app) => app.use(e.urlencoded({ extended: false })).post('/', json((req) => req.body))],
     ['express.urlencoded({ extended }), one bracketed key', { method: 'POST', path: '/', headers: form, body: 'filter[id]=42' },
@@ -156,7 +160,8 @@ function load(port, { method = 'GET', path: url, headers = {}, body, status = 20
                 });
             });
             req.on('error', reject);
-            req.end(body);
+            if (headers.Expect === undefined) req.end(body);
+            else req.on('continue', () => req.end(body));
         };
         for (let i = 0; i < 8; i++) next();
     }).finally(() => agent.destroy());

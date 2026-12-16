@@ -90,7 +90,8 @@ async function send(agents, port, { method = 'GET', path: url, headers = {}, bod
                 res.on('end', () => (res.statusCode === status ? resolve() : reject(new Error(`answered ${res.statusCode}, not ${status}`))));
             });
             req.on('error', reject);
-            req.end(body);
+            if (headers.Expect === undefined) req.end(body);
+            else req.on('continue', () => req.end(body));
         });
     }
 }

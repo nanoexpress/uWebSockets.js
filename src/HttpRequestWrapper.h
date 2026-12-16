@@ -19,10 +19,11 @@
 #include "Utilities.h"
 #include "HttpConnectionWrapper.h"
 
+#include <charconv>
 #include <v8.h>
 using namespace v8;
 
-/* This one is the same for SSL and non-SSL, but for onData and getConnection */
+/* This one is the same for SSL and non-SSL, but for onData, collectBody and getConnection */
 struct HttpRequestWrapper {
 
     /* No byte above 127 */
@@ -374,6 +375,20 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* Copies a body into the TypedArray or DataView that is the first argument, and returns its length. Returns undefined,
+     * with nothing copied, when it does not fit */
+    static bool copyBody(const FunctionCallbackInfo<Value> &args, std::string_view body) {
+        Local<ArrayBufferView> target = Local<ArrayBufferView>::Cast(args[0]);
+        if (body.length() > target->ByteLength()) {
+            return false;
+        }
+        if (body.length()) {
+            memcpy((char *) target->Buffer()->Data() + target->ByteOffset(), body.data(), body.length());
+        }
+        args.GetReturnValue().Set((double) body.length());
+        return true;
+    }
+
     /* Takes nothing, returns the whole body as a new ArrayBuffer when all of it came in with the head
      * (an empty one for a request without a body), else undefined: when it is chunked or some of it
      * is still to come, onData is the way to it. Takes a TypedArray or DataView to copy the body into
@@ -389,13 +404,8 @@ struct HttpRequestWrapper {
                     args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.", NewStringType::kNormal).ToLocalChecked())));
                     return;
                 }
-                std::optional<std::string_view> body = req->getBody();
-                Local<ArrayBufferView> target = Local<ArrayBufferView>::Cast(args[0]);
-                if (body && body->length() <= target->ByteLength()) {
-                    if (body->length()) {
-                        memcpy((char *) target->Buffer()->Data() + target->ByteOffset(), body->data(), body->length());
-                    }
-                    args.GetReturnValue().Set((double) body->length());
+                if (std::optional<std::string_view> body = req->getBody()) {
+                    copyBody(args, *body);
                 }
                 return;
             }
@@ -406,9 +416,41 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* What req.onData() has uWS call: gives the parts to the handler in internal field 1 of the object req.onData()
-     * returned, and takes the response out of its field 0 when there is no more to come, or the connection is gone.
-     * 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
+    /* What req.collectBody() has put together of a body: the parts before the last, and during the call that says that all of
+     * it is here the last one, where it is still the only one */
+    struct CollectedBody {
+        std::string parts;
+        std::string_view last;
+
+        void add(std::string_view data, uint64_t remaining) {
+            if (!remaining && parts.empty()) {
+                last = data;
+                return;
+            }
+            size_t length = parts.length() + data.length();
+            if (length > parts.capacity()) {
+                /* At most twice what is here, and never more than is declared: that may be much, and never come */
+                parts.reserve((size_t) std::min<uint64_t>(2 * length, length + remaining));
+            }
+            parts.append(data);
+        }
+    };
+
+    /* Internal field 2 of what req.onData() and req.collectBody() return */
+    static CollectedBody *getCollected(const Local<Object> &body) {
+        return (CollectedBody *) getInternalPointer(body, 2);
+    }
+
+    static void dropCollected(const Local<Object> &body) {
+        if (CollectedBody *collected = getCollected(body)) {
+            setInternalPointer(body, nullptr, 2);
+            delete collected;
+        }
+    }
+
+    /* What req.onData() and req.collectBody() have uWS call: gives the parts to the handler in internal field 1 of the object
+     * that these returned, or collects them, and takes the response out of its field 0 when there is no more to come, or the
+     * connection is gone. 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
     template <int SSL>
     struct BodyReceiver {
         NoexceptPersistent<Object> bodyObject;
@@ -419,15 +461,27 @@ struct HttpRequestWrapper {
         ~BodyReceiver() {
             if (!bodyObject.IsEmpty()) {
                 HandleScope hs(isolate);
-                setInternalPointer(bodyObject.Get(isolate), nullptr);
+                Local<Object> body = bodyObject.Get(isolate);
+                setInternalPointer(body, nullptr);
+                dropCollected(body);
             }
         }
 
         void operator()(std::string_view data, uint64_t maxRemainingBodyLength) {
             HandleScope hs(isolate);
 
-            Local<ArrayBuffer> dataArrayBuffer = ArrayBuffer_New(isolate, (void *) data.data(), data.length());
             Local<Object> body = bodyObject.Get(isolate);
+            if (CollectedBody *collected = getCollected(body)) {
+                collected->add(data, maxRemainingBodyLength);
+                if (!maxRemainingBodyLength) {
+                    CallJS(isolate, body->GetInternalField(1).As<Value>().As<Function>(), 0, nullptr);
+                    /* The last part is in the memory of uWS, which reads on into it */
+                    dropCollected(body);
+                }
+                return;
+            }
+
+            Local<ArrayBuffer> dataArrayBuffer = ArrayBuffer_New(isolate, (void *) data.data(), data.length());
 
             Local<Value> argv[3] = {dataArrayBuffer, Boolean::New(isolate, maxRemainingBodyLength == 0)};
             int argc = 2;
@@ -442,24 +496,56 @@ struct HttpRequestWrapper {
         }
     };
 
-    /* Takes a function, which gets the body as with res.onData, also when the response is sent
-     * already. Returns an object to pause and resume the body with, which the end of the response does not
-     * invalidate. No part comes to the handler when the connection is closed or was upgraded */
+    /* Has uWS give the body to handler, or collect it for it. Returns the object for it. No call comes when the connection is
+     * closed or was upgraded */
     template <int SSL>
-    static void req_onData(const FunctionCallbackInfo<Value> &args) {
+    static void receiveBody(const FunctionCallbackInfo<Value> &args, Local<Value> handler, bool collects) {
         Isolate *isolate = args.GetIsolate();
-        if (!getHttpRequest<false>(args) || notAFunction(args, 0)) {
-            return;
-        }
         PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
         Local<Object> bodyObject = perContextData->bodyTemplate[SSL].Get(isolate)->Clone();
         auto *res = (uWS::HttpResponse<SSL> *) perContextData->resTemplatePointer[SSL];
         if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
             setInternalPointer(bodyObject, res);
-            bodyObject->SetInternalField(1, args[0]);
+            bodyObject->SetInternalField(1, handler);
+            if (collects) {
+                setInternalPointer(bodyObject, new CollectedBody, 2);
+            }
             res->onDataV2(BodyReceiver<SSL>(isolate, bodyObject));
         }
         args.GetReturnValue().Set(bodyObject);
+    }
+
+    /* Takes a function, which gets the body as with res.onData, also when the response is sent
+     * already. Returns an object to pause and resume the body with, which the end of the response does not
+     * invalidate */
+    template <int SSL>
+    static void req_onData(const FunctionCallbackInfo<Value> &args) {
+        if (getHttpRequest<false>(args) && !notAFunction(args, 0)) {
+            receiveBody<SSL>(args, args[0], false);
+        }
+    }
+
+    /* Takes a number of bytes and a function. Returns an object as req.onData() does, and calls the function, without
+     * arguments, when the whole body can be taken from that (take), however many parts it came in. Returns undefined, and does
+     * nothing, unless the request has a Content-Length, of no more than that number */
+    template <int SSL>
+    static void req_collectBody(const FunctionCallbackInfo<Value> &args) {
+        /* Read first: a valueOf may do anything */
+        double maxSize;
+        if (!args[0]->NumberValue(args.GetIsolate()->GetCurrentContext()).To(&maxSize)) {
+            return;
+        }
+        auto *req = getHttpRequest<false>(args);
+        if (!req || notAFunction(args, 1)) {
+            return;
+        }
+        /* The parser has checked that it is digits, of a number that fits */
+        std::string_view contentLength = req->getHeader("content-length");
+        uint64_t length = 0;
+        std::from_chars(contentLength.data(), contentLength.data() + contentLength.length(), length);
+        if (contentLength.length() && (double) length <= maxSize) {
+            receiveBody<SSL>(args, args[1], true);
+        }
     }
 
     /* Takes nothing, returns the object of the connection as res.getConnection() does, also when the response is sent
@@ -493,6 +579,48 @@ struct HttpRequestWrapper {
         if (res) {
             res->resume();
         }
+        args.GetReturnValue().Set(args.This());
+    }
+
+    /* Takes what was collected since the last call: returns it as an ArrayBuffer, or copies it into the TypedArray or DataView
+     * given and returns its length. Returns undefined, and leaves it, when it does not fit, and when nothing is collected */
+    static void body_take(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        bool hasTarget = args.Length() > 0 && !args[0]->IsUndefined();
+        if (hasTarget && !args[0]->IsArrayBufferView()) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.HttpRequestBody.take takes a TypedArray or DataView to copy the body into, or nothing.", NewStringType::kNormal).ToLocalChecked())));
+            return;
+        }
+        CollectedBody *collected = getCollected(args.This());
+        if (!collected) {
+            return;
+        }
+        std::string &parts = collected->parts;
+        if (hasTarget) {
+            if (!copyBody(args, parts.empty() ? collected->last : parts)) {
+                return;
+            }
+            parts.clear();
+        } else if (parts.empty()) {
+            args.GetReturnValue().Set(ArrayBuffer_NewCopy(isolate, (void *) collected->last.data(), collected->last.length()));
+        } else {
+            /* The ArrayBuffer gets the memory itself */
+            auto *memory = new std::string(std::move(parts));
+            args.GetReturnValue().Set(ArrayBuffer::New(isolate, ArrayBuffer::NewBackingStore(memory->data(), memory->length(), [](void *, size_t, void *memory) {
+                delete (std::string *) memory;
+            }, memory)));
+            parts.clear();
+        }
+        collected->last = {};
+    }
+
+    /* Takes a function, which gets the parts from now on, as with req.onData(). What was collected and not taken is dropped */
+    static void body_onData(const FunctionCallbackInfo<Value> &args) {
+        if (notAFunction(args, 0)) {
+            return;
+        }
+        dropCollected(args.This());
+        args.This()->SetInternalField(1, args[0]);
         args.GetReturnValue().Set(args.This());
     }
 
@@ -638,18 +766,21 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* Returns a clonable object for req.onData() to return, without a response */
+    /* Returns a clonable object for req.onData() and req.collectBody() to return, without a response */
     template <int SSL>
     static Local<Object> initBody(Isolate *isolate) {
         Local<FunctionTemplate> bodyTemplateLocal = FunctionTemplate::New(isolate);
         bodyTemplateLocal->SetClassName(String::NewFromUtf8(isolate, SSL ? "uWS.SSLHttpRequestBody" : "uWS.HttpRequestBody", NewStringType::kNormal).ToLocalChecked());
-        /* Field 0 is the response, field 1 the handler */
-        bodyTemplateLocal->InstanceTemplate()->SetInternalFieldCount(2);
+        /* Field 0 is the response, field 1 the handler, field 2 what is collected */
+        bodyTemplateLocal->InstanceTemplate()->SetInternalFieldCount(3);
         Local<Signature> signature = Signature::New(isolate, bodyTemplateLocal);
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "pause", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_pause<SSL>, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_resume<SSL>, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "take", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_take, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_onData, Local<Value>(), signature));
         Local<Object> bodyObjectLocal = bodyTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
         setInternalPointer(bodyObjectLocal, nullptr);
+        setInternalPointer(bodyObjectLocal, nullptr, 2);
         return bodyObjectLocal;
     }
 
@@ -700,6 +831,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_onData<PROTOCOL>, perContextData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collectBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_collectBody<PROTOCOL>, perContextData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnection", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getConnection<PROTOCOL>, perContextData, signature));
         }
 

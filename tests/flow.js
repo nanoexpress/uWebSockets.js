@@ -1,7 +1,8 @@
 /* Flow control on the raw API. res.pause() holds the body of the request back, so that TCP holds the client back, and
  * nothing else: what the response waits to send is sent, tryEnd() and onWritable() go on. It holds through whatever is
  * written, until res.resume() or the end of the response; the requests behind it wait. After the response, what
- * req.onData() returns holds the rest of the body back. Also here: what the client has a timeout for meanwhile, what
+ * req.onData() returns holds the rest of the body back. And req.collectBody(), which puts a body together, in all the parts
+ * it may come in. Also here: what the client has a timeout for meanwhile, what
  * app.setTimeouts() makes of the timeouts, and that what write() could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
  * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 18 s.
@@ -487,6 +488,210 @@ async function answered({ over, on, client }) {
     check(`req.onData() without a function, and after the handler returned, ${over}`, thrown.join(), 'TypeError,TypeError,Error');
 }
 
+/* The body of a request that uWS puts together: the handler of req.collectBody() is called once, when take() gives all of
+ * it; before that take() gives what has come, and onData() has the rest come in parts */
+async function collected({ over, on, client }) {
+    /* handler(res, req, done) calls done with what it got of the body */
+    let urls = 0;
+    const exchange = async (what, length, parts, handler, expected, said = '200 ok, 200 next, answered') => {
+        const url = `/collected/${urls++}`;
+        const result = new Promise((resolve) => {
+            setTimeout(resolve, 15000, 'nothing');
+            on(url, (res, req) => {
+                res.onAborted(() => {});
+                handler(res, req, resolve);
+            });
+        });
+        const got = await client({ before: post(url, length), body: [...parts, 0], after: get('/'), answers: 2 });
+        check(`req.collectBody(): ${what}, ${over}`, `${got.said}; ${await result}`, `${said}; ${expected}`);
+    };
+    const all = [];
+
+    /* what take() gave so far, put together */
+    const taken = (body) => {
+        const pieces = [];
+        return {
+            count: 0,
+            take() {
+                const piece = body().take();
+                if (piece.byteLength !== 0) this.count++;
+                pieces.push(Buffer.from(piece));
+                return piece.byteLength;
+            },
+            text(length) {
+                const bytes = Buffer.concat(pieces);
+                return `${bytes.length === length && isBody(bytes, 0) ? 'whole' : `broken: ${bytes.length}`}`;
+            },
+        };
+    };
+    const times = { 'before its response': false, 'behind its response': true };
+    for (const [length, parts] of [[0, []], [1, [1]], [100, [100]], [5000, Array(20).fill(250)], [300000, [100000, 200000]], [8 * MB, [8 * MB]]]) {
+        for (const [when, isLate] of Object.entries(times)) {
+            all.push(exchange(`${length} bytes in ${parts.length} parts, ${when}`, length, parts, (res, req, done) => {
+                if (isLate) res.end('ok');
+                let calls = 0;
+                const body = req.collectBody(length, (...args) => {
+                    calls++;
+                    const bytes = Buffer.from(body.take());
+                    const more = body.take().byteLength;
+                    if (!isLate) end(res, 'ok');
+                    setTimeout(() => done([bytes.length === length && isBody(bytes, 0), more, body.take(), calls, args.length].join()), 50);
+                });
+            }, 'true,0,,1,0'));
+        }
+        if (length === 0) continue;
+        all.push(exchange(`${length} bytes into a view`, length, parts, (res, req, done) => {
+            const body = req.collectBody(Infinity, () => {
+                const small = new Uint8Array(length - 1);
+                const large = new Uint8Array(length + 20).fill(7);
+                const returned = [body.take(small), body.take(new DataView(large.buffer, 10, length + 5)), body.take(large)];
+                const isWhole = isBody(Buffer.from(large.buffer, 10, length), 0);
+                const isRest = small.every((byte) => byte === 0) && [...large.subarray(0, 10), ...large.subarray(10 + length)].every((byte) => byte === 7);
+                end(res, 'ok');
+                done(`${returned}, ${isWhole}, ${isRest}`);
+            });
+        }, `,${length},0, true, true`));
+    }
+
+    await Promise.all(all.splice(0));
+
+    /* these are about what is here at some time, so they have the server for themselves */
+    await exchange('taken as it comes', 300000, [100000, 100000, 100000], (res, req, done) => {
+        const body = req.collectBody(300000, () => {
+            clearInterval(timer);
+            parts.take();
+            end(res, 'ok');
+            done(`${parts.text(300000)}, ${parts.count >= 3}`);
+        });
+        const parts = taken(() => body);
+        const timer = setInterval(() => parts.take(), 5);
+    }, 'whole, true');
+
+    /* onData() once something is here, with what there is taken or not */
+    for (const takes of [true, false]) {
+        await exchange(`onData() later, ${takes ? 'behind' : 'without'} take()`, 300000, [100000, 100000, 100000], (res, req, done) => {
+            const body = req.collectBody(300000, () => done('collected all the same'));
+            const timer = setInterval(() => {
+                /* nothing fits into nothing */
+                if (body.take(new Uint8Array(0)) === 0) return;
+                clearInterval(timer);
+                const pieces = takes ? [Buffer.from(body.take())] : [];
+                const isItself = body.onData((chunk, isLast) => {
+                    pieces.push(Buffer.from(chunk.slice(0)));
+                    if (!isLast) return;
+                    const bytes = Buffer.concat(pieces);
+                    end(res, 'ok');
+                    done([bytes.length === 300000, bytes.length >= 200000, isBody(bytes, 300000 - bytes.length), body.take(), isLast].join());
+                }) === body;
+                if (!isItself) done('not itself returned');
+            }, 5);
+        }, `${takes},true,true,,true`);
+    }
+    await exchange('held back', 8 * MB, [8 * MB], (res, req, done) => {
+        const body = req.collectBody(8 * MB, () => {
+            parts.take();
+            end(res, 'ok');
+            done(`${parts.text(8 * MB)}, ${isHeld}`);
+        }).pause();
+        const parts = taken(() => body);
+        let isHeld;
+        setTimeout(() => {
+            isHeld = parts.take() <= MB;
+            body.resume();
+        }, 100);
+    }, 'whole, true');
+
+    /* what it leaves to onData() */
+    const left = (what, length, maxSize) => all.push(exchange(`${what}, up to ${maxSize}`, length, length ? [length] : [], (res, req, done) => {
+        const returned = req.collectBody(maxSize, () => done('collected all the same'));
+        const body = read(req, (isLast) => {
+            if (!isLast) return;
+            end(res, 'ok');
+            done(`${returned}, ${body.text()}`);
+        });
+    }, `undefined, got ${length}`));
+    left('a body that is too long', 101, 100);
+    left('a body that is too long', 100, -1);
+    left('a body that is too long', 100, NaN);
+    left('an empty one', 0, -1);
+
+    /* what is taken stays, while other bodies come and go */
+    const kept = [];
+    for (let i = 0; i < 20; i++) {
+        const length = 20000 * i + 10;
+        all.push(exchange(`one of 20 that are kept, ${length} bytes`, length, [length >> 1, length - (length >> 1)], (res, req, done) => {
+            const body = req.collectBody(length, () => {
+                kept.push(body.take());
+                end(res, 'ok');
+                done('taken');
+            });
+        }, 'taken'));
+    }
+    await Promise.all(all);
+    check(`what req.collectBody() gave is there for good, ${over}`, kept.filter((bytes) => isBody(Buffer.from(bytes), 0)).length, 20);
+
+    /* bodies that never come, or never whole */
+    let said = [];
+    let body;
+    on('/collected/chunked', (res, req) => {
+        said.push(req.collectBody(Infinity, () => said.push('collected')));
+        res.end('ok');
+    });
+    await client({ before: 'POST /collected/chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n' });
+    await client({ before: get('/collected/chunked') });
+    check(`req.collectBody() of a body without a length, and without a body, ${over}`, said.join(), ',');
+    said = [];
+    on('/collected/left', (res, req) => {
+        res.onAborted(() => said.push('aborted'));
+        body = req.collectBody(Infinity, () => said.push('collected'));
+    });
+    await client({ before: post('/collected/left', 8 * MB), body: [100000], limit: 100 });
+    await sleep(100);
+    said.push(body.take(), body.pause().resume().onData(() => said.push('more')) === body, body.take());
+    check(`req.collectBody() of a body whose client left, ${over}`, said.join(), 'aborted,,true,');
+    said = [];
+    on('/collected/closed', (res, req) => {
+        res.close();
+        body = req.collectBody(100, () => said.push('collected'));
+        said.push(body.take());
+    });
+    said.push((await client({ before: post('/collected/closed', 100), body: [100] })).said);
+    check(`req.collectBody() of a connection that close() closed, ${over}`, said.join(), ',closed');
+    for (const [what, finish] of [['closes', (res) => res.close()], ['ends', (res) => res.cork(() => res.end('ok', true))]]) {
+        said = [];
+        on(`/collected/${what}`, (res, req) => {
+            res.onAborted(() => {});
+            body = req.collectBody(100, () => {
+                finish(res);
+                said.push('collected');
+                setImmediate(() => said.push(body.take()));
+            });
+        });
+        await client({ before: post(`/collected/${what}`, 100), body: [100], answers: 2 });
+        check(`take() once the handler ${what} the connection, ${over}`, said.join(), 'collected,');
+    }
+
+    const thrown = (call) => {
+        try {
+            call();
+            return 'nothing';
+        } catch (e) {
+            return e.constructor.name;
+        }
+    };
+    said = [];
+    on('/collected/wrong', (res, req) => {
+        body = req.collectBody(100, () => end(res, 'ok'));
+        said.push(thrown(() => req.collectBody(100)), thrown(() => req.collectBody(100, {})), thrown(() => req.collectBody(1n, () => {})),
+            thrown(() => req.collectBody.call(res, 100, () => {})),
+            thrown(() => body.take('a string')), thrown(() => body.take(new ArrayBuffer(100))), thrown(() => body.onData()), thrown(() => body.take.call(req)));
+        setTimeout(() => said.push(thrown(() => req.collectBody(100, () => {}))), 0);
+        res.onAborted(() => {});
+    });
+    const got = await client({ before: post('/collected/wrong', 100), body: [0, 100] });
+    check(`req.collectBody() and what it returned, called wrongly, ${over}`, `${got.said}; ${said}`, `200 ok, answered; ${'TypeError,'.repeat(8)}Error`);
+}
+
 /* The requests behind one whose body is held back */
 async function pipelined({ over, on, client }) {
     const length = 4 * MB;
@@ -884,6 +1089,7 @@ async function main() {
         await sent(server);
         await states(server);
         await answered(server);
+        await collected(server);
         await pipelined(server);
         await goneAway(server);
     }

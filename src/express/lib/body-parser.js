@@ -302,10 +302,8 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     const length = declaredLength != null && !isNaN(declaredLength) ? parseInt(declaredLength, 10) : null;
     /* A request of the uWS layer hands over a body that came whole with its head without being a stream
      * (_takeBody in ../http.js): what reading it would come to, in the same order of events */
-    if (inflater === null && failure === null && length !== null && length <= limit && !req._decoder &&
-        typeof req._takeBody === 'function' && req._takeBody(length, deliverTaken, scope, callback)) {
-        return;
-    }
+    const takes = inflater === null && failure === null && length !== null && length <= limit && !req._decoder && typeof req._takeBody === 'function';
+    if (takes && req._takeBody(length, deliverTaken, scope, callback)) return;
     const stream = inflater === null ? req : inflater;
     if (inflater !== null) req.pipe(inflater);
     let chunks = [];
@@ -313,6 +311,9 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     let received = 0;
     let complete = false;
 
+    /* A request of the layer that only looks like a stream (_awaitBody in ../http.js) is made one by this, and gives what came
+     * before: the listeners do so first, for an event that the application emits itself */
+    const look = () => stream._readableState;
     const deliver = (error, body) => {
         if (error === null) {
             if (inflater !== null) {
@@ -338,6 +339,7 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
         }
     };
     const stopListening = () => {
+        look();
         chunks = null;
         stream.removeListener('aborted', onAborted);
         stream.removeListener('data', onData);
@@ -355,6 +357,7 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     };
     const onAborted = () => {
         if (complete) return;
+        look();
         complete = true;
         finish(createError(400, 'request aborted', {
             code: 'ECONNABORTED',
@@ -364,8 +367,7 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
             type: 'request.aborted',
         }));
     };
-    const onData = (chunk) => {
-        if (complete) return;
+    const add = (chunk) => {
         received += chunk.length;
         if (received > limit) {
             complete = true;
@@ -380,8 +382,15 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
             }
         }
     };
+    const whole = () => (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received));
+    const onData = (chunk) => {
+        if (complete) return;
+        look();
+        add(chunk);
+    };
     const onEnd = (error) => {
         if (complete) return;
+        look();
         complete = true;
         if (error) {
             finish(error);
@@ -393,9 +402,15 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
                 type: 'request.size.invalid',
             }));
         } else {
-            finish(null, chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received));
+            finish(null, whole());
         }
     };
+    /* As onEnd, for a request that was made no stream by then: with no listeners left, and the length checked */
+    const onWhole = () => {
+        complete = true;
+        scope.runInAsyncScope(callback, null, null, whole());
+    };
+    if (takes && req._awaitBody(length, scope, add, onWhole, onData, onEnd, onAborted, stopListening)) return;
 
     const state = stream._readableState;
     let early = failure;
