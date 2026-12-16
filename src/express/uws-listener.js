@@ -232,9 +232,6 @@ class Listener extends EventEmitter {
         if (this._requests === 0 && this._upgrades === 0) this._closeConnections();
     }
 
-    /* The socket of a request that is answered was ended: uWS has no way from there to its connection */
-    _endIdle() {}
-
     /* 'request' when the application is not its one listener */
     _emitRequest(req, res) {
         this.emit('request', req, res);

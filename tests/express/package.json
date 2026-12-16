@@ -142,6 +142,7 @@
         "jsonwebtoken": "9.0.3",
         "koa": "3.3.0",
         "light-my-request": "7.0.3",
+        "lil-http-terminator": "1.2.3",
         "liquidjs": "10.31.0",
         "lusca": "1.7.0",
         "marked": "^15.0.3",

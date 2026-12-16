@@ -146,6 +146,10 @@ static inline void keepIfYielded(PerContextData *perContextData, Isolate *isolat
         if (req->getYield()) {
             keepYielded(perContextData, isolate, res, req, resObject, reqObject);
         }
+        /* It closed the connection by the app or by its object, which do not know res: the socket is soon freed */
+        if (getInternalPointer(resObject) && us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res)) {
+            setInternalPointer(resObject, nullptr);
+        }
     }
 }
 
@@ -563,13 +567,16 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             * onAborted handler, so we can assume it's done */
         };
     } else {
-        /* As µWS itself does without one, but nothing opens on a connection that the route before this one closed */
+        /* As µWS itself does without one, but nothing opens on a connection that the route before this one closed, and the
+         * objects of the connection hear of it */
         behavior.upgrade = [](auto *res, auto *req, auto *context) {
             if (us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res)) {
                 return;
             }
-            res->template upgrade<PerSocketData>({}, req->getHeader("sec-websocket-key"), req->getHeader("sec-websocket-protocol"),
-                req->getHeader("sec-websocket-extensions"), context);
+            HttpConnectionWrapper::leave(res, [&]() {
+                res->template upgrade<PerSocketData>({}, req->getHeader("sec-websocket-key"), req->getHeader("sec-websocket-protocol"),
+                    req->getHeader("sec-websocket-extensions"), context);
+            });
         };
     }
 
@@ -968,8 +975,15 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
 
             auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
 
-            Local<Value> argv[] = {resObject, reqObject};
-            callRouteHandler(perContextData, isolate, cb.Get(isolate), 2, argv, handedOver);
+            Local<Value> argv[3] = {resObject, reqObject};
+            int argc = 2;
+            if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+                HttpConnectionWrapper::Data *connectionData = HttpConnectionWrapper::getData(res);
+                if (connectionData && !connectionData->connection.IsEmpty()) {
+                    argv[argc++] = connectionData->connection.Get(isolate);
+                }
+            }
+            callRouteHandler(perContextData, isolate, cb.Get(isolate), argc, argv, handedOver);
 
             /* Properly invalidate req */
             //reqObject->SetAlignedPointerInInternalField(0, nullptr);
@@ -1255,16 +1269,23 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = perContextData->isolate;
         HandleScope hs(isolate);
 
+        /* A connection that opens may be closed already, by the filter before this one */
+        auto isOpen = [res]() {
+            return !us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res);
+        };
         Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-        //resObject->SetAlignedPointerInInternalField(0, res);
-        setInternalPointer(resObject, res);
+        setInternalPointer(resObject, isOpen() ? res : nullptr);
+        setInternalPointer(resObject, isOpen() ? nullptr : res, HttpConnectionWrapper::RES_CONNECTION);
 
         Local<Value> argv[] = {resObject, Local<Value>::Cast(Integer::New(isolate, count))};
         CallJS(isolate, cb.Get(isolate), 2, argv);
 
-        /* The socket is soon freed */
-        if (count < 0) {
-            setInternalPointer(resObject, nullptr);
+        /* From here on requests may come, and their responses have an object of their own */
+        bool stays = getInternalPointer(resObject) && isOpen();
+        setInternalPointer(resObject, nullptr);
+        setInternalPointer(resObject, stays ? res : nullptr, HttpConnectionWrapper::RES_CONNECTION);
+        if (stays) {
+            HttpConnectionWrapper::makeData(isolate, res)->filterResponses.emplace_back(isolate, resObject);
         }
     });
 
@@ -1713,6 +1734,13 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         }
 
         app->raw(RawSocketWrapper::behavior<std::is_same<APP, uWS::SSLApp>::value>(isolate));
+
+        /* The first of the filters */
+        app->filter([](auto *res, int count) {
+            if (count < 0) {
+                HttpConnectionWrapper::close(res);
+            }
+        });
 
     } else {
 

@@ -17,11 +17,12 @@
 
 #include "App.h"
 #include "Utilities.h"
+#include "HttpConnectionWrapper.h"
 
 #include <v8.h>
 using namespace v8;
 
-/* This one is the same for SSL and non-SSL, but for onData */
+/* This one is the same for SSL and non-SSL, but for onData and getConnection */
 struct HttpRequestWrapper {
 
     /* No byte above 127 */
@@ -383,6 +384,20 @@ struct HttpRequestWrapper {
         args.GetReturnValue().Set(bodyObject);
     }
 
+    /* Takes nothing, returns the object of the connection as res.getConnection() does, also when the response is sent
+     * already. Returns undefined when the connection is closed or was upgraded */
+    template <int SSL>
+    static void req_getConnection(const FunctionCallbackInfo<Value> &args) {
+        if (!getHttpRequest<false>(args)) {
+            return;
+        }
+        PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+        auto *res = (uWS::HttpResponse<SSL> *) perContextData->resTemplatePointer[SSL];
+        if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
+            args.GetReturnValue().Set(HttpConnectionWrapper::getObject(perContextData, res));
+        }
+    }
+
     /* Takes nothing, returns this. Does nothing when the last part has come or the connection is gone */
     template <int SSL>
     static void body_pause(const FunctionCallbackInfo<Value> &args) {
@@ -604,6 +619,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_onData<PROTOCOL>, perContextData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnection", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getConnection<PROTOCOL>, perContextData, signature));
         }
 
 

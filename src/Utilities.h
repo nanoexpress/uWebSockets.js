@@ -37,20 +37,20 @@ using namespace v8;
  * Static inline: an external function of a shared object may be interposed, so it is called through
  * the PLT and never inlined, while V8's own accessor is a few inline loads */
 #if (V8_MAJOR_VERSION == 14)
-    static inline void *getInternalPointer(const Local<Object> &holder) {
-        return holder->GetAlignedPointerFromInternalField(0, 0);
+    static inline void *getInternalPointer(const Local<Object> &holder, int field = 0) {
+        return holder->GetAlignedPointerFromInternalField(field, 0);
     }
 
-    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
-        holder->SetAlignedPointerInInternalField(0, value, 0);
+    static inline void setInternalPointer(const Local<Object> &holder, void *value, int field = 0) {
+        holder->SetAlignedPointerInInternalField(field, value, 0);
     }
 #else
-    static inline void *getInternalPointer(const Local<Object> &holder) {
-        return holder->GetAlignedPointerFromInternalField(0);
+    static inline void *getInternalPointer(const Local<Object> &holder, int field = 0) {
+        return holder->GetAlignedPointerFromInternalField(field);
     }
 
-    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
-        holder->SetAlignedPointerInInternalField(0, value);
+    static inline void setInternalPointer(const Local<Object> &holder, void *value, int field = 0) {
+        holder->SetAlignedPointerInInternalField(field, value);
     }
 #endif
 
@@ -141,6 +141,7 @@ struct PerContextData {
     NoexceptPersistent<Object> bodyTemplate[2]; // 0 = non-SSL, 1 = SSL
     NoexceptPersistent<Object> wsTemplate[2];
     NoexceptPersistent<Object> rawTemplate[2]; // 0 = non-SSL, 1 = SSL
+    NoexceptPersistent<Object> connectionTemplate[2]; // 0 = non-SSL, 1 = SSL
     /* The internal pointer the template object above has now, which its clones start with. Only compared,
      * but for the one of res while a route handler runs: that is the response of its request, which
      * req.onData() has from here, also when the response is sent. Null where the request has none */

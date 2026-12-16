@@ -26,6 +26,10 @@ const isBun = process.versions.bun !== undefined;
 /* The response being handled by the uWS handler that is running: its writes are corked already */
 let current = null;
 
+/* What current was when a connection closed last: that of the response maybe, as its handler can close all of the server
+ * or of the app. No abort handler is attached to tell by then, see attachLate() */
+let closedDuring = null;
+
 /* ---- errors as node:http raises them ---- */
 
 /* The first line of the stack names the code, as with Node's errors: "TypeError [ERR_...]: message" */
@@ -107,94 +111,142 @@ function formatAddress(text) {
 
 const isLoopback = (address) => address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.');
 
-/* What req.socket and res.socket are: one per request, made when asked for. uWS gives JavaScript
- * neither the connection nor its local address: this is what the request knows of them */
+/* An address as uWS gives it, the way Node does. A path has none */
+function addressOf(text, port) {
+    if (text.byteLength === 0) return {};
+    const address = formatAddress(Buffer.from(text).toString('latin1'));
+    return { address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port };
+}
+
+/* What req.socket and res.socket are, and the server's 'connection' gives: one per connection, made when it is asked for,
+ * over what uWS has of a connection (getConnection()). Bun.serve tells of none: there it is one per request, over the
+ * res of uWS */
 class Socket extends EventEmitter {
-    constructor(res) {
+    constructor(connection, server) {
         super();
-        this._response = res;
-        this._remoteAddress = undefined;
-        this._remotePort = undefined;
-        this._paused = false;
+        /* of uWS, until it is closed. Null on Bun, and where it was asked for too late, see connectionOf() */
+        this._connection = connection;
+        /* the response in flight: undefined before the first one, null between two. On Bun the one it is made for */
+        this._response = undefined;
+        this.server = server;
         /* true on TLS sockets only, as in Node; Express reads it for req.protocol */
-        this.encrypted = res._server !== null && res._server._ssl ? true : undefined;
-        /* it may be asked for after the client has gone */
-        this.readable = !res._aborted;
-        this.writable = !res._aborted;
-        this.destroyed = res._aborted;
+        this.encrypted = server._ssl ? true : undefined;
+        this.timeout = server.timeout || undefined;
+        /* the timer of setTimeout() while no response is in flight */
+        this._idle = null;
+        this._peername = null;
+        this._sockname = null;
+        this._paused = false;
+        /* whether end() was called, and destroy(), with what: null for nothing */
+        this._ended = false;
+        this._error = undefined;
+        this._destroyed = false;
+        /* 'close' was emitted */
+        this._closed = false;
+        /* the bytes, once the connection is closed */
+        this._bytesRead = 0;
+        this._bytesWritten = 0;
     }
 
-    _readAddress() {
-        const res = this._response;
-        if (this._remoteAddress === undefined && !res._uwsDone) {
-            this._remoteAddress = formatAddress(Buffer.from(res._uws.getRemoteAddressAsText()).toString('latin1'));
-            this._remotePort = res._uws.getRemotePort();
+    /* Who knows the client: null when nobody does any more */
+    get _uws() {
+        if (!isBun) return this._connection;
+        return this._response._uwsDone ? null : this._response._uws;
+    }
+
+    _getpeername() {
+        const uws = this._uws;
+        if (this._peername === null && uws !== null) this._peername = addressOf(uws.getRemoteAddressAsText(), uws.getRemotePort());
+        return this._peername ?? {};
+    }
+
+    _getsockname() {
+        if (this._sockname === null) {
+            const connection = this._connection;
+            this._sockname = connection === null ? this._listenedOn() : addressOf(connection.getLocalAddressAsText(), connection.getLocalPort());
         }
+        return this._sockname;
+    }
+
+    /* Our address where uWS does not tell it: the one listened on. Of a wildcard, the loopback address a client on one
+     * came from */
+    _listenedOn() {
+        const { _host: host, _port: port, _path: path } = this.server;
+        if (path !== undefined) return {};
+        const isAddress = host !== undefined && host !== '::' && host !== '0.0.0.0' && require('net').isIP(host) !== 0;
+        const address = isAddress ? host : this.remoteAddress;
+        if (address === undefined || !(isAddress || isLoopback(address))) return { port };
+        return { address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port };
     }
 
     get remoteAddress() {
-        this._readAddress();
-        return this._remoteAddress;
+        return this._getpeername().address;
     }
 
     get remotePort() {
-        this._readAddress();
-        return this._remotePort;
+        return this._getpeername().port;
     }
 
     get remoteFamily() {
-        const address = this.remoteAddress;
-        if (address === undefined) return undefined;
-        return address.indexOf(':') === -1 ? 'IPv4' : 'IPv6';
+        return this._getpeername().family;
     }
 
-    /* The address listened on. Of a wildcard, uWS does not say which address the client reached: the
-     * loopback address a client on one came from */
     get localAddress() {
-        const server = this._response._server;
-        if (server === null || server._path !== undefined) return undefined;
-        const host = server._host;
-        if (host !== undefined && host !== '::' && host !== '0.0.0.0' && require('net').isIP(host) !== 0) return host;
-        const remote = this.remoteAddress;
-        return remote !== undefined && isLoopback(remote) ? remote : undefined;
-    }
-
-    get localFamily() {
-        const address = this.localAddress;
-        if (address === undefined) return undefined;
-        return address.indexOf(':') === -1 ? 'IPv4' : 'IPv6';
+        return this._getsockname().address;
     }
 
     get localPort() {
-        const server = this._response._server;
-        return server === null ? undefined : server._port;
+        return this._getsockname().port;
     }
 
-    get server() {
-        return this._response._server;
+    get localFamily() {
+        return this._getsockname().family;
     }
 
-    /* What ends a server by its connections has the answer they wait for say Connection: close */
+    address() {
+        const { address, family, port } = this._getsockname();
+        return address === undefined ? {} : { address, family, port };
+    }
+
+    get destroyed() {
+        return this._destroyed;
+    }
+
+    get readable() {
+        return !this._destroyed;
+    }
+
+    get writable() {
+        return !this._destroyed && !this._ended;
+    }
+
+    /* What ends a server by its connections leaves one with a response in flight alone, and has that say Connection: close */
     get _httpMessage() {
         return this._response;
     }
 
-    /* The bytes of the body of the request: uWS does not count those of the head. A body taken whole came
-     * with it, all of its Content-Length */
+    /* On Bun the bytes of the body of the request, as it does not count those of the head. A body taken whole came with
+     * it, all of its Content-Length */
     get bytesRead() {
+        if (!isBun) return this._connection === null ? this._bytesRead : this._connection.getBytesRead();
         const req = this._response.req;
         if (req === undefined) return 0;
         return req._taken === NOT_TAKEN ? req._received : Number(req.headers['content-length']);
     }
 
-    address() {
-        const address = this.localAddress;
-        return address === undefined ? {} : { address, family: this.localFamily, port: this.localPort };
+    get bytesWritten() {
+        if (isBun) return undefined;
+        return this._connection === null ? this._bytesWritten : this._connection.getBytesWritten();
     }
 
-    /* uWS writes no raw bytes on a connection: what is written goes into the response */
+    /* uWS writes no raw bytes on a connection of HTTP: what is written goes into the response in flight */
     write(chunk, encoding, callback) {
-        return this._response.write(chunk, encoding, callback);
+        if (this._response) return this._response.write(chunk, encoding, callback);
+        if (typeof encoding === 'function') callback = encoding;
+        if (typeof callback === 'function') {
+            process.nextTick(callback, nodeError(Error, 'ERR_METHOD_NOT_IMPLEMENTED', 'The write() method is not implemented between responses'));
+        }
+        return false;
     }
 
     /* Closes the connection, after what is given */
@@ -208,13 +260,16 @@ class Socket extends EventEmitter {
         }
         if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
         if (typeof callback === 'function') this.once('close', () => callback());
-        return this.destroy();
+        if (this._response || this._connection === null) return this.destroy();
+        this._ended = true;
+        this._connection.end();
+        return this;
     }
 
     /* The body of the request stops coming, until resume(). The response goes on */
     pause() {
         const res = this._response;
-        if (!this._paused && !res._uwsDone) {
+        if (!this._paused && res && !res._uwsDone) {
             this._paused = true;
             res._uws.pause();
         }
@@ -226,50 +281,61 @@ class Socket extends EventEmitter {
         if (this._paused) {
             this._paused = false;
             /* unless the request holds it back until its reader asks for more */
-            if (!res._uwsDone && (res.req === undefined || !res.req._paused)) res._uws.resume();
+            if (res && !res._uwsDone && (res.req === undefined || !res.req._paused)) res._uws.resume();
         }
         return this;
     }
 
     destroy(err) {
-        if (this.destroyed) return this;
+        if (this._destroyed) return this;
         const res = this._response;
-        if (res._heldEnd) endHeld(res);
-        this.destroyed = true;
-        this.readable = false;
-        this.writable = false;
-        if (!res._uwsDone) {
+        if (res && res._heldEnd) endHeld(res);
+        const uws = this._uws;
+        this._destroyed = true;
+        this._error = err ?? null;
+        if (res && !res._uwsDone) {
             res._uwsDone = true;
+            /* as in Node, nothing is sent of what the handler has written just now: the close() of the connection would */
             res._uws.close();
-        } else if (res._server !== null) {
-            /* the response is out, and from there uWS has no way to its connection */
-            res._server._endIdle();
+        } else if (uws !== null) {
+            /* the response is out, but uWS may have to send some of it yet */
+            if (this._ended) uws.close();
+            else uws.end();
         }
-        process.nextTick(socketClosed, this, err);
+        /* else with the connection, see connectionClosed() */
+        if (isBun || uws === null) process.nextTick(socketClosed, this);
         return this;
     }
 
-    /* The end of this object alone: its connection may go on with the next request */
+    /* On Bun, the end of this object alone: its connection may go on with the next request */
     _gone() {
-        if (this.destroyed) return;
-        this.destroyed = true;
-        this.readable = false;
-        this.writable = false;
+        if (this._destroyed) return;
+        this._destroyed = true;
         process.nextTick(socketClosed, this);
     }
 
     setTimeout(msecs, callback) {
-        if (callback) this.once('timeout', callback);
         this.timeout = msecs;
-        setIdleTimeout(this._response, msecs);
+        if (callback) {
+            if (msecs > 0) this.once('timeout', callback);
+            else this.removeListener('timeout', callback);
+        }
+        if (this._response) {
+            setIdleTimeout(this._response, msecs);
+        } else {
+            clearTimeout(this._idle);
+            this._idle = msecs > 0 && !this._destroyed ? setTimeout(socketTimedOut, msecs, this).unref() : null;
+        }
         return this;
     }
 
-    setNoDelay() {
+    setNoDelay(enable = true) {
+        this._connection?.setNoDelay(Boolean(enable));
         return this;
     }
 
-    setKeepAlive() {
+    setKeepAlive(enable, initialDelay) {
+        this._connection?.setKeepAlive(Boolean(enable), ~~(initialDelay / 1000));
         return this;
     }
 
@@ -286,19 +352,22 @@ class Socket extends EventEmitter {
  * for when it has a ca_file_name: one its CA did not sign fails the handshake, so one that came is authorized.
  * Not known: the chain, why there is none (authorizationError), the protocol, the cipher and ALPN */
 class TLSSocket extends Socket {
-    constructor(res) {
-        super(res);
+    constructor(connection, server) {
+        super(connection, server);
         /* as on a TLS socket of Node, whose timeout for the handshake is set back to 0 after it */
-        this.timeout = 0;
+        this.timeout ??= 0;
         this._certificate = undefined;
     }
 
-    /* The certificate in PEM, '' without one, read while uWS has the response, as the address. The adapter of
+    /* The certificate in PEM, '' without one, read while uWS has the connection, as the address. The adapter of
      * Bun asks for none */
     _readCertificate() {
-        const res = this._response;
-        if (this._certificate === undefined && !res._uwsDone) {
-            this._certificate = typeof res._uws.getX509Certificate === 'function' ? res._uws.getX509Certificate() : '';
+        const uws = this._uws;
+        if (this._certificate === undefined && uws !== null) {
+            const certificate = typeof uws.getX509Certificate === 'function' ? uws.getX509Certificate() : '';
+            /* 'connection' comes before the handshake, a request after it */
+            if (certificate === '' && this._response === undefined) return '';
+            this._certificate = certificate;
         }
         return this._certificate ?? '';
     }
@@ -317,15 +386,97 @@ function peerCertificate(pem) {
     return pem === '' ? {} : new (require('crypto').X509Certificate)(pem).toLegacyObject();
 }
 
-function socketClosed(socket, err) {
+/* The end of a socket, with the response this cuts off */
+function socketClosed(socket) {
+    if (socket._closed) return;
+    const err = socket._error;
     /* Node's server listens for the errors of its sockets: an error is no one else's but listeners' */
     if (err && socket.listenerCount('error') !== 0) socket.emit('error', err);
-    socket.emit('close', Boolean(err));
-    aborted(socket._response);
+    if (socket._response) aborted(socket._response);
+    emitSocketClose(socket);
+}
+
+function emitSocketClose(socket) {
+    if (socket._closed) return;
+    socket._closed = true;
+    socket.emit('close', Boolean(socket._error));
+}
+
+/* uWS closed the connection, or has made it a WebSocket. 'close' comes in a later phase of the loop, as when a handle of
+ * Node is closed, or with the end of the response this cuts off, see aborted() */
+function connectionClosed(socket, bytesRead, bytesWritten) {
+    /* upgrade.js has taken it */
+    if (socket._connection === null) return;
+    socket._connection = null;
+    socket._bytesRead = bytesRead;
+    socket._bytesWritten = bytesWritten;
+    socket._destroyed = true;
+    clearTimeout(socket._idle);
+    setImmediate(socketClosed, socket);
+}
+
+/* What the object of uWS for a connection has its socket by */
+const SOCKET = Symbol('socket');
+
+/* The socket of a connection, or one of its own for null */
+function socketOn(connection, server) {
+    let socket = connection?.[SOCKET];
+    if (socket === undefined) {
+        socket = server._ssl ? new TLSSocket(connection, server) : new Socket(connection, server);
+        if (connection !== null) {
+            connection[SOCKET] = socket;
+            connection.onClose((bytesRead, bytesWritten) => connectionClosed(socket, bytesRead, bytesWritten));
+        }
+    }
+    return socket;
+}
+
+/* What uWS has of the connection of a response. Null when it is closed, and once the response is out and the handler of
+ * the request has returned: to keep it then would cost each request, so one that asks for its socket no sooner than that
+ * gets one that is of no connection. See keepClient() */
+function connectionOf(res) {
+    if (isBun || res._aborted) return null;
+    const uwsReq = res.req === undefined ? null : res.req._uwsReq;
+    if (uwsReq !== null) return uwsReq.getConnection() ?? null;
+    return res._uwsDone ? null : res._uws.getConnection() ?? null;
 }
 
 function socketOf(res) {
-    return res._socket ??= res._server !== null && res._server._ssl ? new TLSSocket(res) : new Socket(res);
+    if (res._socket === null) {
+        const socket = socketOn(connectionOf(res), res._server);
+        if (isBun || !res._settled) assignSocket(res, socket);
+        else res._socket = socket;
+        /* it may be asked for after the client has gone */
+        if (res._aborted) socket._destroyed = true;
+    }
+    return res._socket;
+}
+
+/* The response is in flight on this socket from now on, until settle() */
+function assignSocket(res, socket) {
+    const isFirst = socket._response === undefined;
+    if (socket._idle !== null) {
+        clearTimeout(socket._idle);
+        socket._idle = null;
+        if (isFirst) setIdleTimeout(res, socket.timeout);
+    }
+    /* Node sets it anew with each request but the first */
+    if (!isFirst) socket.timeout = res._server.timeout;
+    socket._paused = false;
+    socket._response = res;
+    res._socket = socket;
+}
+
+/* A request came on a connection that is asked for already */
+function assignConnection(res, connection) {
+    const socket = connection[SOCKET];
+    if (socket !== undefined) assignSocket(res, socket);
+}
+
+/* Before a response is out that somebody listens to: a listener of 'finish', such as a logger, may be the first to ask for
+ * the client, and uWS may have closed the connection by then */
+function keepClient(res) {
+    if (!isBun && res._events !== undefined && res._socket === null) socketOf(res)._getpeername();
 }
 
 /* As net.Socket.setTimeout: after msecs with nothing sent or received, timedOut. One timer per
@@ -363,11 +514,15 @@ function timedOut(res) {
         }
     }
     res._timeout = null;
-    const socket = socketOf(res);
-    const req = res.req;
+    socketTimedOut(socketOf(res));
+}
+
+function socketTimedOut(socket) {
+    const res = socket._response;
+    const req = res?.req;
     const reqTimeout = req !== undefined && !req.complete && req.emit('timeout', socket);
-    const resTimeout = res.emit('timeout', socket);
-    const serverTimeout = res._server !== null && res._server.emit('timeout', socket);
+    const resTimeout = res?.emit('timeout', socket);
+    const serverTimeout = socket.server.emit('timeout', socket);
     if (!reqTimeout && !resTimeout && !serverTimeout) socket.destroy();
     socket.emit('timeout');
 }
@@ -715,7 +870,7 @@ function requestSignal() {
     const controller = new AbortController();
     const res = this._response;
     if (res._aborted) controller.abort();
-    else if (!res._finished) socketOf(res).once('close', () => !res._finished && controller.abort());
+    else if (!res._finished) res.once('close', () => !res._finished && controller.abort());
     ownProperty(this, 'signal', controller.signal);
     return controller.signal;
 }
@@ -1566,7 +1721,7 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     }
     if (!this._hasBody() || this._uwsDone || chunk.length === 0) {
         if (typeof callback === 'function') process.nextTick(callback);
-        return !this._aborted;
+        return !this.destroyed;
     }
     const stream = this._stream;
     if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
@@ -1621,6 +1776,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         this._heldEnd = [chunk, encoding, tagging, new AsyncResource('uWS.HttpResponse')];
         return this;
     }
+    keepClient(this);
     /* uWS reads on with the end of the response: onBody pauses the rest of the body again */
     if (this.req !== undefined) readOn(this.req);
     const stream = this._stream;
@@ -1686,6 +1842,7 @@ ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, se
     }
     const message = this.statusMessage;
     this._implicitHeader();
+    keepClient(this);
     /* what onBody held back of the body is read on, as in end() */
     if (this.req !== undefined) readOn(this.req);
     try {
@@ -1777,6 +1934,7 @@ function settle(res) {
         clearTimeout(res._timeout);
         res._timeout = null;
     }
+    if (!isBun && res._socket !== null && res._socket._response === res) res._socket._response = null;
     if (res._server !== null) res._server._requestDone();
 }
 
@@ -1787,12 +1945,7 @@ function aborted(res) {
     res._uwsDone = true;
     settle(res);
     const socket = res._socket;
-    if (socket !== null && !socket.destroyed) {
-        socket.destroyed = true;
-        socket.readable = false;
-        socket.writable = false;
-        socket.emit('close', true);
-    }
+    if (socket !== null) socket._destroyed = true;
     const req = res.req;
     if (req !== undefined && req._response === res) {
         if (req._streaming) {
@@ -1801,12 +1954,14 @@ function aborted(res) {
             req.aborted = true;
         }
     }
+    if (socket !== null) emitSocketClose(socket);
     res._closed = true;
     if (res._events !== undefined) res.emit('close');
 }
 
+/* (A connection stays open after a response that has finished, as it goes on with the next, Node's too) */
 ServerResponse.prototype.destroy = function destroy(err) {
-    socketOf(this).destroy(err);
+    if (!this._finished) socketOf(this).destroy(err);
     return this;
 };
 
@@ -1936,7 +2091,15 @@ function attachLate(req, res, uwsReq) {
     if (req._rawHeaders === null) req._rawHeaders = readRawHeaders(uwsReq);
     if (res._uwsDone) return;
     const uws = res._uws;
-    uws.onAborted(() => aborted(res));
+    if (closedDuring === res && uws.getConnection() === undefined) {
+        res._uwsDone = true;
+        process.nextTick(aborted, res);
+        return;
+    }
+    uws.onAborted(() => {
+        /* that of a socket that was destroyed comes with its 'close', see socketClosed() */
+        if (res._socket === null || res._socket._error === undefined) aborted(res);
+    });
     if (!req.complete) {
         if (hasBody(req._rawHeaders)) {
             receive(req, uwsReq);
@@ -1997,8 +2160,12 @@ function setCurrent(res) {
     current = res;
 }
 
+function noteClose() {
+    closedDuring = current;
+}
+
 module.exports = {
-    formatAddress,
+    addressOf,
     peerCertificate,
     IncomingMessage,
     ServerResponse,
@@ -2011,6 +2178,9 @@ module.exports = {
     setIdleTimeout,
     seconds,
     keepAlive,
+    socketOn,
+    assignConnection,
+    noteClose,
     linkNodeHttp,
     endTagged,
 };

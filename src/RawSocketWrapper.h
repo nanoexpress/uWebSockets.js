@@ -17,20 +17,21 @@
 
 #include "App.h"
 #include "Utilities.h"
+#include "SocketMethods.h"
 
 #include <v8.h>
 using namespace v8;
 
 /* The connection of a request, once res.upgradeRaw took it out of HTTP. The native side has a persistent handle to the
  * object, as its user data, until the connection closes */
-struct RawSocketWrapper {
+struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
 
     /* The internal fields: the native socket, null from close on, and the handlers */
     enum Field { SOCKET, OPEN, DATA, DRAIN, END, CLOSE, FIELDS };
     static constexpr const char *HANDLERS[FIELDS] = {nullptr, "open", "data", "drain", "end", "close"};
 
     template <bool SSL>
-    static inline uWS::RawSocket<SSL> *getRawSocket(const FunctionCallbackInfo<Value> &args) {
+    static inline uWS::RawSocket<SSL> *getSocket(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *rawSocket = (uWS::RawSocket<SSL> *) getInternalPointer(args.This());
         if (!rawSocket) {
@@ -43,7 +44,7 @@ struct RawSocketWrapper {
     template <bool SSL>
     static void write(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *rawSocket = getRawSocket<SSL>(args);
+        auto *rawSocket = getSocket<SSL>(args);
         if (!rawSocket) {
             return;
         }
@@ -64,7 +65,7 @@ struct RawSocketWrapper {
                 HandleScope hs(isolate);
                 Local<Value> chunk;
                 /* Reading an element may run JavaScript, which may close the socket */
-                if (!chunks->Get(isolate->GetCurrentContext(), i).ToLocal(&chunk) || !getRawSocket<SSL>(args)) {
+                if (!chunks->Get(isolate->GetCurrentContext(), i).ToLocal(&chunk) || !getSocket<SSL>(args)) {
                     return;
                 }
                 NativeString<true> data(isolate, chunk);
@@ -84,7 +85,7 @@ struct RawSocketWrapper {
     /* Takes nothing, returns whether the end was sent */
     template <bool SSL>
     static void end(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
+        if (auto *rawSocket = getSocket<SSL>(args)) {
             args.GetReturnValue().Set(rawSocket->end());
         }
     }
@@ -92,14 +93,14 @@ struct RawSocketWrapper {
     /* Takes nothing, returns nothing. Calls the close handler */
     template <bool SSL>
     static void close(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
+        if (auto *rawSocket = getSocket<SSL>(args)) {
             rawSocket->close();
         }
     }
 
     template <bool SSL>
     static void pause(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
+        if (auto *rawSocket = getSocket<SSL>(args)) {
             rawSocket->pause();
             args.GetReturnValue().Set(args.This());
         }
@@ -107,62 +108,9 @@ struct RawSocketWrapper {
 
     template <bool SSL>
     static void resume(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
+        if (auto *rawSocket = getSocket<SSL>(args)) {
             rawSocket->resume();
             args.GetReturnValue().Set(args.This());
-        }
-    }
-
-    /* Takes a boolean */
-    template <bool SSL>
-    static void setNoDelay(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            rawSocket->setNoDelay(args[0]->BooleanValue(args.GetIsolate()));
-            args.GetReturnValue().Set(args.This());
-        }
-    }
-
-    /* Takes a boolean and the seconds until the first probe */
-    template <bool SSL>
-    static void setKeepAlive(const FunctionCallbackInfo<Value> &args) {
-        /* Read first: a valueOf may close the socket */
-        int32_t delay = 0;
-        if (!args[1]->IsUndefined() && !args[1]->Int32Value(args.GetIsolate()->GetCurrentContext()).To(&delay)) {
-            return;
-        }
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            rawSocket->setKeepAlive(args[0]->BooleanValue(args.GetIsolate()), delay);
-            args.GetReturnValue().Set(args.This());
-        }
-    }
-
-    template <bool SSL>
-    static void getRemoteAddressAsText(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            std::string_view address = rawSocket->getRemoteAddressAsText();
-            args.GetReturnValue().Set(ArrayBuffer_NewCopy(args.GetIsolate(), (void *) address.data(), address.length()));
-        }
-    }
-
-    template <bool SSL>
-    static void getRemotePort(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            args.GetReturnValue().Set(rawSocket->getRemotePort());
-        }
-    }
-
-    template <bool SSL>
-    static void getLocalAddressAsText(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            std::string_view address = rawSocket->getLocalAddressAsText();
-            args.GetReturnValue().Set(ArrayBuffer_NewCopy(args.GetIsolate(), (void *) address.data(), address.length()));
-        }
-    }
-
-    template <bool SSL>
-    static void getLocalPort(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getRawSocket<SSL>(args)) {
-            args.GetReturnValue().Set(rawSocket->getLocalPort());
         }
     }
 
@@ -241,12 +189,7 @@ struct RawSocketWrapper {
         method("close", close<SSL>);
         method("pause", pause<SSL>);
         method("resume", resume<SSL>);
-        method("setNoDelay", setNoDelay<SSL>);
-        method("setKeepAlive", setKeepAlive<SSL>);
-        method("getRemoteAddressAsText", getRemoteAddressAsText<SSL>);
-        method("getRemotePort", getRemotePort<SSL>);
-        method("getLocalAddressAsText", getLocalAddressAsText<SSL>);
-        method("getLocalPort", getLocalPort<SSL>);
+        SocketMethods::init<SSL>(method);
 
         return rawSocketTemplate->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
     }

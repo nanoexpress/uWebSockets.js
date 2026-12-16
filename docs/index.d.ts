@@ -409,6 +409,11 @@ export interface HttpResponse {
     /** Returns the remote port number, as reported by the PROXY Protocol v2 compatible proxy. */
     getProxiedRemotePort() : number;
 
+    /** Returns the object of the connection, the same one for all of its requests, or undefined when it is closed. Once it
+     * was asked for, the handlers of get, post, any and so on get it as third argument with each request that follows.
+     * Not there under Bun, whose server tells of no connections. */
+    getConnection() : HttpConnection | undefined;
+
     /** Corking a response is a performance improvement in both CPU and network, as you ready the IO system for writing multiple chunks at once.
      * By default, you're corked in the immediately executing top portion of the route handler. In all other cases, such as when returning from
      * await, or when being called back from an async database request or anything that isn't directly executing in the route handler, you'll want
@@ -443,6 +448,40 @@ export interface HttpResponse {
      * handler is missing, the response has begun or its connection is closed. Not there under Bun. See also the last
      * argument of TemplatedApp.any. */
     upgradeRaw(behavior: RawSocketBehavior) : void;
+
+    /** Arbitrary user data may be attached to this object */
+    [key: string]: any;
+}
+
+/** A connection with all of its requests, see HttpResponse.getConnection: what is kept from one request to the next can be a
+ * property of it. It is valid until the connection closes or leaves HTTP (upgrade, upgradeRaw): after that its methods
+ * throw. */
+export interface HttpConnection {
+    /** Closes the connection at once, also while it is served: then the onAborted handler of the response is called. */
+    close() : void;
+    /** Closes the connection as soon as all is sent, a response under way included. It takes no more requests. */
+    end() : void;
+    /** Adds a handler for when the connection closed or left HTTP, which is given how many bytes were received and sent. It
+     * is called before that of onAborted. */
+    onClose(handler: (bytesRead: number, bytesWritten: number) => void) : HttpConnection;
+    /** Returns how many bytes were received, over TLS without what that adds. */
+    getBytesRead() : number;
+    /** Returns how many bytes were written, with those that wait to be sent, over TLS without what that adds. */
+    getBytesWritten() : number;
+    /** As RawSocket.setNoDelay. */
+    setNoDelay(enable: boolean) : HttpConnection;
+    /** As RawSocket.setKeepAlive. */
+    setKeepAlive(enable: boolean, delay?: number) : HttpConnection;
+    /** Returns the remote IP address as text, as HttpResponse.getRemoteAddressAsText does. */
+    getRemoteAddressAsText() : ArrayBuffer;
+    /** Returns the remote port number. */
+    getRemotePort() : number;
+    /** Returns the IP address the client connected to, as text. Empty for a unix socket. */
+    getLocalAddressAsText() : ArrayBuffer;
+    /** Returns the port the client connected to. */
+    getLocalPort() : number;
+    /** Of an SSLApp: returns the certificate of the client in PEM, or an empty string when it gave none. */
+    getX509Certificate?() : string;
 
     /** Arbitrary user data may be attached to this object */
     [key: string]: any;
@@ -554,6 +593,8 @@ export interface HttpRequest {
      * what is left of the body after the response is read and dropped. Not on Bun, where nothing of a body comes after
      * the response. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpRequestBody;
+    /** As HttpResponse.getConnection, also when the response has ended. */
+    getConnection() : HttpConnection | undefined;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail.
      * The next matching handler of this request (a WebSocket upgrade handler included) is called with the same res and req objects, so properties set on them are passed on.
      * Must be called before the handler returns: a handler cannot yield after an await. */
@@ -676,27 +717,27 @@ export interface TemplatedApp {
      * What is no connected stream socket throws a TypeError. Not under Bun. */
     adoptSocket(fd: number, ip?: RecognizedString, duplicate?: boolean) : TemplatedApp | false;
     /** Registers an HTTP GET handler matching specified URL pattern. */
-    get(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    get(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP POST handler matching specified URL pattern. */
-    post(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    post(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP OPTIONS handler matching specified URL pattern. */
-    options(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    options(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP DELETE handler matching specified URL pattern. */
-    del(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    del(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP PATCH handler matching specified URL pattern. */
-    patch(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    patch(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP PUT handler matching specified URL pattern. */
-    put(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    put(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP HEAD handler matching specified URL pattern. */
-    head(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    head(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP CONNECT handler matching specified URL pattern. */
-    connect(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    connect(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP TRACE handler matching specified URL pattern. */
-    trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP handler matching specified URL pattern on any HTTP method. With upgradeHandler, a request that asks
      * for another protocol on its connection (an Upgrade header, and upgrade in its Connection header) goes to that instead of
      * handler: it answers the request, or takes the connection with res.upgradeRaw. Bun does not call it. */
-    any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>, upgradeHandler?: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>, upgradeHandler?: (res: HttpResponse, req: HttpRequest, connection?: HttpConnection) => void | Promise<void>) : TemplatedApp;
     /** Registers a handler that runs before the handlers of get, post, any and so on, and before a WebSocket upgrade, on any HTTP method.
      * All matching handlers run: at every segment of the URL a wildcard before a parameter before a static one ("/*", then "/api/*", then "/api/user"), and those of one pattern in the order they were registered.
      * A handler does not call req.setYield: the request goes on to the next handler by itself, which gets the same res and req objects, with the properties set on them.
@@ -720,7 +761,10 @@ export interface TemplatedApp {
     removeServerName(hostname: string) : TemplatedApp;
     /** Registers a synchronous callback on missing server names. See /examples/ServerName.js. */
     missingServerName(cb: (hostname: string) => void) : TemplatedApp;
-    /** Attaches a "filter" function to track socket connections / disconnections */
+    /** Attaches a "filter" function to track socket connections / disconnections: count is 1 when one opened (over TLS before its
+     * handshake), and -1 when it closed, which is not told of one that was upgraded. From res of an open connection you can
+     * take its object, see getConnection; res itself can be kept until the connection closes, for what is not of a
+     * response (the addresses, pause, resume, close). What is of a response throws then, and for a connection that closed. */
     filter(cb: (res: HttpResponse, count: Number) => void | Promise<void>) : TemplatedApp;
     /** Sets how long clients may take, where uWS gives them about 10 seconds each time; what is left out is as if never set.
      * A request that is there has no timeout while the program works on it. Also holds for the connections that are open:
@@ -1299,9 +1343,11 @@ export interface Request<
 /** A response, as core.Response, with what declare module 'express' { interface Response { ... } } adds. */
 export interface Response<ResBody = any, LocalsObj extends Record<string, any> = Record<string, any>> extends core.Response<ResBody, LocalsObj> {}
 
-/** The connection of a request, made when first asked for: Node's net.Socket where the program has @types/node,
- * with what the layer does not have typed never (it cannot write to the connection, nor read from it). Over TLS (an
- * SSLApp given to app.listen()) it has what a TLSSocket of Node tells of the client as well. */
+/** The connection of a request, made when first asked for, and the same one for all of its requests (under Bun, whose server
+ * tells of no connections, one for each): Node's net.Socket where the program has @types/node, with what the layer does
+ * not have typed never (it cannot write to the connection, nor read from it). Over TLS (an SSLApp given to app.listen())
+ * it has what a TLSSocket of Node tells of the client as well. Ask for it before the response is out: later it may be
+ * too late to know the client. */
 export interface Socket extends SocketBase {
     /** true over TLS, undefined over TCP. */
     readonly encrypted?: true;
@@ -1309,14 +1355,14 @@ export interface Socket extends SocketBase {
      * the CA did not sign fails the handshake, so one that came is authorized. */
     readonly authorized?: boolean;
     /** Over TLS: the certificate of the client, as Node's getPeerCertificate() gives it, without issuerCertificate;
-     * {} without one, or when first asked for after the response ended. */
+     * {} without one, or on a socket that was first asked for after the response ended. */
     getPeerCertificate?(): PeerCertificate;
 }
 
 /** What app.listen() returns: a uWS app serving the application, as Node's http.Server where the program has
  * @types/node, with what it does not have typed never. It emits 'listening', 'error' and 'close', 'request' (the
- * application is its first listener), 'upgrade', and 'connection' with the socket of each request, ahead of the
- * request: uWS has no object for the connection itself.
+ * application is its first listener), 'upgrade', and 'connection' with the socket of a connection that opens, the one
+ * its requests have (over TLS before the handshake; under Bun ahead of each request, with the socket of that).
  *
  * WebSockets on the server of an application: what listens for 'upgrade' on a server of Node does so here, over TLS
  * (app.listen(uWS.SSLApp(...), port)) as well. Not under Bun, where this server has no such event: that of
@@ -1822,9 +1868,9 @@ type NodeHttpResponse = HasNode extends true ? NodeServerResponse : never;
 type Partly<T, K> = { [P in keyof T]: P extends K ? T[P] : never };
 type EmitterKeys = 'addListener' | 'on' | 'once' | 'off' | 'removeListener' | 'removeAllListeners' | 'setMaxListeners' | 'getMaxListeners'
     | 'listeners' | 'rawListeners' | 'emit' | 'listenerCount' | 'prependListener' | 'prependOnceListener' | 'eventNames';
-type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localAddress' | 'localFamily' | 'localPort' | 'bytesRead' | 'readable'
-    | 'writable' | 'destroyed' | 'address' | 'destroy' | 'pause' | 'resume' | 'timeout' | 'setTimeout' | 'setNoDelay' | 'setKeepAlive' | 'ref'
-    | 'unref';
+type SocketKeys = 'remoteAddress' | 'remotePort' | 'remoteFamily' | 'localAddress' | 'localFamily' | 'localPort' | 'bytesRead'
+    | 'bytesWritten' | 'readable' | 'writable' | 'destroyed' | 'address' | 'destroy' | 'pause' | 'resume' | 'timeout' | 'setTimeout'
+    | 'setNoDelay' | 'setKeepAlive' | 'ref' | 'unref';
 type ServerKeys = 'listen' | 'close' | 'address' | 'listening' | 'closeAllConnections' | 'closeIdleConnections' | 'timeout' | 'setTimeout'
     | 'keepAliveTimeout' | 'keepAliveTimeoutBuffer' | 'headersTimeout' | 'requestTimeout' | 'maxConnections' | 'getConnections' | 'ref' | 'unref' | (typeof Symbol extends { readonly asyncDispose: infer S } ? S : never);
 
@@ -2044,13 +2090,15 @@ interface OwnSocket extends OwnEmitter {
     readonly remotePort: number | undefined;
     /** "IPv4" or "IPv6". */
     readonly remoteFamily: string | undefined;
-    /** The address listened on; of a wildcard, which uWS does not resolve, the loopback address of a client on one,
-     * else undefined. */
+    /** The address the client connected to. Under Bun the one listened on; of a wildcard, the loopback address of a client
+     * on one, else undefined. */
     readonly localAddress: string | undefined;
     readonly localFamily: string | undefined;
     readonly localPort: number | undefined;
-    /** The bytes of the request body received so far; uWS does not count those of the head. */
+    /** The bytes received, over TLS without what that adds; under Bun those of the body of the request. */
     readonly bytesRead: number;
+    /** The bytes sent, with those that wait to be; undefined under Bun. */
+    readonly bytesWritten: number;
     readable: boolean;
     writable: boolean;
     destroyed: boolean;
@@ -2075,7 +2123,6 @@ interface OwnSocket extends OwnEmitter {
 interface OwnUpgradedSocket extends OwnSocket {
     /** Over TLS. */
     encrypted?: true;
-    readonly bytesWritten: number;
     readonly readyState: string;
     readonly writableLength: number;
     readonly writableNeedDrain: boolean;

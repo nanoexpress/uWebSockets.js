@@ -496,6 +496,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     perContextData->wsTemplate[1].Reset(isolate, WebSocketWrapper::init<1>(isolate));
     perContextData->rawTemplate[0].Reset(isolate, RawSocketWrapper::init<false>(isolate));
     perContextData->rawTemplate[1].Reset(isolate, RawSocketWrapper::init<true>(isolate));
+    perContextData->connectionTemplate[0].Reset(isolate, HttpConnectionWrapper::init<false>(isolate));
+    perContextData->connectionTemplate[1].Reset(isolate, HttpConnectionWrapper::init<true>(isolate));
 
     perContextData->global.Reset(isolate, isolate->GetCurrentContext()->Global());
     perContextData->insideCork = &insideCorkCallback;

@@ -83,18 +83,32 @@ module.exports = [
 
     /* The layer, as the bindings of uWS let it be */
     {
+        difference: 'A connection that sent nothing is not ended with the server',
+        reason: "Bun.serve tells of no connection that has no request, so there is no 'connection' event for it; closeIdleConnections() of the "
+            + 'server leaves it to Bun, which closes it when it was silent for a while',
+        engines: ['bun'],
+        scenarios: ['software/lil-http-terminator'],
+        lines: ['exchange 7 value: reference true | target false'],
+    },
+    {
         difference: 'One socket object per request, not per connection',
-        reason: 'The bindings of uWS give no object for a connection, only for a request; filter() tells that one opened or closed, '
-            + "with nothing to know it by again. req.socket is made for each request, and the server's 'connection' event emitted with "
-            + 'it, so the requests of one keep-alive connection have one each. One per connection would have to find the connection by '
-            + 'the address and port of the client, two calls into uWS and a lookup for each request that reads req.socket, and the body '
-            + 'parsers read it for each request (onFinished.isFinished)',
-        engines: ['node', 'bun'],
+        reason: 'Bun.serve tells of no connection: not when one opens, is idle or closes, and nothing that two requests of one have in '
+            + "common. Under Bun req.socket is made for each request, and the server's 'connection' event emitted with it; on Node both "
+            + 'are of the connection (benchmark/optimizations/express-connection.md)',
+        engines: ['bun'],
         scenarios: ['api/server-connections', 'patterns/keepalive-requests'],
         lines: [
             /^record \d+ "[A-Z]+ \/\w+: same socket object as the previous request": reference true \| target false$/,
             `record 11 "'connection' events of two requests on one": reference 1 | target 2`,
         ],
+    },
+    {
+        difference: 'A socket has the state, the bytes, the timeout and the end of its request, not of its connection',
+        reason: 'It is one per request under Bun, as above: nothing is kept on it for the next one, it ends with the response, and ending it '
+            + 'then does not close the connection',
+        engines: ['bun'],
+        scenarios: ['api/connection-state', 'api/connection-socket'],
+        lines: [/^/],
     },
     {
         difference: 'close() closes a busy connection after its answer',
@@ -139,7 +153,7 @@ module.exports = [
             + 'src/bun.js would need is in benchmark/optimizations/express-upgrade.md',
         engines: ['bun'],
         scenarios: [
-            'upgrade/backpressure', 'upgrade/behind-file', 'upgrade/conditions', 'upgrade/destroy', 'upgrade/express-ws',
+            'upgrade/backpressure', 'upgrade/behind-file', 'upgrade/conditions', 'upgrade/connection-object', 'upgrade/destroy', 'upgrade/express-ws',
             'upgrade/faye-websocket', 'upgrade/half-close', 'upgrade/http-proxy-ws', 'upgrade/listeners',
             'upgrade/max-connections', 'upgrade/proxy-middleware-ws', 'upgrade/raw-echo', 'upgrade/request-body',
             'upgrade/server-close', 'upgrade/server-connections', 'upgrade/should-upgrade-callback', 'upgrade/socket-io',

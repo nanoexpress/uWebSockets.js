@@ -18,6 +18,7 @@
 #include "App.h"
 #include "Utilities.h"
 #include "FileSender.h"
+#include "HttpConnectionWrapper.h"
 #include "RawSocketWrapper.h"
 
 #include <v8.h>
@@ -42,15 +43,19 @@ struct HttpResponseWrapper {
         }
     }
 
-    /* OPEN: what a method needs whose res must have an open connection. It has none while filter() is told that it closed,
-     * nor when the handler under way closed it by the app: the other methods do nothing then */
-    enum Needs { RESPONSE = 0, OPEN = 2 };
+    /* What a method needs of its res: the response, or only the CONNECTION, which is what filter() gives for one that
+     * closed, and all that is left of what it gave once its handler returned. OPEN: one that is not closed, as the
+     * handler under way may have done through the app; the other methods do nothing then */
+    enum Needs { RESPONSE = 0, CONNECTION = 1, OPEN = 2 };
 
     template <int PROTOCOL, int NEEDS = RESPONSE>
     static inline constexpr decltype(auto) getHttpResponse(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         void *res = getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
         if constexpr (PROTOCOL < 2) {
+            if (NEEDS & CONNECTION && !res) {
+                res = getInternalPointer(args.This(), HttpConnectionWrapper::RES_CONNECTION);
+            }
             if (NEEDS & OPEN && res && us_socket_is_closed(PROTOCOL, (us_socket_t *) res)) {
                 res = nullptr;
             }
@@ -149,7 +154,7 @@ struct HttpResponseWrapper {
     /* Takes nothing, returns this */
     template <int SSL>
     static void res_pause(const FunctionCallbackInfo<Value> &args) {
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             res->pause();
             args.GetReturnValue().Set(args.This());
@@ -159,7 +164,7 @@ struct HttpResponseWrapper {
     /* Takes nothing, returns this */
     template <int SSL>
     static void res_resume(const FunctionCallbackInfo<Value> &args) {
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             res->resume();
             args.GetReturnValue().Set(args.This());
@@ -169,7 +174,7 @@ struct HttpResponseWrapper {
     /* Takes nothing, kills the connection */
     template <int SSL>
     static void res_close(const FunctionCallbackInfo<Value> &args) {
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             invalidateResObject(args);
             res->close();
@@ -357,7 +362,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getRemoteAddress(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             std::string_view ip = res->getRemoteAddress();
 
@@ -369,7 +374,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getRemoteAddressAsText(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             std::string_view ip = res->getRemoteAddressAsText();
 
@@ -381,7 +386,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getRemotePort(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             unsigned int port = res->getRemotePort();
 
@@ -393,7 +398,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getProxiedRemoteAddress(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             std::string_view ip = res->getProxiedRemoteAddress();
 
@@ -405,7 +410,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getProxiedRemoteAddressAsText(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             std::string_view ip = res->getProxiedRemoteAddressAsText();
 
@@ -417,7 +422,7 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_getProxiedRemotePort(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
             unsigned int port = res->getProxiedRemotePort();
 
@@ -428,12 +433,21 @@ struct HttpResponseWrapper {
     template <int PROTOCOL>
     static void res_getX509Certificate(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<PROTOCOL, OPEN>(args);
+        auto *res = getHttpResponse<PROTOCOL, CONNECTION | OPEN>(args);
         if (res) {
             void* sslHandle = res->getNativeHandle();
             SSL* ssl = static_cast<SSL*>(sslHandle);
             std::string x509cert = extractX509PemCertificate(ssl);
             args.GetReturnValue().Set(String::NewFromUtf8(isolate, x509cert.c_str(), NewStringType::kNormal).ToLocalChecked());
+        }
+    }
+
+    /* Takes nothing, returns the object of the connection. Returns undefined when it is closed */
+    template <int SSL>
+    static void res_getConnection(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
+        if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
+            args.GetReturnValue().Set(HttpConnectionWrapper::getObject((PerContextData *) Local<External>::Cast(args.Data())->Value(), res));
         }
     }
 
@@ -1102,10 +1116,12 @@ struct HttpResponseWrapper {
 
             /* Immediately calls open handler */
             assumeCorked();
-            res->template upgrade<PerSocketData>({
-                std::move(userData)
-            }, secWebSocketKey.getString(), protocol,
-                secWebSocketExtensions.getString(), context);
+            HttpConnectionWrapper::leave(res, [&]() {
+                res->template upgrade<PerSocketData>({
+                    std::move(userData)
+                }, secWebSocketKey.getString(), protocol,
+                    secWebSocketExtensions.getString(), context);
+            });
 
             /* Nothing is returned */
         }
@@ -1121,25 +1137,22 @@ struct HttpResponseWrapper {
         if (!RawSocketWrapper::create(isolate, perContextData->rawTemplate[SSL].Get(isolate), args[0]).ToLocal(&rawSocketObject)) {
             return;
         }
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, CONNECTION>(args);
         if (res) {
+            if (!getInternalPointer(args.This()) || !res->canUpgradeRaw()) {
+                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "uWS.HttpResponse.upgradeRaw must be called before anything of a response is written, while its connection is open.", NewStringType::kNormal).ToLocalChecked())));
+                return;
+            }
             /* It may call the open handler right away */
             invalidateResObject(args);
             /* The socket moves: req.onData() must not find it where it was */
             void *&current = perContextData->resTemplatePointer[SSL];
-            bool wasCurrent = current == res;
-            if (wasCurrent) {
+            if (current == res) {
                 current = nullptr;
             }
-            auto *userData = new NoexceptPersistent<Object>(isolate, rawSocketObject);
-            if (!res->upgradeRaw(userData)) {
-                delete userData;
-                setInternalPointer(args.This(), res);
-                if (wasCurrent) {
-                    current = res;
-                }
-                args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "uWS.HttpResponse.upgradeRaw must be called before anything of a response is written, while its connection is open.", NewStringType::kNormal).ToLocalChecked())));
-            }
+            HttpConnectionWrapper::leave(res, [&]() {
+                res->upgradeRaw(new NoexceptPersistent<Object>(isolate, rawSocketObject));
+            });
         }
     }
 
@@ -1156,8 +1169,8 @@ struct HttpResponseWrapper {
         } else if (SSL == 3) {
             resTemplateLocal->SetClassName(String::NewFromUtf8(isolate, "uWS.HttpCacheResponse", NewStringType::kNormal).ToLocalChecked());
         }
-        /* Field 0 is the native pointer, field 1 holds the onAborted callback */
-        resTemplateLocal->InstanceTemplate()->SetInternalFieldCount(2);
+        /* Field 0 is the native pointer, field 1 holds the onAborted callback, for field 2 see RES_CONNECTION */
+        resTemplateLocal->InstanceTemplate()->SetInternalFieldCount(3);
         /* Called on what is not a res of this kind (a method taken off its object), a method throws a TypeError */
         Local<Signature> signature = Signature::New(isolate, resTemplateLocal);
 
@@ -1202,6 +1215,7 @@ struct HttpResponseWrapper {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getProxiedRemoteAddress", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getProxiedRemoteAddress<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getProxiedRemoteAddressAsText", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getProxiedRemoteAddressAsText<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getProxiedRemotePort", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getProxiedRemotePort<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnection", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getConnection<SSL>, perContextData, signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "pause", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_pause<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_resume<SSL>, Local<Value>(), signature));
             }
@@ -1213,6 +1227,7 @@ struct HttpResponseWrapper {
         
         /* Create our template */
         Local<Object> resObjectLocal = resTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
+        setInternalPointer(resObjectLocal, nullptr, HttpConnectionWrapper::RES_CONNECTION);
 
         return resObjectLocal;
     }

@@ -34,6 +34,7 @@ function serve({ tls = false, args = [0, host] }) {
     const id = String(cluster.worker.id);
     app.get('/', (req, res) => res.send(id));
     app.get('/after/:ms', (req, res) => setTimeout(() => res.send(id), Number(req.params.ms)));
+    app.get('/count', (req, res) => res.send(`${id}: ${++req.socket.requests}`));
     app.get('/address', (req, res) => res.json({ ip: req.ip, port: req.socket.remotePort, local: req.socket.localPort, secure: req.secure }));
     const server = listen(app, tls, ...args);
     for (const name of ['listening', 'close']) server.on(name, () => { if (process.connected) process.send(name); });
@@ -140,6 +141,30 @@ const scenarios = {
             return { seen, other: other.body, during, second: second.exitedAfterDisconnect };
         },
         worker: {},
+    },
+
+    'a connection has one socket in its worker, from before its first request until it closes': {
+        async run() {
+            const port = {};
+            const workers = await forkListening(2, port);
+            const closed = [];
+            for (const worker of workers) worker.on('message', (message) => closed.push(message));
+            const answers = [];
+            for (let i = 0; i < 4; i++) {
+                const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+                for (let n = 0; n < 3; n++) answers.push((await request(port.address.port, { pathname: '/count', agent })).body);
+                agent.destroy();
+            }
+            await wait(100);
+            const result = { answers, closed: [...closed] };
+            await new Promise((resolve) => cluster.disconnect(resolve));
+            return result;
+        },
+        worker: {},
+        inWorker: (server) => server.on('connection', (socket) => {
+            socket.requests = 0;
+            socket.on('close', () => process.send(`closed after ${socket.requests} requests`));
+        }),
     },
 
     'an idle keep-alive connection does not hold a worker': {

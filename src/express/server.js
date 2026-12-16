@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose } = require('./http');
 const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
@@ -32,8 +32,8 @@ function publish(server, req, res) {
     created.publish({ request: req, response: res });
     started.publish({ request: req, response: res, socket, server });
     if (finished.hasSubscribers) {
-        /* until the response is out uWS knows it */
-        socket._readAddress();
+        /* while the connection is open uWS knows it */
+        socket._getpeername();
         res.on('finish', () => finished.publish({ request: req, response: res, socket, server }));
     }
 }
@@ -66,24 +66,26 @@ class Server extends Listener {
          * listeners have */
         this._counted = 0;
         this._upgrades = 0;
-        /* whether 'connection' was listened for: noted then, as a look into the listeners at each request costs
-         * about 130 instructions */
+        /* on Bun, whether 'connection' was listened for, see _connect(): noted then, as a look into the listeners at
+         * each request costs about 130 instructions */
         this._connects = false;
-        this.on('newListener', (name) => {
-            if (name === 'connection') this._connects = true;
-        });
+        if (isBun) {
+            this.on('newListener', (name) => {
+                if (name === 'connection') this._connects = true;
+            });
+        }
         /* the constructors of requests and responses, for the prototypes of the application */
         this._requestProto = null;
         this._responseProto = null;
         this._Request = null;
         this._Response = null;
-        this._onRequest = (uwsRes, uwsReq) => {
+        this._onRequest = (uwsRes, uwsReq, connection) => {
             tracing.look();
-            this._serve(uwsRes, uwsReq);
+            this._serve(uwsRes, uwsReq, connection);
         };
-        this._onUpgrade = (uwsRes, uwsReq) => {
+        this._onUpgrade = (uwsRes, uwsReq, connection) => {
             tracing.look();
-            this._serveUpgrade(uwsRes, uwsReq);
+            this._serveUpgrade(uwsRes, uwsReq, connection);
         };
         /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
         this.shouldUpgradeCallback = function () {
@@ -144,9 +146,19 @@ class Server extends Listener {
     _connection(uwsRes, count) {
         this._counted += count;
         if (count < 0) {
+            noteClose();
             if (this._closing) this._emitCloseIfDrained();
         } else if (this.maxConnections != null && this._connections > this.maxConnections) {
             uwsRes.close();
+        } else if (this.listenerCount('connection') !== 0 || connected.hasSubscribers) {
+            const connection = uwsRes.getConnection();
+            /* an app the caller gave may listen elsewhere as well */
+            if (this._ownApp || connection.getLocalPort() === (this._port ?? -1)) {
+                const socket = socketOn(connection, this);
+                this.emit('connection', socket);
+                /* as net.Server tells the tools of it, after the listeners */
+                if (connected.hasSubscribers) connected.publish({ socket });
+            }
         }
     }
 
@@ -186,7 +198,8 @@ class Server extends Listener {
         if (this._requests === 0 && this._closing) this._closeConnections();
     }
 
-    _serve(uwsRes, uwsReq) {
+    /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for */
+    _serve(uwsRes, uwsReq, connection) {
         const method = uwsReq.getCaseSensitiveMethod();
         /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
@@ -211,9 +224,10 @@ class Server extends Listener {
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
+        if (connection !== undefined) assignConnection(res, connection);
         setCurrent(res);
         try {
-            if ((this._connects || connected.hasSubscribers) && !this._connect(req, res)) return;
+            if (this._connects && !this._connect(req, res)) return;
             if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(this, req, res);
             /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
              * response, which is not emitted when no one listens to it */
@@ -234,7 +248,7 @@ class Server extends Listener {
     }
 
     /* A request that asks for an upgrade. With a method that is not served it is no more than that */
-    _serveUpgrade(uwsRes, uwsReq) {
+    _serveUpgrade(uwsRes, uwsReq, connection) {
         const method = uwsReq.getCaseSensitiveMethod();
         let taken = false;
         try {
@@ -244,18 +258,16 @@ class Server extends Listener {
             uwsRes.onAborted(() => {});
             throw err;
         }
-        if (taken) this._upgrades++;
-        else this._serve(uwsRes, uwsReq);
+        if (!taken) this._serve(uwsRes, uwsReq, connection);
     }
 
-    /* 'connection', where it is listened for, one per request: uWS gives JavaScript no object for the connection
-     * itself. It closes with the response, so that what ends a server by its connections (stoppable,
-     * http-terminator) holds those in flight alone. False when a listener closed it */
+    /* 'connection' on Bun, where it is listened for, one per request: Bun.serve tells of no connection. It closes with
+     * the response, so that what ends a server by its connections (stoppable, http-terminator) holds those in flight
+     * alone. False when a listener closed it */
     _connect(req, res) {
         const socket = req.socket;
         res.once('close', () => socket._gone());
         this.emit('connection', socket);
-        connected.publish({ socket });
         return !socket.destroyed;
     }
 

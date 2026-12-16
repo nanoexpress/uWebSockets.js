@@ -5,11 +5,12 @@
  * (res.upgradeRaw()), and gives every byte that comes from there on.
  *
  * The socket is a Duplex over that, and inherits the rest from net.Socket, or over TLS from tls.TLSSocket: the
- * methods of those that ask _getpeername() and _getsockname(), or only what a stream has, work on it as they are.
- * Loaded with the first request of this kind */
+ * methods of those that ask _getpeername() and _getsockname(), or only what a stream has, work on it as they are. It is
+ * the socket the connection had, made one of these in place: who has it from 'connection' or from a request before goes on
+ * with it. Loaded with the first request of this kind */
 
 const { Duplex } = require('stream');
-const { IncomingMessage, ServerResponse, requestType, responseType, release, formatAddress, peerCertificate } = require('./http');
+const { IncomingMessage, ServerResponse, requestType, responseType, release, socketOn, addressOf, peerCertificate } = require('./http');
 
 /* As the 'upgrade' listeners of node:http get it: not a request of the application */
 const Request = requestType(IncomingMessage.prototype);
@@ -20,13 +21,6 @@ function systemError(syscall, code) {
     err.code = code;
     err.syscall = syscall;
     return err;
-}
-
-/* As uWS gives an address, the way Node does. A path has none */
-function addressOf(text, port) {
-    if (text.byteLength === 0) return {};
-    const address = formatAddress(Buffer.from(text).toString('latin1'));
-    return { address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port };
 }
 
 /* As when a handle of Node is closed, in a later phase of the loop: the write under way fails, then 'close' */
@@ -53,31 +47,31 @@ function writeAfterEnd(chunk, encoding, callback) {
 /* Base: net.Socket or tls.TLSSocket */
 function socketType(Base) {
     class UpgradedSocket extends Duplex {
-        constructor(uwsRes, server, opened) {
+        /* Has uWS give the connection, and calls opened(head) when it has. In place of a constructor: called on the socket
+         * the connection had, see http.js, whose fields for the server, the addresses, the timer and the bytes go on */
+        _upgrade(uwsRes, opened) {
+            const { _connection: connection, server } = this;
+            /* as when a request comes: one set before the first goes on, else that of the server is set */
+            const timeout = this._idle !== null && this._response === undefined ? this.timeout : server.timeout;
+            clearTimeout(this._idle);
+            this._idle = null;
+            this._bytesRead = connection.getBytesRead();
+            this._bytesWritten = connection.getBytesWritten();
             /* as Node has it: a TLS connection ends in both directions at once. 'close' takes an argument, so a
              * stream cannot emit it */
-            super({ allowHalfOpen: !server._ssl, emitClose: false });
-            this.server = server;
+            Duplex.call(this, { allowHalfOpen: !server._ssl, emitClose: false });
             this.connecting = false;
-            /* as Node has it, after the one for the handshake */
-            this.timeout = server._ssl ? 0 : undefined;
             if (server._ssl) {
-                this.encrypted = true;
-                /* as on the socket of other requests, see http.js */
-                this._certificate = uwsRes.getX509Certificate();
+                /* as on the socket of other requests */
+                this._certificate ??= connection.getX509Certificate();
                 this.authorized = this._certificate !== '';
                 this.on('end', () => {
                     this.write = writeAfterEnd;
                 });
             }
             /* the socket of uWS: from the 'upgrade' event on, until the connection is closed */
+            this._connection = null;
             this._raw = null;
-            this._peername = null;
-            this._sockname = null;
-            this._idle = null;
-            /* the bytes received, of those behind the request, and sent */
-            this._received = 0;
-            this._sent = 0;
             /* reading stopped, as the stream has enough */
             this._held = false;
             /* what uWS did not take yet of a write, and the callback of an end that waits for it */
@@ -85,12 +79,17 @@ function socketType(Base) {
             this._ending = null;
             uwsRes.upgradeRaw({
                 open: (raw, head) => {
+                    /* since the handler returned, in a tick of shouldUpgradeCallback */
+                    if (this.destroyed) {
+                        raw.close();
+                        return;
+                    }
                     this._raw = raw;
-                    this._received = head.byteLength;
+                    if (timeout > 0) this.setTimeout(timeout);
                     opened(Buffer.from(head));
                 },
                 data: (raw, data) => {
-                    this._received += data.byteLength;
+                    this._bytesRead += data.byteLength;
                     this._unrefTimer();
                     if (!this.push(Buffer.from(data)) && this._raw !== null) {
                         this._held = true;
@@ -157,7 +156,7 @@ function socketType(Base) {
                 return;
             }
             this._writing = null;
-            this._sent += length;
+            this._bytesWritten += length;
             callback();
         }
 
@@ -223,11 +222,11 @@ function socketType(Base) {
         }
 
         get bytesRead() {
-            return this._received;
+            return this._bytesRead;
         }
 
         get bytesWritten() {
-            return this._sent + this.writableLength;
+            return this._bytesWritten + this.writableLength;
         }
 
         setNoDelay(enable = true) {
@@ -270,20 +269,29 @@ let TLSSocket = null;
  * false if shouldUpgradeCallback says that it goes to the application */
 function upgrade(server, uwsRes, uwsReq, method) {
     const res = new Response(uwsRes, server, false);
+    /* as in Node, it is not in flight on the socket */
+    res._settled = true;
     const req = new Request(uwsReq, res, method, uwsReq.getFullUrl());
     release(req);
     req.upgrade = true;
     if (!server.shouldUpgradeCallback(req)) return false;
     res._uwsDone = true;
+    const connection = uwsReq.getConnection();
+    /* shouldUpgradeCallback may have closed it */
+    if (connection === undefined) return true;
+    const socket = socketOn(connection, server);
+    if (socket.destroyed) {
+        uwsRes.close();
+        return true;
+    }
     const Type = server._ssl
         ? TLSSocket ??= socketType(require('tls').TLSSocket)
         : Socket ??= socketType(require('net').Socket);
-    const socket = new Type(uwsRes, server, (head) => {
-        if (server.timeout > 0) socket.setTimeout(server.timeout);
-        /* as ahead of any request (_connect() in server.js): what ends a server by its connections has this one too */
-        server.emit('connection', socket);
-        if (!socket.destroyed && !server.emit('upgrade', req, socket, head)) socket.destroy();
+    Object.setPrototypeOf(socket, Type.prototype);
+    socket._upgrade(uwsRes, (head) => {
+        if (!server.emit('upgrade', req, socket, head)) socket.destroy();
     });
+    server._upgrades++;
     req.socket = socket;
     return true;
 }
