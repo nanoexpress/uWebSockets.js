@@ -1909,6 +1909,10 @@ function onWritable(res) {
         const [chunk, encoding] = stream.queue.shift();
         if (!writePart(res, chunk, encoding)) return true;
     }
+    /* All of the body is with uWS, which has not said that the response is done: src/bun.js takes all of a part at once,
+     * says so only when it could send it, and ends the response by itself when this returns. Asked again, as an
+     * application of uWS asks, so that a write() or an end() that comes after 'drain' does not touch a response that is out */
+    if (!res._uwsDone && stream.length >= 0 && stream.offset === stream.length && res._uws.tryEnd('', stream.length)[1]) res._uwsDone = true;
     if (stream.ending) {
         const chunk = stream.endChunk;
         stream.endChunk = undefined;

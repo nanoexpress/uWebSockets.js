@@ -6,6 +6,8 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const net = require('net');
 const path = require('path');
 const tls = require('tls');
@@ -208,6 +210,48 @@ const tests = {
         await until(() => client.responses()[0].body.length === first.length + second.length, 'the body');
         assert.strictEqual(md5(client.responses()[0].body), md5(Buffer.concat([first, second])));
         client.socket.destroy();
+        server.close();
+    },
+
+    /* Parts of a declared length that are written faster than the client takes them, and an end() that comes only after
+     * 'drain', as that of a stream that is piped comes: the body is out by then, and under Bun src/bun.js has ended the
+     * response, which the end has to find so. With a request body that the application lets wait, too */
+    async 'is ended after its last part has drained'(secure) {
+        const body = bytes(24 * MB);
+        const server = await listening((app) => app.all('/', (req, res) => {
+            const mine = seen;
+            if (req.method === 'POST') req.pause();
+            res.set('Content-Length', String(body.length));
+            let ok = true;
+            for (let at = 0; at < body.length; at += MB) ok = res.write(body.subarray(at, at + MB));
+            mine.push(`the last write() ${ok}`);
+            res.once('drain', () => setTimeout(() => {
+                mine.push('drain');
+                res.end();
+            }, 20));
+        }), secure);
+        for (const method of ['GET', 'POST']) {
+            seen = [];
+            let request;
+            const got = await new Promise((resolve, reject) => {
+                const headers = method === 'POST' ? { 'Content-Length': 4 * MB } : {};
+                request = (secure ? https : http).request({ port: server.address().port, host, method, headers, rejectUnauthorized: false }, (response) => {
+                    const parts = [];
+                    response.on('data', (part) => parts.push(part)).on('end', () => resolve(Buffer.concat(parts))).on('error', reject);
+                    /* nothing at first, so that the last part waits */
+                    response.pause();
+                    setTimeout(() => response.resume(), 60);
+                });
+                request.on('error', reject);
+                /* half of its body: the request is not whole when the response ends */
+                if (method === 'POST') request.write(Buffer.alloc(2 * MB));
+                else request.end();
+            });
+            assert.strictEqual(md5(got), md5(body), method);
+            await until(() => seen.includes('close'), 'the events of ' + method);
+            assert.deepStrictEqual(seen, ['the last write() false', 'drain', 'prefinish', 'finish', 'close'], method);
+            request.destroy();
+        }
         server.close();
     },
 
