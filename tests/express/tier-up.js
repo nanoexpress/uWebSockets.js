@@ -31,6 +31,7 @@ const SECRET = 'tier-up';
 const json = (value) => (req, res) => res.json(value(req, res));
 const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
 const browser = { Accept: 'text/html,application/json;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.5', 'Accept-Encoding': 'gzip, deflate, br', 'Accept-Charset': 'utf-8' };
+const USER = { type: 'object', properties: { name: { type: 'string' }, age: { type: 'integer', minimum: 0 } }, required: ['name'] };
 
 /* name, request, and the application that answers it (express, app, the folder of files) */
 const CASES = [
@@ -96,6 +97,16 @@ const CASES = [
     ['an optional segment', { path: '/opt' }, (e, app) => app.get('/opt{/:x}', json((req) => req.params))],
     /* as on-finished does it: listeners on the socket for as long as the request takes */
     ['morgan', { path: '/' }, (e, app) => app.use(require('morgan')('tiny', { stream: { write() {} } })).get('/', (req, res) => res.type('text').send('Hello, world'))],
+    ['res.addTrailers()', { path: '/' }, (e, app) => app.get('/', (req, res) => { res.setHeader('Trailer', 'X-Sum'); res.write('a body'); res.addTrailers({ 'X-Sum': '6' }); res.end(); })],
+    /* a body that is sent from where it is */
+    ['res.send() of a Buffer of 128 kB', { path: '/' }, (e, app) => { const body = Buffer.alloc(128 * 1024, 'a'); app.get('/', (req, res) => res.type('text').send(body)); }],
+    /* what Express does not have: on Express these are the same requests without it */
+    ['express.validate()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":36}' },
+        (e, app) => app.use(e.json()).post('/', ...(e.validate ? [e.validate({ body: USER })] : []), json((req) => ({ name: req.body.name })))],
+    ['express.validate(), a body that fails', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":-1}', status: 400 },
+        (e, app) => app.use(e.json()).post('/', e.validate ? e.validate({ body: USER }) : (req, res, next) => next(Object.assign(new Error('age'), { status: 400 })), json((req) => ({ name: req.body.name })))
+            .use((err, req, res, next) => res.status(err.status).json({ error: err.message }))],
+    ['express.fastETag', { path: '/' }, (e, app) => app.set('etag', e.fastETag ?? 'weak').get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
 ];
 
 /* the requests, for garbage.js */

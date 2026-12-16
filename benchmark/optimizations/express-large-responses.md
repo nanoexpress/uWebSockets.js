@@ -133,6 +133,10 @@ each in the old generation, where they left 1,100 to 2,600, and the server of th
 under load. It takes 66 MB where it took 121 MB, or 198 with bodies of 100 kB, and asks the kernel for fresh memory less
 often: page faults per response of 100 kB go from 0.9 to 0.1.
 
+The same change was found from the side of request bodies, and
+[express-young-generation.md](express-young-generation.md) has what it gives there, a second cause of the same kind (the
+table of listeners a socket had) and `tests/express/garbage.js`, which fails when a request outlives a young collection.
+
 ### The body as a string
 
 A string above 16,384 characters was made a `Buffer` by `res.send()`, as writing it twice in the addon cost more. The

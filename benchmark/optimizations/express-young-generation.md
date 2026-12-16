@@ -208,7 +208,9 @@ young generation from the start. Five servers each in turn, 5 s measured after 4
 The flag takes back the 1 to 3 % of instructions, for 23 MB of memory; in CPU time only the plainest answer shows
 it, the others are within what two starts differ by. `--single-threaded-gc` and `--no-parallel-scavenge` made no
 difference that three starts could show. So the guide names the flag for a server of small answers that has the
-memory, and recommends none.
+memory, and recommends none. What the same change does to large responses, where it was found a second time, is in
+[express-large-responses.md](express-large-responses.md): a server that answers with 100 kB of JSON takes 70 MB
+where it took 207.
 
 **The second change** is paid once for each connection, when its socket object is made. Where connections do not
 wait, or nothing listens on the socket, before and now are within what two starts differ by (CPU per request, µs,
