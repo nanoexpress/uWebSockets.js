@@ -23,6 +23,7 @@
  * Node only: the flags are V8's. */
 
 const { spawn } = require('child_process');
+const { createHash } = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -38,6 +39,8 @@ const json = (value) => (req, res) => res.json(value(req, res));
 const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
 const browser = { Accept: 'text/html,application/json;q=0.9,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.5', 'Accept-Encoding': 'gzip, deflate, br', 'Accept-Charset': 'utf-8' };
 const FIELDS = Array.from({ length: 13 }, (unused, i) => `X-Field-${i}`);
+/* the tag Express gives a body */
+const tagOf = (body) => `W/"${Buffer.byteLength(body).toString(16)}-${createHash('sha1').update(body).digest('base64').slice(0, 27)}"`;
 const USER = { type: 'object', properties: { name: { type: 'string' }, age: { type: 'integer', minimum: 0 } }, required: ['name'] };
 
 /* name, request, and the application that answers it (express, app, the folder of files) */
@@ -164,6 +167,29 @@ const CASES = [
     ['express.fastETag', { path: '/' }, (e, app) => app.set('etag', e.fastETag ?? 'weak').get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
     /* a key of one character is the same string to V8 wherever it comes from: the parser of node needs two to miss */
     ['one query key of several characters, simple parser', { path: '/?name=express' }, (e, app) => app.get('/', json((req) => req.query))],
+    /* where the body stays behind, or is the least of the work */
+    ['not modified, res.json()', { path: '/', headers: { 'If-None-Match': tagOf('{"id":1,"name":"Ada","tags":["a","b"]}'), ...browser }, status: 304 },
+        (e, app) => app.get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
+    ['not modified, res.send()', { path: '/', headers: { 'If-None-Match': tagOf('Hello, world'), ...browser }, status: 304 }, (e, app) => app.get('/', (req, res) => res.type('text').send('Hello, world'))],
+    ['a conditional GET of what has changed', { path: '/', headers: { 'If-None-Match': tagOf('something else'), ...browser } }, (e, app) => app.get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
+    ['HEAD, res.json()', { method: 'HEAD', path: '/' }, (e, app) => app.get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
+    ['res.sendStatus(200)', { path: '/' }, (e, app) => app.get('/', (req, res) => res.sendStatus(200))],
+    ['res.sendStatus(404)', { path: '/', status: 404 }, (e, app) => app.get('/', (req, res) => res.sendStatus(404))],
+    ['res.status(204).end()', { path: '/', status: 204 }, (e, app) => app.get('/', (req, res) => res.status(204).end())],
+    ['res.status(204).send()', { path: '/', status: 204 }, (e, app) => app.get('/', (req, res) => res.status(204).send())],
+    ['res.status(205).send()', { path: '/', status: 205 }, (e, app) => app.get('/', (req, res) => res.status(205).send('reset'))],
+    ['res.redirect() of a browser, a relative target', { path: '/', headers: browser, status: 302 }, (e, app) => app.get('/', (req, res) => res.redirect('/login?next=%2Faccount'))],
+    ['res.redirect() of a browser, an absolute target', { path: '/', headers: browser, status: 301 }, (e, app) => app.get('/', (req, res) => res.redirect(301, 'https://www.example.com/account'))],
+    ['a signed cookie set', { path: '/' }, (e, app) => app.use(require('cookie-parser')(SECRET)).get('/', (req, res) => res.cookie('seen', '1', { signed: true }).send('a'))],
+    ['a signed cookie read', { path: '/', headers: { Cookie: `session=${encodeURIComponent('s:' + require('cookie-signature').sign('4f2a9c1e7b3d', SECRET))}` } },
+        (e, app) => app.use(require('cookie-parser')(SECRET)).get('/', json((req) => req.signedCookies))],
+    ['res.format(), three types', { path: '/', headers: browser }, (e, app) => app.get('/', (req, res) => res.format({ text: () => res.send('hi'), html: () => res.send('<p>hi</p>'), json: () => res.json({ hi: true }) }))],
+    ['req.accepts()', { path: '/', headers: browser }, (e, app) => app.get('/', json((req) => req.accepts('json')))],
+    ['res.vary()', { path: '/' }, (e, app) => app.get('/', (req, res) => res.vary('Accept-Encoding').type('text').send('Hello, world'))],
+    ['a route three routers deep', { path: '/api/v1/items' }, (e, app) => app.use('/api', e.Router().use('/v1', e.Router().use('/items', e.Router().get('/', json(() => 1)))))],
+    ['app.param()', { path: '/items/7' }, (e, app) => app.param('item', (req, res, next, id) => { req.item = Number(id); next(); }).get('/items/:item', json((req) => req.item))],
+    ['DELETE, res.sendStatus(204)', { method: 'DELETE', path: '/users/42', headers: browser, status: 204 }, (e, app) => app.delete('/users/:id', (req, res) => res.sendStatus(204))],
+    ['mergeParams', { path: '/v1/items/7' }, (e, app) => app.use('/:version', e.Router({ mergeParams: true }).get('/items/:item', json((req) => req.params)))],
 ];
 
 /* the requests, for garbage.js */

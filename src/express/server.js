@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField } = require('./http');
 const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
@@ -45,9 +45,9 @@ let https = null;
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
 
 /* Whether the request expects what node:http does not know. Asked of a request that can have a body, which
- * reads its headers anyway: not of GET and HEAD */
+ * reads its headers anyway: not of GET and HEAD. One that has none as a rule may not: there it is the one field */
 function unexpected(req) {
-    const expect = req.headers.expect;
+    const expect = req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
     return expect !== undefined && !CONTINUE.test(expect);
 }
 

@@ -583,10 +583,18 @@ function hasCallbacks(router) {
 
 const withParent = (walk, params) => (walk.router.mergeParams ? mergeParams(params, walk.parentParams) : params);
 
+/* Object.assign(target, source). That takes three times as long for an object that is a hash table in V8, which one
+ * without a prototype is, as parameters are */
+function assign(target, source) {
+    if (Object.getOwnPropertySymbols(source).length !== 0) return Object.assign(target, source);
+    for (const key in source) if (Object.hasOwn(source, key)) target[key] = source[key];
+    return target;
+}
+
 function mergeParams(params, parent) {
     if (typeof parent !== 'object' || !parent) return params;
-    const merged = Object.assign({}, parent);
-    if (!(0 in params) || !(0 in parent)) return Object.assign(merged, params);
+    const merged = assign({}, parent);
+    if (!(0 in params) || !(0 in parent)) return assign(merged, params);
     let i = 0;
     let o = 0;
     while (i in params) i++;
@@ -596,13 +604,26 @@ function mergeParams(params, parent) {
         params[i + o] = params[i];
         if (i < o) delete params[i];
     }
-    return Object.assign(merged, params);
+    return assign(merged, params);
+}
+
+/* The values of Allow that were sent, by the methods of the routes one after the other: a path has the same ones each
+ * time. Bounded, as a path may be matched by many combinations of routes */
+const ALLOWED = new Map();
+const ALLOWED_MAX = 64;
+
+function allowOf(allowed) {
+    const methods = allowed.join();
+    let allow = ALLOWED.get(methods);
+    if (allow === undefined) {
+        allow = [...new Set(allowed)].sort().join(', ');
+        if (ALLOWED.size < ALLOWED_MAX) ALLOWED.set(methods, allow);
+    }
+    return allow;
 }
 
 function sendOptions(res, allowed) {
-    const unique = Object.create(null);
-    for (const method of allowed) unique[method] = true;
-    const allow = Object.keys(unique).sort().join(', ');
+    const allow = allowOf(allowed);
     res.setHeader('Allow', allow);
     res.setHeader('Content-Length', Buffer.byteLength(allow));
     res.setHeader('Content-Type', 'text/plain');

@@ -6,13 +6,13 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
-const { IncomingMessage, keyOf, hasNo, CONDITIONAL } = require('./http');
+const { IncomingMessage, keyOf, conditionsOf, requestField } = require('./http');
 
 /* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
 let accepts;
 let parseRange;
 
-const negotiation = (req) => (accepts ??= require('./lib/accepts'))(req);
+const negotiation = () => (accepts ??= require('./lib/accepts').of);
 
 const req = Object.create(IncomingMessage.prototype);
 
@@ -32,19 +32,19 @@ req.get = req.header = function header(name) {
 };
 
 req.accepts = function (...types) {
-    return negotiation(this).types(...types);
+    return negotiation().type(requestField(this, 'accept'), types);
 };
 
 req.acceptsEncodings = function (...encodings) {
-    return negotiation(this).encodings(...encodings);
+    return negotiation().encoding(requestField(this, 'accept-encoding'), encodings);
 };
 
 req.acceptsCharsets = function (...charsets) {
-    return negotiation(this).charsets(...charsets);
+    return negotiation().charset(requestField(this, 'accept-charset'), charsets);
 };
 
 req.acceptsLanguages = function (...languages) {
-    return negotiation(this).languages(...languages);
+    return negotiation().language(requestField(this, 'accept-language'), languages);
 };
 
 req.range = function range(size, options) {
@@ -136,7 +136,8 @@ defineGetter('fresh', function () {
     if (method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') return false;
     if ((status >= 200 && status < 300) || status === 304) {
         const validators = { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') };
-        return !hasNo(this, CONDITIONAL) && fresh(this.headers, validators);
+        const conditions = conditionsOf(this);
+        return conditions !== null && fresh(conditions, validators);
     }
     return false;
 });

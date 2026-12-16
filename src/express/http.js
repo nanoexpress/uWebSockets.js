@@ -668,6 +668,35 @@ function fieldIn(joined, name) {
     return value;
 }
 
+/* What req.fresh asks of a request: null when none of its fields begins with "if-", as the string of keepHeaders tells;
+ * else the three fields that lib/fresh.js reads, of that string while nobody has read the headers, which are not made for
+ * it, in one pass. If-Modified-Since is one that Node takes once (SINGLE_HEADERS): the first */
+function conditionsOf(req) {
+    if (req._lowerHeaders !== null || !skipHeaders(req)) return req.headers;
+    keepHeaders(req);
+    const joined = req._joinedHeaders;
+    if ((joined.charCodeAt(1) & CONDITIONAL) === 0) return null;
+    let noneMatch, modifiedSince, cacheControl;
+    for (let start = 2 + 8 * (joined.charCodeAt(0) | (joined.charCodeAt(1) & 0x3f) << 8), end; start < joined.length; start = end + 1) {
+        const middle = joined.indexOf('\0', start);
+        end = joined.indexOf('\0', middle + 1);
+        if (end === -1) end = joined.length;
+        const length = middle - start;
+        if (length === 13) {
+            if (joined.startsWith('if-none-match', start)) {
+                const item = joined.slice(middle + 1, end);
+                noneMatch = noneMatch === undefined ? item : noneMatch + ', ' + item;
+            } else if (joined.startsWith('cache-control', start)) {
+                const item = joined.slice(middle + 1, end);
+                cacheControl = cacheControl === undefined ? item : cacheControl + ', ' + item;
+            }
+        } else if (length === 17 && modifiedSince === undefined && joined.startsWith('if-modified-since', start)) {
+            modifiedSince = joined.slice(middle + 1, end);
+        }
+    }
+    return { 'if-none-match': noneMatch, 'if-modified-since': modifiedSince, 'cache-control': cacheControl };
+}
+
 /* Whether a request has If-None-Match or If-Modified-Since, for who asks where Express does not read req.headers: they are
  * not made for it, nor count as read. The string of keepHeaders says whether any field begins with "if-". Not under Bun,
  * which says close where the headers were read (closesConnection) */
@@ -1778,6 +1807,8 @@ function sendsTagged(res) {
     /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
     if ((req.method !== 'GET' && req.method !== 'QUERY') || code > 299) return true;
     if (hasNo(req, CONDITIONAL)) return true;
+    /* one whose name begins with "if-": which one, req.fresh looks once (conditionsOf) */
+    if (req._lowerHeaders === null && skipHeaders(req)) return false;
     const headers = req.headers;
     return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
 }
@@ -2819,6 +2850,7 @@ module.exports = {
     WITH_BODY,
     skipHeaders,
     hasNo,
+    conditionsOf,
     requestType,
     responseType,
     attachLate,

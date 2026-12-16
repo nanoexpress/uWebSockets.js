@@ -5,8 +5,19 @@
 /* node:crypto, loaded on first use */
 let crypto;
 
-/* 32 bytes are 43 base64 characters and one '=' */
-const mac = (value, secret) => (crypto ??= require('crypto')).createHmac('sha256', secret).update(value).digest('base64').slice(0, 43);
+/* uWS.hmac of the bindings, which takes a fraction of the time of createHmac(). Not there under Node when this file is
+ * loaded from src/, where no addon is built next to index.js */
+const nativeMac = (() => {
+    try {
+        return require('../../index.js').hmac;
+    } catch {
+        return undefined;
+    }
+})();
+
+/* 32 bytes are 43 base64 characters and one '='. A secret may also be a KeyObject */
+const mac = (value, secret) => (nativeMac !== undefined && (typeof secret === 'string' || ArrayBuffer.isView(secret)) ? nativeMac(value, secret)
+    : (crypto ??= require('crypto')).createHmac('sha256', secret).update(value).digest('base64').slice(0, 43));
 
 exports.sign = function (val, secret) {
     if (typeof val !== 'string') throw new TypeError('Cookie value must be provided as a string.');
@@ -23,5 +34,5 @@ exports.unsign = function (input, secret) {
     const value = input.slice(0, dot);
     const expected = Buffer.from('.' + mac(value, secret));
     const actual = Buffer.from(input.slice(dot));
-    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual) ? value : false;
+    return expected.length === actual.length && (crypto ??= require('crypto')).timingSafeEqual(expected, actual) ? value : false;
 };

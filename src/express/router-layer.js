@@ -13,10 +13,11 @@ const TRAILING_SLASHES = /\/+$/;
 /* "/foo/" matches as "/foo" unless the router is strict */
 const loosen = (path) => (path instanceof RegExp || path === '/' ? path : String(path).replace(TRAILING_SLASHES, ''));
 
+/* What has a then(), as the router of Express asks; a handler that returns its response, as (req, res) => res.send()
+ * does, is asked no more than that */
 function isPromise(value) {
-    if (value instanceof Promise) return true;
     if (!value || (typeof value !== 'object' && typeof value !== 'function') || typeof value.then !== 'function') return false;
-    (deprecate ??= require('./lib/depd')('router'))('handlers that are Promise-like are deprecated, use a native Promise instead');
+    if (!(value instanceof Promise)) (deprecate ??= require('./lib/depd')('router'))('handlers that are Promise-like are deprecated, use a native Promise instead');
     return true;
 }
 

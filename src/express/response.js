@@ -16,11 +16,12 @@ const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weak
 const { ServerResponse, endTagged } = require('./http');
 const { fastETag } = require('../index.js');
 
-/* What few responses use is loaded on first use: send for files, the cookie modules and the deprecations of
- * res.redirect() here, content-disposition and http-errors where they are called */
+/* What few responses use is loaded on first use: send for files, the cookie modules, content-disposition and the
+ * deprecations of res.redirect() here, http-errors where it is called */
 let send;
 let cookie;
 let cookieSignature;
+let contentDisposition;
 let deprecate;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
@@ -40,6 +41,7 @@ const STRONG = { weak: false };
 const TYPES_MAX = 64;
 const CONTENT_TYPES = new Map();
 const UTF8_TYPES = new Map();
+const NAMED_TYPES = new Map();
 
 function contentTypeOf(value) {
     let type = CONTENT_TYPES.get(value);
@@ -57,6 +59,16 @@ function utf8Type(type) {
         if (UTF8_TYPES.size < TYPES_MAX) UTF8_TYPES.set(type, value);
     }
     return value;
+}
+
+/* What res.type() makes of "html" or ".png", or of a type as it is */
+function namedType(name) {
+    let type = NAMED_TYPES.get(name);
+    if (type === undefined) {
+        type = name.indexOf('/') === -1 ? mime.contentType(name) || 'application/octet-stream' : name;
+        if (typeof name === 'string' && NAMED_TYPES.size < TYPES_MAX) NAMED_TYPES.set(name, type);
+    }
+    return type;
 }
 
 const res = Object.create(ServerResponse.prototype);
@@ -129,7 +141,8 @@ res.send = function send(body) {
             }
         }
         /* or uWS makes the tag, and counts the body, as it sends it, where nothing can tell (see endTagged) */
-        if (builtInETag && endTagged(this, chunk, encoding, etagFn === weakETag, fast)) return this;
+        /* not behind a res.set() that a program put in its place, which is called with the two fields */
+        if (builtInETag && this.set === plainSet && endTagged(this, chunk, encoding, etagFn === weakETag, fast)) return this;
 
         len = Buffer.byteLength(chunk, encoding);
         /* Content-Length and Transfer-Encoding do not go together */
@@ -294,7 +307,7 @@ res.download = function download(filePath, filename, options, callback) {
         name = null;
         opts = filename;
     }
-    const headers = { 'Content-Disposition': require('./lib/content-disposition').create(path.basename(name || filePath)) };
+    const headers = { 'Content-Disposition': (contentDisposition ??= require('./lib/content-disposition')).create(path.basename(name || filePath)) };
     if (opts && opts.headers) {
         for (const key of Object.keys(opts.headers)) {
             if (key.toLowerCase() !== 'content-disposition') headers[key] = opts.headers[key];
@@ -307,8 +320,7 @@ res.download = function download(filePath, filename, options, callback) {
 };
 
 res.contentType = res.type = function contentType(type) {
-    const ct = type.indexOf('/') === -1 ? mime.contentType(type) || 'application/octet-stream' : type;
-    return this.set('Content-Type', ct);
+    return this.set('Content-Type', namedType(type));
 };
 
 res.format = function (obj) {
@@ -331,7 +343,7 @@ res.format = function (obj) {
 res.attachment = function attachment(filename) {
     const name = filename !== undefined ? path.basename(filename) : undefined;
     if (name) this.type(path.extname(name));
-    this.set('Content-Disposition', require('./lib/content-disposition').create(name));
+    this.set('Content-Disposition', (contentDisposition ??= require('./lib/content-disposition')).create(name));
     return this;
 };
 
@@ -358,6 +370,8 @@ res.set = res.header = function header(field, val) {
     }
     return this;
 };
+
+const plainSet = res.set;
 
 res.get = function (field) {
     return this.getHeader(field);

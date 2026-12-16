@@ -7,6 +7,27 @@
 const contentType = require('./content-type.js');
 const mime = require('./mime-types.js');
 
+/* A client sends the same header with each request, and an application offers the same few types: what parse() makes of
+ * a string is kept for the next time, for CACHE_MAX strings of up to CACHED_LENGTH characters. A client may send others
+ * each time: then they push each other out, as a cache that is full is emptied */
+const CACHE_MAX = 64;
+const CACHED_LENGTH = 256;
+
+const cached = (parse) => {
+    const cache = new Map();
+    return (text) => {
+        const known = cache.get(text);
+        if (known !== undefined) return known;
+        if (typeof text !== 'string' || text.length > CACHED_LENGTH) return parse(text);
+        /* a string of its own: one cut from the headers of a request would keep all of them */
+        const own = (' ' + text).slice(1);
+        const parsed = parse(own);
+        if (cache.size === CACHE_MAX) cache.clear();
+        cache.set(own, parsed);
+        return parsed;
+    };
+};
+
 /* the options for one entry of a list, reused: parse() is synchronous */
 const ENTRY = { comma: true, start: 0 };
 
@@ -63,7 +84,7 @@ const best = (entries, provided, prepare, specificity) => {
 const all = (entries) => entries.filter((entry) => entry.q > 0).sort((a, b) => (b.q - a.q) || (a.i - b.i)).map((entry) => entry.value);
 
 /* media ranges: no header takes everything */
-const mediaRanges = (accept) => {
+const mediaRanges = cached((accept) => {
     const entries = parseList(accept === undefined ? '*/*' : accept || '');
     const ranges = [];
     for (let i = 0; i < entries.length; i++) {
@@ -72,16 +93,20 @@ const mediaRanges = (accept) => {
         if (slash === -1) continue;
         const name = type.slice(0, slash);
         const subtype = type.slice(slash + 1);
-        ranges.push({ value: type, type: name, lowerType: name.toLowerCase(), subtype, lowerSubtype: subtype.toLowerCase(), params: parameters, q: quality(parameters), i });
+        const others = Object.keys(parameters).filter((parameter) => parameter !== 'q');
+        ranges.push({
+            value: type, type: name, lowerType: name.toLowerCase(), subtype, lowerSubtype: subtype.toLowerCase(),
+            names: others, values: others.map((parameter) => (parameters[parameter] || '').toLowerCase()), q: quality(parameters), i,
+        });
     }
     return ranges;
-};
+});
 
-const prepareMediaType = (type) => {
+const prepareMediaType = cached((type) => {
     const parsed = contentType.parse(type);
     const slash = parsed.type.indexOf('/');
     return slash === -1 ? null : { type: parsed.type.slice(0, slash), subtype: parsed.type.slice(slash + 1), params: parsed.parameters };
-};
+});
 
 /* type 4, subtype 2, parameters (other than q, all equal or "*") 1 */
 const mediaSpecificity = (range, type) => {
@@ -90,14 +115,11 @@ const mediaSpecificity = (range, type) => {
     else if (range.type !== '*') return -1;
     if (range.lowerSubtype === type.subtype) s |= 2;
     else if (range.subtype !== '*') return -1;
-    let parameters = false;
-    for (const name in range.params) {
-        if (name === 'q') continue;
-        parameters = true;
-        const value = range.params[name];
-        if (value !== '*' && (value || '').toLowerCase() !== (type.params[name] || '').toLowerCase()) return -1;
+    const { names, values } = range;
+    for (let i = 0; i < names.length; i++) {
+        if (values[i] !== '*' && values[i] !== (type.params[names[i]] || '').toLowerCase()) return -1;
     }
-    return parameters ? s | 1 : s;
+    return names.length !== 0 ? s | 1 : s;
 };
 
 /* charsets and encodings: a name or "*" */
@@ -111,7 +133,7 @@ const names = (entries) => {
 };
 
 /* identity is acceptable unless the header names it or "*": then with the lowest quality given */
-const encodings = (accept) => {
+const encodings = cached((accept) => {
     const entries = parseList(accept || '');
     const list = names(entries);
     let identity = false;
@@ -122,16 +144,16 @@ const encodings = (accept) => {
     }
     if (!identity) list.push({ value: 'identity', lower: 'identity', q: lowest, i: entries.length });
     return list;
-};
+});
 
-const charsets = (accept) => names(parseList(accept === undefined ? '*' : accept || ''));
+const charsets = cached((accept) => names(parseList(accept === undefined ? '*' : accept || '')));
 
 const prepareName = (charset) => charset.toLowerCase();
 
 const nameSpecificity = (entry, name) => (entry.lower === name ? 1 : entry.value === '*' ? 0 : -1);
 
 /* language ranges: a tag, its prefix before the first hyphen */
-const languageRanges = (accept) => {
+const languageRanges = cached((accept) => {
     const entries = parseList(accept === undefined ? '*' : accept || '');
     const ranges = [];
     for (let i = 0; i < entries.length; i++) {
@@ -141,14 +163,14 @@ const languageRanges = (accept) => {
         ranges.push({ value: type, lower: type.toLowerCase(), lowerPrefix: (hyphen === -1 ? type : type.slice(0, hyphen)).toLowerCase(), q: quality(parameters), i });
     }
     return ranges;
-};
+});
 
-const prepareLanguage = (language) => {
+const prepareLanguage = cached((language) => {
     const tag = contentType.parse(language).type;
     if (!tag) return null;
     const hyphen = tag.indexOf('-');
     return { tag, prefix: hyphen === -1 ? tag : tag.slice(0, hyphen) };
-};
+});
 
 /* the same tag 4, the range a prefix of the tag 2, the tag a prefix of the range 1 */
 const languageSpecificity = (range, language) => {
@@ -159,12 +181,39 @@ const languageSpecificity = (range, language) => {
 };
 
 /* an extension stands for its media type */
-const extToMime = (type) => (type.indexOf('/') === -1 ? mime.lookup(type) : type);
+const extToMime = cached((type) => (type.indexOf('/') === -1 ? mime.lookup(type) : type));
 
 const isMime = (type) => typeof type === 'string';
 
 /* the values offered: one array, or the arguments */
-const offered = (first, args) => (first && !Array.isArray(first) ? Array.from(args) : first);
+const offered = (args) => {
+    const first = args[0];
+    if (!first || Array.isArray(first)) return first;
+    /* Array.from() takes longer than the answer */
+    const values = [];
+    for (let i = 0; i < args.length; i++) values.push(args[i]);
+    return values;
+};
+
+/* The answer for the value of the header and the arguments given, of each of the four */
+const type = (accept, args) => {
+    const types = offered(args);
+    if (!types || types.length === 0) return all(mediaRanges(accept));
+    if (!accept) return types[0];
+    const mimes = types.map(extToMime);
+    const first = best(mediaRanges(accept), mimes.filter(isMime), prepareMediaType, mediaSpecificity);
+    return first ? types[mimes.indexOf(first)] : false;
+};
+
+const nameOf = (entriesOf, prepare, specificity) => (accept, args) => {
+    const values = offered(args);
+    const entries = entriesOf(accept);
+    if (!values || values.length === 0) return all(entries);
+    return best(entries, values, prepare, specificity) || false;
+};
+const encoding = nameOf(encodings, prepareName, nameSpecificity);
+const charset = nameOf(charsets, prepareName, nameSpecificity);
+const language = nameOf(languageRanges, prepareLanguage, languageSpecificity);
 
 function Accepts(req) {
     if (!(this instanceof Accepts)) return new Accepts(req);
@@ -172,33 +221,19 @@ function Accepts(req) {
 }
 
 Accepts.prototype.type = Accepts.prototype.types = function (types_) {
-    const types = offered(types_, arguments);
-    if (!types || types.length === 0) return all(mediaRanges(this.headers.accept));
-    if (!this.headers.accept) return types[0];
-    const mimes = types.map(extToMime);
-    const first = best(mediaRanges(this.headers.accept), mimes.filter(isMime), prepareMediaType, mediaSpecificity);
-    return first ? types[mimes.indexOf(first)] : false;
+    return type(this.headers.accept, arguments);
 };
 
 Accepts.prototype.encoding = Accepts.prototype.encodings = function (encodings_) {
-    const values = offered(encodings_, arguments);
-    const entries = encodings(this.headers['accept-encoding']);
-    if (!values || values.length === 0) return all(entries);
-    return best(entries, values, prepareName, nameSpecificity) || false;
+    return encoding(this.headers['accept-encoding'], arguments);
 };
 
 Accepts.prototype.charset = Accepts.prototype.charsets = function (charsets_) {
-    const values = offered(charsets_, arguments);
-    const entries = charsets(this.headers['accept-charset']);
-    if (!values || values.length === 0) return all(entries);
-    return best(entries, values, prepareName, nameSpecificity) || false;
+    return charset(this.headers['accept-charset'], arguments);
 };
 
 Accepts.prototype.lang = Accepts.prototype.langs = Accepts.prototype.language = Accepts.prototype.languages = function (languages_) {
-    const values = offered(languages_, arguments);
-    const entries = languageRanges(this.headers['accept-language']);
-    if (!values || values.length === 0) return all(entries);
-    return best(entries, values, prepareLanguage, languageSpecificity) || false;
+    return language(this.headers['accept-language'], arguments);
 };
 
 /* Not of the accepts package: those of the encodings (in lower case) that an Accept-Encoding header takes rather than
@@ -213,3 +248,5 @@ Accepts.rankEncodings = function rankEncodings(header, values) {
 };
 
 module.exports = Accepts;
+/* for a request that has the header without all of its headers (../request.js) */
+module.exports.of = { type, encoding, charset, language };
