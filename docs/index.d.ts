@@ -2047,6 +2047,208 @@ export namespace multipart {
     }
 }
 
+/* ---- S3 ---- */
+
+/** What a client, a file or a call of S3 works with. A file takes over what its client has and a call what its file has, but for
+ * type, contentDisposition and contentEncoding, which are of the one they are given to. What is not given comes from the
+ * environment: S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN, S3_REGION, S3_ENDPOINT and S3_BUCKET, or the same with
+ * AWS_ where there is none with S3_. It is read once, when a client is first made or s3 first used. */
+export interface S3Options {
+    accessKeyId?: string | undefined;
+    secretAccessKey?: string | undefined;
+    /** Of temporary credentials. */
+    sessionToken?: string | undefined;
+    /** Default "us-east-1" without an endpoint; else the one in the name of a host of AWS, or "auto". */
+    region?: string | undefined;
+    /** As "https://s3.eu-west-1.amazonaws.com" or "http://localhost:9000". Default that of AWS for the region. */
+    endpoint?: string | undefined;
+    /** Without one, the first part of each key names it. */
+    bucket?: string | undefined;
+    /** The bucket is in the host name, not in the path. With an endpoint, that has to name it. Default false. */
+    virtualHostedStyle?: boolean | undefined;
+    /** The size in bytes of the parts of an upload: 5 MiB (the default) to 5 GiB. A writer holds a part in memory for each
+     * one on its way. S3 takes 10000 parts for an object: a larger one than 50 GB needs larger parts. */
+    partSize?: number | undefined;
+    /** How many parts of an upload are sent at a time, at most 64. Default 5. */
+    queueSize?: number | undefined;
+    /** How often a part, or the one request of a small upload through writer() or of a stream, is sent again after it failed:
+     * 0 to 255. Default 3. Other requests are not. */
+    retry?: number | undefined;
+    /** The Content-Type of the object. Default that of the extension of the key. */
+    type?: string | undefined;
+    contentDisposition?: string | undefined;
+    contentEncoding?: string | undefined;
+    acl?: 'private' | 'public-read' | 'public-read-write' | 'aws-exec-read' | 'authenticated-read' | 'bucket-owner-read' | 'bucket-owner-full-control'
+        | 'log-delivery-write' | undefined;
+    storageClass?: S3StorageClass | undefined;
+    /** The one who asks pays for the requests and the transfer. Default false. */
+    requestPayer?: boolean | undefined;
+    /** What tls.connect() of Node.js is given for an https endpoint. The certificate and the host name are verified unless this
+     * says otherwise. Not under Bun, whose client does not have it: NODE_EXTRA_CA_CERTS works with both. */
+    tls?: S3TlsOptions | undefined;
+}
+
+export type S3StorageClass = 'STANDARD' | 'DEEP_ARCHIVE' | 'EXPRESS_ONEZONE' | 'GLACIER' | 'GLACIER_IR' | 'INTELLIGENT_TIERING' | 'ONEZONE_IA' | 'OUTPOSTS'
+    | 'REDUCED_REDUNDANCY' | 'SNOW' | 'STANDARD_IA';
+
+export interface S3TlsOptions {
+    /** Certificates of authorities, in place of those of Node.js. */
+    ca?: string | Uint8Array | (string | Uint8Array)[] | undefined;
+    /** The name the certificate has to be for. Default the host of the endpoint. */
+    servername?: string | undefined;
+    /** Default true. With false, anyone between the client and the server can read and change what is sent. */
+    rejectUnauthorized?: boolean | undefined;
+    /** The others of tls.connect(). */
+    [option: string]: any;
+}
+
+/** What presign() takes. */
+export interface S3FilePresignOptions extends S3Options {
+    /** Seconds. Default 86400, a day. S3 takes no more than 604800, a week. */
+    expiresIn?: number | undefined;
+    /** What the URL can be used for. Default "GET". */
+    method?: 'GET' | 'PUT' | 'DELETE' | 'HEAD' | 'POST' | undefined;
+}
+
+export interface S3Stats {
+    readonly size: number;
+    readonly lastModified: Date;
+    /** With its quotes. */
+    readonly etag: string;
+    readonly type: string;
+}
+
+/** What can be written: text, bytes, a Blob (as fs.openAsBlob() gives for a file), another file of S3, a stream of bytes or
+ * text, or the body of a Request or Response. A large one is not copied: its bytes must not change until the promise settles. */
+export type S3Data = string | ArrayBuffer | SharedArrayBuffer | ArrayBufferView | GlobalBlob | S3File | GlobalReadableStream | GlobalRequestOfFetch | GlobalResponseOfFetch;
+
+/** Writes an object piece by piece: one request when it ends before a part is full, else a multipart upload. A writer that is
+ * given up has to be ended or closed; one that is only dropped is closed when it is collected. */
+export interface NetworkSink {
+    /** Takes a copy, and gives its length in bytes (Bun gives the characters of a string). It never waits: what cannot be sent
+     * yet is kept in memory, so a source that is faster than the network has to await flush(). */
+    write(chunk: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer): number;
+    /** Resolves when a part on its way has arrived, at once while there is none. */
+    flush(): Promise<number>;
+    /** Sends the rest. Resolves with the size of the object once it is there, rejects when the upload failed: then its parts
+     * are removed from the server. */
+    end(): number | Promise<number>;
+    /** Gives the upload up. There is no object then. */
+    close(): void;
+    start(options?: { highWaterMark?: number | undefined }): void;
+    ref(): void;
+    unref(): void;
+}
+
+/** An object of S3, whether it is there or not: no request is made until it is read or asked about. It is a Blob, so it goes
+ * where one is taken that is read as a stream; its size is NaN (see stat()). A failed request rejects with an Error that has
+ * name "S3Error", the code of S3 ("NoSuchKey", "AccessDenied") or of the connection ("ConnectionRefused", "Timeout"), and the
+ * key as path. */
+export interface S3File extends GlobalBlob {
+    /** The key. */
+    readonly name?: string;
+    readonly bucket?: string;
+    /** Parses it as JSON. */
+    json(): Promise<any>;
+    /** Parses it as a form, of the type that was given to file(). */
+    formData(): Promise<GlobalFormData>;
+    /** A part of it: only that is asked for when it is read. No request is made. */
+    slice(begin?: number, end?: number, contentType?: string): S3File;
+    slice(begin?: number, contentType?: string): S3File;
+    slice(contentType?: string): S3File;
+    /** Resolves with the size of the object. A stream of a part or more is sent in parts, anything else in one request. */
+    write(data: S3Data, options?: S3Options): Promise<number>;
+    /** Writes the object piece by piece. Without options, partSize, queueSize and retry are the defaults, not those of the
+     * client, and an acl is never sent: both as in Bun. */
+    writer(options?: S3Options): NetworkSink;
+    /** A URL with which anyone can do one thing with the object until it expires. No request is made. */
+    presign(options?: S3FilePresignOptions): string;
+    exists(): Promise<boolean>;
+    stat(): Promise<S3Stats>;
+    /** There is no error if it was not there. */
+    delete(): Promise<void>;
+    unlink(): Promise<void>;
+}
+
+/** What list() takes. */
+export interface S3ListObjectsOptions {
+    prefix?: string | undefined;
+    /** Keys with it behind the prefix are put together as commonPrefixes. */
+    delimiter?: string | undefined;
+    /** At most 1000, which is the default. */
+    maxKeys?: number | undefined;
+    startAfter?: string | undefined;
+    /** nextContinuationToken of the page before. */
+    continuationToken?: string | undefined;
+    /** The keys are percent-encoded, which control characters in them need. */
+    encodingType?: 'url' | undefined;
+    fetchOwner?: boolean | undefined;
+}
+
+export interface S3ListObjectsResponse {
+    name?: string;
+    prefix?: string;
+    delimiter?: string;
+    startAfter?: string;
+    encodingType?: 'url';
+    /** There are more: list() gives them with nextContinuationToken as its continuationToken. */
+    isTruncated?: boolean;
+    continuationToken?: string;
+    nextContinuationToken?: string;
+    keyCount?: number;
+    maxKeys?: number;
+    /** Not there when there are none. */
+    contents?: {
+        key: string;
+        size?: number;
+        eTag?: string;
+        lastModified?: string;
+        storageClass?: S3StorageClass;
+        owner?: { id?: string; displayName?: string };
+        checksumAlgorithm?: 'CRC32' | 'CRC32C' | 'SHA1' | 'SHA256' | 'CRC64NVME';
+        checksumType?: 'COMPOSITE' | 'FULL_OBJECT';
+    }[];
+    commonPrefixes?: { prefix: string }[];
+}
+
+/**
+ * A client for S3 and what speaks its protocol, with the API of Bun.S3Client. Under Bun it is that; under Node.js it is loaded
+ * when first read.
+ *
+ *     const client = new uWS.S3Client({ bucket: 'photos', region: 'eu-west-1', accessKeyId, secretAccessKey });
+ *     await client.write('users/1.json', JSON.stringify(user));
+ *     const user = await client.file('users/1.json').json();
+ *
+ * Clients share their connections, so there is no need to keep one. The static functions do the same with the options given
+ * and the environment. docs/s3.md has more, and the differences from Bun.
+ */
+export class S3Client {
+    constructor(options?: S3Options);
+    /** No request is made. */
+    file(path: string, options?: S3Options): S3File;
+    write(path: string, data: S3Data, options?: S3Options): Promise<number>;
+    presign(path: string, options?: S3FilePresignOptions): string;
+    exists(path: string, options?: S3Options): Promise<boolean>;
+    size(path: string, options?: S3Options): Promise<number>;
+    stat(path: string, options?: S3Options): Promise<S3Stats>;
+    delete(path: string, options?: S3Options): Promise<void>;
+    unlink(path: string, options?: S3Options): Promise<void>;
+    /** At most 1000 objects of the bucket, in the order of their keys. */
+    list(input?: S3ListObjectsOptions | null, options?: S3Options): Promise<S3ListObjectsResponse>;
+
+    static file(path: string, options?: S3Options): S3File;
+    static write(path: string | S3File, data: S3Data, options?: S3Options): Promise<number>;
+    static presign(path: string | S3File, options?: S3FilePresignOptions): string;
+    static exists(path: string | S3File, options?: S3Options): Promise<boolean>;
+    static size(path: string, options?: S3Options): Promise<number>;
+    static stat(path: string | S3File, options?: S3Options): Promise<S3Stats>;
+    static delete(path: string | S3File, options?: S3Options): Promise<void>;
+    static unlink(path: string | S3File, options?: S3Options): Promise<void>;
+    static list(input?: S3ListObjectsOptions | null, options?: S3Options): Promise<S3ListObjectsResponse>;
+}
+/** The client with the options of the environment alone, as Bun.s3. */
+export var s3: S3Client;
+
 /** The types requests, responses and applications have in handlers and from express(), as @types/express has
  * them in express-serve-static-core. What the global namespace Express declares is part of them; what
  * declare module 'express' adds to express.Request, express.Response, express.Application or express.Express
@@ -2777,5 +2979,21 @@ interface ServerOfApp {
 
 /* What lib "dom" and Node's types declare as AbortSignal */
 type GlobalAbortSignal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
+
+/* Those of the web that S3 takes and gives, where lib "dom" or Node's types declare them */
+type GlobalBlob = typeof globalThis extends { Blob: { prototype: infer S } } ? S : OwnBlob;
+type GlobalFormData = typeof globalThis extends { FormData: { prototype: infer S } } ? S : any;
+type GlobalReadableStream = typeof globalThis extends { ReadableStream: { prototype: infer S } } ? S : never;
+type GlobalRequestOfFetch = typeof globalThis extends { Request: { prototype: infer S } } ? S : never;
+type GlobalResponseOfFetch = typeof globalThis extends { Response: { prototype: infer S } } ? S : never;
+
+interface OwnBlob {
+    readonly size: number;
+    readonly type: string;
+    arrayBuffer(): Promise<ArrayBuffer>;
+    bytes(): Promise<Uint8Array>;
+    text(): Promise<string>;
+    stream(): any;
+}
 
 export = express;

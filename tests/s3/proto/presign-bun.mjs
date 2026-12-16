@@ -1,0 +1,2 @@
+const c=new Bun.S3Client({accessKeyId:'AKIDTEST',secretAccessKey:'x',bucket:'bkt',region:'us-east-1',endpoint:'http://127.0.0.1:1'});
+for(let r=0;r<4;r++){for(const [n,f] of [['presign(key)',()=>c.presign('some/key/of/normal/length-000123.json')],['presign(key,{..})',()=>c.presign('some/key/of/normal/length-000123.json',{method:'PUT',expiresIn:3600,type:'text/plain'})]]){let x=0;const t=process.hrtime.bigint();for(let i=0;i<100000;i++)x+=f().length;console.log('bun',n,(Number(process.hrtime.bigint()-t)/1e8).toFixed(2),'µs')}}

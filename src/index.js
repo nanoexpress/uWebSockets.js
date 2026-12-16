@@ -130,20 +130,30 @@ module.exports.readForm = (res, contentType, options, callback) => {
   readForm(res, contentType, options, callback);
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'json', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+/* An export that is loaded when first read */
+const lazy = (name, load) => {
   const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
   Object.defineProperty(module.exports, name, {
     configurable: true,
     enumerable: true,
     get() {
-      /* json is express.json() and has the JSON functions of ./json.js on it: json.parse(), json.validate(),
-       * json.compile(), json.get() */
-      const value = name === 'json' ? Object.assign(loadLayer().json, require('./json.js')) : loadLayer()[name];
+      const value = load();
       define(value);
       return value;
     },
     set: define,
   });
+};
+
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+  lazy(name, () => loadLayer()[name]);
+}
+/* express.json(), with the JSON functions of ./json.js on it: json.parse(), json.validate(), json.compile(), json.get() */
+lazy('json', () => Object.assign(loadLayer().json, require('./json.js')));
+
+/* The S3 client of Bun: there its own, on Node.js that of ./s3.js */
+for (const name of ['s3', 'S3Client']) {
+  lazy(name, () => (process.versions.bun ? Bun : require('./s3.js'))[name]);
 }
 
 /* uWS.sqlite is the module `bun:sqlite`: on Bun itself, on Node.js from a package that has SQLite and that only those

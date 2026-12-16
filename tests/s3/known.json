@@ -1,0 +1,20 @@
+[
+  ["basic", "^data symbol", "message$", "the message of the engine for a Symbol"],
+  ["basic", "^data blobslice", "", "Bun writes the whole blob instead of its slice"],
+  ["file", "^read \\w+ blob$", "message$", "the message of the engine for a call of what is no function"],
+  ["file", "^read (badjson|bytes) json$", "message$", "the message of the engine for wrong JSON"],
+  ["file", "^response of file", "", "Response is that of Node.js, which makes no redirect of a file"],
+  ["writer", "^w basic$", "^\\.r\\[5\\]$", "write() of a string returns its bytes, on Bun its characters"],
+  ["writer", "^w close$", "", "close() sends nothing; Bun sends a PUT and breaks it off, sometimes too late"],
+  ["writer", "^fault (part|rollback)", "^\\.w", "parts under way are aborted once the upload has failed, on Bun they and their retries go on; a dropped connection counts as a try"],
+  ["writer", "^w (fail no promise|flush fail)$", "", "end() after a failed upload rejects; parts under way are aborted"],
+  ["writer", "^statics$", "", "S3Client.write(file, data, { type }) uses the type"],
+  ["net", "^redirect 30[12378] (host|noscheme|user) ", "^\\.w\\[1\\]\\.h$", "the session token does not go to another server"],
+  ["net", "^status (204|304) xml putstream$", "code$", "a body behind a status that has none: what the retry on that connection reads"],
+  ["net", "^raw gzipchunked", "", "a transfer coding that was not asked for is refused"],
+  ["net", "^raw len2bad stat$", "", "two different lengths are refused, for HEAD as well"],
+  ["net", "^raw garbage", "code$", "what is no HTTP has the code of a malformed response"],
+  ["net", "^raw lf", "", "lines have to end in CR LF"],
+  ["net", "^encoding (gzip|zstd) more behind", "", "bytes behind the compressed ones: the decompressors of Node.js refuse them for gzip and ignore them for zstd"],
+  ["net", "^encoding zstd", "", "the zstd of Node.js 22 does not notice a cut: there it is not decompressed", "22"]
+]
