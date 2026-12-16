@@ -22,6 +22,9 @@ Since then the kernel sends the larger files, where nobody looks at the stream:
 [express-sendfile.md](express-sendfile.md). What this file says of them, and its numbers for more than 64 kB, are of
 the stream, which still sends them on Windows and under Bun.
 
+And what the kernel has in memory takes no trip any more, on Linux:
+[express-files-in-memory.md](express-files-in-memory.md).
+
 On Node 26 a 1 kB file through `express.static()` takes 88.45 µs of CPU per request instead of 180.45, and
 through `res.sendFile()` 101.45 instead of 200.19; a 64 kB file 144.74 instead of 229.69; a 304 64.90 instead of
 80.43. Node 24 and 22 gain about as much. Files over 64 kB cost what they did.
