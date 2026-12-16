@@ -12,7 +12,9 @@
  *   node tests/express/lib/body-parser.js [express] [body-parser] [differential] [charsets]
  *   BODY_PARSER_CASES   requests over node:http (default 300; ten times as many in-process)
  *   BODY_PARSER_SEED    seed of the random cases (default 1)
- *   BODY_PARSER_VERBOSE list every difference and the refused charset names */
+ *   BODY_PARSER_VERBOSE list every difference and the refused charset names
+ *   BODY_PARSER_MODULE  the module to check instead: that of a build, dist/express/lib/body-parser.js, has the addon
+ *                       make the values of express.json() */
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
@@ -32,7 +34,7 @@ const expressFile = require.resolve('express', { paths: [testsDir] });
 const near = (name, file) => require.resolve(name, { paths: [file] });
 const referenceFile = near('body-parser', expressFile);
 const reference = require(referenceFile);
-const mine = require('../../../src/express/lib/body-parser.js');
+const mine = require(path.resolve(process.env.BODY_PARSER_MODULE || path.join(__dirname, '../../../src/express/lib/body-parser.js')));
 const iconv = require(near('iconv-lite', referenceFile));
 const SCRATCH = path.join(os.tmpdir(), 'uws-express-suites');
 const VERBOSE = Boolean(process.env.BODY_PARSER_VERBOSE);

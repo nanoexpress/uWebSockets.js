@@ -10,6 +10,7 @@
 'use strict';
 
 const { AsyncResource } = require('node:async_hooks');
+const { internal } = require('../../json.js');
 const contentType = require('./content-type');
 const onFinished = require('./on-finished');
 const typeis = require('./type-is');
@@ -447,6 +448,9 @@ class BodyParser {
         this.contentTypes = new Map();
         this.validCharset = validCharset;
         this.parse = parse;
+        /* what json() has to make the value of bytes of UTF-8 without a string of them: undefined for what it takes the
+         * string for, an error above all */
+        this.parseBytes = null;
     }
 
     /* The charset parameter of the request's Content-Type in lowercase ('' when it has none, and for raw bodies),
@@ -539,8 +543,14 @@ class BodyParser {
         }
         let text = body;
         try {
-            if (decode !== null) text = decode(body);
-            req.body = this.parse(text, encoding);
+            let value = decode === decodeUtf8 && this.parseBytes !== null ? this.parseBytes(body) : undefined;
+            const number = value === undefined ? 0 : internal.number;
+            if (value === undefined) {
+                if (decode !== null) text = decode(body);
+                value = this.parse(text, encoding);
+            }
+            req.body = value;
+            if (internal.keep !== null) internal.keep(req, value, number, body.length);
         } catch (error) {
             next(createError(400, error, { body: text, type: error.type || 'entity.parse.failed' }));
             return;
@@ -594,6 +604,12 @@ function json(options) {
         }
     };
     const parser = new BodyParser(options, 'application/json', utfCharset, parse);
+    if (typeof reviver !== 'function') {
+        parser.parseBytes = (body) => {
+            const value = internal.parseBody(body);
+            return strict && (typeof value !== 'object' || value === null) ? undefined : value;
+        };
+    }
     return function jsonParser(req, res, next) {
         parser.read(req, res, next);
     };

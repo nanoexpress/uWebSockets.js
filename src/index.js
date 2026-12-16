@@ -116,13 +116,14 @@ module.exports.SSLApp = function SSLApp(options) {
   return Object.defineProperty(uWS.SSLApp(options), sslAppMark, { value: true });
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router', 'json', 'raw', 'static', 'text', 'urlencoded']) {
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'json', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
   const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
   Object.defineProperty(module.exports, name, {
     configurable: true,
     enumerable: true,
     get() {
-      /* json is express.json() and has the JSON functions of ./json.js on it: json.validate(), json.compile(), json.get() */
+      /* json is express.json() and has the JSON functions of ./json.js on it: json.parse(), json.validate(),
+       * json.compile(), json.get() */
       const value = name === 'json' ? Object.assign(loadLayer().json, require('./json.js')) : loadLayer()[name];
       define(value);
       return value;

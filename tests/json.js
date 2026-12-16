@@ -1,7 +1,7 @@
-/* uWS.json: validate, compile and get on tables of edge cases and on a seeded random set, against JSON.parse. Under
- * Node the functions of the addon are also checked against those of src/json.js, which Bun runs, case by case.
+/* uWS.json: parse, validate, compile and get on tables of edge cases and on a seeded random set, against JSON.parse.
+ * Under Node the functions of the addon are also checked against those of src/json.js, which Bun runs, case by case.
  *
- *   node tests/json.js                 SEED=7 CASES=20000 for another and a larger random set
+ *   node tests/json.js                 SEED=7 CASES=20000 PARSES=1000000 for another and a larger random set
  *   bun tests/json.js
  *
  * A second mode compares compile() with Ajv (draft 2020-12, ownProperties: true). It runs when ajv resolves from
@@ -15,13 +15,20 @@ const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').
 const native = typeof Bun === 'undefined' ? require(`../dist/uws_${process.platform}_${process.arch}${libc}_${process.versions.modules}.node`).json : null;
 const uWS = require('../dist/index.js');
 
-/* JSON_ADDON=<a .node>: the json of that addon instead, e.g. src/Json.h built with ASan and UBSan, run with CASES=50000 */
-const json = process.env.JSON_ADDON ? require(path.resolve(process.env.JSON_ADDON)).json : uWS.json;
 const isBun = typeof Bun !== 'undefined';
+/* dist/json.js on another addon, or on none */
+const source = require('fs').readFileSync(path.join(__dirname, '../dist/json.js'), 'utf8');
+const jsonOn = (versions, addon) => new Function('require', 'module', 'process', source + '\nreturn module.exports;')((id) => (id.startsWith('./') ? addon : require(id)), { exports: {} }, { ...process, platform: process.platform, arch: process.arch, versions });
+/* JSON_ADDON=<a .node>: the json of that addon instead, e.g. src/Json.h built with ASan and UBSan, run with CASES=50000 */
+const addon = process.env.JSON_ADDON ? require(path.resolve(process.env.JSON_ADDON)) : { json: native };
+const json = process.env.JSON_ADDON ? jsonOn(process.versions, addon) : uWS.json;
 /* the JavaScript implementation, to check against the addon under Node: dist/json.js as Bun runs it */
-const script = isBun ? null : new Function('require', 'module', 'process', require('fs').readFileSync(path.join(__dirname, '../dist/json.js'), 'utf8') + '\nreturn module.exports;')(require, { exports: {} }, { versions: { bun: 'emulated' } });
+const script = isBun ? null : jsonOn({ bun: 'emulated' });
+/* what express.json() and express.validate() take of src/json.js: the addon keeps the bodies it parses */
+const internal = isBun ? null : jsonOn(process.versions, addon).internal;
+if (internal) internal.keep = () => {};
 /* json.get takes JSON.parse below 1 kB under Node: the addon's own, to check it on short texts too */
-const addonGet = isBun ? null : process.env.JSON_ADDON ? json.get : native.get;
+const addonGet = isBun ? null : addon.json.get;
 
 let failures = 0, passes = 0;
 function check(what, actual, expected) {
@@ -89,7 +96,7 @@ function forms(text) {
 /* uWS.json is the json() body parser of Express with the functions as its members; the json of an addon is a plain object */
 check('uWS.json is a function', typeof uWS.json, 'function');
 check('the json of the addon is a plain object', native === null || (Object.getPrototypeOf(native) === Object.prototype && typeof native === 'object'), true);
-const members = ['validate', 'compile', 'get'];
+const members = ['parse', 'validate', 'compile', 'get'];
 check('its members', Object.keys(json).sort(), members.slice().sort());
 for (const name of Object.keys(json)) {
     check(`json.${name} is a function`, typeof json[name], 'function');
@@ -134,6 +141,135 @@ for (const bad of [undefined, null, 1, {}, [], () => {}, Symbol('x')]) check(`va
     const detached = new Uint8Array(Buffer.from('[1]')).buffer;
     structuredClone(detached, { transfer: [detached] });
     check('validate(detached ArrayBuffer)', json.validate(detached), false);
+}
+
+/* ---------- parse ---------- */
+
+/* the same value as JSON.parse makes: the order of the keys, own members apart from inherited ones, their attributes */
+function identical(a, b) {
+    if (typeof a !== 'object' || a === null) return Object.is(a, b);
+    if (typeof b !== 'object' || b === null || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || Array.isArray(a) !== Array.isArray(b) || !Object.isExtensible(a)) return false;
+    const ka = Reflect.ownKeys(a), kb = Reflect.ownKeys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+        if (ka[i] !== kb[i]) return false;
+        const da = Object.getOwnPropertyDescriptor(a, ka[i]), db = Object.getOwnPropertyDescriptor(b, kb[i]);
+        if (da.writable !== db.writable || da.enumerable !== db.enumerable || da.configurable !== db.configurable || !identical(da.value, db.value)) return false;
+    }
+    return true;
+}
+function outcome(f) {
+    try {
+        return { value: f() };
+    } catch (e) {
+        return { error: `${e.constructor.name}: ${e.message}` };
+    }
+}
+/* one text in one form, whose value is made by JSON.parse of the string */
+function checkParse(parse, what, input, string) {
+    const actual = outcome(() => parse(input)), expected = outcome(() => JSON.parse(string));
+    if (actual.error === expected.error && identical(actual.value, expected.value)) passes++;
+    else check(`${what} ${show(string)}`, actual.error || [actual.value], expected.error || [expected.value, 'and nothing else']);
+}
+const parsers = { parse: json.parse, 'parse of a validator': json.compile(true).parse, ...(script && { 'parse, script': script.parse }) };
+
+const long = (n, f) => '[' + Array.from({ length: n }, (_, i) => f(i)).join() + ']';
+const wide = (n, f) => '{' + Array.from({ length: n }, (_, i) => `"${f(i)}":${i}`).join() + '}';
+const VALUES = [
+    '{"a":1,"b":2,"a":3}', '{"a":1,"\\u0061":2}', '{"a":{"x":1},"a":{"y":2}}', '{"a":1,"a":2,"a":3,"b":4}', '{"__proto__":{"x":1}}', '{"__proto__":null,"a":1}', '{"__proto__":1,"__proto__":2}',
+    '{"b":1,"2":2,"a":3,"1":4}', '{"1":1,"1":2}', '{"01":1,"1":2,"-1":3,"1.5":4}', '{"4294967294":1,"4294967295":2,"4294967296":3,"0":4}', '{"constructor":1,"toString":2,"length":3,"hasOwnProperty":4}',
+    '{"\\ud800":1,"\\udc00":2,"\\ud83d\\ude00":3,"😀":4}', '{"é":1,"\\u00e9":2}', '{"ключ":1,"é":2,"日":3}', '{"":1,"":2}', '{"\\u0000":1,"a\\u0000":2}', '{"a b":1,"\\n":2,"\\"":3}', `{"${'k'.repeat(5000)}":1}`,
+    '[-0,0,-0.0,0e5,-0e-5,0.0]', '[1,-0]', '[2147483647,-2147483648]', '[2147483648]', '[-2147483649]', '[1,2.5]', '[1,"a"]', '[1.5,null,2]', '[[],[[]],{}]', '[1,[2,[3.5,[4]]]]',
+    '[9007199254740991,9007199254740992,9007199254740993,18446744073709551615,18446744073709551616,12345678901234567890123]', '[1.7976931348623157e308,1.7976931348623158e308,1.7976931348623159e308,1e309,-1e309,1e99999999999]',
+    '[2.2250738585072014e-308,2.2250738585072011e-308,5e-324,4.9406564584124654e-324,2.4703282292062327e-324,2.4703282292062328e-324,1e-400,1e-99999999999]', '[0.1,0.2,0.30000000000000004,1.0000000000000002,123456.789e-3,1E5,1e+5,100000000000000000000000]',
+    '["","a","ab","abcdefgh","abcdefghi","active","active","active","aaaaaaaa","aaaaaaa"]', '["\\u00e9\\u00ff","\\u0100","é","ÿ","Ā","日本","😀","\\ud83d\\ude00","\\ud83d","\\ude00","\\ude00\\ud83d","\\ud83dx","\\\\ud83d"]', '["\\"","\\\\","\\/","\\b\\f\\n\\r\\t","\u2028\u2029","\\u0000"]',
+    long(16, (i) => i), long(15, (i) => i / 2), long(2047, (i) => i), long(2048, (i) => i + 0.5), long(2049, (i) => i), long(4097, (i) => (i === 4096 ? 0.5 : i)), long(5000, (i) => (i === 4999 ? '"x"' : i)), long(30, (i) => (i === 29 ? '-0' : i)), long(3000, (i) => `[${i},${i / 8}]`),
+    /* rows of numbers, and what is none */
+    '[[],[1],[1,2],[1,2,3],[1,2,3,4],[-0],[]]', '[[1,2],[3,"a"]]', '[[1,2],{"a":[[1]]},[3,4]]', '[[1,2],[3,4],5]', '[[1,[2]],[3]]', '[3.5,[4]]', '[[1,2],[3,4],[5,6,7,8,9,10,11,12,13,14,15,16]]', '[[[1,2],[3,4]],[[5,6]]]', '[[1.5,1e400],[2147483648,-1]]', '[[ 1 , 2 ] , [ 3 , 4 ] ]',
+    ...['[[1,2],[3,4]', '[[1,2],[3,4', '[[1,2],[3,', '[[1,2],', '[[1,2],]', '[[1,2],[3,]]', '[[1,2][3]]', '[[1,2],[3 4]]', '[[1,2],[01]]', '[[1,2]}', '[[1,2],[}]', '[[', '[[1', '[1,[', '[[1,2],[3,4]]]'],
+    long(20, (i) => `[${Array.from({ length: i }, (_, k) => k / 2)}]`), long(2049, () => '[]'), long(2049, (i) => `[${i}]`), long(1100, (i) => `[${i},${-i}]`), long(700, (i) => `[${i},0.5,${i}]`), long(140, () => long(15, (i) => i)), long(1100, (i) => (i === 1099 ? '{}' : `[${i},1]`)), long(300, () => long(16, (i) => i)),
+    /* objects whose keys are array indexes, small ones and most of a text, whole and broken */
+    '{"items":{"1001":2,"1002":1}}', '{"items":{"1001":2,"1002":1},"note":"as much text as it takes to be more than the items"}', '{"1001":2,"1002":"a","x":null}', '{"1":{"a":1},"2":{"a":2}}', '{"1a":1,"2":2}', '{"a":1,"2":2,"1":3}', '[{"7":1},{"7":2},{"a":"some text to make it longer than what is before"}]',
+    ...['{"1":2,}', '{"1":2', '{"1":', '{"1":2]', '{"items":{"1":2,"3"},"note":"as much text as it takes to be more than the items"}', '{"items":{"1":2}'],
+    /* keys that no template takes */
+    long(6, (i) => `{"имя":"Anna","возраст":${i},"город":${['null', '1.5', '"x"', '{"дом":1}', '[1]', 'true'][i]}}`), long(6, (i) => `{"prénom":"Anna","âge":${i},"__proto__":${i}}`), long(4, (i) => `{"é":${i},"\\u00e9":1}`), long(4, (i) => `{"имя":${i},"1":2}`), long(3, () => wide(130, (i) => 'ключ' + i)), long(3, () => wide(120, (i) => 'ключ' + i)), long(4, (i) => `{"\\ud800":${i},"a":1}`),
+    /* what is not plain at every place of the eight bytes looked at together */
+    ...Array.from({ length: 19 }, (_, n) => '[' + ['\\n', '\\u0041', '\\u00e9', '\\u0416', '\\ud83d\\ude00', '\\ud83d', 'é', 'Ж', '日', '😀', '\\x', '\\u12', '\\u12G4'].flatMap((c) => (reference(`"${c}"`).valid ? ['p'.repeat(n) + c + 'q'.repeat(19 - n), 'p'.repeat(n) + c + c, 'é' + 'p'.repeat(n) + c + 'q'.repeat(9)] : [])).map((x) => `"${x}"`).join() + ']'),
+    ...Array.from({ length: 19 }, (_, n) => ['\\x', '\\u12', '\\u12G4', '\\'].flatMap((c) => [`["${'p'.repeat(n) + c + 'q'.repeat(19 - n)}"]`, `["Ж${'p'.repeat(n) + c}"]`, `{"${'p'.repeat(n) + c}":1}`])).flat(),
+    `["${'Lorem ipsum dolor sit amet, "'.replace('"', '\\"').repeat(100)}"]`, `["${'Un élève à l’école '.repeat(50)}"]`, `["${'é'.repeat(300)}Ж${'x'.repeat(300)}"]`,
+    wide(127, (i) => 'k' + i), wide(128, (i) => 'k' + i), wide(129, (i) => 'k' + i), wide(1500, (i) => 'k' + i), wide(200, (i) => i), wide(20, (i) => 20 - i), wide(300, (i) => 'k' + (i % 150)),
+    ...[99, 100, 101, 5000].flatMap((n) => ['['.repeat(n) + ']'.repeat(n), '{"a":'.repeat(n) + '1' + '}'.repeat(n)]),
+];
+/* several times: what a text has in common with one before it is made another way */
+for (let round = 0; round < 4; round++) {
+    for (const text of [...TEXTS, ...VALUES]) {
+        for (const [name, parse] of Object.entries(parsers)) {
+            if (name === 'parse of a validator' && !reference(text).valid) {
+                check(`${name} ${show(text)}`, parse(text), undefined);
+                continue;
+            }
+            for (const [form, input] of Object.entries(forms(text))) checkParse(parse, `${name} (${form})`, input, text.toWellFormed());
+        }
+    }
+}
+for (const bytes of BYTES) {
+    const buffer = Buffer.from(bytes), { valid, value } = reference(buffer);
+    for (const parse of [json.parse, script && script.parse].filter(Boolean)) check(`parse(bytes ${buffer.toString('hex')})`, outcome(() => parse(buffer)).value, valid ? value : undefined);
+    check(`parse(bytes ${buffer.toString('hex')}) throws`, thrown(() => json.parse(buffer)), valid ? 'nothing' : 'SyntaxError');
+}
+checkParse(json.parse, 'a string with lone surrogates', '{"a\ud800":"\udc00","b":["\ud800x"]}', '{"a\ud800":"\udc00","b":["\ud800x"]}');
+for (const bad of [undefined, null, 1, {}, [], () => {}, Symbol('x')]) {
+    check(`parse(${typeof bad}) throws`, thrown(() => json.parse(bad)), 'TypeError');
+    check(`the parse of a validator on ${typeof bad} throws`, thrown(() => json.compile(true).parse(bad)), 'TypeError');
+}
+{
+    /* what is made is the caller's own */
+    const text = '{"id":1,"tags":["active"],"at":{"x":1.5}}', values = Array.from({ length: 6 }, () => json.parse(text));
+    for (const value of values) {
+        value.id = 'changed';
+        value.at.x = { more: 1 };
+        delete value.tags;
+        value.added = value.at;
+        Object.freeze(value);
+    }
+    checkParse(json.parse, 'after values of the same shape were changed', text, text);
+    /* the texts that begin like one that was left to JSON.parse are left to it, for a while */
+    for (let i = 0; i < 250; i++) checkParse(json.parse, 'one of many that begin alike', Buffer.from(`{"items":{"${i}":${i}}}`), `{"items":{"${i}":${i}}}`);
+    for (let i = 0; i < 250; i++) checkParse(json.parse, 'one of many that begin alike', Buffer.from(`{"items":{"a":${i}}}`), `{"items":{"a":${i}}}`);
+    /* what is inherited has no part in it */
+    const inherited = ['ключ', 'shape', '7'];
+    for (const key of inherited) Object.defineProperty(Object.prototype, key, { get: () => 'inherited', set() { throw new Error('a setter was called'); }, configurable: true });
+    for (let i = 0; i < 6; i++) for (const t of ['{"ключ":1,"a":2}', '{"shape":1,"b":2}', '{"7":1,"b":2}', '{"a":{"7":1},"b":"some text to make it longer than that"}']) checkParse(json.parse, 'a key with a setter in Object.prototype', Buffer.from(t), t);
+    for (const key of inherited) delete Object.prototype[key];
+    /* past 2 MB */
+    for (const item of ['"a string of some text"', '{"a":1,"b":[1,2]}', '[1.5,2]', '{"1":2}']) {
+        const large = Buffer.from(long(Math.ceil((2.1 * 2 ** 20) / item.length), () => item));
+        checkParse(json.parse, `a large text of ${item}`, large, large.toString());
+    }
+    /* the members of every type in turn */
+    for (const member of ['1', '1.5', '"a"', 'null', '{"x":1}', '2147483648', 'true', '[1.5]', '1']) checkParse(json.parse, 'a member of another type', `{"shape":${member},"b":${member}}`, `{"shape":${member},"b":${member}}`);
+    const schema = json.compile({ type: 'object', properties: { a: { type: 'integer', maximum: 5 } }, required: ['a'] });
+    check('a value that fits', [schema.parse('{"a":5}'), schema.errors], [{ a: 5 }, null]);
+    check('a value that does not', [schema.parse(Buffer.from('{"a":6}')), schema.errors && schema.errors[0].instancePath], [undefined, '/a']);
+    check('a value that does after one that does not', [schema.parse(Buffer.from('{"a":4}')), schema.errors], [{ a: 4 }, null]);
+    check('a text that is not JSON', [schema.parse('{"a":'), schema.errors && schema.errors[0].keyword], [undefined, 'json']);
+    /* objects of the same keys, met again and again in several places of a schema: the first failure is the same as when
+     * the keys are looked at */
+    const tree = { properties: { v: { type: 'integer' }, l: { $ref: '#' }, r: { $ref: '#' } }, required: ['v'], additionalProperties: false };
+    const either = { items: { anyOf: [{ properties: { a: { const: 1 } }, required: ['a'] }, { properties: { b: { type: 'string' } }, required: ['b', 'a'] }] } };
+    const other = { properties: { b: { type: 'null' }, a: { type: 'null' } }, required: ['c'], additionalProperties: { type: 'number' }, minProperties: 2, maxProperties: 4 };
+    for (const [s, ...texts] of [
+        [tree, '{"v":1,"l":{"v":2,"l":{"v":3}},"r":{"v":4,"l":{"v":5}}}', '{"v":1,"l":{"v":2,"l":{"v":"3"}},"r":{"v":4,"l":{"v":5.5}}}', '{"l":{"v":1},"v":"x"}', '{"v":1,"l":{"l":{"v":1}}}', '{"v":1,"r":{"v":1,"x":1}}'],
+        [either, '[{"a":1,"b":"x"},{"a":2,"b":"x"},{"a":1,"b":2}]', '[{"a":2,"b":2}]', '[{"b":"x","a":2},{"b":"x"}]'],
+        [other, '{"a":null,"b":null,"c":1,"d":2}', '{"a":1,"b":1,"c":1}', '{"c":"x","d":"y","a":null}', '{"a":null,"b":null}', '{"c":1}', '{"a":null,"b":null,"c":1,"d":2,"e":3}', '{"c":1,"a":null,"c":"x"}'],
+        [{ propertyNames: { maxLength: 1 }, properties: { a: { maximum: 5 } } }, '{"a":5,"b":1}', '{"a":6,"b":1}', '{"bb":1,"a":6}'],
+    ]) {
+        const validator = json.compile(s), expected = texts.map((t) => [validator(t), show(validator.errors)]);
+        for (let k = 0; k < 30; k++) {
+            const t = texts[(k * 7) % texts.length], made = validator.parse(t);
+            check(`the same keys again, ${show(s)} ${t}`, [made !== undefined, show(validator.errors)], expected[(k * 7) % texts.length]);
+        }
+    }
 }
 
 /* ---------- get ---------- */
@@ -327,6 +463,64 @@ function schema(depth = 0) {
     return s;
 }
 
+/* texts for parse: objects of few shapes, whose values change, among ones never seen; numbers at the limits of a double;
+ * strings of bytes, of Latin-1 and of more, with every escape */
+const digits = (n) => Array.from({ length: n }, () => int(10)).join('').replace(/^0+(?=.)/, '');
+const MORE_KEYS = [...KEYS, 'name', 'value', 'type', 'items', 'ключ', '日', '01', '1', '2', '4294967294', '4294967295', 'constructor', 'length', '\ud800', 'x'.repeat(70), 'long key with spaces'];
+const SHAPES = Array.from({ length: 60 }, (_, k) => Array.from({ length: k % 20 === 19 ? 120 + int(16) : int(9) }, (_, i) => (k % 20 === 19 ? 'member' + i : random() < 0.7 ? pick(['name', 'value', 'type', 'items', 'a', 'b', 'c', 'id', 'd', 'e', 'f', 'g']) : pick(MORE_KEYS))));
+const WORDS = ['active', 'EUR', 'admin', 'x', 'abcdefgh', 'abcdefghi', 'true', '0', 'new', 'no'];
+const ESCAPES = ['\\n', '\\t', '\\"', '\\\\', '\\/', '\\b', '\\f', '\\r', '\\u0000', '\\u0041', '\\u00e9', '\\u0416', '\\ud83d', '\\ude00', '\\ud83d\\ude00', '\\uDBFF\\uDFFF', 'é', 'ÿ', 'Ж', '日', '😀', 'a', 'b', 'cd', ' '];
+const CHARACTERS = 'abcdefghijklmnopqrstuvwxyz ABCDEF0123456789-_.,:{}[]';
+function number() {
+    const sign = random() < 0.3 ? '-' : '', r = random();
+    if (r < 0.25) return pick(NUMBERS);
+    if (r < 0.5) return sign + int(pick([10, 1000, 1e6, 2 ** 31, 2 ** 32]));
+    if (r < 0.6) return sign + digits(1 + int(25));
+    if (r < 0.85) return sign + digits(1 + int(pick([3, 18]))) + '.' + digits(1 + int(pick([3, 22]))).padStart(1 + int(4), '0');
+    return sign + digits(1 + int(18)) + (random() < 0.5 ? '.' + digits(1 + int(20)) : '') + pick(['e', 'E', 'e+', 'e-', 'E-']) + pick([int(10), int(40), 290 + int(60), 5000]);
+}
+function string() {
+    const r = random();
+    if (r < 0.3) return `"${pick(WORDS)}"`;
+    if (r < 0.75) return `"${Array.from({ length: int(pick([10, 10, 40])) }, () => CHARACTERS[int(CHARACTERS.length)]).join('')}"`;
+    if (r < 0.9) return `"${Array.from({ length: int(8) }, () => pick(ESCAPES)).join('')}"`;
+    return `"${Array.from({ length: int(5) }, () => CHARACTERS.slice(int(30), 30 + int(24)) + pick(ESCAPES)).join('')}"`;
+}
+function valueText(depth) {
+    const r = random();
+    if (depth > 5 || r < 0.5) return random() < 0.4 ? number() : random() < 0.75 ? string() : pick(['true', 'false', 'null']);
+    const s = random() < 0.8 ? '' : pick(SPACE);
+    if (r < 0.54) {
+        const width = int(5);
+        return '[' + Array.from({ length: int(6) }, () => (random() < 0.95 ? '[' + Array.from({ length: random() < 0.9 ? width : int(20) }, number).join(s + ',') + s + ']' : valueText(depth + 2))).join(',' + s) + ']';
+    }
+    if (r < 0.55) return '{' + Array.from({ length: 1 + int(5) }, () => `"${int(5000)}":${random() < 0.9 ? number() : valueText(depth + 2)}`).join(s + ',' + s) + '}';
+    if (r < 0.6) return '[' + Array.from({ length: int(pick([4, 20, 40])) }, number).join(s + ',') + (random() < 0.1 ? ',null' : '') + s + ']';
+    if (r < 0.72) return '[' + s + Array.from({ length: int(5) }, () => valueText(depth + 1)).join(',' + s) + ']';
+    if (r < 0.76) {
+        /* records */
+        const shape = pick(SHAPES).slice(0, 8);
+        return '[' + Array.from({ length: int(6) }, () => '{' + shape.map((key) => `${JSON.stringify(key)}:${valueText(depth + 3)}`).join() + '}').join() + ']';
+    }
+    const keys = random() < 0.75 ? pick(SHAPES) : Array.from({ length: int(5) }, () => (random() < 0.5 ? pick(MORE_KEYS) : 'key' + int(1e6)));
+    return '{' + s + keys.map((key) => (random() < 0.98 ? JSON.stringify(key) : quote(key).replace(/a/g, '\\u0061')) + s + ':' + (keys.length > 100 ? int(100) : valueText(depth + 1))).join(',' + s) + s + '}';
+}
+const PARSES = Number(process.env.PARSES || 20000);
+let broken = 0;
+for (let n = 0; n < PARSES; n++) {
+    let t = valueText(0);
+    if (random() < 0.25) t = mutate(random() < 0.2 ? mutate(t) : t);
+    /* as bytes a lone surrogate is U+FFFD */
+    const wellFormed = t.toWellFormed(), bytes = Buffer.byteLength(wellFormed);
+    /* memory of its own, so that ASan sees a read past it */
+    const input = n % 2 ? Buffer.from(wellFormed) : Buffer.allocUnsafeSlow(bytes);
+    if (n % 2 === 0) input.write(wellFormed);
+    if (n % 5 === 4) checkParse(json.parse, 'random parse (string)', t, t);
+    else checkParse(json.parse, 'random parse', input, wellFormed);
+    if (script && n % 10 === 0) checkParse(script.parse, 'random parse, script', input, wellFormed);
+    if (n % 10 === 1 && outcome(() => JSON.parse(wellFormed)).error) broken++;
+}
+
 const CASES = Number(process.env.CASES || 3000);
 const ajv = (() => {
     for (const from of [__dirname, process.env.JSON_TEST_MODULES && path.resolve(process.env.JSON_TEST_MODULES, '..')].filter(Boolean)) {
@@ -338,6 +532,20 @@ const ajv = (() => {
     }
     return null;
 })();
+/* a validator's parse has the verdict and the errors of the validator, and the value of JSON.parse. So has a text that
+ * is kept, when another was read since */
+function checkParseOf(validate, s, t) {
+    const verdict = validate(t), errors = show(validate.errors), made = validate.parse(random() < 0.5 ? t : Buffer.from(t));
+    check(`parse of a validator ${show(s)} ${show(t)}`, [verdict ? identical(made, JSON.parse(t)) || identical(made, JSON.parse(t.toWellFormed())) : made === undefined, show(validate.errors)], [true, errors]);
+    if (!internal || internal.parseBody(Buffer.from(t)) === undefined) return;
+    const { number } = internal;
+    if (random() < 0.5) internal.parseBody(Buffer.from('[{"a":1},"another",2.5]'));
+    if (random() < 0.5) json.validate('{"b":[]}');
+    check(`a kept text, ${show(s)} ${show(t)}`, show(internal.validatorOf(s).inKept(number)), errors);
+    if (random() < 0.5) internal.spare.push(number);
+}
+const VALUE = /([:[,]\s*)(?:-?[0-9][0-9.eE+-]*|true|false|null|"[^"\\]*"(?!\s*:))/g;
+const otherValues = (t) => t.replace(VALUE, (value, before) => (random() < 0.5 ? value : before + pick([pick(NUMBERS), quote(pick(STRINGS)), 'true', 'null', '{}', '[]', '1', '"x"'])));
 let agreedWithAjv = 0;
 for (let n = 0; n < CASES; n++) {
     let t = text();
@@ -362,7 +570,11 @@ for (let n = 0; n < CASES; n++) {
         }
         if (script) check(`random compile, script ${show(s)}`, (() => { try { script.compile(s); } catch (e) { return e.message; } })(), error);
         if (validate) {
-            const verdict = validate(t);
+            const verdict = validate(t), reason = show(validate.errors);
+            checkParseOf(validate, s, t);
+            /* the same objects again, with the same values and with others: their keys are known by then */
+            for (let k = 0; r.valid && k < 6; k++) checkParseOf(validate, s, k < 2 ? t : otherValues(t));
+            validate(t);
             if (script) {
                 /* where several members fail, the addon names the first in the text, JavaScript the first of its own
                  * order of keys, integer keys first */
@@ -383,6 +595,36 @@ for (let n = 0; n < CASES; n++) {
     }
 }
 
+/* ---------- the texts kept for express.validate() ---------- */
+
+if (internal) {
+    const keep = (text) => (internal.parseBody(Buffer.from(text)) === undefined ? undefined : internal.number);
+    const small = internal.validatorOf({ items: { properties: { a: { maximum: 900 } } } }), found = (number) => {
+        const errors = small.inKept(number);
+        return errors && errors[0].instancePath;
+    };
+    internal.spare.length = 0;
+    /* the last 1024 are there */
+    const numbers = Array.from({ length: 3000 }, (_, k) => keep(`[{"a":${k % 1000}}]`));
+    check('each has a number of its own', new Set(numbers).size, 3000);
+    check('the texts that are there', numbers.map(found), numbers.map((_, k) => (k < 3000 - 1024 ? undefined : k % 1000 > 900 ? '/0/a' : null)));
+    /* one that was given back makes room for the next, and the others stay */
+    internal.spare.push(numbers[2500]);
+    const next = keep('[{"a":901}]');
+    check('in the place of one given back', [found(next), found(numbers[2500]), found(numbers[2499]), found(numbers[1976]), internal.spare.length], ['/0/a', undefined, null, '/0/a', 0]);
+    for (const none of [0, 1, 1024, 1.5]) check(`no text has the number ${none}`, found(none), undefined);
+    /* numbers given back twice, or of a text that is gone */
+    internal.spare.push(next, next, numbers[0]);
+    check('a number that is not there any more', [keep('[]'), keep('[]'), keep('[]')].map(found), [null, null, null]);
+    /* a large text is not kept, and many that are take no more than their share */
+    const items = (count) => '[' + '{"a":1},'.repeat(count) + '{"a":901}]';
+    check('too large', [keep(items(200000)), internal.number], [0, 0]);
+    const large = Array.from({ length: 200 }, () => keep(items(20000)));
+    const there = large.filter((number) => found(number) === '/20000/a').length;
+    check(`${there} of 200 texts that take 1 MB each`, there >= 8 && there <= 16 && found(large[199]) === '/20000/a', true);
+    check('what is left to JSON.parse has none', [keep('{"1":1}'), keep('{"a":'), keep('')], [undefined, undefined, undefined]);
+}
+
 /* ---------- the workloads of the benchmark, against Ajv ---------- */
 
 if (ajv) {
@@ -395,5 +637,5 @@ if (ajv) {
     console.log('Ajv: skipped, ajv is not installed (JSON_TEST_MODULES=<a node_modules> to point at one)');
 }
 
-console.log(`${isBun ? 'bun ' + Bun.version : 'node ' + process.version}: ${passes} passed, ${failures} failed (${CASES} random cases, seed ${process.env.SEED || 1})`);
+console.log(`${isBun ? 'bun ' + Bun.version : 'node ' + process.version}: ${passes} passed, ${failures} failed (${PARSES} random texts parsed, about ${broken * 10} of them broken, ${CASES} random cases, seed ${process.env.SEED || 1})`);
 process.exit(failures ? 1 : 0);

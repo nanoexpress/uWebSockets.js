@@ -119,5 +119,26 @@ that has the memory can give it a larger one from the start, `node --min-semi-sp
 fewer instructions for a request, for 23 MB
 ([express-young-generation.md](../benchmark/optimizations/express-young-generation.md)).
 
-`express.json` also carries the native JSON functions (`express.json.validate()`, `compile()`, `get()`):
-[json.md](../benchmark/optimizations/json.md).
+## Beyond Express: JSON
+
+`express.json()` makes `req.body` from the bytes of the request, without the string that `JSON.parse` needs: the same
+values and the same errors, 1.1 to 3.1 times as fast. `express.json` also carries the functions it is made of
+(`express.json.parse()`, `validate()`, `compile()`, `get()`).
+
+`express.validate({ body: schema })` checks the body against a JSON Schema in any route, after the one `express.json()`
+of the application:
+
+```js
+app.use(express.json());
+app.post('/users', express.validate({ body: userSchema }), (req, res) => res.json(createUser(req.body)));
+```
+
+- A body that does not fit goes to `next()` as an error of the kind the body parsers make: `status` 400, `type`
+  `'entity.validate.failed'`, a message (`body/age must be >= 18`) and `errors`, as Ajv describes them.
+- The verdict comes from what `express.json()` found out about the bytes, not from the value. Once something has read or
+  set `req.body`, it is the value that is checked, as the handler gets it.
+- With a first `express.validate()` in the process, `req.body` is an accessor on the prototype of the requests, not a
+  property of each: `req.body` and `'body' in req` as before, `Object.keys(req)` without it. Without one, nothing differs
+  from Express.
+
+How both work, what a schema may have in it, and the measurements: [json.md](../benchmark/optimizations/json.md).

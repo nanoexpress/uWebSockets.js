@@ -898,16 +898,38 @@ export interface JsonValidator {
      * Ajv with allErrors: false also reports one; with a key that repeats, the last of the same name counts, as in
      * JSON.parse. */
     errors: [JsonValidationError] | null;
+    /**
+     * The value of the input, as json.parse makes it, when it is valid against the schema; else undefined, which no JSON
+     * text has for its value, with the reason in errors. A text that is not JSON throws nothing here: its error has the
+     * keyword "json". Validates and makes the value of one reading of the text: take it for a body that is used once it
+     * is found valid.
+     *
+     *     const user = isUser.parse(body);
+     *     if (user === undefined) return res.writeStatus('400 Bad Request').end(isUser.errors[0].message);
+     */
+    parse(input: JsonInput): unknown;
 }
 
 /**
  * JSON where the bytes are, before any of it is a JavaScript value: stage 1 of simdjson (SIMD, its kernel chosen for
  * the processor at run time) and the rules of JSON.parse. Under Bun, which does not load the addon, the same functions
- * are in JavaScript, built on JSON.parse, with the same results.
+ * are in JavaScript, built on JSON.parse, with the same results. parse makes that value; the others only what they
+ * return.
  *
  * Where it pays and where not, with the numbers: benchmark/optimizations/json.md.
  */
 export interface Json {
+    /**
+     * The value of the text, exactly as JSON.parse makes it, or its SyntaxError. Under Node.js (22 to 26) the value of
+     * bytes is made from where they are, 1.1 to 3.1 times as fast as by JSON.parse(buf.toString()): most for objects
+     * whose keys come again from text to text, as in the bodies of an API, and least for arrays of numbers. Where
+     * JSON.parse is sooner done (strings that are not of objects, most texts past 2 MB, objects whose keys are numbers),
+     * it is JSON.parse. Bytes that are not UTF-8 throw a SyntaxError. A lone surrogate in a string stays one.
+     *
+     *     const { name, tags } = uWS.json.parse(body);
+     */
+    parse(input: JsonInput): unknown;
+
     /**
      * Whether JSON.parse takes the text, without making its value. Under Node.js (22 to 26), 1.5 to 10.8 times as fast
      * as JSON.parse(buf.toString()), least on texts that are mostly numbers.
@@ -919,11 +941,11 @@ export interface Json {
     /**
      * Compiles a JSON Schema (draft 2020-12) to a validator of JSON texts: it validates the value of the text where its
      * bytes are, with the verdict and the first error of Ajv with ownProperties. Under Node.js (22 to 26) it is 1.2 to
-     * 6.3 times as fast as JSON.parse and an Ajv validator. It pays where the verdict is all you need of the text (a
-     * request that fails costs no JSON.parse), or where most texts are refused; when you need the value anyway,
-     * JSON.parse and a compiled JavaScript validator (Ajv) are faster than this validator and JSON.parse after it,
-     * but on objects of many members. Under Bun it is JavaScript on JSON.parse and mostly slower than Ajv: it is there
-     * for the same results on both engines.
+     * 6.3 times as fast as JSON.parse and an Ajv validator. Call it where the verdict is all you need of the text (a
+     * request that fails costs no value); when you need the value too, its parse() gives both, 1.1 to 3.8 times as fast
+     * as JSON.parse and an Ajv validator, but for arrays of numbers, where it takes up to 1.1 times as long on Node.js
+     * 24 and 26. Under Bun it is JavaScript on JSON.parse and mostly slower than Ajv: it is there for the same results
+     * on both engines.
      *
      * The keywords: type, enum, const, the numbers (minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf),
      * the strings (minLength, maxLength, in code points), the arrays (items, prefixItems, minItems, maxItems), the
@@ -1588,6 +1610,12 @@ export interface UrlencodedOptions extends BodyParserOptions {
     interpretNumericEntities?: boolean | undefined;
 }
 
+/** What express.validate() checks of a request. */
+export interface ValidateSchemas {
+    /** The JSON Schema of req.body, as json.compile() takes it. */
+    body: object | boolean;
+}
+
 /** The options of express.static(). */
 export interface ServeStaticOptions<R = core.Response> {
     /** Lets the client ask for byte ranges. Default true. */
@@ -1631,9 +1659,10 @@ export var Route: {
 export function Router(options?: RouterOptions): Router;
 /** Parses JSON bodies into req.body. */
 export function json(options?: JsonOptions): RequestHandler;
-/** On the same function: JSON validation, validation by a compiled JSON Schema, and values read by JSON Pointer,
- * where the bytes are. */
+/** On the same function: the value of a JSON text, JSON validation, validation by a compiled JSON Schema, and values read
+ * by JSON Pointer, where the bytes are. */
 export namespace json {
+    const parse: Json['parse'];
     const validate: Json['validate'];
     const compile: Json['compile'];
     const get: Json['get'];
@@ -1644,6 +1673,21 @@ export function raw(options?: BodyParserOptions): RequestHandler;
 export function text(options?: TextOptions): RequestHandler;
 /** Parses URL-encoded form bodies into req.body. */
 export function urlencoded(options?: UrlencodedOptions): RequestHandler;
+/**
+ * A middleware that lets a request pass when its body is valid against a JSON Schema, in any route or router, after the
+ * body parser. Else it calls next() with an error as those of the body parsers: status 400, type
+ * "entity.validate.failed", a message as "body/age must be >= 18", and errors, those of the validator
+ * (JsonValidationError). Express does not have it.
+ *
+ *     app.use(express.json());
+ *     app.post('/users', express.validate({ body: userSchema }), (req, res) => res.json(createUser(req.body)));
+ *
+ * Under Node.js a body that express.json() parsed is validated in the addon, by what the parser found out about its
+ * bytes, as long as req.body was not read or set before: then it is the value itself that is validated, as the handler
+ * gets it, in JavaScript, with the same verdicts. Once a program has made a middleware of this kind, req.body is an
+ * accessor on the prototype of the requests, not a property of each request.
+ */
+export function validate(schemas: ValidateSchemas): RequestHandler;
 /** Serves the files under root. */
 export var static: (root: string, options?: ServeStaticOptions) => RequestHandler;
 

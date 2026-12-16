@@ -15,8 +15,9 @@
 #ifndef ADDON_JSON_H
 #define ADDON_JSON_H
 
-/* uWS.json where the bytes are: validation, validation by a compiled JSON Schema, and values read by JSON Pointer,
- * without making a JavaScript value of anything else. src/json.js has the same functions for Bun.
+/* uWS.json where the bytes are: the value of a text (Builder), validation, validation by a compiled JSON Schema, and
+ * values read by JSON Pointer, the last three without making a JavaScript value of anything else. src/json.js has the
+ * same functions for Bun.
  *
  * Stage 1 of simdjson (SIMD, its kernel chosen for the processor at run time) finds the structure of the text: where
  * each bracket, colon and comma is and where each string, number and literal starts; it also checks the UTF-8 and the
@@ -26,8 +27,11 @@
  * never past its end */
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -109,7 +113,8 @@ struct Text {
     const uint32_t *idx = nullptr;
     uint32_t n = 0;
     /* at an opening bracket, the index of the one that closes it; at a string, where it ends; at a number, its type
-     * (numberGrammar) */
+     * (numberGrammar); at the colon after the first key of an object, the number of its shape if that is known (Shape),
+     * or 0 */
     uint32_t *close = nullptr;
 
     uint8_t at(uint32_t i) const {
@@ -272,6 +277,61 @@ static uint8_t numberGrammar(const uint8_t *p, const uint8_t *end) {
     return whole ? NUMBER_TYPE | INTEGER_TYPE : NUMBER_TYPE;
 }
 
+/* numberGrammar() that reads the value as well */
+static uint8_t readNumber(const uint8_t *p, const uint8_t *end, double &value) {
+    const uint8_t *start = p;
+    const bool negative = *p == '-';
+    p += negative;
+    const uint8_t *digits = p;
+    uint64_t mantissa = 0;
+    while (p < end && isDigit(*p)) mantissa = mantissa * 10 + (*p++ - '0');
+    if (p == digits || (*digits == '0' && p - digits > 1)) return 0;
+    uint8_t type = end - digits > 15 ? TYPE_BY_VALUE : NUMBER_TYPE | INTEGER_TYPE;
+    /* how many digits the mantissa has: past 19 it may have overflowed */
+    ptrdiff_t count = p - digits;
+    if (p == end && count <= 19) {
+        value = negative ? -(double) mantissa : (double) mantissa;
+        return type;
+    }
+    int64_t power = 0;
+    if (p < end && *p == '.') {
+        const uint8_t *fraction = ++p;
+        uint8_t zeros = '0';
+        while (end - p >= 8 && simdjson::builtin::numberparsing::is_made_of_eight_digits_fast(p)) {
+            const uint32_t eight = simdjson::builtin::numberparsing::parse_eight_digits_unrolled(p);
+            zeros |= eight != 0;
+            mantissa = mantissa * 100000000 + eight;
+            p += 8;
+        }
+        while (p < end && isDigit(*p)) {
+            zeros |= *p;
+            mantissa = mantissa * 10 + (*p++ - '0');
+        }
+        if (p == fraction) return 0;
+        if (zeros != '0') type &= ~INTEGER_TYPE;
+        power = fraction - p;
+        count += p - fraction;
+    }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        p++;
+        const bool below = p < end && *p == '-';
+        if (p < end && (*p == '+' || *p == '-')) p++;
+        if (p == end || !isDigit(*p)) return 0;
+        int64_t exponent = 0;
+        do exponent = std::min<int64_t>(exponent * 10 + (*p++ - '0'), 1000000); while (p < end && isDigit(*p));
+        power += below ? -exponent : exponent;
+        type = TYPE_BY_VALUE;
+    }
+    if (p != end) return 0;
+    /* zeros before the first other digit do not count */
+    for (p = digits; count > 19 && (*p == '0' || *p == '.'); p++) count -= *p == '0';
+    if (count > 19 || power < simdjson::internal::smallest_power || power > simdjson::internal::largest_power ||
+        !simdjson::builtin::numberparsing::compute_float_64(power, mantissa, negative, value)) {
+        value = simdjson::internal::from_chars((const char *) start, (const char *) end);
+    }
+    return type;
+}
+
 /* The escapes of a string, as JSON.parse takes them: an escaped lone surrogate is valid. Stage 1 has checked the
  * quotes, the control characters and the UTF-8 */
 static bool isString(const Text &t, uint32_t i) {
@@ -302,6 +362,8 @@ static bool isLiteral(const Text &t, uint32_t i) {
     return (length == 4 && (!memcmp(p, "true", 4) || !memcmp(p, "null", 4))) || (length == 5 && !memcmp(p, "false", 5));
 }
 
+struct Node;
+
 /* What the calls on one thread share: stage 1 of simdjson and the arrays the structure is kept in. A thread keeps room
  * for texts up to RETAINED bytes; the room a larger one takes is given back when the call ends */
 struct Scratch {
@@ -316,14 +378,27 @@ struct Scratch {
     /* the values of the properties of the objects being validated, and their other members */
     std::vector<uint32_t> slots;
     std::vector<uint32_t> others;
+    /* the members that a plan has for them, each with its schema (Plan) */
+    std::vector<std::pair<uint32_t, const Node *>> checks;
     /* the hash table that finds repeated keys among those */
     std::vector<uint32_t> table;
     /* the tokens of the JSON Pointers of json.get(), and where each ends */
     std::string pointer, tokens;
     std::vector<uint32_t> tokenEnds, pointerEnds;
+    /* for a value made by json.parse(): the members and items of the containers that are open, the keys of an object,
+     * a string with its escapes decoded */
+    std::vector<MaybeLocal<Value>> values;
+    std::vector<Local<Name>> names;
+    std::vector<uint16_t> units;
 
     /* Finds the structure of buf and checks it with the grammar of JSON.parse */
     bool structure(const uint8_t *buf, size_t len, Text &t) {
+        uint32_t i = 0;
+        return scan(buf, len, t) && grammar(t, i) && i == t.n;
+    }
+
+    /* Finds the tokens of buf, with no check of their order */
+    bool scan(const uint8_t *buf, size_t len, Text &t) {
         t.buf = buf;
         t.len = len;
         if (!stage1) {
@@ -342,7 +417,7 @@ struct Scratch {
             close.reset(new uint32_t[closeCapacity]);
         }
         t.close = close.get();
-        return grammar(t);
+        return true;
     }
 
     /* Gives back the room taken by a text larger than RETAINED */
@@ -357,13 +432,16 @@ struct Scratch {
         if (copy.capacity() > RETAINED) std::string().swap(copy);
         if (open.capacity() > RETAINED) std::vector<uint32_t>().swap(open);
         if (others.capacity() > RETAINED) std::vector<uint32_t>().swap(others);
+        if (checks.capacity() > RETAINED) std::vector<std::pair<uint32_t, const Node *>>().swap(checks);
         if (table.capacity() > RETAINED) std::vector<uint32_t>().swap(table);
+        if (values.capacity() > RETAINED) std::vector<MaybeLocal<Value>>().swap(values);
+        if (names.capacity() > RETAINED) std::vector<Local<Name>>().swap(names);
+        if (units.capacity() > RETAINED) std::vector<uint16_t>().swap(units);
     }
 
-    /* The grammar of JSON.parse, without recursion: any depth is checked */
-    bool grammar(Text &t) {
+    /* The grammar of JSON.parse for the value at i, which is moved past it. Without recursion: any depth is checked */
+    bool grammar(const Text &t, uint32_t &i) {
         const uint32_t n = t.n;
-        uint32_t i = 0;
         open.clear();
     value:
         if (i >= n) return false;
@@ -374,6 +452,7 @@ struct Scratch {
                 i += 2;
                 goto next;
             }
+            if (i + 2 < n) t.close[i + 2] = 0;
             open.push_back(i++);
             goto key;
         case '[':
@@ -406,8 +485,7 @@ struct Scratch {
         i++;
         goto value;
     next:
-        /* after the root value, the end */
-        if (open.empty()) return i == n;
+        if (open.empty()) return true;
         if (i >= n) return false;
         {
             uint8_t c = t.at(i), container = t.at(open.back());
@@ -424,12 +502,141 @@ struct Scratch {
     }
 };
 
+struct Shape;
+
+/* Where objects are found in the texts: in the value of one member, or at the top */
+struct Place {
+    /* the first member of the object met there last */
+    Shape *first = nullptr;
+    /* how many objects of unknown shapes were met since one of a known shape */
+    uint32_t strangers = 0;
+};
+
+/* An object shape that json.parse() knows: the keys from the root of the tree of shapes to here, in order. JSON.parse
+ * finds the hidden class of an object member by member; a template has it ready and makes the object in one call */
+struct Shape {
+    /* the last key as the text has it, with its quotes and the colon */
+    std::string key;
+    /* empty while no object of just these keys was learned, or when one of them is not ASCII, as a template wants them.
+     * Then there is an object to copy, and its keys */
+    Global<DictionaryTemplate> object;
+    Global<Object> example;
+    Global<Array> names;
+    /* the shapes of one more member, by its key, and the one of them met last */
+    std::map<std::string_view, std::unique_ptr<Shape>> longer;
+    Shape *next = nullptr;
+    /* the objects in the value of the last member */
+    Place inner;
+    /* counted from 1, for Shapes::plans */
+    uint32_t number = 0;
+};
+
+/* What a schema has left to check in an object of a known shape, as the keys of all of them are the same: some of the
+ * values, in this order */
+struct Plan {
+    struct Member {
+        /* null when the value is not looked at */
+        const Node *schema = nullptr;
+        uint32_t rank = 0;
+    };
+    /* the number of the node of the schema */
+    uint64_t node = 0;
+    /* made when the node meets the shape again; fits when the keys pass */
+    bool made = false, fits = false;
+    uint32_t checks = 0;
+    int64_t steps = 0;
+    /* one for each member of the object */
+    std::vector<Member> members = {};
+};
+
+/* A string value of up to 8 characters that was met before, its bytes in one word, with V8's string once it was met
+ * twice: "EUR" and "active" come again and again, and JSON.parse has one string for them all as well */
+struct Word {
+    uint64_t bytes = 0;
+    Global<String> string;
+};
+
+/* The shapes of one thread. They are learned from what is sent to a server, so there is an end to them: learning one
+ * takes from room what it may take of memory, here and in V8, and nothing gives it back, as V8 keeps some of it for
+ * good. One is learned when it is met a second time: keys that are data seldom repeat */
+struct Shapes {
+    Shape root;
+    Place text;
+    size_t room = 4 << 20;
+    /* the hashes of shapes met, each at its own place */
+    size_t met[1024] = {};
+    /* for each shape, the plans of the nodes that met it last */
+    std::vector<std::array<Plan, 4>> plans;
+    /* how many nodes were made */
+    uint64_t nodes = 0;
+};
+
+/* The bodies of requests with their structure, as it was when their values were made: for the middleware that validates
+ * them, which may come after others were read. A text has a number. Its place is taken by another when its number is
+ * given back, and at the latest after PLACES others, or when all take more than WORDS: there is an end to what the
+ * senders of bodies can make this keep */
+struct Kept {
+    static constexpr size_t PLACES = 1024, WORDS = 4 << 20;
+    struct Place {
+        uint64_t number = 0;
+        Text text;
+        /* idx, close and the bytes of the text */
+        std::unique_ptr<uint32_t[]> words;
+        size_t capacity = 0;
+    };
+    std::vector<Place> places;
+    uint64_t texts = 0;
+    size_t oldest = 0, words = 0;
+
+    Place *find(uint64_t number) {
+        Place *place = places.empty() ? nullptr : &places[number % PLACES];
+        return number && place && place->number == number ? place : nullptr;
+    }
+
+    /* Keeps a copy of t, best in the place of a text that is not needed any more. 0 when it is too large */
+    uint64_t add(const Text &t, uint64_t spare) {
+        const size_t size = 2 * (size_t) t.n + 1 + (t.len + 3) / 4;
+        if (size > WORDS / 4) return 0;
+        if (places.empty()) places.resize(PLACES);
+        Place *place = find(spare);
+        if (!place) place = &places[oldest++ % PLACES];
+        if (place->capacity < size) {
+            words += size - place->capacity;
+            place->words.reset(new uint32_t[size]);
+            place->capacity = size;
+            for (Place &other : places) {
+                if (words <= WORDS) break;
+                if (&other == place) continue;
+                words -= other.capacity;
+                other = Place();
+            }
+        }
+        uint32_t *idx = place->words.get(), *close = idx + t.n + 1;
+        memcpy(idx, t.idx, (t.n + 1) * sizeof(uint32_t));
+        memcpy(close, t.close, t.n * sizeof(uint32_t));
+        memcpy(close + t.n, t.buf, t.len);
+        place->text = {(const uint8_t *) (close + t.n), t.len, idx, t.n, close};
+        return place->number = ++texts * PLACES + (uint64_t) (place - places.data());
+    }
+};
+
+/* How the texts begin, up to their first digit, that were left to JSON.parse for the keys in them, and how many more
+ * are left to it unseen before one is looked at again */
+struct Left {
+    uint64_t start = 0;
+    uint32_t texts = 0;
+};
+
 struct Schema;
 
 /* What one thread keeps, made when the addon is loaded on it and freed when its environment is torn down: no
  * destructor of a thread_local runs at exit */
 struct State {
     Scratch scratch;
+    Shapes shapes;
+    Word words[256];
+    Left left[64];
+    Kept kept;
     /* the compiled schemas whose functions are still alive */
     std::unordered_set<Schema *> schemas;
 };
@@ -557,6 +764,8 @@ struct Property {
 
 /* A compiled schema. A subschema is compiled once, however many times it is referred to */
 struct Node {
+    /* no other node of this thread has it: for Plan */
+    uint64_t number = ++threadState->shapes.nodes;
     /* its place in the schema, as a URI fragment, for errors */
     std::string path;
     bool never = false;
@@ -1163,6 +1372,7 @@ private:
 
     /* JSON.parse keeps the last of the members with the same key, at the place of the first: so does this */
     bool object(uint32_t i, const Node *node) {
+        if (const Plan *plan = planOf(i, node)) return planned(i, *plan);
         const size_t slots = scratch.slots.size(), others = scratch.others.size();
         scratch.slots.resize(slots + node->properties.size(), UINT32_MAX);
         bool ok = members(i, node, slots, others);
@@ -1211,6 +1421,67 @@ private:
             }
         }
         return true;
+    }
+
+    /* The plan of node for the object at i, whose shape the Builder has left in the structure when it made the value.
+     * Null when members() has to look at the keys, as it does when they do not pass */
+    const Plan *planOf(uint32_t i, const Node *node) {
+        const uint32_t shape = t.at(i + 1) == '}' ? 0 : t.close[i + 2];
+        if (!shape) return nullptr;
+        Plan &plan = threadState->shapes.plans[shape - 1][node->number % 4];
+        if (plan.node != node->number) {
+            plan = {node->number};
+            return nullptr;
+        }
+        if (!plan.made) {
+            plan.made = true;
+            plan.fits = makePlan(i, node, plan);
+        }
+        return plan.fits ? &plan : nullptr;
+    }
+
+    /* What members() does with the keys. A shape has no key twice */
+    bool makePlan(uint32_t i, const Node *node, Plan &plan) {
+        if (node->propertyNames) return false;
+        std::vector<uint32_t> found(node->properties.size(), UINT32_MAX), rest;
+        uint32_t count = 0;
+        for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2), count++) {
+            const std::string_view name = decode(t, j, decoded);
+            plan.steps += 1 + (name.size() >> 6);
+            const int k = node->find(name);
+            if (k >= 0) found[k] = count;
+            if (k < 0 || !node->properties[k].schema) rest.push_back(count);
+        }
+        const Node *additional = node->additionalProperties;
+        if (count > node->maxProperties || count < node->minProperties || (additional && additional->never && rest.size())) return false;
+        for (uint32_t k : node->required) {
+            if (found[k] == UINT32_MAX) return false;
+        }
+        plan.members.resize(count);
+        for (size_t k = 0; k < found.size(); k++) {
+            const Node *schema = node->properties[k].schema;
+            if (schema && found[k] != UINT32_MAX) plan.members[found[k]] = {schema, plan.checks++};
+        }
+        for (uint32_t k : rest) {
+            if (additional) plan.members[k] = {additional, plan.checks++};
+        }
+        return true;
+    }
+
+    /* The values are found first, then checked in the order of members(), so that the same one fails */
+    bool planned(uint32_t i, const Plan &plan) {
+        steps -= plan.steps;
+        const size_t base = scratch.checks.size(), end = base + plan.checks;
+        scratch.checks.resize(end);
+        uint32_t j = i + 1;
+        for (const Plan::Member &member : plan.members) {
+            if (member.schema) scratch.checks[base + member.rank] = {j + 2, member.schema};
+            j = t.next(j + 2);
+        }
+        bool ok = true;
+        for (size_t k = base; ok && k < end; k++) ok = value(scratch.checks[k].first, scratch.checks[k].second);
+        scratch.checks.resize(base);
+        return ok;
     }
 
     /* The members from others on, made what JSON.parse keeps: one member per key, at the place of the first, holding
@@ -1421,6 +1692,573 @@ static Local<Object> syntaxErrorObject(Isolate *isolate) {
     return error;
 }
 
+template <typename T>
+static inline T load(const void *p) {
+    T word;
+    memcpy(&word, p, sizeof(word));
+    return word;
+}
+
+/* memcmp() of keys, which are short, without a call */
+static inline bool equalBytes(const char *a, const char *b, size_t size) {
+    if (size < 4) return !memcmp(a, b, size);
+    if (size < 8) return load<uint32_t>(a) == load<uint32_t>(b) && load<uint32_t>(a + size - 4) == load<uint32_t>(b + size - 4);
+    for (size_t k = 0; k + 8 < size; k += 8) {
+        if (load<uint64_t>(a + k) != load<uint64_t>(b + k)) return false;
+    }
+    return load<uint64_t>(a + size - 8) == load<uint64_t>(b + size - 8);
+}
+
+/* What JSON.parse makes of a part of a text */
+static MaybeLocal<Value> parsePart(Isolate *isolate, const Text &t, size_t start, size_t end) {
+    Local<String> text;
+    if (end - start > (size_t) String::kMaxLength || !String::NewFromUtf8(isolate, (const char *) t.buf + start, NewStringType::kNormal, (int) (end - start)).ToLocal(&text)) {
+        isolate->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(isolate, "Invalid string length")));
+        return {};
+    }
+    return JSON::Parse(isolate->GetCurrentContext(), text);
+}
+
+/* Makes the value of a text as JSON.parse does, in one pass over its tokens. The pass checks the grammar and keeps what
+ * it finds of the structure in close, as Scratch::grammar() does. The handles are empty once the text is not JSON, or
+ * is one that is left to JSON.parse: nested deeper than DEPTH, or with a string too long for V8 */
+class Builder {
+    static constexpr int DEPTH = 100;
+    /* objects of that many members are dictionaries in V8, whoever makes them */
+    static constexpr uint32_t DICTIONARY = 128;
+
+    const FunctionCallbackInfo<Value> &args;
+    Isolate *isolate;
+    Local<Context> context;
+    const Text &t;
+    Scratch &scratch;
+    Shapes &shapes;
+    Word *words;
+    std::vector<MaybeLocal<Value>> &values;
+    /* the first byte from the last string on that is a backslash or not ASCII */
+    size_t special = 0;
+    /* the index after the value made last */
+    uint32_t next = 0;
+
+public:
+    /* whether the text is better left to JSON.parse */
+    bool left = false;
+
+    Builder(const FunctionCallbackInfo<Value> &args, const Text &t, State &state)
+        : args(args), isolate(args.GetIsolate()), context(isolate->GetCurrentContext()), t(t), scratch(state.scratch), shapes(state.shapes),
+          words(state.words), values(state.scratch.values) {
+        uint8_t any = 0;
+        for (size_t k = 0; k < t.len; k++) any |= (t.buf[k] & 0x80) | (t.buf[k] == '\\');
+        special = any ? 0 : t.len;
+        values.clear();
+    }
+
+    /* Not a string of two-byte characters: it may have lone surrogates, which are lost in UTF-8 */
+    static bool takes(Local<Value> input) {
+        return !input->IsString() || input.As<String>()->IsOneByte();
+    }
+
+    Local<Value> text() {
+        /* the text may be no string: JSON.parse(buf.toString()) has an error for that */
+        if (t.len > (size_t) String::kMaxLength) return {};
+        Local<Value> made = value(0, shapes.text, 0);
+        return next == t.n ? made : Local<Value>();
+    }
+
+private:
+    Local<Value> value(uint32_t i, Place &place, int depth) {
+        next = i + 1;
+        switch (t.at(i)) {
+        case '"': return string(i);
+        case '{': case '[': {
+            if (depth == DEPTH) return {};
+            if (t.n < 4096) return container(i, place, depth + 1);
+            /* what is in a container needs no handle once it is made: a large text has millions of them */
+            EscapableHandleScope scope(isolate);
+            return scope.EscapeMaybe(MaybeLocal<Value>(container(i, place, depth + 1))).FromMaybe(Local<Value>());
+        }
+        case 't': if (is(i, "true")) return True(isolate); return {};
+        case 'f': if (is(i, "false")) return False(isolate); return {};
+        case 'n': if (is(i, "null")) return Null(isolate); return {};
+        default: {
+            double read;
+            return number(i, read) ? Local<Value>(Number::New(isolate, read)) : Local<Value>();
+        }
+        }
+    }
+
+    template <size_t SIZE>
+    bool is(uint32_t i, const char (&literal)[SIZE]) const {
+        const size_t start = t.idx[i], end = start + SIZE - 1;
+        return (t.idx[i + 1] == end || t.tokenEnd(i) == end) && !memcmp(t.buf + start, literal, SIZE - 1);
+    }
+
+    Local<Value> container(uint32_t i, Place &place, int depth) {
+        const size_t base = values.size();
+        Local<Value> made = t.at(i) == '{' ? object(i, place, depth) : array(i, place, depth);
+        values.resize(base);
+        return made;
+    }
+
+    /* The string at i, a value */
+    Local<String> string(uint32_t i) {
+        size_t start = t.idx[i] + 1, end = t.idx[i + 1];
+        if (t.buf[end - 1] != '"') end = t.tokenEnd(i);
+        if (end-- <= start || t.buf[end] != '"' || end - start > (size_t) String::kMaxLength) return {};
+        t.close[i] = (uint32_t) end + 1;
+        if (special < start) special = nextSpecial(start, t.len);
+        if (special < end) return decoded(start, end, NewStringType::kNormal);
+        NewStringType type = NewStringType::kNormal;
+        Word *word = nullptr;
+        if (end - start - 1 < 8 && start + 8 <= t.len) {
+            const uint64_t bytes = load<uint64_t>(t.buf + start) & ~0ull >> 8 * (8 - (end - start));
+            word = &words[bytes * 0x9E3779B97F4A7C15ull >> 56];
+            if (word->bytes != bytes) {
+                word->bytes = bytes;
+                word->string.Reset();
+                word = nullptr;
+            } else if (!word->string.IsEmpty()) {
+                return word->string.Get(isolate);
+            } else {
+                type = NewStringType::kInternalized;
+            }
+        }
+        Local<String> made = String::NewFromOneByte(isolate, t.buf + start, type, (int) (end - start)).FromMaybe(Local<String>());
+        if (word) word->string.Reset(isolate, made);
+        return made;
+    }
+
+    /* The string at i, a key that isString() has seen. The keys of an object are made after its values: they are looked
+     * at one by one, as special is past them */
+    Local<String> key(uint32_t i) {
+        const size_t start = t.idx[i] + 1, end = t.close[i] - 1;
+        if (end - start > (size_t) String::kMaxLength) return {};
+        if (nextSpecial(start, end) < end) return decoded(start, end, NewStringType::kInternalized);
+        return String::NewFromOneByte(isolate, t.buf + start, NewStringType::kInternalized, (int) (end - start)).FromMaybe(Local<String>());
+    }
+
+    /* The bytes of word that are backslashes or not ASCII, by their highest bits: right for the first of them */
+    static uint64_t specials(uint64_t word) {
+        constexpr uint64_t ONES = 0x0101010101010101ull, HIGHS = 0x8080808080808080ull;
+        const uint64_t x = word ^ ONES * '\\';
+        return (((x - ONES) & ~x) | word) & HIGHS;
+    }
+
+    /* The first byte from k on that is a backslash or not ASCII, or end */
+    size_t nextSpecial(size_t k, size_t end) const {
+        while (k + 8 <= end && !specials(load<uint64_t>(t.buf + k))) k += 8;
+        while (k < end && t.buf[k] < 0x80 && t.buf[k] != '\\') k++;
+        return k;
+    }
+
+    /* A string of UTF-8 and escapes, empty when one is not an escape: a lone surrogate stays one. V8 keeps a string of
+     * Latin-1 in bytes */
+    Local<String> decoded(size_t from, size_t to, NewStringType type) {
+        const uint8_t *p = t.buf + from, *end = t.buf + to;
+        std::vector<uint16_t> &units = scratch.units;
+        if (units.size() < to - from) units.resize(to - from);
+        uint8_t *bytes = (uint8_t *) units.data();
+        const size_t length = write(p, end, bytes) - bytes;
+        if (p == end) return String::NewFromOneByte(isolate, bytes, type, (int) length).FromMaybe(Local<String>());
+        for (size_t k = length; k--;) units[k] = bytes[k];
+        uint16_t *last = write(p, end, units.data() + length);
+        if (p != end) return {};
+        return String::NewFromTwoByte(isolate, units.data(), type, (int) (last - units.data())).FromMaybe(Local<String>());
+    }
+
+    /* Writes out what is between p and end, decoded. Stops, and leaves p there, at what is no escape, and in bytes at
+     * what they cannot hold */
+    template <typename Unit>
+    static Unit *write(const uint8_t *&from, const uint8_t *end, Unit *out) {
+        const uint8_t *p = from;
+        while (p < end) {
+            if (end - p >= 8) {
+                uint8_t eight[8];
+                memcpy(eight, p, 8);
+                const uint64_t found = specials(load<uint64_t>(eight));
+                for (int k = 0; k < 8; k++) out[k] = eight[k];
+                const int plain = found ? std::countr_zero(found) >> 3 : 8;
+                p += plain;
+                out += plain;
+                if (!found) continue;
+            }
+            do {
+                from = p;
+                uint32_t c = *p++;
+                if (c == '\\') {
+                    if (p == end) return out;
+                    c = *p++;
+                    switch (c) {
+                    case '"': case '\\': case '/': break;
+                    case 'b': c = '\b'; break;
+                    case 'f': c = '\f'; break;
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
+                    case 'u':
+                        if (end - p < 4 || hex4(p) < 0) return out;
+                        c = (uint32_t) hex4(p);
+                        p += 4;
+                        break;
+                    default: return out;
+                    }
+                } else if (c >= 0xF0) {
+                    c = (c & 0x07) << 18 | (p[0] & 0x3F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+                    p += 3;
+                } else if (c >= 0xE0) {
+                    c = (c & 0x0F) << 12 | (p[0] & 0x3F) << 6 | (p[1] & 0x3F);
+                    p += 2;
+                } else if (c >= 0x80) {
+                    c = (c & 0x1F) << 6 | (p[0] & 0x3F);
+                    p += 1;
+                }
+                if (sizeof(Unit) == 1 && c > 0xFF) return out;
+                if (c > 0xFFFF) {
+                    *out++ = (Unit) (0xD7C0 + (c >> 10));
+                    c = 0xDC00 + (c & 0x3FF);
+                }
+                *out++ = (Unit) c;
+            } while (p < end && *p >= 0x80);
+        }
+        from = end;
+        return out;
+    }
+
+    Local<Value> array(uint32_t i, Place &place, int depth) {
+        const size_t base = values.size();
+        if (i + 1 >= t.n) return {};
+        if (t.at(i + 1) == ']') {
+            t.close[i] = i + 1;
+            next = i + 2;
+            return Array::New(isolate);
+        }
+        Local<Value> made;
+        if (isNumber(next)) {
+            if (!numbers(i, made) || !made.IsEmpty()) return made;
+        } else if (t.at(next) == '[') {
+            if (!rows(i, made) || !made.IsEmpty()) return made;
+        }
+        uint8_t c;
+        do {
+            if (next >= t.n) return {};
+            Local<Value> item = value(next, place, depth);
+            if (item.IsEmpty() || next >= t.n) return {};
+            values.push_back(item);
+            c = t.at(next++);
+        } while (c == ',');
+        if (c != ']') return {};
+        t.close[i] = next - 1;
+        return Array::New(isolate, (Local<Value> *) values.data() + base, values.size() - base);
+    }
+
+    bool isNumber(uint32_t i) const {
+        return i < t.n && (isDigit(t.at(i)) || t.at(i) == '-');
+    }
+
+    /* Arrays of numbers. JSON.parse writes the numbers into the array, but the API makes arrays of objects, where a
+     * double is one of its own, at three times the memory. So three functions of src/json.js make them, of what is put
+     * in memory they share with this, up to MANY numbers at a time: args are that memory, then the function for an
+     * array of doubles, for one of integers of 32 bits, and for one of rows */
+    static constexpr uint32_t MANY = 2048;
+    static constexpr int32_t ROW = 16;
+
+    double *shared() const {
+        return (double *) args[1].As<ArrayBuffer>()->Data();
+    }
+
+    uint8_t number(uint32_t i, double &value) {
+        return t.close[i] = readNumber(t.buf + t.idx[i], t.buf + t.tokenEnd(i), value);
+    }
+
+    /* The array at i when it has only numbers. made stays empty when something else is in it: then the numbers before
+     * that are in values, and next is at it. False when the text is not made here */
+    bool numbers(uint32_t i, Local<Value> &made) {
+        double *doubles = shared();
+        int32_t *integers = (int32_t *) (doubles + MANY);
+        uint32_t count = 0;
+        bool small = true;
+        Local<Value> first = Undefined(isolate);
+        auto write = [&]() {
+            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first};
+            count = 0;
+            return args[small ? 3 : 2].As<Function>()->Call(context, Undefined(isolate), 2, call).ToLocal(&first);
+        };
+        for (;;) {
+            const double &read = doubles[count];
+            if (!number(next, doubles[count]) || ++next >= t.n) return false;
+            integers[count] = read >= INT32_MIN && read <= INT32_MAX ? (int32_t) read : 0;
+            small &= read == integers[count] && (read != 0 || !std::signbit(read));
+            count++;
+            const uint8_t c = t.at(next++);
+            if (c == ']') break;
+            if (c != ',') return false;
+            if (!isNumber(next)) {
+                if (!first->IsUndefined()) return false;
+                for (uint32_t k = 0; k < count; k++) values.push_back(Local<Value>(Number::New(isolate, doubles[k])));
+                return true;
+            }
+            if (count == MANY && !write()) return false;
+        }
+        t.close[i] = next - 1;
+        if (small && count < 16 && first->IsUndefined()) {
+            Local<Value> items[16];
+            for (uint32_t k = 0; k < count; k++) items[k] = Integer::New(isolate, integers[k]);
+            made = Array::New(isolate, items, count);
+            return true;
+        }
+        if (!write()) return false;
+        made = first;
+        return true;
+    }
+
+    /* The array at i when its items are rows, arrays of up to ROW numbers: points for the most part. One call makes them
+     * all, as a call for each takes longer than JSON.parse. made, next and the result are those of numbers() */
+    bool rows(uint32_t i, Local<Value> &made) {
+        double *doubles = shared();
+        int32_t *widths = (int32_t *) (doubles + MANY);
+        uint32_t count = 0, total = 0;
+        Local<Value> first = Undefined(isolate);
+        auto write = [&]() {
+            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first};
+            count = total = 0;
+            return args[4].As<Function>()->Call(context, Undefined(isolate), 2, call).ToLocal(&first);
+        };
+        while (next < t.n && t.at(next) == '[') {
+            if (total + ROW > MANY && !write()) return false;
+            const uint32_t after = row(next, doubles + total, widths[count]);
+            if (!after) break;
+            total += widths[count++];
+            next = after + 1;
+            const uint8_t c = after < t.n ? t.at(after) : 0;
+            if (c == ']') {
+                t.close[i] = after;
+                if (!write()) return false;
+                made = first;
+                return true;
+            }
+            if (c != ',') return false;
+            if (count == MANY && !write()) return false;
+        }
+        if (count && !write()) return false;
+        for (uint32_t k = 0; !first->IsUndefined() && k < first.As<Array>()->Length(); k++) {
+            Local<Value> item;
+            if (!first.As<Array>()->Get(context, k).ToLocal(&item)) return false;
+            values.push_back(item);
+        }
+        return true;
+    }
+
+    /* The index after the row at i, whose numbers are put in read; 0 when it is not one */
+    uint32_t row(uint32_t i, double *read, int32_t &width) {
+        uint32_t k = i + 1;
+        width = 0;
+        if (k < t.n && t.at(k) != ']') {
+            do {
+                if (width == ROW || !isNumber(k) || !number(k, read[width++]) || ++k >= t.n) return 0;
+            } while (t.at(k++) == ',');
+            k--;
+        }
+        if (k >= t.n || t.at(k) != ']') return 0;
+        t.close[i] = k;
+        return k + 1;
+    }
+
+    Local<Value> object(uint32_t i, Place &place, int depth) {
+        const size_t base = values.size();
+        if (i + 1 >= t.n) return {};
+        if (t.at(i + 1) == '}') {
+            t.close[i] = i + 1;
+            next = i + 2;
+            return Object::New(isolate);
+        }
+        /* null once a key was met that no known shape goes on with */
+        Shape *shape = &shapes.root, **likely = &place.first;
+        Place unknown;
+        uint8_t c;
+        do {
+            const uint32_t k = next;
+            if (k + 2 >= t.n) return {};
+            /* with the colon */
+            const std::string_view key((const char *) t.buf + t.idx[k], t.idx[k + 1] + 1 - t.idx[k]);
+            if (shape && *likely && (*likely)->key.size() == key.size() && equalBytes((*likely)->key.data(), key.data(), key.size())) {
+                t.close[k] = t.idx[k + 1];
+                shape = *likely;
+            } else {
+                if (key[0] != '"' || t.at(k + 1) != ':' || !isString(t, k)) return {};
+                if (k == i + 1 && isDigit(key[1]) && t.at(k + 2) != '{' && t.at(k + 2) != '[') return parsed(i);
+                if (shape) {
+                    auto found = shape->longer.find(key);
+                    shape = found == shape->longer.end() ? nullptr : found->second.get();
+                    if (shape) *likely = shape;
+                }
+            }
+            Local<Value> member = value(k + 2, shape ? shape->inner : unknown, depth);
+            if (member.IsEmpty() || next >= t.n) return {};
+            values.push_back(member);
+            if (shape) likely = &shape->next;
+            c = t.at(next++);
+        } while (c == ',');
+        if (c != '}') return {};
+        t.close[i] = next - 1;
+        MaybeLocal<Value> *members = values.data() + base;
+        const uint32_t n = (uint32_t) (values.size() - base);
+        if (!shape || !shape->number) shape = learn(i, n);
+        /* for a schema (Plan) */
+        t.close[i + 2] = shape ? shape->number : 0;
+        if (!shape) return stranger(i, members, n, place);
+        place.strangers = 0;
+        if (shape->object.IsEmpty()) return copy(*shape, n);
+        return shape->object.Get(isolate)->NewInstance(context, MemorySpan<MaybeLocal<Value>>(members, n));
+    }
+
+    /* The object at i, made by JSON.parse: for a key that is an array index the API takes twice as long. If it is most
+     * of the text, the text is left to JSON.parse */
+    Local<Value> parsed(uint32_t i) {
+        next = i;
+        if (!scratch.grammar(t, next)) return {};
+        const size_t start = t.idx[i], end = t.idx[next - 1] + 1;
+        left = 2 * (end - start) > t.len;
+        return left ? Local<Value>() : parsePart(isolate, t, start, end).FromMaybe(Local<Value>());
+    }
+
+    /* A copy of the example of a shape, with the last n values. The copy is made in JavaScript, where setting a member
+     * that is there takes a fifth of the time it takes through the API */
+    Local<Value> copy(const Shape &shape, uint32_t n) {
+        Local<Value> first[] = {shape.example.Get(isolate), shape.names.Get(isolate)};
+        values.insert(values.end() - n, first, first + 2);
+        Local<Value> *call = (Local<Value> *) values.data() + values.size() - n - 2;
+        return args[5].As<Function>()->Call(context, Undefined(isolate), (int) n + 2, call).FromMaybe(Local<Value>());
+    }
+
+    /* The shape of the object at i, when it was met before. Null when it was not, when there is no room for it, and when
+     * a key is an array index or there twice: a template cannot have those, and they are data */
+    Shape *learn(uint32_t i, uint32_t n) {
+        if (n >= DICTIONARY) return nullptr;
+        size_t hash = n, room = 0;
+        for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
+            std::string_view raw = t.raw(j);
+            hash = hash * 31 + std::hash<std::string_view>()(raw);
+            room += 512 + 2 * raw.size();
+        }
+        size_t &met = shapes.met[hash % 1024];
+        if (met != hash) {
+            met = hash;
+            return nullptr;
+        }
+        if (room > shapes.room) return nullptr;
+        std::vector<std::string> names;
+        std::string example = "{";
+        bool ascii = true;
+        for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
+            std::string copy;
+            names.emplace_back(decode(t, j, copy));
+            bool index = !names.back().empty();
+            for (char c : names.back()) {
+                ascii &= (uint8_t) c < 0x80;
+                index &= isDigit(c);
+            }
+            if (index) return nullptr;
+            example += "\"" + std::string(t.raw(j)) + "\":null,";
+        }
+        example.back() = '}';
+        const std::vector<std::string_view> keys(names.begin(), names.end());
+        std::vector<std::string_view> sorted = keys;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return nullptr;
+        Shape *shape = &shapes.root;
+        for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
+            std::string key = "\"" + std::string(t.raw(j)) + "\":";
+            auto found = shape->longer.find(key);
+            if (found == shape->longer.end()) {
+                auto added = std::make_unique<Shape>();
+                added->key = std::move(key);
+                const std::string_view name = added->key;
+                found = shape->longer.emplace(name, std::move(added)).first;
+            }
+            shape = found->second.get();
+        }
+        shapes.room -= room;
+        if (ascii) {
+            shape->object.Reset(isolate, DictionaryTemplate::New(isolate, MemorySpan<const std::string_view>(keys.data(), keys.size())));
+            return numbered(shape);
+        }
+        Local<String> json;
+        Local<Value> made;
+        Local<Array> list;
+        if (!String::NewFromUtf8(isolate, example.data(), NewStringType::kNormal, (int) example.size()).ToLocal(&json) ||
+            !JSON::Parse(context, json).ToLocal(&made) || !made.As<Object>()->GetOwnPropertyNames(context).ToLocal(&list)) return nullptr;
+        shape->example.Reset(isolate, made.As<Object>());
+        shape->names.Reset(isolate, list);
+        return numbered(shape);
+    }
+
+    Shape *numbered(Shape *shape) {
+        shapes.plans.emplace_back();
+        shape->number = (uint32_t) shapes.plans.size();
+        return shape;
+    }
+
+    /* An object of a shape that is not known: each member is defined, which makes hidden classes as JSON.parse does. Where
+     * one such object follows another, the keys are data: there it is made a dictionary, at a fraction of the cost. Only
+     * there: code that reads the same member of many objects stays slow once one of them was a dictionary */
+    Local<Value> stranger(uint32_t i, MaybeLocal<Value> *members, uint32_t n, Place &place) {
+        std::vector<Local<Name>> &names = scratch.names;
+        names.clear();
+        for (uint32_t j = i + 1; names.size() < n; j = t.next(j + 2)) {
+            Local<String> name = key(j);
+            if (name.IsEmpty()) return {};
+            names.push_back(name);
+        }
+        Local<Object> made = Object::New(isolate);
+        if (n >= DICTIONARY || ++place.strangers > 16) {
+#if V8_MAJOR_VERSION >= 14
+            Local<Value> prototype = made->GetPrototypeV2();
+#else
+            Local<Value> prototype = made->GetPrototype();
+#endif
+            return Object::New(isolate, prototype, names.data(), (Local<Value> *) members, n);
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            if (made->CreateDataProperty(context, names[k], ((Local<Value> *) members)[k]).IsNothing()) return {};
+        }
+        return made;
+    }
+};
+
+/* parse(text, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf, spare): the value of the text as JSON.parse
+ * makes it, undefined when it is not made here. src/json.js asks JSON.parse then, for the value or for its error. With
+ * spare, a number (see Kept), the text is kept: memory starts with its number then, or 0 */
+static void parse(const FunctionCallbackInfo<Value> &args) {
+    State &state = *threadState;
+    Scratch &scratch = state.scratch;
+    const uint8_t *buf;
+    size_t len;
+    double *number = args[6]->IsNumber() ? (double *) args[1].As<ArrayBuffer>()->Data() : nullptr;
+    if (number) *number = 0;
+    if (!Builder::takes(args[0]) || !bytesOf(args.GetIsolate(), args[0], scratch.copy, buf, len)) return;
+    /* what JSON.parse makes of a large text V8 puts where it stays, what the API makes it moves there later: past 2 MB
+     * only objects are still made sooner here */
+    if (len > 2 << 20 && std::count(buf, buf + 4096, '{') < 8) return;
+    uint64_t start = 0;
+    for (size_t k = 0; k < len && k < 8 && !isDigit(buf[k]); k++) start = start << 8 | buf[k];
+    Left &left = state.left[start * 0x9E3779B97F4A7C15ull >> 58];
+    if (left.start == start && left.texts) {
+        left.texts--;
+        return;
+    }
+    Text t;
+    if (scratch.scan(buf, len, t)) {
+        Builder builder(args, t, state);
+        Local<Value> value = builder.text();
+        if (!value.IsEmpty()) {
+            args.GetReturnValue().Set(value);
+            if (number) *number = (double) state.kept.add(t, (uint64_t) args[6].As<Number>()->Value());
+        }
+        if (builder.left) left = {start, 100};
+    }
+    scratch.release();
+}
+
 /* json.validate(text): whether JSON.parse takes the text */
 static void validate(const FunctionCallbackInfo<Value> &args) {
     Scratch &scratch = threadState->scratch;
@@ -1434,17 +2272,30 @@ static void validate(const FunctionCallbackInfo<Value> &args) {
 }
 
 /* A function that json.compile() made: true when the text is JSON that the schema takes; else false, with the reason
- * in its errors */
+ * in its errors. Its parse(text, memory, ...) makes the value in the same pass, and returns that, or undefined; or memory
+ * for a value that is left to JSON.parse (see parse()). parse(number) validates a text that is kept, and returns
+ * undefined when it is gone */
+template <bool PARSE>
 static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     Schema *schema = (Schema *) args.Data().As<External>()->Value();
     Scratch &scratch = threadState->scratch;
     const uint8_t *buf;
     size_t len;
-    if (!bytesOf(isolate, args[0], scratch.copy, buf, len)) return;
     Text t;
     Local<Object> error;
-    if (!scratch.structure(buf, len, t)) {
+    Local<Value> value;
+    const bool kept = PARSE && args.Length() == 1;
+    if (kept) {
+        const Kept::Place *place = threadState->kept.find((uint64_t) args[0].As<Number>()->Value());
+        if (!place) return;
+        t = place->text;
+    } else if (!bytesOf(isolate, args[0], scratch.copy, buf, len)) {
+        return;
+    } else if (PARSE && Builder::takes(args[0]) && scratch.scan(buf, len, t)) {
+        value = Builder(args, t, *threadState).text();
+    }
+    if (!kept && value.IsEmpty() && !scratch.structure(buf, len, t)) {
         error = syntaxErrorObject(isolate);
     } else {
         Validation validation(t, scratch);
@@ -1460,7 +2311,8 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
         setData(isolate, schema->function.Get(isolate), "errors", errors);
         schema->hasErrors = !error.IsEmpty();
     }
-    args.GetReturnValue().Set(error.IsEmpty());
+    if (!PARSE || kept) args.GetReturnValue().Set(error.IsEmpty());
+    else if (error.IsEmpty()) args.GetReturnValue().Set(value.IsEmpty() ? args[1] : value);
 }
 
 /* json.compile(schema): the schema compiled, into a function that validates JSON texts by it */
@@ -1493,10 +2345,15 @@ static void compile(const FunctionCallbackInfo<Value> &args) {
         isolate->ThrowException(Exception::Error(v8String(isolate, compiler.error)));
         return;
     }
-    Local<Function> function;
-    if (!Function::New(context, validateBySchema, External::New(isolate, schema.get()), 1, ConstructorBehavior::kThrow).ToLocal(&function)) return;
+    Local<Function> function, parse;
+    Local<External> data = External::New(isolate, schema.get());
+    if (!Function::New(context, validateBySchema<false>, data, 1, ConstructorBehavior::kThrow).ToLocal(&function)) return;
+    if (!Function::New(context, validateBySchema<true>, data, 1, ConstructorBehavior::kThrow).ToLocal(&parse)) return;
     function->SetName(String::NewFromUtf8Literal(isolate, "validate"));
     setData(isolate, function, "errors", Null(isolate));
+    setData(isolate, function, "parse", parse);
+    /* the schema goes with the function: parse keeps it */
+    if (parse->SetPrivate(context, Private::New(isolate), function).IsNothing()) return;
     schema->function.Reset(isolate, function);
     schema->function.SetWeak(schema.get(), [](const WeakCallbackInfo<Schema> &info) {
         Schema *schema = info.GetParameter();
@@ -1529,13 +2386,7 @@ static MaybeLocal<Value> valueAt(Isolate *isolate, const Text &t, uint32_t i) {
     }
     default: return Number::New(isolate, t.number(i));
     }
-    size_t start = t.idx[i], end = t.at(i) == '"' ? t.close[i] : t.idx[t.close[i]] + 1;
-    Local<String> text;
-    if (end - start > (size_t) String::kMaxLength || !String::NewFromUtf8(isolate, (const char *) t.buf + start, NewStringType::kNormal, (int) (end - start)).ToLocal(&text)) {
-        isolate->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(isolate, "Invalid string length")));
-        return {};
-    }
-    return JSON::Parse(isolate->GetCurrentContext(), text);
+    return parsePart(isolate, t, t.idx[i], t.at(i) == '"' ? t.close[i] : t.idx[t.close[i]] + 1);
 }
 
 /* json.get(text, pointer) and json.get(text, [pointers]): the values the JSON Pointers point to, as JSON.parse would
@@ -1622,6 +2473,7 @@ static Local<Object> init(Isolate *isolate) {
     setData(isolate, json, "validate", newFunction(isolate, validate, "validate", 1));
     setData(isolate, json, "compile", newFunction(isolate, compile, "compile", 1));
     setData(isolate, json, "get", newFunction(isolate, get, "get", 2));
+    setData(isolate, json, "parse", newFunction(isolate, parse, "parse", 1));
     return json;
 }
 

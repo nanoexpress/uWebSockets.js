@@ -1,4 +1,4 @@
-/* The JSON functions on express.json (validate, compile, get), which Express does not have: express.json() is still
+/* The JSON functions on express.json (parse, validate, compile, get), which Express does not have: express.json() is still
  * the body parser, and the functions are on it through the default import, the named import and the uWS imports. */
 import express, { json } from 'express';
 import uWS from 'uWebSockets.js';
@@ -14,9 +14,16 @@ app.post('/items', express.json({ strict: true }), (req, res) => {
 type Parser = Expect<Equal<ReturnType<typeof express.json>, express.RequestHandler>>;
 type NamedParser = Expect<Equal<ReturnType<typeof json>, express.RequestHandler>>;
 
-/* validate: whether JSON.parse takes the text, a string or its bytes */
+/* parse: the value of a text, a string or its bytes */
 const text = '{"id":1,"address":{"city":"Tashkent"}}';
 const bytes = new TextEncoder().encode(text);
+const parsed = express.json.parse(bytes);
+type Parsed = Expect<Equal<typeof parsed, unknown>>;
+express.json.parse(text);
+// @ts-expect-error: the reviver of JSON.parse is not taken
+express.json.parse(text, (key: string, value: unknown) => value);
+
+/* validate: whether JSON.parse takes the text */
 const valid = express.json.validate(bytes);
 type Valid = Expect<Equal<typeof valid, boolean>>;
 express.json.validate(text);
@@ -40,6 +47,10 @@ if (!isUser(bytes) && isUser.errors !== null) {
     type First = Expect<Equal<typeof first, express.JsonValidationError>>;
     console.log(first.instancePath, first.schemaPath, first.keyword, first.message, first.params['missingProperty']);
 }
+const fits = isUser.parse(bytes);
+type Fits = Expect<Equal<typeof fits, unknown>>;
+// @ts-expect-error: the parse of a validator takes a JSON text too
+isUser.parse({ name: 'a' });
 express.json.compile(true);
 // @ts-expect-error: a schema is an object or a boolean, not its text (a TypeError at run time)
 express.json.compile('{"type":"object"}');

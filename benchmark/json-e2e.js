@@ -1,6 +1,6 @@
 'use strict';
 
-// End-to-end benchmark of uWS.json: a uWS server that takes JSON POSTs, validated against a JSON Schema in four ways,
+// End-to-end benchmark of uWS.json: a uWS server that takes JSON POSTs, validated against a JSON Schema in several ways,
 // loaded by pipelined keep-alive connections from this process. For benchmark/optimizations/json.md.
 //
 //   node benchmark/json-e2e.js [sizes] [seconds] [rounds]          e.g. node benchmark/json-e2e.js 1kB,16kB 2 5
@@ -10,9 +10,11 @@
 // elsewhere, e.g. taskset -c $BENCH_CLIENT_CPU. The body is an array of records (as the array shape of
 // benchmark/json.js), the same body in every request, and valid: each route answers 200 "ok". The routes:
 //
-//   /parse            JSON.parse(Buffer.from(body)), no validation: the floor of what needs the value
+//   /parse            JSON.parse(Buffer.from(body)), no validation
+//   /value            uWS.json.parse(body), no validation
 //   /parse-ajv        JSON.parse, then a validator compiled by Ajv (ownProperties)
 //   /json-parse       uWS.json.compile's validator on the body, then JSON.parse
+//   /json-value       the parse() of that validator: both in one pass
 //   /json             uWS.json.compile's validator on the body only: what needs the verdict, not the value
 //
 // In each round each route is loaded for [seconds] after a warm-up of 0.5 s, in an order that alternates. Printed per
@@ -84,7 +86,9 @@ function server(port) {
   };
   const routes = {
     '/parse': (body) => parse(body) !== undefined,
+    '/value': (body) => uWS.json.parse(body) !== undefined,
     '/json-parse': (body) => validate(body) && parse(body) !== undefined,
+    '/json-value': (body) => validate.parse(body) !== undefined,
     '/json': (body) => validate(body),
   };
   if (ajv) routes['/parse-ajv'] = (body) => { const value = parse(body); return value !== undefined && ajv(value); };
@@ -181,7 +185,7 @@ async function main() {
     child.stdout.once('data', (line) => (String(line).startsWith('listening') ? resolve(String(line).trim().split(' ').slice(1)) : reject(new Error(String(line)))));
     child.once('exit', () => reject(new Error('the server exited')));
   });
-  const order = ['/parse', '/parse-ajv', '/json-parse', '/json'].filter((route) => routes.includes(route));
+  const order = ['/parse', '/value', '/parse-ajv', '/json-parse', '/json-value', '/json'].filter((route) => routes.includes(route));
   console.log(`## e2e: ${engine}, ${CONNECTIONS} connections × ${PIPELINE} pipelined, ${rounds} rounds of ${seconds} s, median (min–max)`);
   try {
     for (const size of sizes) {
@@ -210,7 +214,8 @@ async function main() {
   }
 }
 
-if (process.argv[2] === 'server') server(Number(process.argv[3]));
+if (require.main !== module) module.exports = { body, schema };
+else if (process.argv[2] === 'server') server(Number(process.argv[3]));
 else main().catch((error) => {
   console.error(error);
   process.exit(1);

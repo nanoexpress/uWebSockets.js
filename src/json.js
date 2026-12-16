@@ -15,9 +15,10 @@
 'use strict';
 
 /* uWS.json. Under Node.js the functions of the addon (src/Json.h), json.get taking JSON.parse for a text shorter than
- * SMALL bytes, where a call into the addon costs more than it saves. Under Bun, which does not load the addon, and
- * where the addon does not load (index.js), the same functions in JavaScript, built on JSON.parse, with the same
- * results. A text is a string, read as it is (a lone surrogate as U+FFFD, as the addon reads it), or bytes, read as
+ * SMALL bytes, where a call into the addon costs more than it saves, and json.parse taking it for the texts whose value
+ * the addon does not make sooner. Under Bun, which does not load the addon, and where the addon does not load
+ * (index.js), the same functions in JavaScript, built on JSON.parse, with the same results. A text is a string, read as
+ * it is (a lone surrogate as U+FFFD, as the addon reads it, but for the value, where it stays one), or bytes, read as
  * strict UTF-8 */
 
 const { isAnyArrayBuffer, isSharedArrayBuffer } = require('util').types;
@@ -25,8 +26,10 @@ const { isUtf8 } = require('buffer');
 
 const addon = (() => {
   if (process.versions.bun) return undefined;
+  /* as index.js */
+  const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
   try {
-    return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node').json;
+    return require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node').json;
   } catch {
     return undefined;
   }
@@ -51,7 +54,7 @@ function textOf(input) {
   if (!Buffer.isBuffer(input)) {
     if (!ArrayBuffer.isView(input) && !isAnyArrayBuffer(input)) throw new TypeError('JSON is passed as a String, an ArrayBuffer or an ArrayBufferView.');
     /* a detached buffer is empty */
-    if (!input.byteLength) return undefined;
+    if (!input.byteLength) return '';
     bytes = ArrayBuffer.isView(input) ? Buffer.from(input.buffer, input.byteOffset, input.byteLength) : Buffer.from(input);
   }
   /* toString writes U+FFFD for what is not UTF-8: only then are the bytes looked at again, from a copy if the memory
@@ -73,6 +76,83 @@ function validate(input) {
   } catch {
     return false;
   }
+}
+
+/* Arrays of numbers for the addon (Builder in Json.h), which reads the numbers into this memory, up to MANY at a time.
+ * They become what JSON.parse makes, an array of doubles or one of small integers: one is copied, as long as it has to
+ * be, then filled. The second call for an array appends to it */
+const MANY = 2048;
+const memory = new ArrayBuffer(12 * MANY);
+const doubles = new Float64Array(memory, 0, MANY), integers = new Int32Array(memory, 8 * MANY, MANY);
+const someDoubles = [], someIntegers = [], someRows = [];
+for (let k = 0; addon && k < MANY; k++) {
+  someDoubles.push(0.5);
+  someIntegers.push(0);
+  someRows.push(null);
+}
+const { slice } = Array.prototype;
+
+function arrayOfDoubles(count, array) {
+  if (array !== undefined) {
+    for (let k = 0; k < count; k++) array.push(doubles[k]);
+    return array;
+  }
+  array = slice.call(someDoubles, 0, count);
+  for (let k = 0; k < count; k++) array[k] = doubles[k];
+  return array;
+}
+
+function arrayOfIntegers(count, array) {
+  if (array !== undefined) {
+    for (let k = 0; k < count; k++) array.push(integers[k]);
+    return array;
+  }
+  array = slice.call(someIntegers, 0, count);
+  for (let k = 0; k < count; k++) array[k] = integers[k];
+  return array;
+}
+
+/* An array of arrays of numbers, whose lengths are in integers */
+function arrayOfRows(count, array) {
+  const start = array === undefined ? 0 : array.length;
+  array ||= slice.call(someRows, 0, count);
+  for (let r = 0, k = 0; r < count; r++) {
+    const length = integers[r];
+    let row;
+    if (length === 2) row = [doubles[k], doubles[k + 1]];
+    else if (length === 3) row = [doubles[k], doubles[k + 1], doubles[k + 2]];
+    else if (length === 1) row = [doubles[k]];
+    else {
+      row = slice.call(someDoubles, 0, length);
+      for (let j = 0; j < length; j++) row[j] = doubles[k + j];
+    }
+    array[start + r] = row;
+    k += length;
+  }
+  return array;
+}
+
+/* A copy of an object with these values for its keys */
+function copyOf(example, keys, ...values) {
+  const object = { ...example };
+  for (let k = 0; k < keys.length; k++) object[keys[k]] = values[k];
+  return object;
+}
+
+/* Whether the addon makes the value of a string sooner than JSON.parse, though it copies the string first: when it is
+ * of objects, and not too short */
+function isOfObjects(string) {
+  const first = string.charCodeAt(0);
+  return string.length > 64 && (first === 0x7b || (first === 0x5b && string.charCodeAt(1) === 0x7b));
+}
+
+/* json.parse(text): the value of a JSON text as JSON.parse makes it, or its error */
+function parse(input) {
+  const value = addon && (typeof input !== 'string' || isOfObjects(input)) ? addon.parse(input, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf) : undefined;
+  if (value !== undefined) return value;
+  const text = typeof input === 'string' ? input : textOf(input);
+  if (text === undefined) throw new SyntaxError('The text is not UTF-8.');
+  return JSON.parse(text);
 }
 
 const POINTER_ERROR = 'A JSON Pointer is a string, empty or of tokens that each start with /, with ~ only in ~0 and ~1.';
@@ -167,7 +247,9 @@ function typeOf(value) {
     case 'boolean': return BOOLEAN_TYPE;
     case 'string': return STRING_TYPE;
     case 'number': return !Number.isFinite(value) ? 0 : Number.isInteger(value) ? NUMBER_TYPE | INTEGER_TYPE : NUMBER_TYPE;
-    default: return Array.isArray(value) ? ARRAY_TYPE : OBJECT_TYPE;
+    case 'object': return Array.isArray(value) ? ARRAY_TYPE : OBJECT_TYPE;
+    /* undefined and what else is no JSON: req.body may have any */
+    default: return 0;
   }
 }
 
@@ -586,9 +668,18 @@ function errorOf({ path, node, keyword, name, limit }) {
   return { instancePath, schemaPath: node.path + (keyword === 'false schema' ? '' : '/' + keyword), keyword, params, message };
 }
 
-/* json.compile(schema): the schema compiled, into a function that validates JSON texts by it. The function returns
- * true when the text is JSON that the schema takes; else false, with the reason in its errors */
-function compile(schema) {
+/* json.compile under Node.js: the validator of the addon, whose parse() needs the memory for arrays of numbers */
+function compileNative(schema) {
+  const validate = addon.compile(schema), native = validate.parse;
+  validate.parse = function parse(input) {
+    const value = native(input, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf);
+    return value === memory ? JSON.parse(typeof input === 'string' ? input : textOf(input)) : value;
+  };
+  return validate;
+}
+
+/* A schema compiled by this file */
+function nodeOf(schema) {
   if ((typeof schema !== 'object' || schema === null) && typeof schema !== 'boolean') throw new TypeError('A schema is an object or a boolean.');
   const text = JSON.stringify(schema);
   if (text === undefined) throw new TypeError('A schema is an object or a boolean.');
@@ -596,23 +687,78 @@ function compile(schema) {
   const compiler = new Compiler(root);
   const node = compiler.compile(root, '#');
   compiler.acyclic();
-  const validate = (input) => {
+  return node;
+}
+
+/* The error of a value whose text has length bytes, null when the schema takes it */
+function errorIn(value, node, length) {
+  const validation = new Validation(length);
+  return validation.value(value, node) && !validation.stopped ? null : errorOf(validation.failure);
+}
+
+const syntaxError = () => ({ instancePath: '', schemaPath: '', keyword: 'json', params: {}, message: 'must be JSON' });
+
+/* json.compile(schema): the schema compiled, into a function that validates JSON texts by it. The function returns
+ * true when the text is JSON that the schema takes; else false, with the reason in its errors. Its parse() returns the
+ * value of the text, or undefined */
+function compile(schema) {
+  const node = nodeOf(schema);
+  const parse = (input) => {
     const text = textOf(input);
-    let value, error = null;
+    let value, error;
     try {
       value = JSON.parse(text);
     } catch {
-      error = { instancePath: '', schemaPath: '', keyword: 'json', params: {}, message: 'must be JSON' };
+      error = syntaxError();
     }
-    if (!error) {
-      const validation = new Validation(typeof input === 'string' ? Buffer.byteLength(text) : input.byteLength);
-      if (!validation.value(value, node) || validation.stopped) error = errorOf(validation.failure);
-    }
+    error ??= errorIn(value, node, typeof input === 'string' ? Buffer.byteLength(text) : input.byteLength);
     validate.errors = error && [error];
-    return error === null;
+    if (error) return undefined;
+    /* a lone surrogate was read as U+FFFD: the value keeps it */
+    return typeof input === 'string' && text !== input ? JSON.parse(input) : value;
   };
+  const validate = (input) => parse(input) !== undefined;
   validate.errors = null;
+  validate.parse = parse;
   return validate;
 }
 
-module.exports = addon ? { validate: addon.validate, compile: addon.compile, get: getShortOrLong } : { validate, compile, get };
+module.exports = addon ? { parse, validate: addon.validate, compile: compileNative, get: getShortOrLong } : { parse, validate, compile, get };
+
+/* What express.json() and express.validate() need of this file, and no one else: not enumerable, so json.* of the
+ * package does not have it */
+const internal = {
+  /* Set by the first express.validate(): called with a request, its body, the number that is kept under, or 0, and the
+   * length of its text. parseBody() has the addon keep the bodies from then on, with their structure: number is that of
+   * the last, or 0, and spare has the numbers of those that are not needed any more */
+  keep: null,
+  number: 0,
+  spare: [],
+
+  /* The value of a body, undefined for what JSON.parse is asked for */
+  parseBody(bytes) {
+    if (!addon) return undefined;
+    if (internal.keep === null) return addon.parse(bytes, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf);
+    const value = addon.parse(bytes, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf, internal.spare.pop() ?? 0);
+    internal.number = value === undefined ? 0 : doubles[0];
+    return value;
+  },
+
+  /* The errors that a schema finds in a body, null for none: in one that is kept, undefined when it is not any more, or
+   * in a value, of a text of length bytes */
+  validatorOf(schema) {
+    const native = addon && addon.compile(schema), text = JSON.stringify(schema);
+    let node = native ? undefined : nodeOf(schema);
+    return {
+      inKept(number) {
+        const valid = native.parse(number);
+        return valid ? null : valid === undefined ? undefined : native.errors;
+      },
+      inValue(value, length) {
+        const error = value === undefined ? syntaxError() : errorIn(value, node ??= nodeOf(JSON.parse(text)), length);
+        return error && [error];
+      },
+    };
+  },
+};
+Object.defineProperty(module.exports, 'internal', { value: internal });
