@@ -863,7 +863,7 @@ export interface TemplatedApp {
 /** Constructs a non-SSL app. An app is your starting point where you attach behavior to URL routes.
  * This is also where you listen and run your app, set any SSL options (in case of SSLApp) and the like.
  * Where the addon does not load, this throws why, as do SSLApp() and the other functions of uWS that need it;
- * etag(), getParts(), readFile(), the JSON functions and the constants work without it.
+ * etag(), hmac(), getParts(), readFile(), the JSON functions and the constants work without it.
  */
 export function App(options?: AppOptions) : TemplatedApp;
 
@@ -1013,6 +1013,11 @@ export interface Json {
  * padding>" in quotes, with W/ before it when weak. A string is hashed as the UTF-8 that end() sends of it. With fast
  * the hash is the one of fastETag() instead. */
 export function etag(entity: RecognizedString, weak?: boolean, fast?: boolean) : string;
+
+/** Returns the HMAC-SHA256 of the data in base64 without padding (43 characters): the signature that cookie-signature
+ * gives a value and res.cookie() a signed cookie. Strings are taken as UTF-8. Takes a fraction of the time of
+ * crypto.createHmac() for data as short as a cookie. */
+export function hmac(data: RecognizedString, key: RecognizedString) : string;
 
 /** An ETag function for Express that costs a small part of its default: with
  *

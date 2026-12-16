@@ -55,6 +55,9 @@ function helpers(express) {
     return {
         etag: entities.flatMap((entity) => [express.etag(entity), express.etag(entity, true)]),
         etagOfNumber: thrownBy(() => express.etag(1)),
+        hmac: entities.map((entity) => express.hmac(entity, 'key') + express.hmac('data', entity)),
+        hmacOfNumber: thrownBy(() => express.hmac(1, 'key')),
+        hmacWithNumber: thrownBy(() => express.hmac('data', 1)),
         parts: express.getParts(multipart, 'multipart/form-data; boundary=b')
             .map((part) => [part.name, part.filename ?? null, part.type ?? null, Buffer.from(part.data).toString()]),
         json: [express.json.validate('{"a":[1,2]}'), express.json.validate('{'), schema('{"a":1}'), schema('{}'), schema.errors,
@@ -97,7 +100,7 @@ async function observe(spec) {
     seen.kinds = kinds(express);
     if (spec.main === path.join(DIST, 'index.js') && !withoutAddon) {
         const addon = require(path.join(DIST, BINARY));
-        seen.needsAddon = Object.keys(addon).filter((key) => typeof addon[key] === 'function' && !['etag', 'getParts', 'readFile'].includes(key));
+        seen.needsAddon = Object.keys(addon).filter((key) => typeof addon[key] === 'function' && !['etag', 'getParts', 'hmac', 'readFile'].includes(key));
     }
     seen.thrown = Object.fromEntries(spec.needsAddon.map((name) => [name, thrownBy(() => express[name]())]));
     if (withoutAddon) seen.sslApp = thrownBy(() => express.SSLApp({}));
@@ -172,7 +175,7 @@ function checkWithoutAddon(name, { seen, stderr }, withAddon, message, reason, d
     for (const [key, thrown] of Object.entries(seen.thrown)) check(`${name}: uWS.${key}() throws why`, thrown, message);
     check(`${name}: SSLApp() throws why`, seen.sslApp, message);
     check(`${name}: app.listen(uwsApp, ...) throws why`, seen.listenUwsApp, message);
-    check(`${name}: etag, getParts, the JSON functions and DeclarativeResponse give what they give with the addon`, seen.helpers, withAddon.helpers);
+    check(`${name}: etag, hmac, getParts, the JSON functions and DeclarativeResponse give what they give with the addon`, seen.helpers, withAddon.helpers);
     check(`${name}: fastETag gives the tag of etag, the faster there`, seen.fastETag, withAddon.helpers.etag[3]);
     check(`${name}: readFile reads, stats and fails as with the addon`, seen.readFile, withAddon.readFile);
     check(`${name}: http.createServer(app) answers as the addon's server`, seen.createServer, withAddon.server.answers);

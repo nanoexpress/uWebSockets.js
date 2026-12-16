@@ -28,7 +28,7 @@ thread_local int insideCorkCallback = 0;
 
 /* The entity tag of a body, as uWS.etag returns it (addon.cpp), into tag, which has room for ENTITY_TAG_MAX bytes.
  * Returns its length */
-static constexpr size_t ENTITY_TAG_MAX = 2 + 1 + 16 + 1 + 29;
+static constexpr size_t ENTITY_TAG_MAX = 2 + 1 + 16 + 1 + 27 + 1;
 size_t entityTag(std::string_view data, bool weak, bool fast, char *tag);
 
 /* PROTOCOL is 0 = TCP, 1 = TLS, 2 = QUIC, 3 = CACHE */

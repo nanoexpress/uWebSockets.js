@@ -33,7 +33,7 @@ const uWS = (() => {
 /* Where the addon does not load (musl libc, a Node.js or a platform it is not built for, an x64 processor without
  * AVX2), the package is still Express: app.listen() serves with node:http, as Express's does, and tells the process
  * why the first time (application.js takes its server from here). Of the uWS API, what needs the addon throws when
- * used, saying why; etag, getParts and readFile work (the last two of bun.js, loaded when first called), as do the
+ * used, saying why; etag, hmac, getParts and readFile work (the last two of bun.js, loaded when first called), as do the
  * JSON functions (json.js) and the constants */
 function withoutAddon(cause, libc) {
 	/* What dlopen of glibc says where the processor lacks what the addon is linked to need (build.c) */
@@ -51,16 +51,23 @@ function withoutAddon(cause, libc) {
 		throw new Error(message);
 	};
 	let crypto;
+	const bytesOf = (value) => {
+		const data = value instanceof ArrayBuffer || value instanceof SharedArrayBuffer ? new Uint8Array(value) : value;
+		if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+		return data;
+	};
 	/* the warning comes once in the process, whatever copies of the package it loads */
 	const warned = Symbol.for('uWS.noAddonWarning');
 	const api = {
 		/* the entity tag of the addon (bun.js makes it on Bun.SHA1). Not its fast one: node has no such hash, and one in
 		 * JavaScript takes 20 times as long as the SHA-1 of node */
 		etag(entity, weak) {
-			const data = entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? new Uint8Array(entity) : entity;
-			if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+			const data = bytesOf(entity);
 			const length = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
 			return `${weak ? 'W/' : ''}"${length.toString(16)}-${(crypto ??= require('crypto')).hash('sha1', data, 'base64').slice(0, 27)}"`;
+		},
+		hmac(data, key) {
+			return (crypto ??= require('crypto')).createHmac('sha256', bytesOf(key)).update(bytesOf(data)).digest('base64').slice(0, 43);
 		},
 		getParts: (body, contentType) => require('./bun.js').getParts(body, contentType),
 		readFile: (path, maxSize, callback, missing) => require('./bun.js').readFile(path, maxSize, callback, missing),

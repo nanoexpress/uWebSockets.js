@@ -2352,6 +2352,12 @@ const etag = (entity, weak, fast) => {
     return `${weak ? 'W/' : ''}"${length.toString(16)}-${hash}"`;
 };
 
+/* The HMAC-SHA256 of the data in base64 without padding, as the addon makes it. undefined is refused, as for a tag */
+const hmac = (data, key) => {
+    const given = (value) => (typeof value === 'string' ? value : bytes(value ?? null));
+    return new Bun.CryptoHasher('sha256', given(key)).update(given(data)).digest('base64').slice(0, 43);
+};
+
 /* uWS.readFile of the addon, on the fs of Bun: the stat of a file and, when it is a regular file of at most maxSize
  * bytes, its bytes, told with the stat of what was opened. The same steps (stat; then open, fstat, read, close), each
  * a trip to Bun's thread pool, with Bun's errors. The stat is the same 18 numbers; Bun gives the times in
@@ -2404,6 +2410,7 @@ const readFile = (path, maxSize, callback, missing) => {
 module.exports = {
     App: () => new TemplatedApp(undefined),
     etag,
+    hmac,
     readFile,
     SSLApp: (options) => new TemplatedApp(options),
     us_listen_socket_close: (listenSocket) => {

@@ -1,4 +1,4 @@
-/* respond(), writeHead(), writeInterim(), omitDate(), endWithoutBody() without a length, and etag(): what
+/* respond(), writeHead(), writeInterim(), omitDate(), endWithoutBody() without a length, etag() and hmac(): what
  * goes on the wire. Run with both engines: node respond.js, bun respond.js. The bytes are checked as the
  * addon writes them; under Bun, which writes a response its own way (a Date always, no interim response,
  * its own order of fields), what they mean is checked */
@@ -229,6 +229,22 @@ function referenceFastTag(data, weak) {
     return `${weak ? 'W/' : ''}"${bytes.length.toString(16)}-${xxHash64(bytes).toString(16).padStart(16, '0')}"`;
 }
 
+function checkMacs() {
+    const inputs = ['', 'Hello World!', 'caf\u00e9 \u2603', 'x'.repeat(70000), Buffer.from('bytes'), new Uint8Array([1, 2, 3]).buffer, new DataView(new ArrayBuffer(65))];
+    const bytes = (data) => (typeof data === 'string' ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+    const wrong = inputs.flatMap((data) => inputs.filter((key) => uWS.hmac(data, key) !== crypto.createHmac('sha256', bytes(key)).update(bytes(data)).digest('base64').slice(0, 43)));
+    check('hmac of each data with each key', wrong.length, 0);
+    for (const [data, key] of [[undefined, 'key'], ['data', undefined], ['data', null], [5, 'key'], ['data', {}]]) {
+        let thrown = 'nothing';
+        try {
+            uWS.hmac(data, key);
+        } catch (err) {
+            thrown = err.message;
+        }
+        check(`hmac of ${data}, ${key} throws`, thrown, 'Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+    }
+}
+
 function checkTags() {
     const entities = ['', 'Hello World!', 'café ☃', 'x'.repeat(70000), Buffer.from('bytes'), new Uint8Array([1, 2, 3]).buffer];
     for (const entity of entities) {
@@ -338,6 +354,7 @@ app.listen(port, async (token) => {
         process.exit(1);
     }
     checkTags();
+    checkMacs();
 
     let r = await request('/respond');
     check('respond: status', r.status, 'HTTP/1.1 201 Created');

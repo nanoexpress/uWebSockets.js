@@ -115,7 +115,29 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
 }
 
 #include <openssl/sha.h>
-#include <openssl/base64.h>
+#include <openssl/hmac.h>
+
+/* Writes a digest in base64 without padding, returns the length. EVP_EncodeBlock takes as long for a SHA-1 as the hash of
+ * a small body does: it is made to take the same time whatever the bytes are, which are no secret here */
+template <size_t LENGTH>
+static size_t encodeDigest(const uint8_t (&digest)[LENGTH], char *out) {
+    static constexpr char BASE64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static_assert(LENGTH % 3 == 2, "the digests of SHA-1 and SHA-256 leave two bytes over");
+    char *start = out;
+    size_t i = 0;
+    for (; i + 3 <= LENGTH; i += 3) {
+        uint32_t bits = digest[i] << 16 | digest[i + 1] << 8 | digest[i + 2];
+        *out++ = BASE64[bits >> 18];
+        *out++ = BASE64[bits >> 12 & 63];
+        *out++ = BASE64[bits >> 6 & 63];
+        *out++ = BASE64[bits & 63];
+    }
+    uint32_t bits = digest[i] << 8 | digest[i + 1];
+    *out++ = BASE64[bits >> 10];
+    *out++ = BASE64[bits >> 4 & 63];
+    *out++ = BASE64[bits << 2 & 63];
+    return out - start;
+}
 
 /* XXH64 with a seed of 0, by its specification (doc/xxhash_spec.md of github.com/Cyan4973/xxHash). Not cryptographic.
  * Bun has the same, as Bun.hash.xxHash64 */
@@ -168,7 +190,6 @@ static uint64_t xxHash64(std::string_view data) {
  * it when weak. With fast the hash is XXH64, in hex. Written to tag (ENTITY_TAG_MAX bytes), returns its length */
 size_t entityTag(std::string_view data, bool weak, bool fast, char *tag) {
     static constexpr char HEX[] = "0123456789abcdef";
-    /* W/" 16 hex digits - and the 28 base64 characters with the zero EVP_EncodeBlock ends them with */
     size_t length = 0;
     if (weak) {
         tag[length++] = 'W';
@@ -191,9 +212,7 @@ size_t entityTag(std::string_view data, bool weak, bool fast, char *tag) {
     } else {
         uint8_t digest[SHA_DIGEST_LENGTH];
         SHA1(data.length() ? (const uint8_t *) data.data() : (const uint8_t *) "", data.length(), digest);
-        EVP_EncodeBlock((uint8_t *) tag + length, digest, SHA_DIGEST_LENGTH);
-        /* the closing quote goes where the padding was */
-        length += 27;
+        length += encodeDigest(digest, tag + length);
     }
     tag[length++] = '"';
     return length;
@@ -210,6 +229,22 @@ void uWS_etag(const FunctionCallbackInfo<Value> &args) {
     char tag[ENTITY_TAG_MAX];
     size_t length = entityTag(entity.getString(), args[1]->BooleanValue(isolate), args[2]->BooleanValue(isolate), tag);
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
+}
+
+/* Takes data and key, returns the HMAC-SHA256 of the data in base64 without padding. Strings are taken as UTF-8 */
+void uWS_hmac(const FunctionCallbackInfo<Value> &args) {
+    Isolate *isolate = args.GetIsolate();
+    /* NativeString takes undefined for nothing */
+    auto given = [&](int i) { return args[i]->IsUndefined() ? Local<Value>(Null(isolate)) : args[i]; };
+    NativeString<true> data(isolate, given(0)), key(isolate, given(1));
+    if (data.isInvalid(args) || key.isInvalid(args)) {
+        return;
+    }
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    std::string_view keyBytes = key.getString(), dataBytes = data.getString();
+    HMAC(EVP_sha256(), keyBytes.data(), keyBytes.length(), (const uint8_t *) dataBytes.data(), dataBytes.length(), digest, nullptr);
+    char text[44];
+    args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) text, NewStringType::kNormal, (int) encodeDigest(digest, text)).ToLocalChecked());
 }
 
 /* Faster setTimeout, clearTimeout */
@@ -607,6 +642,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getParts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_getParts)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "json", NewStringType::kNormal).ToLocalChecked(), Json::init(isolate)).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "etag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_etag)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "hmac", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_hmac)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "readFile", NewStringType::kNormal).ToLocalChecked(), FileReader::init(isolate)).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), HttpRequestWrapper::initHeadersObject(isolate)).ToChecked();
     /* For express.compression(), not part of the API */
