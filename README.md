@@ -13,6 +13,7 @@
 We aren't in the NPM registry but you can easily install it with the NPM client:
 * `npm install uNetworking/uWebSockets.js#v20.70.0`
 * Browse the [documentation](https://unetworking.github.io/uWebSockets.js/generated/functions/App.html) and see the [main repo](https://github.com/uNetworking/uWebSockets). There are tons of [examples](examples) but here's the gist of it all:
+* In this fork the main export is also Express 5: an application gets it by changing `require('express')` to this package. See [docs/express.md](docs/express.md).
 
 ### :dart: In essence
 

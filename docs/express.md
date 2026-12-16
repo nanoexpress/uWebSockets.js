@@ -1,0 +1,118 @@
+# Express on uWebSockets.js
+
+The main export of this package is Express: a function with Express 5.3.0's API and behaviour, served by uWS instead of
+node:http. The uWS API (`App`, `SSLApp`, …) is on the same export, unchanged. The layer is part of the package
+(`src/express/`), has no dependencies, and is loaded when it is first used.
+
+```js
+const express = require('@nanoexpress/uWebSockets.js');   // was: require('express')
+
+const app = express();
+app.use(express.json());
+app.get('/users/:id', (req, res) => res.json({ id: req.params.id }));
+app.listen(3000);
+```
+
+## Switching
+
+- Change the specifier, as above (`import express from '…'` works the same), or
+- install this package under the name `express`, so that every `require('express')` gets it, those inside other
+  packages too: an alias in `dependencies` (`"express": "github:nanoexpress/uWebSockets.js#<release>"`) or an
+  `overrides` entry of the package manager.
+
+The typings declare what `@types/express` 5 declares, under the same names, so TypeScript code written for Express
+compiles unchanged.
+
+## What it is measured against
+
+- **Express's own tests** (tag `v5.3.0`): 1261 of 1261 pass on Node 22, 24 and 26.
+- **312 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
+  event (`tests/express/compat/`): the API (57), patterns of applications (78), middleware (83: body parsers,
+  sessions, CORS, helmet, compression, multer, passport, proxies, loggers, rate limiters, …), programs built on
+  Express (65: Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with Vite,
+  React Router and Angular, …) and what takes a connection over (29: `ws`, `socket.io`, SockJS, WebSocket proxies).
+  302 behave the same on Node 26, 303 on Node 24 and 300 on Node 22; the others differ as listed below and in
+  `tests/express/compat/known.js`, each with its reason.
+
+## The server
+
+`app.listen()` returns a server that listens, closes and ends as one of node:http does: `address()`, `close()`,
+`closeIdleConnections()`, `unref()`, `'listening'`, `'close'`, `'error'`, unix sockets, `node:cluster` and pm2's
+cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-server-lifecycle.md)).
+
+- **TLS**: `app.listen(express.SSLApp({ key_file_name, cert_file_name }), 443)`.
+- **WebSockets**: what listens for `'upgrade'` on a server works on this one (`new WebSocketServer({ server })`,
+  `new Server(server)` of socket.io). The WebSockets of uWS do the same for less: `app.listen(uwsApp, port)` serves
+  the application from a uWS app that also has `uwsApp.ws(...)`, and socket.io can use it (`io.attachApp(uwsApp)`)
+  ([express-upgrade.md](../benchmark/optimizations/express-upgrade.md)).
+- **Timeouts**: `server.keepAliveTimeout`, `headersTimeout`, `requestTimeout` and `timeout` do what they do on
+  node:http, with its defaults. Behind a load balancer or proxy set `server.keepAliveTimeout` longer than it keeps its
+  idle connections, as with Express (`server.keepAliveTimeout = 65000` for the usual 60 s)
+  ([timeouts.md](../benchmark/optimizations/timeouts.md)).
+- **`req.socket` and `'connection'`** are of the connection: one socket for all of its requests, the event once when it
+  opens ([express-connection.md](../benchmark/optimizations/express-connection.md)).
+- **ETag**: on by default, as in Express, and switched as in Express: `app.disable('etag')`,
+  `app.set('etag', 'strong')` or a function, `express.static(dir, { etag: false })`,
+  `res.sendFile(path, { etag: false })`.
+- **Files**: `express.static()`, `res.sendFile()` and `res.download()` let the kernel send a file above 64 kB
+  (`sendfile(2)`), and read a smaller one without a thread where the kernel has it in memory
+  ([express-sendfile.md](../benchmark/optimizations/express-sendfile.md),
+  [express-files-in-memory.md](../benchmark/optimizations/express-files-in-memory.md)).
+- **Tracing**: OpenTelemetry, dd-trace and Sentry get their server spans, the context in handlers and the metrics as
+  with Express, when they are loaded first. For the names of routes (`GET /users/:id`) they need one line to a few,
+  as they look for a module that is Express by name and version
+  ([express-tracing.md](../benchmark/optimizations/express-tracing.md)).
+- **`http.createServer(app)`, `https.createServer(options, app)`, `supertest(app)`** work: the application is a
+  request listener of node:http too. Requests that come that way are served by node:http, at its speed
+  ([express-node-http.md](../benchmark/optimizations/express-node-http.md)).
+- **Where the addon does not load** (a platform or Node version without a binary), `app.listen()` serves through
+  node:http and warns once (`UWS_NO_ADDON`): the application runs, at Express's speed.
+- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 198 of
+  the 312 scenarios behave the same; what `Bun.serve` decides differently is listed in
+  [bun-parity.md](../benchmark/optimizations/bun-parity.md).
+
+## What differs from Express on node:http
+
+On Node, over plain TCP, in the 312 scenarios:
+
+- A request that the server refuses by itself (one without `Host`) is answered 400 without a `Date`; `CONNECT` is
+  answered 400, where Node closes the connection.
+- `req.trailers` stays empty, and `res.addTrailers()` sends nothing.
+- `req.rawHeaders` has the names in lower case.
+- A `Content-Length` that the application sets and that is not the length of what it writes: the length of the body
+  is sent. Node sends the header as it was set.
+- An upload that the client ends in its middle by closing its half of the connection gets no 400; the connection is
+  closed.
+- `res.write()` returns `false` when the kernel does not take a write whole. node:http returns it earlier, by how
+  much was written in one turn of the loop. Backpressure works either way, and `'drain'` comes.
+- A request that asks for an upgrade and expects `100-continue` is sent the `100 Continue`. On Node 26 a body that
+  comes with such a request is the beginning of the `head` its listener gets.
+- On Node 22 only: the response emits `'close'` before the request does, and `writableFinished` is true before
+  `'finish'`.
+
+Over TLS six more scenarios differ on Node 26 (296 of 312 behave the same), which `known.js` lists.
+
+## How fast
+
+Responses per second on Node 26, the same application on each, 100 connections, the server on one core
+([express-comparison.md](../benchmark/optimizations/express-comparison.md) has every scenario and how to read them):
+
+| | this package | Express | ultimate-express | hyper-express ¹ |
+| --- | ---: | ---: | ---: | ---: |
+| a text | 41,907 | 11,944 | 20,440 | 27,345 |
+| a route with two parameters | 43,121 | 12,625 | 20,548 | 32,670 |
+| five middlewares | 44,367 | 11,594 | 19,077 | 29,573 |
+| a JSON POST | 21,637 | 9,149 | 11,963 | 18,925 |
+| a file of 1 kB | 14,298 | 4,042 | 5,766 | 10,897 |
+| a file of 1 MB | 4,429 | 477 | 667 | 1,504 |
+| 100 kB of JSON | 2,680 | 2,197 | 2,244 | 4,181 |
+
+¹ By its own API, which is not Express's.
+
+Against Express that is 2.3 to 3.8 times the responses, 8.6 to 9.3 times for the files the kernel sends, and 1.2
+times for 100 kB of JSON: a third of that response is the SHA-1 of the `ETag` that Express sends by default. With
+`app.disable('etag')` it is answered 4,140 times a second (Express 3,019, ultimate-express 4,096, hyper-express
+4,137).
+
+`express.json` also carries the native JSON functions (`express.json.validate()`, `compile()`, `get()`):
+[json.md](../benchmark/optimizations/json.md).
