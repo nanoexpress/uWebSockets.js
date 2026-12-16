@@ -172,6 +172,11 @@ Object.defineProperty(module.exports, 'sqlite', {
   },
 });
 
+/* The PostgreSQL client of Bun, SQL and sql: on Bun its own, elsewhere the one of ./sql, which needs no addon */
+for (const name of ['SQL', 'sql']) {
+  lazy(name, () => (process.versions.bun ? Bun : require('./sql/index.js'))[name]);
+}
+
 const MAX_U8 = Math.pow(2, 8) - 1;
 const MAX_U16 = Math.pow(2, 16) - 1;
 const textEncoder = new TextEncoder();

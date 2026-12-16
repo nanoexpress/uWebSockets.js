@@ -29,18 +29,18 @@ jobs:
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sqlite.js && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sqlite.js && node sql.js && cd ..
           ls dist
           git fetch origin binaries:binaries
           git checkout binaries
           cp dist/*.node .
           cp dist/*.js .
           cp dist/*.mjs .
-          # the Express layer is replaced as a whole: a file removed from it goes from the branch too
-          git rm -r -q --ignore-unmatch express
-          cp -r dist/express .
+          # the Express layer and the SQL client are replaced as a whole: a file removed from them goes from the branch too
+          git rm -r -q --ignore-unmatch express sql
+          cp -r dist/express dist/sql .
           # commit -a takes only files the branch already has
-          git add index.js index.mjs bun.js json.js s3.js express
+          git add index.js index.mjs bun.js json.js s3.js express sql
           git rev-parse nanoexpress > source_commit
           ls
           ${{ matrix.os != 'windows-latest' && 'git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .' || '' }}
@@ -107,7 +107,7 @@ jobs:
           cd uWebSockets.js
           make
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sqlite.js && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sqlite.js && node sql.js && cd ..
           git fetch origin binaries:binaries
           git checkout binaries
           cp dist/*_musl_*.node .

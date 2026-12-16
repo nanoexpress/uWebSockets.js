@@ -1,0 +1,14 @@
+local     all u_peer           peer
+host      all u_md5        all md5
+host      all u_scram      all scram-sha-256
+host      all u_scram8     all scram-sha-256
+host      all u_odd        all scram-sha-256
+host      all u_space      all scram-sha-256
+host      all u_clear      all password
+host      all u_reject     all reject
+hostssl   all u_ssl        all scram-sha-256
+hostnossl all u_nossl      all scram-sha-256
+hostssl   all u_cert       all cert
+host      all u_ident      all ident
+local     all all              trust
+host      all postgres     all trust

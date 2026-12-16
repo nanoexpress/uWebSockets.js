@@ -1,0 +1,35 @@
+#!/bin/bash
+# withpg <16|18> command...   runs the command beside a PostgreSQL of its own; stops it afterwards.
+# The servers are those that build-pg.sh made. Exports PGTEST_PORT (TCP, 127.0.0.1), PGTEST_SOCK (directory of the unix socket), PGTEST_BIN, PGTEST_DATA
+P=${PG_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)/.tools/pg}
+case $1 in 16) V=16.16;; 18) V=18.7;; esac; shift
+export LD_LIBRARY_PATH_SAVED=$LD_LIBRARY_PATH
+B=$P/$V/bin; T=$P/template-$V
+if [ ! -f $T/PG_VERSION ]; then
+  $B/initdb -D $T -U postgres --auth=trust -E UTF8 --locale=C >/dev/null 2>&1 || { echo "initdb failed"; exit 1; }
+  cat >> $T/postgresql.conf <<C
+listen_addresses = '127.0.0.1,::1'
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+autovacuum = off
+max_connections = 400
+shared_buffers = 256MB
+max_prepared_transactions = 20
+timezone = 'UTC'
+log_min_messages = fatal
+C
+fi
+mkdir -p ${PGTEST_DIR:=$P/run}; D=$(mktemp -d $PGTEST_DIR/XXXXXX); cp -R --reflink=auto $T/. $D/; chmod 700 $D
+S=; [ -z "$PGTEST_UNIX" ] || S=$(mktemp -d)
+export PGTEST_PORT=${PGTEST_PORT:-54399} PGTEST_SOCK=$S PGTEST_BIN=$B PGTEST_DATA=$D
+[ -z "$PGTEST_HBA" ] || cp "$PGTEST_HBA" $D/pg_hba.conf
+${BENCH_SERVER_CPU:+taskset -c $BENCH_SERVER_CPU} $B/postgres -D $D -k "$S" -p $PGTEST_PORT > $D/log 2>&1 &
+pid=$!
+for i in $(seq 200); do $B/pg_isready -q -h 127.0.0.1 -p $PGTEST_PORT && break; sleep 0.05; done
+"$@"; rc=$?
+[ -f $D/postmaster.pid ] && kill -INT $(head -1 $D/postmaster.pid) 2>/dev/null
+wait $pid 2>/dev/null
+[ -z "$PGTEST_KEEPLOG" ] || cp $D/log "$PGTEST_KEEPLOG"
+rm -rf $D ${S:+"$S"}
+exit $rc

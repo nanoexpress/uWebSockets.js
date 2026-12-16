@@ -1255,6 +1255,286 @@ export var DEDICATED_DECOMPRESSOR_512B: CompressOptions;
 /** Sliding dedicated decompress window, requires 32KB of memory per socket (plus about 23KB) */
 export var DEDICATED_DECOMPRESSOR: CompressOptions;
 
+/* ---- PostgreSQL ----
+ * SQL and sql are those of Bun (https://bun.sh/docs/api/sql): under Bun its own, under Node.js a client of this package with
+ * the same behaviour, for PostgreSQL only. See docs/sql.md. */
+
+/**
+ * A client for PostgreSQL, with a pool of connections: the API of Bun.SQL. A query is a template, and a value in it is a
+ * parameter of the query, never a part of its text.
+ *
+ *     const sql = new SQL('postgres://user:password@localhost:5432/database', { max: 20 });
+ *     const users = await sql`SELECT id, name FROM users WHERE age > ${18}`;
+ *     await sql`INSERT INTO users ${sql({ name: 'Ada', age: 36 })}`;
+ *     await sql.close();
+ *
+ * Nothing is dialed before the first query. The call without new does the same.
+ */
+export const SQL: {
+    new (options?: SQL.Options): SQL;
+    /** `address`: postgres://user:password@host:port/database?sslmode=verify-full. The options win over it. */
+    new (address: string | GlobalURL, options?: SQL.Options): SQL;
+    (options?: SQL.Options): SQL;
+    (address: string | GlobalURL, options?: SQL.Options): SQL;
+    /** What every error of a database is an instance of. */
+    SQLError: new (message: string) => SQL.SQLError;
+    PostgresError: new (message: string, options: { code: string; [field: string]: string | undefined }) => SQL.PostgresError;
+    /** For `transform`: rename between snake_case in the database and the named case in JavaScript. */
+    camel: SQL.Transform;
+    pascal: SQL.Transform;
+    kebab: SQL.Transform;
+    toCamel: SQL.NameTransform;
+    toPascal: SQL.NameTransform;
+    toKebab: SQL.NameTransform;
+    fromCamel: SQL.NameTransform;
+    fromPascal: SQL.NameTransform;
+    fromKebab: SQL.NameTransform;
+};
+export interface SQL extends SQL.Queries {
+    /** Resolves with the client once a connection is open. */
+    connect(): Promise<SQL>;
+    /** Sends now what would be sent at the end of this turn of the event loop. */
+    flush(): void;
+    /**
+     * Runs the callback in a transaction, on a connection for itself: COMMIT when it resolves, ROLLBACK when it throws or
+     * rejects. Resolves with what the callback gave; an array of queries is awaited.
+     *
+     *     const [user] = await sql.begin(async (tx) => {
+     *         const [user] = await tx`INSERT INTO users ${tx({ name })} RETURNING *`;
+     *         await tx`INSERT INTO accounts ${tx({ user_id: user.id })}`;
+     *         return [user];
+     *     });
+     */
+    begin<T>(callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
+    /** `options` follow BEGIN: 'read only', 'isolation level serializable'. */
+    begin<T>(options: string, callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
+    transaction: SQL['begin'];
+    /** A transaction that ends with PREPARE TRANSACTION, for commitDistributed() or rollbackDistributed() later. */
+    beginDistributed<T>(name: string, callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
+    distributed: SQL['beginDistributed'];
+    /** Refuses new queries and resolves when those that run or wait are done. With a `timeout`, in seconds, what is left
+     * then fails; 0 waits for nothing. */
+    close(options?: { timeout?: number }): Promise<void>;
+    end: SQL['close'];
+}
+export namespace SQL {
+    interface Options {
+        /** The address, in place of the first argument. */
+        url?: string | GlobalURL | undefined;
+        adapter?: 'postgres' | undefined;
+        /** PGHOST, or localhost. One that starts with / is the directory of a unix socket. */
+        hostname?: string | undefined;
+        host?: string | undefined;
+        /** PGPORT, or 5432. */
+        port?: number | string | undefined;
+        username?: string | undefined;
+        user?: string | undefined;
+        /** A function is called for each connection, for passwords that expire. */
+        password?: string | (() => string | Promise<string>) | undefined;
+        pass?: Options['password'];
+        database?: string | undefined;
+        db?: string | undefined;
+        /** The path of a unix socket, or its directory. */
+        path?: string | undefined;
+        /** true and 'require' encrypt without verifying the server; 'verify-full', or the options of tls.connect() with a
+         * `ca`, verify it. */
+        tls?: boolean | 'disable' | 'prefer' | 'require' | 'verify-ca' | 'verify-full' | TLSOptions | undefined;
+        ssl?: Options['tls'];
+        /** How a login with SCRAM-SHA-256 is bound to the TLS connection. 'disable' by default. */
+        channelBinding?: 'disable' | 'prefer' | 'require' | undefined;
+        /** The most connections. 10 by default. */
+        max?: number | undefined;
+        /** Seconds after which a connection without work closes. 0, the default: never. */
+        idleTimeout?: number | undefined;
+        /** Seconds after which a connection closes when its work is done. 0, the default: never. */
+        maxLifetime?: number | undefined;
+        /** Seconds for opening a connection. 30 by default, 0: no limit. */
+        connectionTimeout?: number | undefined;
+        /** false: no named prepared statements, for a pooler such as PgBouncer in transaction mode. */
+        prepare?: boolean | undefined;
+        /** true: int8 is a bigint. By default it is a string. */
+        bigint?: boolean | undefined;
+        /** Parameters of the session: { application_name: 'api', statement_timeout: 5000 }. */
+        connection?: { [parameter: string]: string | number | boolean } | undefined;
+        /** Renames columns, as SQL.camel does, and says what undefined stands for. */
+        transform?: Transform | undefined;
+        /** A connection was opened. */
+        onconnect?: ((error: Error | null) => void) | undefined;
+        /** A connection was closed, or could not be opened: `error` is why. */
+        onclose?: ((error: Error | null) => void) | undefined;
+    }
+    /** Besides these, the options of tls.connect() of Node.js. */
+    interface TLSOptions {
+        ca?: unknown;
+        cert?: unknown;
+        key?: unknown;
+        caFile?: string | undefined;
+        certFile?: string | undefined;
+        keyFile?: string | undefined;
+        passphrase?: string | undefined;
+        /** The name that the certificate is to be for, where it is not `hostname`. */
+        serverName?: string | undefined;
+        rejectUnauthorized?: boolean | undefined;
+        checkServerIdentity?: ((hostname: string, certificate: any) => Error | undefined) | undefined;
+        [option: string]: unknown;
+    }
+    type NameTransform = ((name: string) => string) & { column: { from?: (name: string) => string; to?: (name: string) => string } };
+    interface Transform {
+        /** What goes to the server for a value that is undefined. Without it, NULL in a template, and in sql(object) the column
+         * is left out. */
+        undefined?: unknown;
+        /** `from` renames the columns of results, `to` the names in sql(...). One function is `from`. */
+        column?: ((name: string) => string) | { from?: ((name: string) => string) | undefined; to?: ((name: string) => string) | undefined } | undefined;
+    }
+
+    /** The rows of a result, an array, with what the server said of them. */
+    type Result<Rows = any[]> = Rows & ResultInfo;
+    interface ResultInfo {
+        /** Rows returned, or rows written. */
+        count: number;
+        /** "SELECT", "INSERT", ... */
+        command: string | null;
+        affectedRows: number | null;
+        readonly columns: Column[] | null;
+        readonly statement: { string: string; types: number[]; columns: Column[] } | null;
+    }
+    /** `type` is the OID of the type, `table` the one of the table, `number` the place of the column in it: 0 for none. */
+    interface Column {
+        name: string;
+        type: number;
+        table: number;
+        number: number;
+    }
+
+    /** A query: a promise of its result, which is sent when somebody waits for it. Inside another template it is a part of
+     * that query instead. */
+    interface Query<T = Result> extends Promise<T> {
+        /** It runs. */
+        readonly active: boolean;
+        readonly cancelled: boolean;
+        /** Takes it back, or asks the server to stop it. It rejects. */
+        cancel(): this;
+        /** Sends it without waiting for it. */
+        execute(): this;
+        run(): Promise<this>;
+        /** Rows as arrays of values in place of objects. */
+        values(): Query<Result<any[][]>>;
+        /** Rows as arrays of the bytes that the server sent. */
+        raw(): Query<Result<(BodyBuffer | null)[][]>>;
+        /** The simple protocol: several statements, and no parameters. The result of several is an array of results. */
+        simple(): this;
+        /** The data of COPY ... TO STDOUT. */
+        readable(): GlobalReadableStream;
+        /** Takes the data of COPY ... FROM STDIN: strings or bytes. The rows are in when its close() resolves. */
+        writable(): GlobalWritableStream;
+    }
+    /** What sql(object) and sql(array) give, for a template only. */
+    interface Helper {
+        readonly value: unknown;
+        readonly columns: (string | number)[];
+    }
+    interface ArrayParameter {
+        readonly serializedValues: unknown;
+        readonly arrayType: string | undefined;
+    }
+
+    /** What a client, a reservation, a transaction and a savepoint have in common. */
+    interface Queries extends AsyncDisposal {
+        /** A query. Each value is a parameter, but for what the other calls of sql give, and other queries. `Rows` is what it
+         * resolves with: sql<User[]>`SELECT * FROM users`. */
+        <Rows = any[]>(strings: TemplateStringsArray, ...values: unknown[]): Query<Result<Rows>>;
+        /** A name, quoted: sql`SELECT * FROM ${sql('users')}`. "a.b" is a name in a schema. */
+        (name: string): Query<never>;
+        /**
+         * In INSERT the columns and values, in UPDATE the assignments, of all its keys or those named; behind IN a list, of
+         * the values of an array or of one key of its objects.
+         *
+         *     sql`INSERT INTO users ${sql(users, 'name', 'email')}`
+         *     sql`UPDATE users SET ${sql({ name })} WHERE id = ${id}`
+         *     sql`SELECT * FROM users WHERE id IN ${sql([1, 2, 3])}`
+         */
+        <T extends object>(rows: T, ...columns: (string | number)[]): Helper;
+        /** A query whose text is the string as it is: never put input in it. With values, $1 is the first; without, it can be
+         * several statements. */
+        unsafe<Rows = any[]>(text: string, values?: unknown[]): Query<Result<Rows>>;
+        /** The same of the text of a file. */
+        file<Rows = any[]>(path: string, values?: unknown[]): Query<Result<Rows>>;
+        /** An array as one parameter, cast to type[]: sql`... = ANY(${sql.array(ids, 'int')})`. */
+        array(values: readonly unknown[] | ArrayBufferView, type?: string | number): ArrayParameter;
+        /** A value as one parameter, its JSON text. */
+        json(value: unknown): { readonly value: unknown };
+        /** A connection that nobody else gets, until release(). Aborting the signal ends the wait for it. */
+        reserve(options?: { signal?: GlobalAbortSignal | undefined }): Promise<Reserved>;
+        /** LISTEN, on a connection of its own, which is opened again when it is lost. `onlisten` is called each time the server
+         * listens: what was notified before is missed. */
+        listen(channel: string, onnotify: (payload: string) => void, onlisten?: () => void): Promise<Subscription>;
+        /** Sent whether it is awaited or not. */
+        notify(channel: string, payload?: string): Query;
+        commitDistributed(name: string): Promise<Result>;
+        rollbackDistributed(name: string): Promise<Result>;
+        /** The options as they are used, with the address and the environment in them. The password too. */
+        readonly options: any;
+    }
+    interface Reserved extends Queries, Disposal {
+        connect(): Promise<Reserved>;
+        flush(): void;
+        begin: SQL['begin'];
+        transaction: SQL['begin'];
+        beginDistributed: SQL['beginDistributed'];
+        distributed: SQL['beginDistributed'];
+        /** Gives the connection back to the pool. */
+        release(): Promise<void>;
+        /** Closes the connection. */
+        close: SQL['close'];
+        end: SQL['close'];
+    }
+    interface Transaction extends Queries {
+        connect(): Promise<Transaction>;
+        flush(): void;
+        /** A part that can fail by itself: what it did is undone when the callback throws. */
+        savepoint<T>(callback: (tx: Transaction) => T | PromiseLike<T>): Promise<Settled<T>>;
+        savepoint<T>(name: string, callback: (tx: Transaction) => T | PromiseLike<T>): Promise<Settled<T>>;
+        /** Rolls the transaction back. */
+        close: SQL['close'];
+        end: SQL['close'];
+    }
+    interface Subscription extends AsyncDisposal {
+        readonly channel: string;
+        unlisten(): Promise<void>;
+    }
+    /** What begin() resolves with: an array that the callback gives has its queries awaited. */
+    type Settled<T> = T extends Query<infer R> ? R : T extends ResultInfo ? T
+        : T extends readonly any[] ? { -readonly [K in keyof T]: T[K] extends PromiseLike<infer R> ? R : T[K] } : T;
+
+    interface SQLError extends Error {}
+    /** An error of the server, with its fields, or of the client: then `code` is ERR_POSTGRES_ and a name, as
+     * ERR_POSTGRES_CONNECTION_CLOSED, and `errno` is undefined. */
+    interface PostgresError extends SQLError {
+        /** ERR_POSTGRES_SERVER_ERROR, or ERR_POSTGRES_SYNTAX_ERROR, for one of the server. */
+        code: string;
+        /** The SQLSTATE: '23505' for a unique_violation. */
+        errno?: string;
+        detail?: string;
+        hint?: string;
+        severity?: string;
+        position?: string;
+        internalPosition?: string;
+        internalQuery?: string;
+        where?: string;
+        schema?: string;
+        table?: string;
+        column?: string;
+        dataType?: string;
+        constraint?: string;
+        file?: string;
+        line?: string;
+        routine?: string;
+    }
+}
+/** The client of the environment: DATABASE_URL (or POSTGRES_URL, PGURL, ...), else PGHOST, PGPORT, PGUSER, PGPASSWORD and
+ * PGDATABASE. Made when it is first used. */
+export const sql: SQL;
+
 /**
  * Environment variables recognized by uWebSockets.js.
  *
@@ -3097,5 +3377,10 @@ interface OwnBlob {
     text(): Promise<string>;
     stream(): any;
 }
+/* What lib "dom", Node's types or lib "esnext.disposable" declare under these names */
+type GlobalURL = typeof globalThis extends { URL: { prototype: infer S } } ? S : never;
+type GlobalWritableStream = typeof globalThis extends { WritableStream: { prototype: infer S } } ? S : any;
+type AsyncDisposal = { [K in SymbolConstructor extends { readonly asyncDispose: infer S extends symbol } ? S : never]: () => Promise<void> };
+type Disposal = { [K in SymbolConstructor extends { readonly dispose: infer S extends symbol } ? S : never]: () => void };
 
 export = express;

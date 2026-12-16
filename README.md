@@ -15,6 +15,7 @@ We aren't in the NPM registry but you can easily install it with the NPM client:
 * Browse the [documentation](https://unetworking.github.io/uWebSockets.js/generated/functions/App.html) and see the [main repo](https://github.com/uNetworking/uWebSockets). There are tons of [examples](examples) but here's the gist of it all:
 * In this fork the main export is also Express 5: an application gets it by changing `require('express')` to this package. See [docs/express.md](docs/express.md).
 * It also has the S3 client of Bun, for Node.js too. See [docs/s3.md](docs/s3.md).
+* It also has a PostgreSQL client with the API of Bun's: `sql` and `SQL`. See [docs/sql.md](docs/sql.md).
 
 ### :dart: In essence
 
