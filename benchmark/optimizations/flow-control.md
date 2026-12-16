@@ -143,7 +143,7 @@ not close the connection, and `'end'` may come a tick earlier or later. 64 MB in
 client, all after the answer, arrive whole with one read waiting at most.
 
 Under Bun, `Bun.serve` gives nothing more of a body once its response is complete, at any size. So the layer holds the
-end of the response back until the body is there, where the adapter reads the whole body anyway: up to 1 MB with a
+end of the response back until the body is there, where so much can be kept for its reader: up to 1 MB with a
 Content-Length, when the handler touched the stream. The client then gets its answer after its upload, not before it.
 A longer or a chunked body is lost there after an early answer: its stream stays open, without an `'end'` that would
 say that it was all (marked in `known.js`).

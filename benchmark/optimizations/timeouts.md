@@ -136,10 +136,10 @@ inlined otherwise, 52 remain.
 
 ## Not done
 
-- **Bun.** `Bun.serve` has one timeout, `idleTimeout` (at most 255 s), which `src/bun.js` sets to 10 s. There the
-  properties but `timeout` do nothing, and the scenarios are in `known.js`. `src/bun.js` would need a `setTimeouts()` that takes
-  `idle` as the `idleTimeout` of `Bun.serve` and for its calls of `server.timeout(request, seconds)`, 0 where there is no
-  `stall`, and that puts the two fields into the head. Bun answers no 408.
+- **`headersTimeout` on Bun.** The rest is there since the sixth round of [bun-parity.md](bun-parity.md): `keepAliveTimeout`
+  up to 251 s, the 408 of `requestTimeout` to a body that does not come, `timeout`, and no limit for uploads and
+  downloads that pause. But `Bun.serve` gives a connection 8 to 12 s until its first request is there, and nothing sets
+  that. The layer leaves out `Connection: keep-alive` and `Keep-Alive` there, for what they cost on Bun.
 - **`'timeout'` of an idle connection.** Node emits it for a connection that waits for its next request when `timeout` is set,
   and then leaves the connection to the listener. Here the core keeps that time and closes the connection. A time that the
   application sets on the socket of an idle connection (`socket.setTimeout()`) is the layer's own timer and does emit it

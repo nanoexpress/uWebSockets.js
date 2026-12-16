@@ -3,7 +3,7 @@
 What an application sees when the same uWS code runs on Bun (the adapter `src/bun.js` over `Bun.serve`)
 and on Node (the native addon), what the adapter now does about it, and what it cannot do.
 
-Five rounds. The first took the API as it was at `04b10e7f`. The second, on `d7fb6fd7`, took the
+Six rounds. The first took the API as it was at `04b10e7f`. The second, on `d7fb6fd7`, took the
 eight methods that the Express layer now sends nearly every response and reads every request through:
 `respond()`, `writeHead()`, `writeInterim()`, `omitDate()`, `getHeaders()`, `getFullUrl()`,
 `getBody()` and `etag()`. The adapter's side of them was written against the adapter as it was before
@@ -24,7 +24,9 @@ with the addon's patches of that time applied (`merged-all-on-c1aa8cc5.patch`, t
 `merged-sub-on-1ebb4ea.patch`): what the addon gained since and the adapter did not have, `respondWithFile()`,
 `pause()` and `resume()`, the server's lifetime (`us_listen_socket_ref()`, `closeIdleConnections()`) and
 `getJoinedHeaders()`, and two questions about request bodies: what is left of one when its response ends, and
-the bodies of up to 1 MiB that come in one piece.
+the bodies of up to 1 MiB that come in one piece. The sixth ("Sixth round", all of it below the known differences) is on
+`c267d242` with the changes that were pending on it: the timeouts, request bodies as they come, a test that failed now
+and then, and who decides each entry of `known.js`.
 
 Tools: Bun 1.4.5 (`a7733435`), Node 26.15.0 (the suites also on 24.23.0 and 22.23.5), the addon built
 from the tree of each round. Bun's sources for the claims about its router: `src/runtime/server/mod.rs` and
@@ -44,7 +46,8 @@ Requests, decided by Bun before the application runs:
 - Empty lines before a request line get 400; the addon skips them (fourth round).
 - A DEL (0x7f) in a header value is taken; the addon answers 400 (fourth round).
 - An absolute URL (`GET http://host/path`) is routed on its path as on the addon, but `getFullUrl()` is that path and query: Bun puts the Host header's host in place of the target's.
-- A request pipelined behind one whose answer is not sent yet closes the connection without an answer to it or to those behind it; the addon answers them in order.
+- A request pipelined behind one whose answer is not sent yet closes the connection without an answer to it or to those behind it, and an empty line there gets 400; the addon answers them in order. Behind a body of more than 1,460 bytes the answer is never sent in time, as the adapter looks at such a body a turn later (sixth round).
+- A connection has 10 seconds (8 to 12) until its first request is there, whatever `open` and `head` of `setTimeouts()` say, and gets no 408 then; the head of a later request has what is left of `idle`. One that has sent nothing is never closed once its server has stopped (sixth round).
 - HTTP/1.0 is served, but `isAncient()` is always false, the connection closes after every answer (also with `Connection: keep-alive`), a 1.0 request with `Expect: 100-continue` gets `100 Continue`, and a chunked 1.0 body gets 400.
 - A head of more than 198 header lines gets 431; the addon takes 1000. Both answer 431 above 16,384 bytes.
 - `OPTIONS *` gets 400; the addon serves it with `getUrl()` `*`.
@@ -97,13 +100,15 @@ The server:
 - `closeIdleConnections()` closes what the addon closes (connections that have their answer and have not begun another request), but returns the number of requests in flight, each on a connection that is left: Bun counts no connections, so there is no `getConnections()` and no `closeAllConnections()` (fifth round: `idle-probe.js`).
 - `us_listen_socket_unref()` lets the process end although connections are open, as Bun's `unref()` of a server does; on the addon they keep it going until they close (`unref-probe.js`).
 - The `close()` of an app stops its servers with Bun's `stop(true)`, which closes every connection at once: an answer that has ended but is not all sent yet is cut. So the `close()` of the Express layer's server, which closes the app once no request is in flight, cuts such an answer on Bun, where Express on node:http lets it arrive (`tests/express/lifecycle.js`, "close() while a large answer is sent: it arrives whole").
+- `idle` and `stall` of `setTimeouts()` are 251 seconds at most, and `request` holds for a request whose body is read; the 408 has a `Date` and `Content-Length: 0`. On a unix socket none of them does anything, by Bun's source (sixth round).
 
 Not on Bun: `H3App`, `filter`, `addServerName`/`removeServerName`/`missingServerName`/`domain` (one router), `adoptSocket`, app descriptors, and values shared between threads (`setString()` and the like).
 
 Left to Bun on purpose, for their cost (the adapter could change them):
 
 - An untyped string or bytes body that is not a page keeps Bun's `Content-Type`: sending every untyped body without one costs +55 % per request (a direct stream).
-- A request body of up to 1 MiB with a `Content-Length` comes in one `onData()` call once complete, and an upload aborted before its end delivers none of its data. `Bun.serve` hands over both as they come (fifth round, `parts-probe.js`): it is the adapter that reads such a body with `request.arrayBuffer()`, as reading it in parts costs 67 to 86 % more CPU per request for a JSON POST of 200 bytes on the raw API, 53 % through the layer, and 17 to 40 % for 64 kB to 1 MB (Timings). Left for the owner to decide.
+- A request body of up to 1,460 bytes with a `Content-Length`, which fits into a packet, comes in one `onData()` call once complete, and an upload aborted before its end delivers none of its data: `Bun.serve` hands over both as they come, but in parts such a body costs 53 to 86 % more CPU per request (fifth round). Longer ones come as on the addon (the sixth round has what else could be done, and what it costs).
+- The Express layer leaves out `Connection: keep-alive` and `Keep-Alive: timeout=5`, which it sends on Node: 5 % more CPU per request on Bun (sixth round).
 - `respond()` and `writeHead()` do not say `Connection: close` to a client that asked to close: reading its header makes Bun build the request's `Headers` for every answer, +14 to +17 % per `respond()`. The Express layer, which reads them for most answers anyway, says it on Bun where it has.
 
 Kept on purpose for other reasons (the adapter could change them):
@@ -114,6 +119,267 @@ No longer differences (fourth round; each has an engine check): a lone surrogate
 `etag()` of such a string is the same (the addon wrote WTF-8 before); CR, LF and NUL in a header value go as
 spaces on both; what is no status throws the addon's RangeError on both; an empty `write()` begins no body on
 both, so a body given to `end()` after it goes with its length (the adapter started chunks).
+
+## Sixth round
+
+The base is `c267d242` with the changes that were pending on it then (the connection object, the timeouts of the addon,
+tracing), `uWebSockets` at `269eb93` with its own; "before" is that tree on Bun, "now" this delivery on it. Bun 1.4.5
+(`a7733435c`), Node 26. It took a test that failed now and then, and the differences from Express that the adapter
+decides and not `Bun.serve`: the timeouts, request bodies as they come, and what else of `known.js` is its doing.
+
+### The test that failed now and then
+
+`tests/tls.js`, "a client that goes away in the middle of an answer by chunks, with close_notify": `0 aborted` in some
+runs. Three causes, the second of them the adapter's:
+
+1. **The answer was too short to be in the middle of.** The kernel takes 6.3 to 8.4 MB for a client that does not read
+   (what the server may send and what the client may receive), and the answer had 8.39 MB. When the server wrote once
+   more before it read that the client was gone, all of the answer was with the kernel: it was complete, and nothing was
+   aborted. Answers of 4, 5 and 6 MiB ended so in 60 runs of 60, longer ones in none of 60 on an idle core; with three
+   busy processes on it 6.5, 7 and 7.5 MiB did in 5, 6 and 1 of 60.
+2. **The adapter lost an abort.** `tryEnd()` said that the answer was done as soon as Bun had its last part, also while
+   that part waited for the client, and nobody was told of a client that left then. The addon says so when the part is
+   written. Now `tryEnd()` is done when the last part is through, and an application whose `onWritable()` has nothing
+   left to offer gets its end all the same (`_allTried`, `_drained()`).
+3. **The two cases beside it raced a timer.** Their client left 5 ms after its request, and the server answered after
+   20 ms: on a busy core the answer was out first.
+
+The test now waits for what it is about: the answer is 256 MiB, which no kernel takes, and the request that is left
+pending is never answered, and left once the server has it. `tests/engines.js` has the abort that was lost, which fails
+on the adapter as it was.
+
+It was made to fail with busy processes on the same cores (`taskset`):
+
+| | runs | failed |
+| --- | ---: | ---: |
+| all of `bun tls.js` as found, on six cores with two runs and four busy processes each | 204 | 90 |
+| the same, test and adapter as they are now | 204 | 0 |
+| the case alone, on one core with three busy processes: the test and the adapter as found | 1,000 | 13 |
+| the test as found, the adapter as it is now | 1,000 | 7 |
+| the test as it is now, with either adapter | 1,000 each | 0 |
+| the test as found with the addon on Node, beside 0, 3 and 5 busy processes | 1,000 each | 0 |
+
+Of the 90 the reported case failed in 6, its two neighbours in 43 and 61.
+
+### Timeouts
+
+What Bun has is `server.timeout(request, seconds)`: whole seconds up to 255, looked at every 4, for the connection from
+then until its next request; it has no effect once the response has ended. With it the adapter now has `setTimeouts()`,
+`setStall()` and `omitKeepAlive()`, and the layer's `keepAliveTimeout`, `requestTimeout` and `timeout` do on Bun what
+they do on Node:
+
+| | before | now |
+| --- | --- | --- |
+| an idle connection | closed after 10 s | after `keepAliveTimeout`, 251 s at most; 0: never |
+| an upload that pauses for 13 s | cut | goes on |
+| a body that does not come within `requestTimeout` | closed | 408, then closed |
+| 24 MB for a client that stops reading for 16 s | cut at 12 s, after 2,614,080 bytes | all of it; the idle connection closed 12 s later |
+
+`Bun.serve` decides the rest (`api/timeouts` and `api/timeouts-none` in `known.js`): a connection has 10 s (8 to 12)
+until its first request is there, which neither `idleTimeout` nor anything else changes, and the head of a later request
+what is left of the idle time, so `headersTimeout` does nothing and a silent connection gets no 408. Bun adds a `Date`
+and `Content-Length: 0` to the 408 of the adapter. A `keepAliveTimeout` that is set after `listen()` comes after Bun's
+server has started with the 10 s, so the adapter sets the time for each answer; that does not show (`text` through the
+layer 40.52 (38.50–43.14) → 41.22 µs (37.28–45.45), +0.4 % instructions, `post-json` 82.16 (79.78–88.14) → 80.72
+(78.60–85.66), −0.2 %).
+
+`Connection: keep-alive` and `Keep-Alive: timeout=5`, which node:http and the addon send, are there on the raw API
+(`setTimeouts({ keepAlive })`). The layer leaves them out on Bun: whether an answer has to have them makes Bun build the
+`Headers` of every request, +18.7 % CPU (`text`) and +13.6 % (`post-json`) on the raw API, +5.7 % and +4.5 % through the
+layer.
+
+On a unix socket `server.timeout()` does nothing, by Bun's source (not tried, as the machine did not let a test connect to
+one): an answer that takes longer than 8 to 12 s may be cut there, as before. `idleTimeout: 0` for `listen_unix()` would
+end that, and the closing of idle connections with it.
+
+### Request bodies as they come
+
+The adapter read a body with a `Content-Length` of up to 1 MiB whole (`request.arrayBuffer()`), so an aborted upload
+handed over nothing and two pieces came as one. Now:
+
+| a body | is read | |
+| --- | --- | --- |
+| of up to 1,460 bytes, which fit into a packet; `collectBody()` up to 1 MiB | whole, by the handler, as before | nothing comes of one that is aborted; a request behind it in the same packet is answered |
+| of up to 1 MiB | a turn of the loop later: whole if it is here, else as it comes | what came before an abort is handed over; a request behind it in the same packet is not answered |
+| longer, or in chunks | as it comes, as before | |
+
+Reading every body in parts had cost 53 to 86 % more for a small JSON POST (fifth round), for the stream. The second way
+does without one for a body that is here:
+
+- Bun hands over what came with the head after the handler has returned and its microtasks have run, and tells nobody.
+  At the next `setImmediate()` it is there, all of it if the client sent it so.
+- Nothing public tells whether a body is whole, and one that `arrayBuffer()` has taken cannot be read in parts any
+  more. But a copy can be asked: `Bun.peek.status(request.clone().arrayBuffer())` is `fulfilled` for a body that is
+  whole, and gives its bytes; where it is not, `request.body` still has all parts (`_arrive()`).
+- The requests of a turn share one `setImmediate()`, 16 at a time (`arrived()`). Their bodies are then read and
+  answered one after the other in one callback, where each had one of its own. Each is read in the `AsyncLocalStorage`
+  context of its own request.
+
+**Why not for all bodies.** Bun reads on behind a body in the same turn. What a client sends there before it has its answer
+is served if the answer is out by then, which takes a body that was asked for in the handler. Else Bun closes the
+connection at the second request, or answers 400 to a line end:
+
+| answers, of those expected (`express.json()`, `res.json()`): a line end behind the body / two requests in one write | Express | before | now |
+| --- | ---: | ---: | ---: |
+| POST of 200 bytes, answered at once | 1 / 2 | 1 / 2 | 1 / 2 |
+| POST of 3,000 bytes, answered at once | 1 / 2 | 1 / 2 | **0 / 0** |
+| any of them, or a GET, answered a turn or 5 ms later | 1 / 2 | 0 / 0 | 0 / 0 |
+
+`tests/request.js` ("two requests in one packet") asks for that with bodies of 3 and 5 bytes, and it is why small ones are
+read as before: asked for in the handler, a body comes whole from `arrayBuffer()` or in parts from a stream, and no third
+way was found in Bun's source. A body that fits into a packet comes in parts only from a client that sends it so.
+Longer ones lose what is sent behind them (`patterns/pipelining-bodies`, in `known.js`). That concerns clients that do
+not wait for the answer to a POST, which RFC 9112 9.3.2 tells them to, and applications that answer without waiting for
+anything: all others had it before.
+
+**What is left to decide.** With `PACKET = 0` in `src/bun.js` all bodies are read the second way. A JSON POST of 200 bytes
+then takes 44 % less CPU time than before at 100 connections, as one callback answers several: 34.86 µs (34.39–40.15) →
+19.47 (19.24–19.88) on the raw API, 81.06 (78.49–82.36) → 45.49 (44.09–48.45) through the layer, 2 and 7 % more at two
+connections; and `patterns/abort-upload`, `abort-upload-json` and `events-order` agree as far as bodies go. The price is
+the first line of the table above, and that assertion of `tests/request.js`.
+
+CPU time of the server per request (µs; "Cost" below says how it was measured), `onData()` on the raw API and
+`express.json()` in the layer:
+
+| JSON POST | raw API: before | now | layer: before | now |
+| --- | ---: | ---: | ---: | ---: |
+| 200 bytes | 36.07 (35.15–36.63) | 36.81 (35.30–37.18), +2.1 % | 80.90 (78.31–82.90) | 79.96 (78.89–81.54), −1.2 % |
+| 2 kB | 40.91 (40.57–45.54) | 27.51 (25.79–29.22), −32.8 % | 88.34 (87.15–95.99) | 56.85 (54.25–58.52), −35.7 % |
+| 8 kB | 52.67 (49.24–54.90) | 39.51 (38.55–41.20), −25.0 % | 96.48 (94.61–104.66) | 75.42 (71.16–78.81), −21.8 % |
+| 20 kB | 59.38 (58.65–60.01) | 56.67 (55.36–59.87), −4.6 % | 113.99 (112.13–118.92) | 107.91 (104.58–110.74), −5.3 % |
+| 64 kB | 102.12 (100.19–105.16) | 125.57 (124.71–133.55), +23.0 % | 214.45 (211.68–224.09) | 278.42 (253.36–329.13), +29.8 % |
+| 100 kB | 130.65 (128.23–133.69) | 162.23 (154.36–166.08), +24.2 % | 266.96 (249.35–277.16) | 386.93 (383.76–406.78), +44.9 % |
+| 250 kB, 32 connections | 278.54 (266.72–320.70) | 355.97 (334.01–419.13), +27.8 % | — | — |
+| 1 MB, 8 connections | 1,083.73 (1,034.26–1,334.09) | 1,496.57 (1,415.72–1,888.43), +38.1 % | — | — |
+
+Up to 20 kB the one callback for several bodies gains more than the copy and the wait cost. Larger bodies are out of the
+processor's caches when they are read a turn later. `express.json()` takes 100 kB at most, so the layer was not
+measured beyond. At two connections no callback answers several, and what is left is the cost: 2 kB 45.65 (45.35–45.89) →
+51.49 µs (50.66–51.94), 8 kB 48.85 (47.81–51.41) → 55.17 (54.60–57.27), and through the layer 87.85 (87.09–89.37) → 93.85
+(92.54–94.26) and 95.42 (94.03–96.63) → 101.59 (100.66–105.36): 6 µs for a POST of more than a packet.
+
+What else was tried, for a whole body of 200 bytes on the raw API (36 to 39 µs per request as found, in each call):
+
+| | µs | |
+| --- | ---: | --- |
+| a turn later, the stream read with `for await` | 29.9 | |
+| a turn later, the stream read with `readMany()` | 28.1 | |
+| **a turn later, the copy asked** | **21.1** | |
+| a turn later, `arrayBuffer()` without a look | 18.9 | an aborted upload hands over nothing |
+| `Bun.inspect(request)` to tell a whole body | +12 % | four times the instructions |
+| one `setImmediate()` for each request | +28 to 33 % | layer +60 % |
+| at most 4, 8, 16, 32 in one go, against no limit | +12, +4.5, +0.3, +0.1 % | layer +14, +8.7, +1.1, +3.6 % |
+
+And for larger ones, against the base: read as a stream from the handler, 20 kB +58 %, 64 kB +38 % (layer +35 %), 1 MB
++47 %; as a stream a turn later without a look, 20 kB +30 %, 64 kB +40 % (+26 %), 250 kB +69 %, 1 MB +53 %. A look that
+finds only a part is not lost: bodies in two halves 1 ms apart cost less with it on the raw API (64 kB +41 against
++50 %, 1 MB +33 against +55 %) and more in the layer (64 kB +32 against +16 %).
+
+In the layer, the end of a response that waits for the rest of a body (`waitsForBody()`) now has that body come also where
+nobody reads on: before, it came whole in any case (`patterns/early-answer-unread`).
+
+### The Bun entries of `known.js`
+
+Of the 44 entries on the base, each sorted by who decides it. What is said of Bun was checked against a server of
+`Bun.serve` alone (`serve-alone.mjs`, appendix: run it with a later Bun to see which entries can go) and in Bun's
+source where that says more.
+
+| entries | decided by | what became of them |
+| --- | --- | --- |
+| An upload that is aborted hands over none of its body; a body sent in two pieces comes in one `'data'` event | `src/bun.js` | fixed for bodies over 1,460 bytes (`software/tus-upload` is out); the entries now say "of up to 1,460 bytes", see above |
+| `write()` returns false later than with node:http | `src/bun.js` (a mark of 256 kB) | fixed, gone: the mark is 64 kB, as Node's |
+| The timeouts of the server do nothing but `timeout` | `src/bun.js` | fixed but for what Bun decides, which is the entry now: "The head of a request has no time of its own" |
+| CONNECT gets 400 | `src/bun.js`, as the addon | kept: Bun would hand it over, but the raw API does the same on both engines |
+| `Connection: close` asked for is not said where the headers were not read | `src/bun.js` and the layer, for its cost | kept (+14 to 17 % per `respond()`, fourth round) |
+| Pipelined requests | `Bun.serve`: it closes the connection before the adapter is told | reason corrected |
+| What follows a body of more than a packet (new) | `src/bun.js` and `Bun.serve` | see above |
+| One socket object per request; the state of a socket; `getConnections()`; a connection that sent nothing; `closeAllConnections()` over TLS | `Bun.serve`: a server has no event and no count of connections, only `requestIP()` | reasons of the first and fourth corrected: two requests share an address and a port, as may the next connection; once its server has stopped, Bun never closes a connection that sent nothing |
+| `close()` closes a busy connection after its answer | the layer's listener for Bun (`_closeConnections()`) | reason corrected: it was said to be Bun |
+| No `'upgrade'` event (28 scenarios) | `Bun.serve`: `upgrade()` makes WebSockets only, and nothing gives the socket | kept |
+| `writeContinue()`, `writeProcessing()`, `writeEarlyHints()` | `Bun.serve` has no interim answers | kept |
+| HEAD without a length; the length of a body left out; a `Content-Length` that does not match; 204 with a length or a coding | `Bun.serve` writes the framing: one of the two to every HEAD, the length of the body to all else, none to a 204 | kept |
+| A body without `Content-Type`; the reason phrase; fields joined, in a response | `Bun.serve` | kept (a stream sends no type, for +55 %) |
+| A connection the application destroys is reset | `Bun.serve`: an answer ends early only so | kept |
+| The normalized target; `OPTIONS *`; HTTP/1.0; unknown methods; the body of a GET; fields joined, in a request; no `Host`; trailers; a body cut short by a half-close | `Bun.serve`, before the application runs | kept |
+| An upload of more than 1 MB, or in chunks, answered before it has come | `Bun.serve` gives nothing of a body after its response; the layer waits for up to 1 MB | reason corrected: the layer keeps what is not read on |
+| A large file has ended once Bun has it | `Bun.serve` tells nothing of a `Bun.file()` on its way | kept |
+| JavaScriptCore's messages; the type of a Web `Response`; graphql-yoga and h3; serverless-http; `undici.stream()` | Bun, not its server | kept |
+| `addTrailers()`; over TLS the order of `'close'` and of the second `end()`, `maxRequestsPerSocket` | the layer, the same on Node | kept |
+
+### `lifecycle.js` and Express's own tests
+
+`bun tests/express/lifecycle.js` compares with Bun's own node:http, which is the odd one out in many cases. Compared with
+Express on Node, the layer on Bun does the same in 35 of the 58 cases. None of the 23 others is the adapter's:
+
+- **`Bun.serve`** (8): the backlog; a connection that has not asked yet; what the server is; `getConnections()`; `close()`
+  in an `'upgrade'` listener; `unref()` with a connection open and with an upgraded one; `close()` with an upgraded
+  connection of another process.
+- **The layer's listener for Bun and Windows**, `src/express/uws-listener.js` (8): `0:0:0:0:0:0:0:1` is not shortened;
+  `ipv6Only`; what `listen()` throws; `signal`; `listen()` right after `close()`; `reusePort`; the order of `close()`; an
+  idle and a busy connection.
+- **The fields of the engine's error objects** (4): an address that is taken; `listen()` twice on any address, and on a
+  server that listens; `close()` of one that never listened.
+- **The test cannot run on Bun** (3): a file descriptor (`net._createServerHandle()`); the errors of `listen()`; a name
+  with several addresses.
+
+`bun tests/express/run.js` fails the 10 it failed, all Bun's: five get the target with `..` resolved, one sends the body
+of a GET, and four send an empty body in chunks, for which Bun writes `Content-Length: 0`, however it is given (13 ways).
+
+### Cost
+
+`benchmark/express` (its scenarios, server and load generator) with the starts of the servers in turn, as one start is up
+to 10 % slower than the next of the same build: seven starts for each side, 2.5 s of warm-up and 2 times 1.5 s measured
+in each, `benchslot`, 100 connections (for the sizes of a body five starts and 2 times 1 s). CPU time (user and system)
+and instructions per request, the median and the range of the starts.
+
+| | | before, µs | now, µs | instructions |
+| --- | --- | ---: | ---: | ---: |
+| raw API | `text` | 13.42 (12.87–13.88) | 13.79 (13.02–15.34) | +0.6 % |
+|  | `post-json` | 37.19 (35.74–38.49) | 37.59 (36.45–42.08) | +0.3 % |
+|  | `write` | 22.97 (22.33–25.62) | 22.91 (22.41–24.42) | +0.3 % |
+|  | `static` | 58.54 (57.92–60.00) | 58.88 (56.60–62.75) | +0.1 % |
+| layer | `text` | 38.46 (35.80–40.32) | 37.55 (36.53–40.17) | +0.2 % |
+|  | `post-json` | 80.90 (78.31–82.90) | 79.96 (78.89–81.54) | +0.2 % |
+|  | `write` | 43.56 (41.94–46.55) | 43.68 (42.47–45.97) | +0.1 % |
+|  | `static` | 141.99 (136.32–146.81) | 139.66 (137.08–159.11) | −0.9 % |
+
+All of it is within the spread of the starts.
+
+### Checks
+
+| | before | now |
+| --- | --- | --- |
+| `runtests bun` | pass, 10 checks of `flow.js` among them | pass, 52 of `flow.js` |
+| Express's own tests on Bun | 1,251 of 1,261 | the same |
+| the harness on Bun | 198 of 312 as Express, 114 as `known.js` says | 200 of 314, 114 |
+| the same over TLS | 196, 116 | 198, 116 |
+| the same on `node:http` (`--node-http`, without `known.js`) | 255 of 312 | 257 of 314 |
+| `security.js` | 72 passed, 7 known | the same |
+| `tracing.js` | 16 passed, 2 skipped | the same |
+| `node-server.js` | 423 checks, 2 differences | the same |
+| `lifecycle.js` | 17 of 58 failed | the same |
+| `node-headers.js`, `node-prototypes.js`, `uws-app.js`, `socket-io.js`, `engines.js`, the typings | pass | pass |
+| Node 26: `runtests node` | not run | pass |
+| Node 26: the harness, and over TLS | 302 and 296 of 312, by `docs/express.md` | 304 and 298 of 314, the others as `known.js` says |
+
+New in `tests/engines.js`, on both engines: the abort and the end of a last part that waits, the halves of a body of 2,000 and
+of 100,000 bytes as they come and up to an abort, `collectBody()` of a body in halves, and the `AsyncLocalStorage` of 40
+requests. In `tests/flow.js`: the timeouts that Bun lets the adapter set, over TCP and TLS. Scenarios:
+`patterns/early-answer-unread` and `patterns/pipelining-bodies`.
+
+Over TLS five scenarios gave a handshake and a request 20 or 30 ms to arrive, or 31 MB 200 ms, which a busy machine does
+not keep. They wait for the event now: `patterns/abort-upload-json` (4 of 30 runs had failed, with either version),
+`middleware/compression-stream-flush`, `middleware/morgan-aborted`, `patterns/abort-before-response` and
+`patterns/large-files` (with a load of 45 to 66 on 36 threads, 19 of 32 runs had failed with either version; now 0 of 32).
+The client of `patterns/keepalive-unread-body` sent its last request into the middle of its own chunked body, for which
+both sides answer 400 unless one of them is slow; it sends all of the body first now, and both answer 404.
+
+The adapter as found and as it is now, in one process, got the same 25,002 random exchanges (10,001 over TCP, the others
+over TLS): bodies of 0 to 2 MB whole, in up to five pieces, in chunks and cut by an abort, read by `onData()`, `onDataV2()`,
+`collectBody()` or not at all, with pauses, and answers of 0 to 1.5 MB given in nine ways. The answers were the same (the `Date`
+aside, and the chunks joined) and the app got the same bytes: in more pieces in 3,368 of them, with more of the body before an
+abort in 1,083, never with less. In 4,244 the answer was given before the body had come, and the two race each other: 3,953
+clients got it with either.
 
 ## The difference table
 
@@ -855,7 +1121,8 @@ Bun's `readMany()` 60.5 (59.5–62.6). The cost is in making the stream and its 
 which a body that is whole when the handler asks for it pays too: nothing public of Bun tells whether a body is whole
 before it is read, and a body that `arrayBuffer()` has taken can no longer be read in parts. The shortcut stays as it
 was; whether to pay 67 to 86 % for a small JSON POST on the raw API (53 % through the layer, 17 to 40 % for 64 kB to
-1 MB) for parts as they come and what came before an abort is the owner's decision.
+1 MB) for parts as they come and what came before an abort is the owner's decision. (The sixth round found a
+way without that price for bodies of more than a packet.)
 
 ### Fourth round (base `c1aa8cc5`, tree `e64b7205`)
 
@@ -2607,4 +2874,134 @@ if (kind === 'raw') {
   app.post('/echo', express.json({ limit: '2mb' }), (req, res) => res.json({ name: req.body.name }));
   app.listen(Number(port), '127.0.0.1', () => console.log('listening'));
 }
+```
+
+`serve-alone.mjs` (sixth round): what `Bun.serve` does by itself where `known.js` names it. Where a later Bun prints
+something else, an entry may go.
+
+```js
+/* What Bun.serve does by itself, without src/bun.js, where tests/express/compat/known.js names it: bun serve-alone.mjs */
+import net from 'node:net';
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let seen = [];
+const server = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 0, async fetch(request, server) {
+    const path = new URL(request.url).pathname;
+    seen.push(`${request.method} ${request.url.replace(/^http:\/\/[^/]*/, '')}`);
+    switch (path) {
+        case '/body': return new Response(`<${await request.text().catch((e) => { seen.push(`failed: ${e.message}`); return 'failed'; })}>`);
+        case '/fields': return Response.json([...request.headers]);
+        case '/slow': await wait(50); return new Response('slow');
+        case '/head': return new Response(null);
+        case '/head-length': return new Response(null, { headers: { 'Content-Length': '1234' } });
+        case '/head-stream': return new Response(new ReadableStream({ start(c) { c.enqueue('abc'); c.close(); } }));
+        case '/length': return new Response('hello', { headers: { 'Content-Length': '3' } });
+        case '/bytes': return new Response(new Uint8Array([97, 98, 99]));
+        case '/reason': return new Response('', { status: 202, statusText: 'Accepted Thing' });
+        case '/values': { const r = new Response(''); r.headers.append('X', '1'); r.headers.append('X', '2'); return r; }
+        case '/204': return new Response(null, { status: 204, headers: { 'Content-Length': '0' } });
+        case '/204-te': return new Response(null, { status: 204, headers: { 'Transfer-Encoding': 'chunked' } });
+        case '/fails': return new Response(new ReadableStream({ async pull(c) { c.enqueue(new Uint8Array([97, 98, 99])); await wait(10); c.error(new Error('x')); } }));
+        case '/early': { const reader = request.body.getReader(); setTimeout(() => reader.read().then((r) => seen.push(`read after: ${r.value?.length}, done ${r.done}`), (e) => seen.push(`read after: ${e.message}`)), 30); return new Response('early'); }
+        default: return new Response('ok');
+    }
+}, error: (e) => new Response(`error ${e.message}`, { status: 500 }) });
+const ask = (text, { half = false, ms = 200, then } = {}) => new Promise((resolve) => {
+    let data = ''; let end = 'open'; seen = [];
+    const socket = net.connect(server.port, '127.0.0.1', async () => { socket.write(text); if (half) socket.end(); if (then) { await wait(60); socket.write(then); } });
+    socket.on('data', (chunk) => { data += chunk.toString('latin1'); });
+    socket.on('error', (e) => { end = e.code; });
+    socket.on('close', () => { if (end === 'open') end = 'closed'; });
+    setTimeout(() => { resolve(`${data.replace(/Date: [^\r]*/g, 'Date: …').split('\r\n').join(' | ') || '(nothing)'}  [${end}] app saw: ${seen.join('; ') || 'nothing'}`); socket.destroy(); }, ms);
+});
+const get = (path, more = '', method = 'GET', version = '1.1') => `${method} ${path} HTTP/${version}\r\nHost: x\r\n${more}\r\n`;
+const cases = {
+    'no Host': ['GET / HTTP/1.1\r\n\r\n'],
+    'trailers': [get('/body', 'Transfer-Encoding: chunked\r\n', 'POST') + '3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n'],
+    'CONNECT': [get('x:443', '', 'CONNECT')],
+    'half-close in a body': [get('/body', 'Content-Length: 10\r\n', 'POST') + 'abcde', { half: true }],
+    'HEAD, no body': [get('/head', '', 'HEAD')], 'HEAD, length of the app': [get('/head-length', '', 'HEAD')], 'HEAD, a stream': [get('/head-stream', '', 'HEAD')],
+    'GET, length of the app, no body': [get('/head-length')],
+    'Content-Length that does not match': [get('/length')],
+    'no Content-Type, string': [get('/')], 'no Content-Type, bytes': [get('/bytes')],
+    'reason phrase': [get('/reason')], 'a field set twice': [get('/values')],
+    'dot segments, bytes': [get('/a/../b/%2e%2e/c\xff?q')], 'OPTIONS *': [get('*', '', 'OPTIONS')],
+    'HTTP/1.0 keep-alive': [get('/', 'Connection: keep-alive\r\n', 'GET', '1.0')],
+    'fields given twice': [get('/fields', 'B: 1\r\nA: 1\r\nB: 2\r\nCookie: a=1\r\nCookie: b=2\r\n')],
+    'a method it does not know': [get('/', '', 'FOO')], 'body of a GET': [get('/body', 'Content-Length: 3\r\n') + 'abc'],
+    '204 with a length': [get('/204')], '204 with a coding': [get('/204-te')],
+    'Connection: close asked for': [get('/', 'Connection: close\r\n')],
+    'a stream that fails': [get('/fails')],
+    'two requests at once, slow': [get('/slow') + get('/')], 'two requests at once, quick': [get('/') + get('/')],
+    'line end behind a body, answered later': [get('/slow', 'Content-Length: 3\r\n', 'POST') + 'abc\r\n'],
+    'answered before the body came': [get('/early', 'Content-Length: 6\r\n', 'POST') + 'abc', { then: 'def' }],
+};
+for (const [name, [text, options]] of Object.entries(cases)) console.log(`${name}:\n    ${await ask(text, options)}`);
+const names = new Set(); for (let o = server; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const name of Object.getOwnPropertyNames(o)) names.add(name);
+console.log(`what a server has:\n    ${[...names].join(' ')}`);
+const silent = net.connect(server.port, '127.0.0.1'); const started = performance.now(); silent.on('error', () => {});
+const closed = new Promise((resolve) => silent.on('close', () => resolve(performance.now() - started)));
+await wait(100); server.stop(true); const after = await Promise.race([closed, wait(20000)]);
+console.log(`a connection that sent nothing, after stop(true):\n    ${after === undefined ? 'open for 20 s' : `closed after ${Math.round(after)} ms`}`);
+process.exit();
+```
+Output on Bun 1.4.5:
+```
+no Host:
+    HTTP/1.1 400 Bad Request | Connection: close |  |   [closed] app saw: nothing
+trailers:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 5 |  | <abc>HTTP/1.1 400 Bad Request | Connection: close |  |   [closed] app saw: POST /body
+CONNECT:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [open] app saw: CONNECT x:443
+half-close in a body:
+    (nothing)  [closed] app saw: POST /body; failed: The connection was closed.
+HEAD, no body:
+    HTTP/1.1 200 OK | content-length: 0 |  |   [open] app saw: HEAD /head
+HEAD, length of the app:
+    HTTP/1.1 200 OK | content-length: 1234 |  |   [open] app saw: HEAD /head-length
+HEAD, a stream:
+    HTTP/1.1 200 OK | transfer-encoding: chunked |  |   [open] app saw: HEAD /head-stream
+GET, length of the app, no body:
+    HTTP/1.1 200 OK | Date: … | Content-Length: 0 |  |   [open] app saw: GET /head-length
+Content-Length that does not match:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 5 |  | hello  [open] app saw: GET /length
+no Content-Type, string:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [open] app saw: GET /
+no Content-Type, bytes:
+    HTTP/1.1 200 OK | content-type: application/octet-stream | Date: … | Content-Length: 3 |  | abc  [open] app saw: GET /bytes
+reason phrase:
+    HTTP/1.1 202 Accepted | Date: … | Content-Length: 0 |  |   [open] app saw: GET /reason
+a field set twice:
+    HTTP/1.1 200 OK | X: 1, 2 | Date: … | Content-Length: 0 |  |   [open] app saw: GET /values
+dot segments, bytes:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [open] app saw: GET /c%C3%BF?q
+OPTIONS *:
+    HTTP/1.1 400 Bad Request | Connection: close |  |   [closed] app saw: nothing
+HTTP/1.0 keep-alive:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [closed] app saw: GET /
+fields given twice:
+    HTTP/1.1 200 OK | Content-Type: application/json;charset=utf-8 | Date: … | Content-Length: 59 |  | [["a","1"],["b","1, 2"],["cookie","a=1; b=2"],["host","x"]]  [open] app saw: GET /fields
+a method it does not know:
+    (nothing)  [closed] app saw: nothing
+body of a GET:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | <>  [open] app saw: GET /body
+204 with a length:
+    HTTP/1.1 204 No Content | Date: … |  |   [open] app saw: GET /204
+204 with a coding:
+    HTTP/1.1 204 No Content | Date: … |  |   [open] app saw: GET /204-te
+Connection: close asked for:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [closed] app saw: GET /
+a stream that fails:
+    HTTP/1.1 200 OK | Date: … | Transfer-Encoding: chunked |  | 3 | abc |   [ECONNRESET] app saw: GET /fails
+two requests at once, slow:
+    (nothing)  [closed] app saw: GET /slow
+two requests at once, quick:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | okHTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 2 |  | ok  [open] app saw: GET /; GET /
+line end behind a body, answered later:
+    HTTP/1.1 400 Bad Request | Connection: close |  |   [closed] app saw: POST /slow
+answered before the body came:
+    HTTP/1.1 200 OK | content-type: text/plain;charset=utf-8 | Date: … | Content-Length: 5 |  | early  [open] app saw: POST /early; read after: The connection was closed.
+what a server has:
+    address closeIdleConnections development fetch hostname id pendingRequests pendingWebSockets port protocol publish ref reload requestIP stop subscriberCount timeout unref upgrade url
+a connection that sent nothing, after stop(true):
+    open for 20 s
 ```
