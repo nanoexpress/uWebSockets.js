@@ -44,6 +44,8 @@ const tagOf = (body) => `W/"${Buffer.byteLength(body).toString(16)}-${createHash
 const USER = { type: 'object', properties: { name: { type: 'string' }, age: { type: 'integer', minimum: 0 } }, required: ['name'] };
 
 /* name, request, and the application that answers it (express, app, the folder of files) */
+const multipartForm = { 'Content-Type': 'multipart/form-data; boundary=----uWS7MA4YWxkTrZu0gW' };
+const multipartBody = ['name', 'note'].map((name) => `------uWS7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name="${name}"\r\n\r\nAda\r\n`).join('') + '------uWS7MA4YWxkTrZu0gW--\r\n';
 const CASES = [
     ['res.send() of text', { path: '/' }, (e, app) => app.get('/', (req, res) => res.type('text').send('Hello, world'))],
     ['res.json()', { path: '/' }, (e, app) => app.get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
@@ -208,6 +210,14 @@ const CASES = [
     ['chunks after the handler returned', { path: '/' }, (e, app) => app.get('/', (req, res) => setImmediate(() => { res.write('one, '); res.write(Buffer.from('two, ')); res.end('three'); }))],
     ['pino-http', { path: '/' }, (e, app) => app.use(require('pino-http')({}, { write() {} })).get('/', json(() => ({ id: 1, name: 'Ada' })))],
     ["a listener of 'timeout' on the request", { path: '/' }, (e, app) => app.use((req, res, next) => { req.on('timeout', () => {}); next(); }).get('/', json(() => ({ id: 1, name: 'Ada' })))],
+    ['express.json() behind a middleware that calls next() from setImmediate()', { method: 'POST', path: '/', headers: { 'Content-Type': 'application/json' }, body: '{"name":"Ada","age":36}' },
+        (e, app) => app.use((req, res, next) => setImmediate(next), e.json()).post('/', json((req) => ({ name: req.body.name })))],
+    ['express.urlencoded() behind a middleware that calls next() from fs.stat()', { method: 'POST', path: '/', headers: form, body: 'name=Ada' },
+        (e, app) => app.use((req, res, next) => require('fs').stat(__filename, () => next()), e.urlencoded({ extended: false })).post('/', json((req) => req.body))],
+    ['express.multipart(), a form of two fields', { method: 'POST', path: '/', headers: multipartForm, body: multipartBody },
+        (e, app) => app.use(e.multipart().none()).post('/', json((req) => req.body))],
+    ['express.multipart() behind a middleware that calls next() from setImmediate()', { method: 'POST', path: '/', headers: multipartForm, body: multipartBody },
+        (e, app) => app.use((req, res, next) => setImmediate(next), e.multipart().none()).post('/', json((req) => req.body))],
 ];
 
 /* the requests, for garbage.js */

@@ -947,6 +947,8 @@ IncomingMessage.prototype._awaited = null;
 /* A listener of 'timeout' (connect-timeout's, req.setTimeout()) is no reader: the state of the Readable, which its on()
  * asks for whatever the event, is not made for it */
 IncomingMessage.prototype.on = function on(name, listener) {
+    /* (a parked body: the stream is made first, with the listeners of a Readable in their places, as it would have been) */
+    if (this._streaming === false && hasParked(this)) startReadable(this);
     const { on: add } = name === 'timeout' && !this._streaming ? Stream.prototype : Object.getPrototypeOf(IncomingMessage.prototype);
     return add.call(this, name, listener);
 };
@@ -954,6 +956,12 @@ IncomingMessage.prototype.addListener = IncomingMessage.prototype.on;
 
 /* what gets the body instead of the stream, see _feed() */
 IncomingMessage.prototype._parser = null;
+/* the parts of a body that nobody had asked for when the handler returned, while there is no stream; the body once it is
+ * whole, see park() */
+IncomingMessage.prototype._parkedParts = null;
+IncomingMessage.prototype._parkedLength = 0;
+IncomingMessage.prototype._parkedBody = null;
+IncomingMessage.prototype._parkedTaken = false;
 
 function startReadable(req) {
     req._streaming = true;
@@ -966,6 +974,7 @@ function startReadable(req) {
     Readable.call(req);
     /* the client left before anyone looked */
     if (req.aborted) req._readableState.destroyed = true;
+    if (req._parkedParts !== null || req._parkedBody !== null) unpark(req);
     if (req._taken !== NOT_TAKEN) {
         endTaken(req);
     } else if (req._response._finished) {
@@ -1015,8 +1024,8 @@ function endTaken(req) {
     if (req._consuming) resume.call(req);
     else req.resume();
     state.dataEmitted = true;
-    /* the body came by onData, so the stream was read once before it ended */
-    state.sync = false;
+    /* the body came by onData, so the stream was read once before it ended; a parked one was there before */
+    if (!req._parkedTaken) state.sync = false;
     state.ended = true;
     state.endEmitted = true;
     if (req._taken !== TAKEN) {
@@ -1049,6 +1058,7 @@ const takenEvents = readableEvents.join() === 'close,error,data,end,readable'
 IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) {
     const uwsReq = this._uwsReq;
     const res = this._response;
+    if (this._parkedBody !== null) return takeParked(this, length, deliver, a, b);
     /* (an empty one ends as a stream does, without onData) */
     if (length === 0 || uwsReq === null || res._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
     let body;
@@ -1108,8 +1118,16 @@ function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose)
  * changed, where that is not known to come to the same */
 IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, deliver, onData, onEnd, onAborted, onClose) {
     if (length === 0 || this._response._uwsDone || this._streaming || this.complete || this._events !== undefined || !isPlain(this)) return false;
+    /* (one that is whole, and of another length: the stream tells) */
+    if (this._parkedBody !== null) return false;
     const awaited = new Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose);
     this._awaited = awaited;
+    /* what came while it was parked, see park() */
+    const parts = this._parkedParts;
+    if (parts !== null) {
+        this._parkedParts = null;
+        for (const part of parts) addPart(this, part);
+    }
     this._streaming = UNMADE;
     this._events = awaited.events;
     this._eventsCount = 5;
@@ -1139,7 +1157,7 @@ function isAlone(req) {
 /* The other methods that change the listeners look at the state, which makes the stream */
 for (const name of ['prependListener', 'removeAllListeners']) {
     IncomingMessage.prototype[name] = function (...args) {
-        if (this._streaming === UNMADE) startReadable(this);
+        if (this._streaming === UNMADE || (this._streaming === false && hasParked(this))) startReadable(this);
         return Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
     };
 }
@@ -1237,7 +1255,7 @@ function closeAwaited(req) {
  * lib/multipart-reader.js), past the stream, which ends when that has it all. Not from a call of onBody. Returns false, and
  * nothing changed, when all of it has come, or somebody reads the stream beside the one pipe() of the parser's */
 IncomingMessage.prototype._feed = function _feed(parser) {
-    if (this._bodyFlow === null || this.complete || this.destroyed || this.readableLength !== 0) return false;
+    if (this._bodyFlow === null || this.complete || this.destroyed || this._parkedParts !== null || this.readableLength !== 0) return false;
     if (this.listenerCount('data') !== 1 || this.listenerCount('readable') !== 0) return false;
     readOn(this);
     this._parser = parser;
@@ -1326,10 +1344,149 @@ function receive(req, uwsReq) {
             awaited.onPart = onPart;
             return;
         }
+    } else if (awaited === null && !isBun && req._response._timeout === null && park(req, uwsReq, onPart)) {
+        return;
     }
     req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData(onPart);
     /* (Bun reads no further once the response is out) */
     if (isBun) req._bodyFlow._lost = () => cutOff(req);
+}
+
+/* The most of a body that nobody has asked for that is kept without a stream: what a stream would hold before it pauses */
+const MAX_PARKED_BODY = Stream.getDefaultHighWaterMark?.(false) ?? 16 * 1024;
+
+/* A body that nobody asked for while the handler ran is kept, without a stream, up to this much: a middleware that calls next()
+ * in a later turn (express-session, a database) puts body-parser before a body that came, or comes, all the same. Who asks
+ * for the stream gets it as it would be by then, see unpark(); _takeBody() takes it whole and _awaitBody() what is to come.
+ * Returns false, with nothing changed, where that is not known to come to the same */
+function park(req, uwsReq, onPart) {
+    if (req._streaming !== false || req._events !== undefined || req._taken !== NOT_TAKEN || !isPlain(req)) return false;
+    req._parkedParts = [];
+    req._bodyFlow = uwsReq.onData((chunk, isLast, trailers) => parkedPart(req, onPart, chunk, isLast, trailers));
+    return true;
+}
+
+/* Whether the body has parts that a stream made now would have had already */
+const hasParked = (req) => (req._parkedParts !== null && req._parkedParts.length !== 0) || req._parkedBody !== null;
+
+/* A part of a parked body from uWS: kept, unless there is a reader now, see onBody() */
+function parkedPart(req, onPart, chunk, isLast, trailers) {
+    const parts = req._parkedParts;
+    if (parts === null) {
+        onPart(chunk, isLast, trailers);
+        return;
+    }
+    givenPart = chunk;
+    if (req._response._timeout !== null) req._response._timeout.refresh();
+    /* (a tool that put its own methods on the request since sees the parts come, as it would have) */
+    if (trailers !== undefined || !isPlain(req) || req._parkedLength + chunk.byteLength > MAX_PARKED_BODY || req._response._ended || req._response._uwsDone) {
+        /* as if there had been no parking: a stream if parts came, else none yet */
+        if (parts.length !== 0) startReadable(req);
+        else req._parkedParts = null;
+        onPart(chunk, isLast, trailers);
+        return;
+    }
+    if (chunk.byteLength !== 0) {
+        parts.push(Buffer.from(new Uint8Array(chunk)));
+        req._parkedLength += chunk.byteLength;
+    }
+    if (isLast) {
+        req._parkedParts = null;
+        if (parts.length !== 0) req._parkedBody = parts.length === 1 ? parts[0] : Buffer.concat(parts, req._parkedLength);
+        req.complete = true;
+        readOn(req);
+        if (req._response._heldEnd) endHeld(req._response);
+    }
+}
+
+/* The stream of a request whose body was parked, made just now: with what came of it, as it came, and the rest by onBody */
+function unpark(req) {
+    const parts = req._parkedParts;
+    const body = req._parkedBody;
+    req._parkedParts = null;
+    req._parkedBody = null;
+    if (body !== null) {
+        /* (as Node drops what nobody read once the response is out, see startReadable()) */
+        if (req._response._finished || req.aborted) return;
+        outside.runInAsyncScope(pushParked, undefined, req, body, true);
+        return;
+    }
+    if (parts !== null && parts.length !== 0 && !req.aborted) outside.runInAsyncScope(pushParts, undefined, req, parts);
+}
+
+/* The parts as they came, each pushed when it did, and what the stream did in the tick after that (maybeReadMore() of Node) */
+function pushParts(req, parts) {
+    for (const part of parts) pushParked(req, part, false);
+    const state = req._readableState;
+    while (!state.reading && !state.ended && (state.length < state.highWaterMark || (state.flowing && state.length === 0))) {
+        const length = state.length;
+        read.call(req, 0);
+        if (length === state.length) break;
+    }
+    state.readingMore = false;
+}
+
+const pushOwn = (req, part) => push.call(req, part);
+
+/* Whether the end of a stream that nobody observes has a tick for its "readable" (before Node 26) */
+const EOF_TICK = (() => {
+    const stream = new Readable({ read: noop });
+    stream.push(null);
+    return stream._readableState.emittedReadable;
+})();
+
+/* where uWS calls in, which is where the parts came: in no AsyncLocalStorage of a request */
+const outside = new AsyncResource('uWS.HttpRequest');
+
+/* A part pushed as onBody() pushed it when it came, before whoever looks now could have put another push() there */
+function pushParked(req, part, isLast) {
+    const isFirst = req._received === 0;
+    req._received += part.length;
+    req._bodyStarted = true;
+    const takesMore = isFirst ? inScope(req, pushOwn, req, part) : push.call(req, part);
+    if (isLast) {
+        if (!EOF_TICK) {
+            push.call(req, null);
+            return;
+        }
+        /* its end, and at once what the tick after it did when it came: "readable" to nobody, see onEofChunk() of Node */
+        const state = req._readableState;
+        state.sync = false;
+        push.call(req, null);
+        state.sync = true;
+        return;
+    }
+    if (!takesMore && !req.complete && !req._paused && !req._response._heldEnd) {
+        req._paused = true;
+        req._bodyFlow.pause();
+    }
+}
+
+/* _takeBody() of a body that was parked, and came whole */
+function takeParked(req, length, deliver, a, b) {
+    const body = req._parkedBody;
+    if (req._streaming || req._events !== undefined || req._response._uwsDone || body.length !== length || !isPlain(req)) return false;
+    req._parkedBody = null;
+    req._parkedTaken = true;
+    req._received = length;
+    req._taken = TAKEN;
+    req._bodyStarted = true;
+    req._events = takenEvents();
+    if (kShapeMode !== undefined) req[kShapeMode] = true;
+    process.nextTick(deliverParked, req, body, deliver, a, b);
+    return true;
+}
+
+/* "end" of a parked body taken whole: its "close" comes later, as that of a stream read to its end, see endAwaited() */
+function deliverParked(req, body, deliver, a, b) {
+    deliver(body, a, b);
+    if (req._streaming) {
+        req._taken = TAKEN_DONE;
+        inScope(req, () => req.destroy());
+    } else {
+        req._taken = finishesFirst(req._response) ? TAKEN_DESTROYED : TAKEN_CLOSING;
+        process.nextTick(closeAwaited, req);
+    }
 }
 
 /* All of a body that uWS collected, a small one into the pool as in _takeBody(). It is shorter than length where the
@@ -2710,7 +2867,7 @@ let deferred = null;
 function finished(res) {
     settle(res);
     /* nobody is told of a client that leaves after the response: who waits for the body reads it as a stream then */
-    if (res.req !== undefined && res.req._awaited !== null) startReadable(res.req);
+    if (res.req !== undefined && (res.req._awaited !== null || (res.req._streaming === false && hasParked(res.req)))) startReadable(res.req);
     if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
     const events = res._events;
     if (events === undefined) {
@@ -2750,9 +2907,9 @@ function emitClose(res) {
 }
 
 /* The rest of the body is read and dropped, and the request ends. One that was never read has nothing
- * to drop and no one to tell, one whose body was taken was read */
+ * to drop and no one to tell, one whose body was taken was read; but for one that had come before, see park() */
 function dump(req) {
-    if (req !== undefined && req._streaming && req._taken === NOT_TAKEN && !isRead(req)) req._dump();
+    if (req !== undefined && req._streaming && (req._taken === NOT_TAKEN ? !isRead(req) : req._parkedTaken && !req._consuming)) req._dump();
 }
 
 /* Whether someone reads the stream of the request, or is about to, as Node's server decides it */
