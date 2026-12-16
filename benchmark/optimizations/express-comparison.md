@@ -4,30 +4,33 @@ Area: `benchmark/express`. What one application costs on this package, on Expres
 ultimate-express 2.2.4 and on hyper-express 7.0.2, with the same answers by hand on uWS as the floor; and one scenario
 of the benchmark that measured V8 and not the subjects (`benchmark/express/data.js`).
 
-Engine: Node 26.15 on Linux x64 (Xeon E5-2696 v3), the addon a gcc 14.2 release build of the tree that has the
-'upgrade' event, the third round of the Bun adapter and the body after the response. One run of `run.js`: 100
-connections, every subject of a scenario in one process after the other, 5 rounds of 1 s warm-up and 3 s measured, the
-server on one core. Nothing of the package changed for this; the data of one scenario did.
+Engine: Node 26.15 on Linux x64 (Xeon E5-2696 v3), the addon a gcc 14.2 release build of the tree that has the timeouts
+of node:http, tracing, one socket for a connection and small files read from memory ([timeouts.md](timeouts.md),
+[express-tracing.md](express-tracing.md), [express-connection.md](express-connection.md),
+[express-files-in-memory.md](express-files-in-memory.md)). One run of `run.js`: 100 connections, every subject of a
+scenario in one process after the other, 5 rounds of 1 s warm-up and 3 s measured, the server on one core. The section
+on 100 kB of JSON has the run of the tree before those four (`c267d242`), for which the data of that scenario changed.
 
 ## In short
 
 | | this package | Express | ultimate-express | hyper-express ¹ |
 | --- | ---: | ---: | ---: | ---: |
-| responses per second, a text | 42,812 | 12,099 | 24,554 | 28,594 |
-| a route with two parameters | 39,824 | 11,650 | 18,637 | 31,018 |
-| five middlewares | 42,389 | 12,830 | 18,984 | 29,985 |
-| a JSON POST | 21,185 | 8,827 | 12,354 | 19,389 |
-| a file of 1 kB | 11,414 | 3,940 | 5,867 | 10,892 |
-| a file of 1 MB | 3,829 | 464 | 666 | 1,513 |
-| 100 kB of JSON | 2,680 | 2,208 | 2,379 | 4,113 |
+| responses per second, a text | 41,907 | 11,944 | 20,440 | 27,345 |
+| a route with two parameters | 43,121 | 12,625 | 20,548 | 32,670 |
+| five middlewares | 44,367 | 11,594 | 19,077 | 29,573 |
+| a JSON POST | 21,637 | 9,149 | 11,963 | 18,925 |
+| a file of 1 kB | 14,298 | 4,042 | 5,766 | 10,897 |
+| a file of 1 MB | 4,429 | 477 | 667 | 1,504 |
+| 100 kB of JSON | 2,680 | 2,197 | 2,244 | 4,181 |
 
 ¹ By its own API, which is not Express's: see "Reading it".
 
-Against Express 2.0 to 4.1 times the responses, and 7.6 to 8.5 times for files the kernel sends; against
-ultimate-express 1.4 to 2.2 times, and 5.2 to 7.1 times for those files. 100 kB of JSON is the closest: 1.21 and 1.13
-times. That scenario had been telling something else for as long as it exists: in two of the five subjects, this
-package one of them, `JSON.stringify` ran on V8's slow path, for a reason that has nothing to do with either. Its
-numbers in the earlier write-ups have about 150 µs per request in them that no subject caused.
+Against Express 2.3 to 3.8 times the responses, and 8.6 to 9.3 times for files the kernel sends; against
+ultimate-express 1.4 to 2.6 times, and 5.9 to 7.6 times for those files. 100 kB of JSON is the closest: 1.22 and 1.19
+times, as a third of that response is the SHA-1 of Express's `ETag` (see "With the ETag switched off"). That scenario
+had been telling something else for as long as it exists: in two of the five subjects, this package one of them,
+`JSON.stringify` ran on V8's slow path, for a reason that has nothing to do with either. Its numbers in the earlier
+write-ups have about 150 µs per request in them that no subject caused.
 
 ## The run
 
@@ -36,46 +39,87 @@ tables of `run.js` have the ranges, the instructions and what else it counts). `
 
 | scenario | uws | this package | Express | ultimate-express | hyper-express |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| text | 101,756 / 9.83 | 42,812 / 22.97 | 12,099 / 82.64 | 24,554 / 40.62 | 28,594 / 34.85 |
-| json | 90,217 / 11.04 | 39,892 / 25.02 | 11,588 / 85.24 | 21,782 / 45.45 | 29,794 / 33.56 |
-| params | 82,260 / 12.01 | 39,824 / 25.19 | 11,650 / 85.34 | 18,637 / 53.65 | 31,018 / 32.35 |
-| query | 82,968 / 11.87 | 34,810 / 28.72 | 11,404 / 87.39 | 18,098 / 55.25 | 28,217 / 35.32 |
-| headers | 74,733 / 13.38 | 32,594 / 30.60 | 10,638 / 93.68 | 16,570 / 59.94 | 25,389 / 39.25 |
-| middleware | 103,624 / 9.58 | 42,389 / 23.35 | 12,830 / 77.67 | 18,984 / 52.60 | 29,985 / 33.35 |
-| router | 94,977 / 10.46 | 37,572 / 26.61 | 10,688 / 93.55 | 19,627 / 50.69 | 29,875 / 33.58 |
-| cookies | 84,128 / 11.89 | 34,996 / 28.57 | 11,310 / 88.41 | 16,813 / 59.47 | 22,218 / 45.00 |
-| post-json | 43,779 / 22.84 | 21,185 / 46.76 | 8,827 / 112.89 | 12,354 / 80.93 | 19,389 / 51.40 |
-| static (1 kB) | 15,864 / 63.03 | 11,414 / 87.31 | 3,940 / 252.92 | 5,867 / 170.44 | 10,892 / 91.49 |
-| static-304 | 24,658 / 40.54 | 15,593 / 63.70 | 7,730 / 129.36 | 10,896 / 91.77 | 14,808 / 67.52 |
-| static-64k | 10,710 / 93.05 | 7,051 / 142.26 | 2,687 / 372.16 | 3,463 / 287.75 | 8,492 / 117.75 |
-| static-1m | 4,633 / 215.1 | 3,829 / 261.2 | 464 / 2,162 | 666 / 1,502 | 1,513 / 661.1 |
-| static-32m | 214 / 4,665 | 205 / 4,870 | 24 / 41,667 | 29 / 34,091 | 43 / 23,178 |
-| static-range (1 MB) | 4,382 / 227.8 | 3,568 / 279.4 | 471 / 2,129 | 681 / 1,463 | 1,456 / 686.5 |
-| sendfile (1 kB) | 16,041 / 62.47 | 11,089 / 90.17 | 4,043 / 247.30 | 6,395 / 156.89 | 11,426 / 87.51 |
-| buffer (8 kB) | 76,125 / 13.05 | 28,945 / 34.55 | 11,343 / 88.15 | 13,357 / 74.11 | 27,779 / 35.99 |
-| conditional | 54,182 / 18.38 | 32,114 / 31.14 | 12,385 / 80.73 | 20,698 / 48.10 | 21,761 / 45.95 |
-| not-found | 81,866 / 12.23 | 40,838 / 23.93 | 15,560 / 64.26 | 27,494 / 36.49 | 27,507 / 36.35 |
-| write | 95,569 / 10.36 | 60,697 / 16.42 | 14,801 / 67.04 | 30,226 / 33.01 | 18,683 / 53.44 |
-| json-100k ² | 4,466 / 223.9 | 2,680 / 373.1 | 2,208 / 452.9 | 2,379 / 418.9 | 4,113 / 243.2 |
+| text | 97,926 / 10.19 | 41,907 / 23.86 | 11,944 / 83.44 | 20,440 / 48.76 | 27,345 / 36.45 |
+| json | 85,072 / 11.64 | 42,822 / 23.35 | 11,356 / 88.05 | 21,207 / 46.99 | 28,813 / 34.81 |
+| params | 88,977 / 11.17 | 43,121 / 23.11 | 12,625 / 79.20 | 20,548 / 48.34 | 32,670 / 30.61 |
+| query | 92,579 / 10.84 | 35,580 / 27.70 | 11,928 / 83.55 | 19,091 / 52.03 | 30,018 / 33.26 |
+| headers | 71,158 / 14.09 | 33,863 / 29.53 | 10,889 / 92.13 | 17,519 / 57.07 | 25,704 / 38.90 |
+| middleware | 96,171 / 10.32 | 44,367 / 22.37 | 11,594 / 85.96 | 19,077 / 52.24 | 29,573 / 33.85 |
+| router | 89,568 / 11.13 | 35,302 / 28.33 | 9,945 / 100.54 | 18,221 / 54.69 | 32,253 / 30.90 |
+| cookies | 75,258 / 13.24 | 29,461 / 33.85 | 11,176 / 89.47 | 15,746 / 63.08 | 21,544 / 46.41 |
+| post-json | 41,555 / 23.99 | 21,637 / 46.21 | 9,149 / 109.29 | 11,963 / 83.81 | 18,925 / 52.84 |
+| static (1 kB) | 15,969 / 62.61 | 14,298 / 69.48 | 4,042 / 248.2 | 5,766 / 172.06 | 10,897 / 91.76 |
+| static-304 | 25,582 / 38.96 | 26,739 / 37.39 | 7,750 / 129.02 | 10,444 / 95.42 | 14,766 / 67.66 |
+| static-64k | 10,745 / 92.43 | 8,471 / 118.03 | 2,817 / 354.9 | 3,436 / 290.0 | 8,568 / 116.70 |
+| static-1m | 4,596 / 217.3 | 4,429 / 225.6 | 477 / 2,096 | 667 / 1,498 | 1,504 / 664.9 |
+| static-32m | 213 / 4,656 | 206 / 4,823 | 24 / 41,667 | 27 / 37,500 | 42 / 23,651 |
+| static-range (1 MB) | 4,498 / 221.5 | 4,233 / 236.2 | 481 / 2,072 | 719 / 1,390 | 1,535 / 649.1 |
+| sendfile (1 kB) | 15,806 / 63.18 | 12,773 / 77.56 | 4,104 / 243.6 | 6,431 / 154.97 | 11,113 / 89.98 |
+| buffer (8 kB) | 78,801 / 12.64 | 26,873 / 36.83 | 11,530 / 86.65 | 13,377 / 74.75 | 26,451 / 37.80 |
+| conditional | 58,048 / 17.00 | 32,203 / 31.05 | 12,465 / 79.95 | 19,016 / 52.41 | 21,233 / 47.09 |
+| not-found | 71,047 / 13.98 | 38,993 / 25.64 | 15,233 / 65.64 | 27,864 / 35.88 | 27,527 / 36.32 |
+| write | 92,123 / 10.87 | 53,263 / 18.77 | 15,439 / 64.64 | 24,175 / 41.36 | 17,897 / 55.85 |
+| json-100k ² | 4,499 / 222.5 | 2,680 / 369.6 | 2,197 / 455.2 | 2,244 / 444.1 | 4,181 / 239.2 |
 
 ² With the strings of its object as a parser makes them, see below. All the others are as they were.
 
 ## Reading it
 
 - **Express and ultimate-express** run the same `app.js`, and answer the same bytes but for what `scenarios.js` lists.
-  The package takes 2.0 to 4.1 times the requests of Express where the work is the framework's, and 1.4 to 2.2 times
-  those of ultimate-express, which stands on the same uWS. With a file of 1 MB or more it is 7.6 to 8.5 and 5.2 to 7.1
+  The package takes 2.3 to 3.8 times the requests of Express where the work is the framework's, and 1.4 to 2.6 times
+  those of ultimate-express, which stands on the same uWS. With a file of 1 MB or more it is 8.6 to 9.3 and 5.9 to 7.6
   times, as the kernel sends the file ([express-sendfile.md](express-sendfile.md)).
 - **hyper-express** has an API of its own, so its subject (`hyper.js`) is each scenario written by hand on it, like the
   floor. It does less than Express does, and where that is most of a request it is level with the layer or ahead: it
   hashes no body for an `ETag` (`buffer`: the layer takes 16 times the instructions of the floor for 8 kB, nearly all
   of them the SHA-1; `json-100k`: 1.2 million of the layer's 2.4 million), and it reads a file with `statSync()` and
-  `readFileSync()` on the event loop, where the layer makes one trip to the thread pool for both, as Express makes
-  several (`static`, `sendfile`, `static-304`: level; `static-64k`: 0.83 times, and
-  [express-sendfile.md](express-sendfile.md) has why a file of that size is not left to the kernel). Where routing,
-  parameters, middleware and headers are the work, the layer answers 1.2 to 1.6 times its requests.
-- **The floor.** A text costs the layer 13.1 µs more than the same answer by hand (8.9 in user space, 4.2 in the
-  kernel), 3.15 times the instructions: 21,900 against 6,957. For a JSON POST it is 23.9 µs and 2.1 times.
+  `readFileSync()` on the event loop, where the layer asks the kernel for what it has in memory and goes to the thread
+  pool for the rest ([express-files-in-memory.md](express-files-in-memory.md); on the tmpfs of this machine that is
+  the bytes of every file): `static` 1.31 times its requests, `sendfile` 1.15, `static-304` 1.81, `static-64k` level
+  (0.99; [express-sendfile.md](express-sendfile.md) has why a file of that size is not left to the kernel). Where
+  routing, parameters, middleware and headers are the work, the layer answers 1.1 to 1.5 times its requests, and 3.0
+  times for a response written in parts.
+- **The floor.** A text costs the layer 13.7 µs more than the same answer by hand (9.0 in user space, 4.7 in the
+  kernel), 3.15 times the instructions: 22,208 against 7,050. For a JSON POST it is 22.2 µs and 2.1 times.
+- **Against the run before** (`c267d242`, in the history of this file). The four pieces since cost a text 1.4 % more
+  instructions (21,900 then), of which the floor has its part (6,957 then): the two header fields of
+  [timeouts.md](timeouts.md), the channels of [express-tracing.md](express-tracing.md), the bytes counted for
+  [express-connection.md](express-connection.md). Requests per second moved by less than two runs differ, but for the
+  files, which gained (a file of 1 kB 11,414 then, a 304 for it 15,593, 64 kB 7,051, 1 MB 3,829). `write` reads 53,263
+  where it read 60,697, and that is of the run, not of the tree: with the two builds taking turns on the same two cores
+  (four turns of three rounds each), the build before answers 64,424 times a second (54,372 to 70,636) and this one
+  67,890 (64,689 to 72,225). About one start of the server in six, of either build and of the three between them,
+  answers this scenario some 10 % slower for as long as it runs (17 to 18 µs of CPU for a request instead of 15); the
+  table has such a start for this package. What the four pieces add to `write` is what they add to a text: 1.7 % of
+  instructions (17,860 then, 18,170 now: 140 with the timeouts, 100 with tracing, 70 with the socket).
+
+## With the ETag switched off
+
+Express puts a weak `ETag` on everything `res.send()` sends, a SHA-1 of the body, and so does the layer. An application
+that does not want it says so as with Express: `app.disable('etag')` (or `app.set('etag', false)`) for `res.send()` and
+`res.json()`, `express.static(root, { etag: false })` and `res.sendFile(path, { etag: false })` for files;
+`app.set('etag', 'strong')` and a function of its own work as well. The four scenarios whose answers carry that tag,
+measured again with `BENCH_NO_ETAG=1`, which makes `app.js` call `app.disable('etag')` (the floor and hyper-express
+compute none in them anyway); responses per second / CPU µs per response:
+
+| scenario | uws | this package | Express | ultimate-express | hyper-express |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| text | 94,541 / 10.58 | 47,921 / 20.82 | 16,000 / 62.49 | 32,482 / 30.78 | 27,853 / 35.90 |
+| json | 87,179 / 11.43 | 41,337 / 24.11 | 15,173 / 65.68 | 27,753 / 36.03 | 32,119 / 31.13 |
+| buffer (8 kB) | 74,153 / 13.44 | 41,096 / 24.25 | 15,395 / 64.88 | 22,308 / 44.82 | 25,279 / 39.55 |
+| json-100k | 4,511 / 221.5 | 4,140 / 240.7 | 3,019 / 331.2 | 4,096 / 242.5 | 4,137 / 238.5 |
+
+Without the tag the 8 kB buffer is answered 41,096 times a second instead of 26,873, and 100 kB of JSON 4,140 times
+instead of 2,680: as often as by ultimate-express and hyper-express (4,127–4,223 here, 4,020–4,168 and 4,056–4,203
+there), with the instructions of the answer by hand (1,194,383 against 1,202,404 per request). The 19 µs that remain
+between the layer and the floor there come without more instructions, and were not looked into.
+
+What that response costs with the tag, on this processor, which has AVX2 and no instructions for SHA-1:
+`JSON.stringify` of the 483 records 158 µs, the SHA-1 of the 100 kB 129 µs (`SHA1()` of BoringSSL, which takes the
+instructions for it where a processor has them), the rest the copy and the sending. Nothing here is for a parser:
+simdjson reads JSON that comes in, in `express.json.validate()`, `compile()` and `get()` ([json.md](json.md), which
+also has why there is no serializer: none measured faster than `JSON.stringify` on Node 26). The body parser
+`express.json()` makes its value with `JSON.parse`.
 
 ## 100 kB of JSON: two subjects on V8's slow path
 
@@ -127,8 +171,8 @@ processor has no instructions for SHA-1.
 **The earlier write-ups.** [express-response-path.md](express-response-path.md),
 [express-second-pass.md](express-second-pass.md) and [express-third-pass.md](express-third-pass.md) have `json-100k` on
 Node 26 at about 500 µs for the layer and 215 to 225 for the floor, and explain the difference by the hash and by the
-conversions of the string. About 150 µs of it were this (1.1 million of the 3.5 million instructions they give for the layer).
-Their comparisons of before and after hold: both sides had it.
+conversions of the string. About 150 µs of it were this (1.1 million of the 3.5 million instructions they give for
+the layer). Their comparisons of before and after hold: both sides had it.
 
 **For an application.** This is Node 26 alone, where `JSON.stringify` got the fast path: with flat strings the
 object of this scenario takes 160 µs there, 335 µs on Node 22 and 375 µs on Node 24, and on those two a rope costs
