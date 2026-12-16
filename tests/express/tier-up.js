@@ -94,7 +94,15 @@ const CASES = [
     ['a RegExp route', { path: '/re/abc' }, (e, app) => app.get(/^\/re\/(\w+)$/, json((req) => req.params))],
     ['a wildcard route', { path: '/files/a/b/c' }, (e, app) => app.get('/files/*rest', json((req) => req.params))],
     ['an optional segment', { path: '/opt' }, (e, app) => app.get('/opt{/:x}', json((req) => req.params))],
+    /* as on-finished does it: listeners on the socket for as long as the request takes */
+    ['morgan', { path: '/' }, (e, app) => app.use(require('morgan')('tiny', { stream: { write() {} } })).get('/', (req, res) => res.type('text').send('Hello, world'))],
 ];
+
+/* the requests, for garbage.js */
+if (require.main !== module) {
+    module.exports = { CASES };
+    return;
+}
 
 /* the server of one case */
 if (process.argv[2] === '--serve') {

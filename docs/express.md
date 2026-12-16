@@ -114,5 +114,10 @@ times for 100 kB of JSON: a third of that response is the SHA-1 of the `ETag` th
 `app.disable('etag')` it is answered 4,140 times a second (Express 3,019, ultimate-express 4,096, hyper-express
 4,137).
 
+V8 keeps its young generation small where nothing survives it, and collects it often. A server of small answers
+that has the memory can give it a larger one from the start, `node --min-semi-space-size=16 server.js`: 1 to 3 %
+fewer instructions for a request, for 23 MB
+([express-young-generation.md](../benchmark/optimizations/express-young-generation.md)).
+
 `express.json` also carries the native JSON functions (`express.json.validate()`, `compile()`, `get()`):
 [json.md](../benchmark/optimizations/json.md).

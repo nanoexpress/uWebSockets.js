@@ -118,10 +118,25 @@ function addressOf(text, port) {
     return { address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port };
 }
 
+/* The emitter of a socket, set up as Node sets up that of a stream: with the usual events as fields of _events from the
+ * start, a listener that is removed leaves undefined in its field. Any other emitter takes a new _events when its last
+ * listener goes. The old one of a connection that waited for a request is in V8's old generation by then, and still has
+ * the listeners that on-finished, morgan or res.sendFile() put on the socket for that request: nothing points to it, but
+ * a collection of the young generation does not ask, so the request and all that hangs on it stayed until a full one
+ * (benchmark/optimizations/express-young-generation.md). On Bun a socket is made for each request */
+function SocketEvents() {
+    if (!isBun) {
+        this._events = { __proto__: null, close: undefined, error: undefined, prefinish: undefined, finish: undefined, drain: undefined, data: undefined, end: undefined, readable: undefined };
+    }
+    EventEmitter.call(this);
+}
+Object.setPrototypeOf(SocketEvents.prototype, EventEmitter.prototype);
+Object.setPrototypeOf(SocketEvents, EventEmitter);
+
 /* What req.socket and res.socket are, and the server's 'connection' gives: one per connection, made when it is asked for,
  * over what uWS has of a connection (getConnection()). Bun.serve tells of none: there it is one per request, over the
  * res of uWS */
-class Socket extends EventEmitter {
+class Socket extends SocketEvents {
     constructor(connection, server) {
         super();
         /* of uWS, until it is closed. Null on Bun, and where it was asked for too late, see connectionOf() */
@@ -146,6 +161,17 @@ class Socket extends EventEmitter {
         /* the bytes, once the connection is closed */
         this._bytesRead = 0;
         this._bytesWritten = 0;
+    }
+
+    /* The events that have a listener. The emitter of Node 22 gives every field of _events, whatever is in it; its
+     * streams and the emitter of Node 24 leave out those whose listener was removed */
+    eventNames() {
+        const events = this._events;
+        const names = [];
+        if (this._eventsCount > 0) {
+            for (const key of Reflect.ownKeys(events)) if (events[key] !== undefined) names.push(key);
+        }
+        return names;
     }
 
     /* Who knows the client: null when nobody does any more */

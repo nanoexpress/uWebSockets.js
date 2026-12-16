@@ -55,10 +55,12 @@ function attachFinishedListener(msg, callback) {
     /* as on-finished does for Node.js 0.8, whose assignSocket() emitted no "socket" */
     const assignSocket = msg.socket === undefined && msg.assignSocket;
     if (typeof assignSocket === 'function') {
-        msg.assignSocket = function _assignSocket(socket) {
+        /* through a variable, which keeps V8 from making it in the old generation: see Walk in ../router.js */
+        const withEvent = function _assignSocket(socket) {
             assignSocket.call(this, socket);
             onSocket(socket);
         };
+        msg.assignSocket = withEvent;
     }
 }
 

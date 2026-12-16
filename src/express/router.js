@@ -230,7 +230,11 @@ class Walk {
         /* whether tools trace the routers, and the pattern restore() puts back then */
         this.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
         this.parentPattern = this.traced ? req[tracing.PATTERN] : undefined;
-        this.next = (err) => advance(this, err);
+        /* through a variable: a function assigned straight to a property is one V8 makes in the old generation,
+         * as a method set up once would be. This one is made for each request and points to all of it, so the
+         * request and what hangs on it would outlive every collection of the young generation */
+        const next = (err) => advance(this, err);
+        this.next = next;
     }
 }
 
