@@ -562,6 +562,15 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             /* µWS itself will terminate if not responded and not attached
             * onAborted handler, so we can assume it's done */
         };
+    } else {
+        /* As µWS itself does without one, but nothing opens on a connection that the route before this one closed */
+        behavior.upgrade = [](auto *res, auto *req, auto *context) {
+            if (us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res)) {
+                return;
+            }
+            res->template upgrade<PerSocketData>({}, req->getHeader("sec-websocket-key"), req->getHeader("sec-websocket-protocol"),
+                req->getHeader("sec-websocket-extensions"), context);
+        };
     }
 
     /* Open handler is NOT optional for the wrapper */
@@ -1252,6 +1261,11 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
 
         Local<Value> argv[] = {resObject, Local<Value>::Cast(Integer::New(isolate, count))};
         CallJS(isolate, cb.Get(isolate), 2, argv);
+
+        /* The socket is soon freed */
+        if (count < 0) {
+            setInternalPointer(resObject, nullptr);
+        }
     });
 
     args.GetReturnValue().Set(args.This());

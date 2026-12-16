@@ -42,10 +42,19 @@ struct HttpResponseWrapper {
         }
     }
 
-    template <int PROTOCOL>
+    /* OPEN: what a method needs whose res must have an open connection. It has none while filter() is told that it closed,
+     * nor when the handler under way closed it by the app: the other methods do nothing then */
+    enum Needs { RESPONSE = 0, OPEN = 2 };
+
+    template <int PROTOCOL, int NEEDS = RESPONSE>
     static inline constexpr decltype(auto) getHttpResponse(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         void *res = getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
+        if constexpr (PROTOCOL < 2) {
+            if (NEEDS & OPEN && res && us_socket_is_closed(PROTOCOL, (us_socket_t *) res)) {
+                res = nullptr;
+            }
+        }
         if (!res) {
             args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback, or after a successful response. See documentation for uWS.HttpResponse and consult the user manual.", NewStringType::kNormal).ToLocalChecked())));
         }
@@ -419,7 +428,7 @@ struct HttpResponseWrapper {
     template <int PROTOCOL>
     static void res_getX509Certificate(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
-        auto *res = getHttpResponse<PROTOCOL>(args);
+        auto *res = getHttpResponse<PROTOCOL, OPEN>(args);
         if (res) {
             void* sslHandle = res->getNativeHandle();
             SSL* ssl = static_cast<SSL*>(sslHandle);
@@ -789,7 +798,7 @@ struct HttpResponseWrapper {
         if (!res || !head->read(args)) {
             return;
         }
-        if (!res->canSendFile()) {
+        if (us_socket_is_closed(SSL, (us_socket_t *) res) || !res->canSendFile()) {
             args.GetReturnValue().Set(false);
             return;
         }
@@ -1039,7 +1048,7 @@ struct HttpResponseWrapper {
         if (args.Length() >= 5 && !copyUserData(isolate, args[0]).ToLocal(&userDataCopy)) {
             return;
         }
-        auto *res = getHttpResponse<SSL>(args);
+        auto *res = getHttpResponse<SSL, OPEN>(args);
         if (res) {
             /* We require exactly 5 arguments */
             if (missingArguments(5, args)) {

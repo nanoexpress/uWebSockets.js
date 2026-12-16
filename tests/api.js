@@ -449,6 +449,51 @@ app.ws('/ws', {
 app.listen('127.0.0.1', 0, (token) => {
     for (let i = 0; i < 6; i++) net.connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
 });`, '6 0 0 3');
+    inChild('what filter() gives for a connection that closed: res.upgrade and res.upgradeRaw throw, and later on every method does', `${start}
+const messageOf = (call) => { try { call(); return 'nothing'; } catch (e) { return e.message.slice(0, 43); } };
+let context;
+app.ws('/ws', { upgrade: (res, req, given) => { context = given; res.onAborted(() => {}); } });
+app.filter((res, count) => {
+    if (count > 0) return;
+    const upgrade = () => res.upgrade({}, 'dGhlIHNhbXBsZSBub25jZQ==', '', '', context);
+    const thrown = [messageOf(upgrade), messageOf(() => res.upgradeRaw({ open() {}, data() {}, drain() {}, end() {}, close() {} })), messageOf(() => res.getRemotePort())];
+    setImmediate(() => {
+        thrown.push(messageOf(() => res.end('x')), messageOf(() => res.getRemotePort()));
+        console.log(thrown.join());
+        process.exit();
+    });
+});
+app.listen('127.0.0.1', 0, (token) => {
+    const client = net.connect(uWS.us_socket_local_port(token), '127.0.0.1', () => {
+        client.write('GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n');
+        setTimeout(() => client.destroy(), 100);
+    });
+});`, ['uWS.HttpResponse must not be accessed after u', 'uWS.HttpResponse.upgradeRaw must be called b', 'nothing', 'uWS.HttpResponse must not be accessed after u', 'uWS.HttpResponse must not be accessed after u'].map((text) => text.slice(0, 43)).join());
+    inChild('a connection that the handler closes by the app: the response goes nowhere, and cannot be upgraded', `${start}
+const results = [];
+const closing = (act) => (res) => {
+    app.closeAllConnections();
+    try { results.push(act(res)); } catch (e) { results.push(e.constructor.name); }
+};
+app.get('/end', closing((res) => res.end('x') === res));
+app.get('/file', closing((res) => res.respondWithFile('200 OK', undefined, process.execPath, 0, 1, false, () => {})));
+app.get('/upgrade', closing((res) => res.upgrade({}, 'dGhlIHNhbXBsZSBub25jZQ==', '', '', null)));
+app.listen('127.0.0.1', 0, async (token) => {
+    for (const path of ['end', 'file', 'upgrade']) {
+        await new Promise((resolve) => net.connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET /' + path + ' HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('error', () => {}).on('close', resolve).resume());
+    }
+    console.log(...results);
+    process.exit();
+});`, 'true false Error');
+    inChild('a connection that the handler of a WebSocket route closes before it yields: no WebSocket opens on it', `${start}
+let opened = 0;
+app.ws('/a', { upgrade: (res, req) => { res.close(); req.setYield(true); } });
+app.ws('/*', { open: (ws) => { opened++; setTimeout(() => ws.send('x'), 50); } });
+app.listen('127.0.0.1', 0, (token) => {
+    net.connect(uWS.us_socket_local_port(token), '127.0.0.1', function () {
+        this.write('GET /a HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n');
+    }).on('error', () => {}).on('close', () => setTimeout(() => { console.log('opened', opened); process.exit(); }, 100)).resume();
+});`, 'opened 0');
     inChild('a listen socket that is unreferenced lets the process end', `${start}
 app.listen('127.0.0.1', 0, (token) => {
     uWS.us_listen_socket_unref(token);
