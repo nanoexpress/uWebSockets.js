@@ -47,7 +47,7 @@ function acceptOn(handle, app) {
 class Listener extends net.Server {
     constructor() {
         super();
-        /* the uWS app it serves from, and whether that is the one of its own; that one; the one to listen on next */
+        /* the uWS app it serves from, and whether that is the one of its own; that one; the one to listen on */
         this._uws = null;
         this._ownApp = true;
         this._ownUws = null;
@@ -60,7 +60,6 @@ class Listener extends net.Server {
         this._sweep = undefined;
         /* of an app the caller gave, see _emitCloseIfDrained(): the connections there were when they were counted */
         this._left = 0;
-        this._countsSoon = false;
         this._endsIdle = false;
     }
 
@@ -76,10 +75,11 @@ class Listener extends net.Server {
     }
 
     /* listen([uwsApp], ...the arguments of net.Server.listen). The application is the catch-all route of
-     * the uWS app: the routes and WebSockets the caller gave it go first */
+     * the uWS app: the routes and WebSockets the caller gave it go first. Without one it listens on the one given
+     * last, as a server of https stays one when it listens again */
     listen(...args) {
         const given = isUwsApp(args[0]) ? args.shift() : null;
-        if (this._handle === null) this._nextUws = given ?? (this._ownUws ??= uWS.App());
+        if (this._handle === null) this._nextUws = given ?? this._nextUws ?? (this._ownUws = uWS.App());
         linkNodeHttp();
         return super.listen(...args);
     }
@@ -181,16 +181,12 @@ class Listener extends net.Server {
         if (this._ownApp) {
             if (this._handle === null && this._connections === 0) this._stopClosing();
             super._emitCloseIfDrained();
-        } else if (--this._left < 1 && !this._countsSoon) {
-            this._countsSoon = true;
-            setImmediate(() => {
-                this._countsSoon = false;
-                if (this._handle !== null) return;
-                this._left = this._uws.getConnections(this._uwsPort()) + this._upgrades;
-                if (this._left > 0) return;
-                this._stopClosing();
-                this.emit('close');
-            });
+        } else if (this._handle === null && --this._left < 1) {
+            this._left = this._uws.getConnections(this._uwsPort()) + this._upgrades;
+            if (this._left > 0) return;
+            this._stopClosing();
+            /* as in net.Server: a listen() that comes before it does not take it back */
+            process.nextTick(() => this.emit('close'));
         }
     }
 

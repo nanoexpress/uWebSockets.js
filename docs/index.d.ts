@@ -2189,6 +2189,8 @@ interface ServerOfApp {
     /** Asked of each request for an upgrade: whether 'upgrade' gets it (without a listener its connection is closed), or the
      * application. By default, whether 'upgrade' has a listener. In Node an option of http.createServer(). */
     shouldUpgradeCallback: (req: HasNode extends true ? NodeIncomingMessage : OwnRequest) => boolean;
+    /** The server goes on listening on this app: a later listen() without one is on it again, so that what served TLS
+     * still does. */
     listen(app: express.TemplatedApp, port?: number | string, hostname?: string, backlog?: number, listeningListener?: () => void): this;
     listen(app: express.TemplatedApp, port?: number | string, hostname?: string, listeningListener?: () => void): this;
     listen(app: express.TemplatedApp, port?: number | string, listeningListener?: () => void): this;

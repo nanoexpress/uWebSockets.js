@@ -7,12 +7,14 @@ const { spawn } = require('child_process');
 const dns = require('dns');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const os = require('os');
 const path = require('path');
 const { Worker } = require('worker_threads');
 
 const host = '127.0.0.1';
+const tls = { key: path.join(__dirname, '..', 'tls', 'a.test-key.pem'), cert: path.join(__dirname, '..', 'tls', 'a.test.pem') };
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const event = (emitter, name) => new Promise((resolve) => emitter.once(name, (...args) => resolve(args)));
 
@@ -37,6 +39,16 @@ async function listening(...args) {
     await event(server, 'listening');
     return server;
 }
+
+/* What serves an application: here from an app of its own, from one the caller gives and over TLS, where the reference
+ * has a server of node:http twice and one of node:https. Each with the client for it */
+const servers = {
+    own: () => [application().listen(0, host), http],
+    given: () => [ENGINE === 'reference' ? application().listen(0, host) : application().listen(express.App(), 0, host), http],
+    tls: () => [ENGINE === 'reference'
+        ? https.createServer({ key: fs.readFileSync(tls.key), cert: fs.readFileSync(tls.cert) }, application()).listen(0, host)
+        : application().listen(express.SSLApp({ key_file_name: tls.key, cert_file_name: tls.cert }), 0, host), https],
+};
 
 /* The fields of an error in their order, its class, its message and the first line of its stack */
 function told(err) {
@@ -63,10 +75,10 @@ async function listens(...args) {
     return typeof address === 'string' ? address : { ...address, port: address.port > 1024 ? 'chosen' : address.port };
 }
 
-function request(target, { pathname = '/', agent = false, family } = {}) {
+function request(target, { pathname = '/', agent = false, family, client = http } = {}) {
     return new Promise((resolve) => {
         const options = typeof target === 'string' ? { socketPath: target } : typeof target === 'number' ? { host, port: target } : target;
-        http.get({ ...options, path: pathname, agent, family }, (res) => {
+        client.get({ ...options, path: pathname, agent, family, rejectUnauthorized: false }, (res) => {
             let body = '';
             res.setEncoding('utf8');
             res.on('data', (chunk) => { body += chunk; });
@@ -260,6 +272,77 @@ const probes = {
         seen.push(server.address().port === port, await request(port));
         server.close();
         return seen;
+    },
+
+    'listen() at once after close(): the close comes all the same': async () => {
+        const seen = {};
+        for (const [name, serve] of Object.entries(servers)) {
+            const [server, client] = serve();
+            await event(server, 'listening');
+            const order = seen[name] = [];
+            server.on('close', () => order.push('close event'));
+            for (const args of [[0], [0, host]]) {
+                server.close((err) => order.push('close callback', err));
+                server.listen(...args, () => order.push('listening'));
+                await wait(50);
+                order.push(await request(server.address().port, { client }));
+            }
+            await new Promise((resolve) => server.close(resolve));
+        }
+        return seen;
+    },
+    'listen() at once after close(), with a request in flight: the close comes with the next one': async () => {
+        const seen = {};
+        for (const [name, serve] of Object.entries(servers)) {
+            const [server, client] = serve();
+            await event(server, 'listening');
+            const order = seen[name] = [];
+            server.on('close', () => order.push('close event'));
+            const answer = request(server.address().port, { client, pathname: '/after/100' });
+            await wait(50);
+            server.close(() => order.push('first callback'));
+            server.listen(0, () => order.push('listening'));
+            order.push(await answer);
+            await wait(50);
+            order.push(await request(server.address().port, { client }));
+            server.close(() => order.push('second callback'));
+            await wait(50);
+        }
+        return seen;
+    },
+    'listen() again and again, also after it failed: what served TLS goes on serving it': async () => {
+        const taken = await listening(0, host);
+        const seen = {};
+        for (const [name, serve] of Object.entries(servers)) {
+            const [server, client] = serve();
+            await event(server, 'listening');
+            const { port } = server.address();
+            const answers = seen[name] = [];
+            for (const again of [port, port, taken.address().port, port]) {
+                if (server.listening) await new Promise((resolve) => server.close(resolve));
+                server.listen(again, host);
+                const [err] = await Promise.race([event(server, 'error'), event(server, 'listening')]);
+                answers.push(err ? err.code : await request(port, { client }));
+            }
+            server.close();
+        }
+        taken.close();
+        return seen;
+    },
+    'listen() after the caller closed the app it gave': {
+        expected: ['close event', '200 answer'],
+        async run() {
+            const sslApp = express.SSLApp({ key_file_name: tls.key, cert_file_name: tls.cert });
+            const server = await listening(sslApp, 0, host);
+            const seen = [];
+            server.on('close', () => seen.push('close event'));
+            sslApp.close();
+            await new Promise((resolve) => server.close(resolve));
+            server.listen(0, host);
+            await event(server, 'listening');
+            seen.push(await request(server.address().port, { client: https }));
+            return seen;
+        },
     },
 
     /* The options of listen() */

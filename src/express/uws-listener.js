@@ -64,6 +64,8 @@ class Listener extends EventEmitter {
         /* the uWS app it serves from; whether listen() made it, or the caller gave it */
         this._uws = null;
         this._ownApp = true;
+        /* the last app the caller gave, see listen() */
+        this._givenApp = null;
         /* of an app the caller gave: whether it is open still, and its close() is of no concern any more */
         this._appIsOpen = null;
         this._listenSocket = null;
@@ -88,13 +90,15 @@ class Listener extends EventEmitter {
     }
 
     /* listen([uwsApp], ...the arguments of net.Server.listen). The application is the catch-all route of
-     * the uWS app: the routes and WebSockets the caller gave it go first */
+     * the uWS app: the routes and WebSockets the caller gave it go first. Without one it listens on the one given
+     * last, as a server of https stays one when it listens again */
     listen(...args) {
-        const given = isUwsApp(args[0]) ? args.shift() : null;
+        const given = isUwsApp(args[0]) ? args.shift() : this._givenApp;
         const { port, host, path, callback } = listenArguments(args);
         if (this._listenSocket !== null) {
             throw errorOf(Error, 'ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
         }
+        this._givenApp = given;
         linkNodeHttp();
         if (callback) this.once('listening', callback);
         const id = ++this._listeningId;

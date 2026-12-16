@@ -86,6 +86,21 @@ then stays for a next request, which is answered with `Connection: close`, or un
 the caller gave (`app.listen(uWS.SSLApp(…), port)`) all this concerns the HTTP connections to the port of that
 `listen()`, and neither its WebSockets nor its other listen sockets.
 
+### listen() again
+
+`close(callback)` followed by `listen()` in the same turn of the loop: the callback and 'close' are of that
+`close()`, and come before 'listening', as on node:http. On an app the caller gave the connections were counted a
+turn of the loop later, and a server that listened again by then never said that it had closed. They are counted in
+`close()` itself now, and again when as many have closed as there were.
+
+A `listen()` without an app is on the one the caller gave last. A server that had listened on an SSLApp
+(`app.listen(uWS.SSLApp({ … }), port)`), was closed and listened again with `listen(port)` served plain HTTP on that
+port, from an app of its own. The app stays the caller's and keeps the application as its route after `close()`, and a
+server of node:https stays one, so the server goes on with it. The other choice was to refuse: then a program that
+opens its server again, or tries again after EADDRINUSE, would fail where it can go on. Another app given later takes
+its place, and one that the caller closed is opened again. Four cases in `tests/express/lifecycle.js`, for an app of its
+own, one given and one for TLS; the compatibility harness had two known differences over TLS for it, which are gone.
+
 ### 'request', 'connection', and what ends a server by its sockets
 
 Found with the programs that are built on a server of node:http (`tests/express/compat/scenarios/software`), after

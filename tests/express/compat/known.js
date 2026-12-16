@@ -630,27 +630,6 @@ module.exports = [
         lines: ['record 7 "written".writableLength: reference 69 | target 0'],
     },
     {
-        difference: 'listen() again without the SSLApp serves without TLS',
-        reason: `${SSL_APP}: the next listen() has to be given it again, else the server makes an App of its own`,
-        engines: ['node', 'bun'],
-        tls: true,
-        scenarios: ['api/server-listen-again'],
-        lines: ['exchange 2 (GET / HTTP/1.1) error: reference "closed without a response" | target (none)', exchange(2, 'GET / ')],
-    },
-    {
-        difference: "The 'close' of a server that listens again at once does not come",
-        reason: 'The connections to an app the caller gave are counted a turn of the loop after close(); when the server listens again '
-            + "by then, 'close' and the callback come with its next close() (src/express/net-listener.js). On an App of its own they come",
-        engines: ['node'],
-        tls: true,
-        scenarios: ['api/server-listen-again'],
-        lines: [
-            'record 1: reference "close event" | target (none)',
-            'record 2: reference "close callback" null | target (none)',
-            'record 1 of the target: reference (none) | target "waitFor timed out" "close callback"',
-        ],
-    },
-    {
         difference: 'server.maxRequestsPerSocket is 0 where https.Server has none',
         reason: "The layer's server has the 0 of node:http (no limit); the https.Server of Node leaves it undefined, no limit as well",
         engines: ['node', 'bun'],
