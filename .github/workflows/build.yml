@@ -53,3 +53,40 @@ jobs:
           # this job's version of a file both changed, like source_commit
           git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
           git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries
+  # musl libc (Alpine): binaries of their own (uws_linux_<arch>_musl_<abi>.node), built by Alpine's own toolchain
+  # in a container as build.c does on Ubuntu (gcc and CMake for BoringSSL and lsquic, clang with LTO for the addon,
+  # libstdc++ and libgcc linked statically); see benchmark/optimizations/portability.md. Only run steps: the
+  # JavaScript actions do not run in Alpine on arm64
+  build-musl:
+    runs-on: ${{ matrix.os }}
+    container: node:26-alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    defaults:
+      run:
+        shell: sh
+    steps:
+      - name: Setup Alpine
+        run: apk add --no-cache git curl make build-base clang llvm cmake perl linux-headers zlib-dev bsd-compat-headers
+      - name: Update binaries
+        run: |
+          set -e
+          git config --global --add safe.directory '*'
+          git clone --recursive -b nanoexpress https://github.com/nanoexpress/uWebSockets.js.git
+          cd uWebSockets.js
+          make
+          ls dist
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && cd ..
+          git fetch origin binaries:binaries
+          git checkout binaries
+          cp dist/*_musl_*.node .
+          # new files: commit -a would leave them out
+          git add *_musl_*.node
+          git status
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git commit -a -m "[GitHub Actions] Updated ${{ matrix.os }} musl binaries" || true
+          git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
+          for i in 1 2 3 4; do git push origin binaries && break; git pull --rebase -X theirs origin binaries; done

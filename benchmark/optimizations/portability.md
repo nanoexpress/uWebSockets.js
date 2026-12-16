@@ -298,8 +298,8 @@ Two ways were weighed:
 - **Alpine's own toolchain, in a container.** `build.c` runs as on Ubuntu: gcc for BoringSSL and lsquic through
   CMake, clang for the addon (LTO through the linker plugin of LLVM, whose package Alpine's clang depends on),
   libstdc++ and libgcc linked statically. The tests run on Alpine's Node.js 26, and arm64 comes from the same job on
-  the arm64 runner, natively. This is the way proposed for CI, as a change of `.github/workflows/build.yml` of its
-  own. It was not run here: this machine has no container runtime.
+  the arm64 runner, natively. It is the job `build-musl` of `.github/workflows/build.yml` (container `node:26-alpine`,
+  x64 and arm64). It was not run here: this machine has no container runtime.
 
 **The guards made for glibc.** `-march=x86-64-v3` is a flag of the compiler: the same code on musl. The level in
 `.note.gnu.property` is read by the `dlopen` of glibc only: musl loads the addon on any processor (and zig's linker
