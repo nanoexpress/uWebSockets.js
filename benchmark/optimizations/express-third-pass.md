@@ -133,6 +133,9 @@ are cached in the code that does them. Nothing is inherited: the prototype has n
 itself. Per response (four `setHeader()`, three lookups and the head, Node 26): 0.20–0.30 µs and 456 bytes
 allocated, against 1.1–1.9 µs and 1,321 bytes.
 
+(Since [express-behind-middleware.md](express-behind-middleware.md) the fields are a list that responses share, not
+objects: with many of them, or one removed, V8 made hash tables of these too.)
+
 `res.getHeaders()` still returns an `Object.create(null)` copy; `getHeaderNames()`, `getRawHeaderNames()`,
 `res.get()`, `hasHeader()`, the `kOutHeaders` view and the head are what they were, field order and case
 included. What differs is the internal store itself, `res._headers` (Node's `res._headers` is a deprecated getter
@@ -171,6 +174,9 @@ empty fields, and the tag in a second `If-None-Match` after an empty one), with 
 field themselves; it fails on `4ea3912b` and passes now, on Node and on Bun.
 
 ### 6. The rule of `release()`
+
+(Gone since [express-behind-middleware.md](express-behind-middleware.md): the string is kept always, and the addon makes
+the object of it.)
 
 Where the response has a listener (of `'finish'` or `'close'`: what `on-finished` and loggers add), `release()`
 reads the list of the headers as before instead of keeping the string: the listener is likely to read them, and
