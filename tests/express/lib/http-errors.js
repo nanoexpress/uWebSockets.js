@@ -88,6 +88,93 @@ const ownFrames = (err, file) => err.stack.split('\n').slice(1).some((line) => l
 check.ok('createError(404).stack', !ownFrames(mine(404), 'src/express/lib/http-errors') && !ownFrames(ref(404), 'node_modules/http-errors'));
 check.ok('new NotFound().stack', !ownFrames(new mine.NotFound(), 'src/express/lib/http-errors') && !ownFrames(new ref.NotFound(), 'node_modules/http-errors'));
 
+/* The stack is that of the reference, frame for frame. The two errors are made on one line, so their stacks may differ
+ * in the column of the first frame alone. With every limit of the frames, and as often as it takes the engine to
+ * compile the functions together: the in-house module has the frames collected once (see there) */
+const frames = (err) => String(err.stack).replace(/:(\d+):\d+(\)?)$/gm, ':$1$2');
+const inner = (make) => make();
+const outer = (make) => inner(make);
+const PAIRS = [
+    ['createError(404, "m")', () => [ref(404, 'm'), mine(404, 'm')]],
+    ['createError(404, "m", { id: 1 })', () => [ref(404, 'm', { id: 1 }), mine(404, 'm', { id: 1 })]],
+    ['createError(500)', () => [ref(500), mine(500)]],
+    ['createError(499)', () => [ref(499), mine(499)]],
+    ['createError(300)', () => [ref(300), mine(300)]],
+    ['new NotFound("m")', () => [new ref.NotFound('m'), new mine.NotFound('m')]],
+    ['new NotFound()', () => [new ref.NotFound(), new mine.NotFound()]],
+    ['new BadRequest({ a: 1 })', () => [new ref.BadRequest({ a: 1 }), new mine.BadRequest({ a: 1 })]],
+    ['NotFound("m") without new', () => [ref.NotFound('m'), mine.NotFound('m')]],
+];
+const limitOfFrames = Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit');
+for (const limit of [limitOfFrames && limitOfFrames.value, 0, 1, 2, 3, 50, Infinity, 'none', '5']) {
+    if (limit === 'none') delete Error.stackTraceLimit;
+    else Error.stackTraceLimit = limit;
+    const made = PAIRS.map(([label, make]) => [label, outer(make)]);
+    if (limitOfFrames) Object.defineProperty(Error, 'stackTraceLimit', limitOfFrames);
+    else delete Error.stackTraceLimit;
+    for (const [label, [a, b]] of made) {
+        check.ok(label + ', stackTraceLimit ' + String(limit) + ': the stack of the reference', frames(a) === frames(b));
+        check.ok(label + ', stackTraceLimit ' + String(limit) + ': the error of the reference', same(a, b, prototypes));
+    }
+}
+for (const [label, make] of PAIRS) {
+    let different = 0;
+    for (let i = 0; i < 4000; i++) {
+        const [a, b] = outer(make);
+        if (frames(a) !== frames(b) || (i % 500 === 0 && !same(a, b, prototypes))) different++;
+    }
+    check.ok(label + ', 4000 times: the stack of the reference', different === 0);
+}
+/* V8: what Error.prepareStackTrace is given */
+if (!process.versions.bun) {
+    const prepare = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
+    Error.prepareStackTrace = (err, sites) => sites.map((site) => site.getFunctionName() + ':' + site.getLineNumber()).join(' ');
+    const made = PAIRS.map(([label, make]) => [label, outer(make)]).map(([label, [a, b]]) => [label, a.stack, b.stack]);
+    if (prepare) Object.defineProperty(Error, 'prepareStackTrace', prepare);
+    else delete Error.prepareStackTrace;
+    for (const [label, a, b] of made) check.ok(label + ': the call sites of the reference', typeof a === 'string' && a.length > 0 && a === b);
+}
+/* V8: and when createError() and what it calls are compiled into their caller, which is asked for here, in a process
+ * of its own: the frames that are left out are then no frames of the machine */
+if (!process.versions.bun) {
+    const { spawnSync } = require('child_process');
+    const express = require.resolve('express', { paths: [require('path').join(__dirname, '..')] });
+    const files = [require.resolve('http-errors', { paths: [express] }), require.resolve('../../../src/express/lib/http-errors')];
+    const script = `process.noDeprecation = true;
+        const [ref, mine] = ${JSON.stringify(files)}.map(require);
+        const frames = (err) => String(err.stack).replace(/:(\\d+):\\d+(\\)?)$/gm, ':$1$2');
+        function made(c) { return c(404, 'm', { id: 1 }); }
+        function constructed(c) { return new c.NotFound('m'); }
+        function both() { return [made(ref), made(mine), constructed(ref), constructed(mine)]; }
+        for (const f of [made, constructed, both, mine, mine.NotFound]) %PrepareFunctionForOptimization(f);
+        for (let i = 0; i < 2000; i++) both();
+        for (const f of [both, made, constructed]) %OptimizeFunctionOnNextCall(f);
+        let different = 0;
+        for (let i = 0; i < 5000; i++) {
+            const [a, b, c, d] = both();
+            if (frames(a) !== frames(b) || !/^NotFoundError: m\\n    at made /.test(b.stack)) different++;
+            if (frames(c) !== frames(d) || !/^NotFoundError: m\\n    at constructed /.test(d.stack)) different++;
+        }
+        console.log(different + ' of 10000 differ');`;
+    const { stdout, stderr } = spawnSync(process.execPath, ['--allow-natives-syntax', '-e', script], { encoding: 'utf8' });
+    check.ok('compiled into the caller: the stacks of the reference (' + (stdout.trim() || stderr.trim().split('\n').pop()) + ')', stdout.trim() === '0 of 10000 differ');
+}
+/* a constructor that the program put in place of one of the module's */
+for (const [label, key] of [['createError[404] replaced', 404], ['createError[500] replaced', 500]]) {
+    function Custom(message) {
+        const err = new Error(message);
+        err.custom = true;
+        return err;
+    }
+    const kept = [ref[key], mine[key]];
+    ref[key] = Custom;
+    mine[key] = Custom;
+    createError(label, () => [key, 'm', { id: 1 }]);
+    const [a, b] = outer(() => [ref(key, 'm'), mine(key, 'm')]);
+    check.ok(label + ': the stack of the reference', frames(a) === frames(b) && b.custom === true);
+    [ref[key], mine[key]] = kept;
+}
+
 /* every status, with and without a message and properties */
 for (let status = 0; status <= 700; status++) {
     createError('createError(' + status + ')', () => [status]);
