@@ -406,8 +406,8 @@ Where the kernel sends the file, this differs from a stream:
 ## What is left
 
 - **A hook in uSockets.** If it could be told that a socket waits for "writable", the write that fails would go: one
-  system call per turn, 1.4 to 2.0 µs of 38 to 133, so at most about 5 % of the CPU of a large file. uSockets is
-  upstream.
+  system call per turn, 1.4 to 2.0 µs of 38 to 133, so at most about 5 % of the CPU of a large file. uSockets was
+  upstream's then. Its fork of now ([usockets-fork.md](usockets-fork.md)) would be the place for it.
 - **Files that are not cached** are read on the event loop thread (see "The event loop"). On ext4 and xfs `cachestat(2)`
   could tell, for a system call per turn, and the pool could read such a piece first, or the file be streamed. It needs a
   machine with such a filesystem and a slow disk to measure.

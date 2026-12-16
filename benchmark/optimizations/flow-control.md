@@ -15,19 +15,20 @@ empty. Now it comes whole, and is held back as any other (see "After the respons
 
 The change is in the core (`AsyncSocket.h`, `AsyncSocketData.h`, `HttpContext.h`, `HttpResponse.h` and one line of
 `WebSocketContext.h`), in the addon (`HttpRequestWrapper.h`), in `src/express/http.js` and in `docs/index.d.ts`, with a
-new `tests/flow.js`. uSockets is not changed. "The base" in this text is the tree before it (`c1aa8cc5`, submodule
-`1ebb4ea`). Machine: Intel Xeon E5-2696 v3 (Haswell, 18 cores / 36 threads), Linux 6.12, shared and loaded. gcc 14.2
-and clang 18. Node 22.23, 24.23 and 26.15; Bun 1.4.5.
+new `tests/flow.js`. uSockets was not changed for it. Defects 2, 3 and 5 below are its own, and uWS worked around them
+until they were fixed there ([usockets-fork.md](usockets-fork.md)); this text says how it is with that. "The base" is
+the tree before all of it (`c1aa8cc5`, submodule `1ebb4ea`). Machine: Intel Xeon E5-2696 v3 (Haswell, 18 cores / 36
+threads), Linux 6.12, shared and loaded. gcc 14.2 and clang 18. Node 22.23, 24.23 and 26.15; Bun 1.4.5.
 
 ## What was wrong
 
 | | where | on the base | now |
 | --- | --- | --- | --- |
 | 1. A pause stopped the response | `AsyncSocket.h`, `throttle_helper` | It polled the socket for nothing, so what the response waited to send was not sent. `resume()` took what to poll for from a table that all sockets of the thread shared: what the last one paused had | The socket is polled for writable as long as something waits. The state is the socket's own |
-| 2. A write ended the pause | uSockets, `us_socket_write` | After a write that does not go out whole uSockets polls for readable and writable | Readable is taken back after each write while reading is stopped |
-| 3. A fast client was read through it | uSockets, `read_more` in `loop.c` | A read that fills the buffer of 512 KiB is followed by the next, whatever is polled for. Up to 120 of 128 MB came after `pause()`, and no timer ran until then | Our handler gives uSockets no socket back, which ends its loop |
+| 2. A write ended the pause | uSockets, `us_socket_write` | After a write that does not go out whole uSockets polls for readable and writable | Such a write leaves readable as it was |
+| 3. A fast client was read through it | uSockets, `read_more` in `loop.c` | A read that fills the buffer of 512 KiB is followed by the next, whatever is polled for. Up to 120 of 128 MB came after `pause()`, and no timer ran until then | The next read is made only while the socket is polled for readable |
 | 4. The layer did not pause an echo | `src/express/http.js`, `onBody` | Because of 1, not while the response waited. The body piled up, and at 16 MB the request was destroyed as if the client had gone | Paused like any other |
-| 5. TLS forgot input | uSockets, `openssl.c` (U1 of [tls.md](tls.md)) | Any write while a full buffer of text was handed over made it drop the rest of the read, and the connection broke | A long read is given to it in two parts, which never fill the buffer |
+| 5. TLS forgot input | uSockets, `openssl.c` (U1 of [tls.md](tls.md)) | Any write while a full buffer of text was handed over made it drop the rest of the read, and the connection broke | The buffer takes all that a read can hold |
 | 6. Timeouts | `HttpContext.h`, `HttpResponse.h` | A body held back for 10 s lost its connection. So did a request that was still worked on 10 s after its whole body and a `resume()` | See "Timeouts" |
 | 7. What `write()` had left over | `HttpContext.h`, the writable event | It was sent only when there was no handler of `onWritable`, or after one that wrote more: 8 MB in one `write()`, with a handler that has nothing to add, stalled after 2.6 MB | It is sent first, and `onWritable` is called once nothing waits |
 | 8. A crash | `AsyncSocket.h` | `pause()` or `resume()` of a connection that is closing, as in a handler of `filter()`, ended the process (`uv_poll_start: Assertion '!uv__is_closing(handle)' failed`) | Does nothing |
@@ -52,10 +53,8 @@ the socket is read again when both are gone. So `resume()` does not read a conne
 and requests that go on do not end a pause.
 
 - `changePoll()` is the one place that says what to poll for. While reading is stopped it leaves readable out.
-- `writeToSocket()` is the one place that writes to the socket. After it, while reading is stopped, readable is taken
-  back. (A response sent from a file has a write of its own in `sendMoreOfFile()`, with the same line behind it.)
-- `afterRead()` gives uSockets no socket back when a read filled its buffer and reading was stopped meanwhile. Its loop
-  goes on only with a socket, and after the loop nothing uses it. Then timers and other connections get their turn.
+- uSockets goes by that: a write that does not go out whole only adds writable, and the loop that reads again after a
+  read that filled its buffer ends when reading was stopped meanwhile. Then timers and other connections get their turn.
   Held requests gain by it too. A client that wrote 400 000 GETs at once and read nothing for 2 s was read until 8 MiB
   were held, and lost its connection after about 1500 answers (3 of 3). Now it gets all 400 000 (3 of 3).
 - The end of the response ends the pause (`markDone()`). Nobody can call `resume()` then: the response is gone for the
@@ -69,33 +68,13 @@ and requests that go on do not end a pause.
 ### Over TLS
 
 There the TLS layer of uSockets (`ssl_on_data` in `openssl.c`) is between the loop and our handler. It decrypts a read
-into a buffer as long as the longest read, hands the text over when that is full or the read is used up, and always
-returns the socket. Two things follow: our handler cannot end the loop, and defect 5. A full buffer is handed over with
-the rest of the read not decrypted yet, and every TLS write, to any socket, sets the length of that rest to 0.
+into a buffer and hands the text over. With defect 5 that buffer could fill, was handed over with the rest of the read
+not decrypted yet, and every TLS write, to any socket, set the length of that rest to 0. Now no read fills it. The text
+comes in one piece, as over TCP, and after a `pause()` there is nothing left to come.
 
-So `splitTlsReads()` puts a function of ours in front of `ssl_on_data`. It passes a read on in two parts, up to 256 KiB
-and the rest, and then returns no socket if reading was stopped. The text of half a read, with what was left of a record
-before it, is about 272 KiB at most: the buffer never fills, so nothing is ever left when our handlers write. Contexts of
-WebSockets get the same function, since `ws.send()` in a handler of messages broke the connection in the same way.
-
-Between the two parts anything can have happened to the socket:
-
-- It was closed: the second part is dropped.
-- It was shut down: `ssl_on_data` itself drops what comes after that.
-- It was upgraded to a WebSocket: `ssl_on_data` looks up the context of the socket at each call, so the second part goes
-  to the handler of WebSockets.
-- It was paused: the second part is handed over all the same. Kept back, it would need a copy for each such socket and a
-  way to go on with it after `resume()`, the end of the response, held requests and an upgrade. All of that would save
-  256 KiB that are in memory already, and over TCP a program has to expect the rest of a read after `pause()` as well.
-
-What it stands on is not promised by uSockets: that `ssl_on_data`, which is in none of its headers, is all that it calls
-with a read; that all text is handled when it returns; and that the loop stops when it gets no socket back. The source
-of uSockets is the submodule's, unchanged (`86097c4`). If an update renames the function, a C++ program does not link,
-and the addon ends the process at the first read over TLS with `symbol lookup error: … undefined symbol: ssl_on_data`.
-If one of the other two changes, `tests/tls.js` (a flood of requests, a burst of messages, reads whose first half closes,
-shuts down or upgrades) and `tests/flow.js` (what comes after `pause()`) fail. The C++ of a program with TLS is now
-compiled with `LIBUS_USE_OPENSSL`, as the C of uSockets always was; the addon was already, and `build.c` of the
-submodule now does it.
+Until then uWS put a function of its own in front of `ssl_on_data`, `splitTlsReads()`, which passed each read on in two
+parts, and gave the loop no socket back to end it. That stood on a function that none of uSockets' headers has, and the
+second part still came after a `pause()` in the first.
 
 ## The layer
 
@@ -171,17 +150,15 @@ with every build.
 | --- | --- | --- |
 | The response while paused | not sent | sent, with `tryEnd()`, `write()` and `onWritable` |
 | A write that fails, `cork()` | ends the pause | changes nothing |
-| More data on its way | all of it, from a fast client | the rest of one read: up to 512 KiB over TCP (one read more when paused in `onWritable`), up to 256 KiB over TLS |
+| More data on its way | all of it, from a fast client | the rest of the read, which is nothing for a body with a Content-Length (one read of up to 512 KiB when paused in `onWritable`) |
 | `resume()` without `pause()` | could take the events of another socket, started 10 s | does nothing |
 | `resume()` with held requests | read them | reads once they have gone on |
 | The end of the response | connection unread, closed after 10 s | ends the pause |
 | A body after the response | cannot be held back | `req.onData()` returns what holds it back, for 60 s at a time |
 | A closing connection | could end the process | does nothing |
 
-A program that never pauses gets the same bytes. Three things differ for it: what defect 7 and the return value of
-`onWritable` describe; the last part of a body no longer stops the timeout of a response that the client has to take; and
-over TLS a body, or a WebSocket's frames, reach the core in pieces of up to 272 KiB, not 512 KiB (128 MB to a busy
-handler: 259 pieces of 512 KiB before, 515 of 256 KiB now). Over TCP the pieces are as before.
+A program that never pauses gets the same bytes. Two things differ for it: what defect 7 and the return value of
+`onWritable` describe, and the last part of a body no longer stops the timeout of a response that the client has to take.
 
 ### Timeouts
 
@@ -229,7 +206,7 @@ body, reading after the answer), for a client that reads from the start, after 1
 | TLS, Express on `node:https` | 132 of 132 | 0.13 MB | 220 MB |
 
 What came to `onData` after a `pause()`, 8 uploads of 128 MB from another thread each: 5 to 120 MB over TCP and 1.5 to
-120 MB over TLS on the base; now nothing over TCP, and nothing or 0.25 MB over TLS.
+120 MB over TLS on the base; now nothing.
 
 A known cost that is not this change's: an answer given whole (`res.end(buffer)`) is copied into uWS's buffer for each
 client that does not take it. 100 such clients of a 100 MB answer cost over 6 GB in the first report, where `node:http`
@@ -278,7 +255,7 @@ These were measured on this change alone, before the sending of files came under
   upgrade; a client that leaves; the timeouts above. On the base 29 to 36 of the first 187 checks fail, by how fast the
   client is, and the part about closing connections ends the process.
 - `tests/tls.js`: the flood of 100 000 requests of defect U1 is now expected to be answered whole, as is a new burst of
-  30 000 WebSocket messages; 24 checks of reads whose first half closes, shuts down or upgrades the connection.
+  30 000 WebSocket messages; 24 checks of long reads that close, shut down or upgrade the connection.
 - `tests/express/security.js`: the case of a fast client and a slow handler is no longer marked as known on Node, and
   the bound for a client that never reads is 4 MB (24 before). Eight new ones: a 64 MB echo to a client that reads
   late, a body read slowly once the response is out, a body that is paused while a file is sent, a client that leaves
@@ -297,17 +274,9 @@ These were measured on this change alone, before the sending of files came under
 
 ## uSockets
 
-It is upstream's and was not changed. What a change there would buy:
-
-- `read_more` in `loop.c` goes on only while the socket is polled for readable. Then a pause ends the loop by itself,
-  over TLS too, and `afterRead()` can go.
-- `us_socket_write()` leaves readable as it is when it asks for writable. Then nothing has to be taken back after a write.
-- `ssl_on_data` keeps the input it has left around the call that hands a full buffer over (`ssl_read_input`, its length
-  and offset, and `ssl_socket`). That is the repair of U1. With it `splitTlsReads()`, and with that the use of a function
-  no header names, can go.
-
-A handful of lines. Nothing works better for a program with them; our code gets shorter, and stands only on what uSockets
-says it does.
+The three changes that stood here as proposals are made, in a fork: the loop reads again only while the socket is polled
+for readable, a write leaves readable as it is, and U1 is repaired ([usockets-fork.md](usockets-fork.md)). With them
+`afterRead()`, `splitTlsReads()` and the poll that was set again after each write went.
 
 ## Bun
 
@@ -327,7 +296,6 @@ is in "After the response".
 
 - A response that streams without `onWritable` has 10 s from the last time all of it went out, and a writable event stops
   the timeout of an upload that is not paused. Both as on the base.
-- A request and the client's `close_notify` in one TLS read is not answered (U2 of [tls.md](tls.md)).
 - Windows and macOS were not run. Nothing in the change depends on the system, but libuv's poll does.
 
 ## In CI

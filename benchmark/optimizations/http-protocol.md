@@ -458,12 +458,12 @@ Not changed here:
 
 ## uSockets
 
-uSockets is upstream's and was not changed. Found on the way:
+uSockets was upstream's and was not changed for this. Found on the way (the first two are fixed since, in a fork:
+[usockets-fork.md](usockets-fork.md)):
 
-- `read_more` in `loop.c` reads on as long as a read fills the 512 KiB buffer, whatever the socket's poll says, and
-  timers wait meanwhile. So a poll change alone cannot stop reading, and 02 got its hard bound. Now uWS ends that
-  loop by giving it no socket back ([flow-control.md](flow-control.md)).
-- A write that falls short polls for readable again, also on a socket that asked for writable only.
+- `read_more` in `loop.c` read on as long as a read filled the 512 KiB buffer, whatever the socket's poll said, and
+  timers waited meanwhile. So a poll change alone could not stop reading, and 02 got its hard bound.
+- A write that fell short polled for readable again, also on a socket that asked for writable only.
 - The poll event constants are not public. `AsyncSocket.h` names its own.
 - `on_end` closes a half-closed socket at once, so a client that sends its last request and shuts down its side gets
   no answer.

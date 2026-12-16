@@ -131,11 +131,10 @@ documentation, since the layer is one use of it and a protocol of one's own is a
   that socket, the end of the client has one of its own (`ENDED`), and `changePoll()`, the one place that says what to
   poll for, serves a raw socket too. So a write that does not go out whole does not undo a pause, and a client that
   sends as fast as it can is not read through one. A pause of the request (`res.pause()`) ends with the upgrade.
-- **TLS has its own reading.** uSockets reads TLS the way HTTP needs it: a `close_notify` closes the connection,
-  without what came before it in the same read and with what is still to be sent, and nothing is read any more once
-  ours was sent. A raw socket ends each direction on its own, so it has a BIO of its own on the same `SSL`, over the
-  public functions of uSockets. That is the one part of this that repeats something uSockets has. A long read is given
-  to TLS in two parts: when a request in the first one upgrades its connection, the second goes to the raw socket.
+- **TLS has its own reading.** uSockets reads TLS the way HTTP needs it: a `close_notify` closes the connection, with
+  what is still to be sent, and nothing is read any more once ours was sent. A raw socket ends each direction on its own,
+  so it has a BIO of its own on the same `SSL`, over the public functions of uSockets. That is the one part of this that
+  repeats something uSockets has.
 - **A record that was begun.** TLS cannot take back a record it has begun to send. `write()` gives `SSL_write` one
   record's worth (16 kB) at a time, and the core keeps one that did not leave whole: the count returned is exact,
   and other data may follow.
@@ -296,8 +295,8 @@ it.
   raw mode would have been needed all the same, and two kinds of sockets with two sets of faults.
 - **A test of the headers in the layer**, for each request: one `getHeader()` is about 0.08 µs on every request for
   what one in many thousands needs. The bloom filter answers it in C++, where the fields are.
-- **TLS through uSockets' own reading**: loses what came with the `close_notify`, and what was still to be sent on a
-  half-close.
+- **TLS through uSockets' own reading**: loses what is still to be sent on a half-close (and what came with the
+  `close_notify`, until [usockets-fork.md](usockets-fork.md)).
 - **"Write the same bytes again" after a short TLS write**, as `SSL_write` has it: an application that wrote
   something else in between had its connection stuck for good. The core keeps the begun record now.
 - **Waiting for "writable" without asking whether the connection is there**: a listener that wrote to a client that
