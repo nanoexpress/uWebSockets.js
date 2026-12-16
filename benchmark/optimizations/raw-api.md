@@ -269,6 +269,42 @@ The sanitizer build no longer loads with `src/FileReader.h`: UndefinedBehaviorSa
 (`vptr`) needs the type information of `node::AsyncResource`, which Node, built without it, does not have. The sweeps
 on this base left out that one check; every other check of both sanitizers ran.
 
+## A thread that ends while it serves
+
+A worker thread can end while requests come to it: by `worker.terminate()`, by `process.exit()` in the thread, by an
+exception there that nothing catches. Node.js then cuts the JavaScript that runs and calls none of that thread any
+more: `node::MakeCallback` returns without calling. To µWS such a handler has returned without a response and without
+an abort handler, which it takes for a mistake of the program and ends the process for, with `abort()`: all threads,
+exit code 134, where Node.js alone ends the one thread and gives its `'exit'` and `'error'` events. It is old, and
+upstream has it. With idle connections a thread already ended as it should (`express-server-lifecycle.md`).
+
+Now the connection of such a request is closed, as all connections of the thread are a moment later. The addon
+asks only when a handler has left a request in that state, which a program that works never does, so no request
+pays for it: µWS tells the state (`HttpResponse::isUnanswered()`, the condition its own check had), and Node.js
+tells whether it still calls into JavaScript. It has no function for that, but inside a callback scope
+`MakeCallback` returns nothing when it may not call (`cannotCallJS()` in `src/Utilities.h`). A handler that returns
+without either while its thread lives ends the process with the message it always had.
+
+Measured with a server in one worker thread, 24 connections from a second thread that send as fast as they are
+answered, and the main thread ending the server thread 30 to 120 ms later; in six kinds the server thread ends
+itself on its 300th request or chunk (`process.exit()`, an exception in a handler, in `onData`, in a WebSocket
+`message`, from `setImmediate`). Eighteen kinds: requests answered at once, after some 20 µs of work, from a promise;
+bodies of 64 kB; responses of 4 MB with `onWritable`; WebSocket echo and publish; and with the Express layer
+`res.json()`, an async handler, `express.json()`, a Buffer of 4 MB and `res.sendFile()`.
+
+| kinds of 18 that ended the process | Node 22 | Node 24 | Node 26 |
+| --- | ---: | ---: | ---: |
+| before, 12 rounds a kind | 15 | 14 | 15 |
+| now, 40 rounds a kind | 0 | 0 | 0 |
+
+Before, each of those ended the process within nine rounds, most in the first or second; the three that did not are
+the WebSocket kinds, where no request handler is called after the upgrades (and on Node 24 the 4 MB responses, by
+chance). Now a thread that threw gives its `'error'` event, 40 of 40 in each of the four kinds that throw.
+
+Tests: a case in `tests/api.js` (a handler cut by `terminate()`, one that calls `process.exit(3)`, one that throws,
+each with a second request in the same packet: `1 3 thrown 1`), and one in `tests/express/lifecycle.js` for the
+layer, which gives what Express on node:http gives. Both end with SIGABRT on the build before.
+
 ## Evidence
 
 ### `tests/api.js`

@@ -137,6 +137,10 @@ thread that ended with such a handle open, by `terminate()`, by `process.exit()`
 works, took the process with it: Node checks that a loop has no open handles when it closes it. The addon closes
 its apps when the environment ends, as Node closes its own handles; no handler is called then.
 
+A thread that ends while requests come to it took the process with it in another way, with `abort()`: the handler
+that Node.js cut, or no longer called, had returned without a response. That is the raw API's, and is in
+`raw-api.md` ("A thread that ends while it serves"); the probe for it here gives what Express on node:http gives.
+
 ### Bun, and Windows
 
 Bun has no such handles, and on Windows Node gives no descriptors. uWS binds there itself, as before
