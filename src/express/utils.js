@@ -64,6 +64,26 @@ exports.compileETag = function compileETag(val) {
     }
 };
 
+/* What keeps node's query parser fast for a server whose requests all bring the same one key (`?name=…`).
+ *
+ * querystring.parse() stores each pair with `obj[key] = value` on an object without a prototype, which to V8 is a hash
+ * table, and the inline cache of that store knows a key by identity. While a process has parsed one key only, every
+ * parse misses the cache and takes the slow way: 1 µs where it takes 0.4 (the mechanism and the numbers are in
+ * benchmark/optimizations/express-tier-up.md; V8 15.1 looks the key up, and has it no more). Once the store has seen
+ * another key, V8 stops caching by key there, for as long as it keeps the feedback of the function. So the parser is
+ * shown four keys, often enough for V8 to be recording by then: before the first query is parsed, and now and again
+ * after (request.js). It is node's function as it was when this module loaded that is called, with a decoder of its
+ * own: nothing a program put into querystring.parse or querystring.unescape runs for these keys */
+const v8 = process.versions.bun === undefined && process.versions.v8 ? process.versions.v8.split('.').map(Number) : null;
+const OTHER_KEYS = ['aa=1', 'bb=1', 'cc=1', 'dd=1'];
+const AS_IT_IS = { decodeURIComponent: (text) => text };
+const nodeParse = querystring.parse;
+
+exports.simpleQueryParser = nodeParse;
+exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1)) ? function showOtherKeys() {
+    for (let i = 0; i < 32; i++) for (const text of OTHER_KEYS) nodeParse(text, '&', '=', AS_IT_IS);
+} : null;
+
 exports.compileQueryParser = function compileQueryParser(val) {
     if (typeof val === 'function') return val;
     switch (val) {

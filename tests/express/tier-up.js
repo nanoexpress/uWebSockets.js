@@ -13,6 +13,12 @@
  * requests, or deoptimized more than DEOPTS times, fails. (A function of Node counts like one of the layer: the
  * lines have names only.)
  *
+ * V8 stops putting a small function off once it is compiled into its caller, and the cache goes on missing: so the
+ * server also runs with --log-ic, which writes a line for each change of an inline cache, and a place in the code
+ * that has one for more than a quarter of the requests fails too. A cache that has settled writes none: the most
+ * that any place of a healthy server has is about three hundred (the store of a route parameter into req.params,
+ * which ends when the function is compiled).
+ *
  *   node tier-up.js [--target <dist/index.js>] [--only <text in the name>] [--verbose]
  * Node only: the flags are V8's. */
 
@@ -107,6 +113,8 @@ const CASES = [
         (e, app) => app.use(e.json()).post('/', e.validate ? e.validate({ body: USER }) : (req, res, next) => next(Object.assign(new Error('age'), { status: 400 })), json((req) => ({ name: req.body.name })))
             .use((err, req, res, next) => res.status(err.status).json({ error: err.message }))],
     ['express.fastETag', { path: '/' }, (e, app) => app.set('etag', e.fastETag ?? 'weak').get('/', json(() => ({ id: 1, name: 'Ada', tags: ['a', 'b'] })))],
+    /* a key of one character is the same string to V8 wherever it comes from: the parser of node needs two to miss */
+    ['one query key of several characters, simple parser', { path: '/?name=express' }, (e, app) => app.get('/', json((req) => req.query))],
 ];
 
 /* the requests, for garbage.js */
@@ -156,7 +164,9 @@ function load(port, { method = 'GET', path: url, headers = {}, body, status = 20
 
 async function one(index, files) {
     const [name, request] = CASES[index];
-    const child = spawn(process.execPath, ['--trace-opt-verbose', '--trace-deopt', __filename, '--serve', String(index), '--target', target, '--files', files], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const log = path.join(files, `ic-${index}.log`);
+    const child = spawn(process.execPath, ['--trace-opt-verbose', '--trace-deopt', '--log-ic', `--logfile=${log}`, '--no-logfile-per-isolate',
+        __filename, '--serve', String(index), '--target', target, '--files', files], { stdio: ['ignore', 'pipe', 'inherit'] });
     const delayed = new Map(), deoptimized = new Map();
     const count = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
     let rest = '';
@@ -186,11 +196,50 @@ async function one(index, files) {
     await new Promise((resolve) => child.on('close', resolve));
     clearTimeout(kill);
     const [slow, times] = worst(delayed), [thrown, deopts] = worst(deoptimized);
+    const [place, misses] = worst(missed(log));
     const problems = [];
     if (error) problems.push(error);
     if (times > REQUESTS / 2) problems.push(`${slow} was put off ${times} times in ${REQUESTS} requests`);
     if (deopts > DEOPTS) problems.push(`${thrown} was deoptimized ${deopts} times`);
-    return { name, problems, note: `most put off: ${slow} ${times}, most deoptimized: ${thrown} ${deopts}` };
+    if (misses > REQUESTS / 4) problems.push(`${place} changed ${misses} times in ${REQUESTS} requests`);
+    return { name, problems, note: `most put off: ${slow} ${times}, most deoptimized: ${thrown} ${deopts}, most changed: ${place} ${misses}` };
+}
+
+/* The changes of inline caches in a log of --log-ic, counted by place: "KeyedStoreIC in addKeyVal node:querystring:296:19
+ * at 299:14 (key name)". A line of a cache is `type,pc,time,line,column,old state,new state,map,key,…`; the function
+ * is the code that `pc` is in, of the `code-creation,kind,…,time,address,size,name,…` lines before it */
+function missed(log) {
+    const counts = new Map();
+    let text;
+    try {
+        text = fs.readFileSync(log, 'latin1');
+    } catch {
+        return counts;
+    }
+    const codes = [], names = new Map();
+    for (const line of text.split('\n')) {
+        const fields = line.split(',');
+        if (fields[0] === 'code-creation') {
+            codes.push([Number(fields[4]), Number(fields[4]) + Number(fields[5]), fields[6]]);
+            names.clear();
+        } else if (/^(Keyed)?(Load|Store|Define)[A-Za-z]*IC$/.test(fields[0]) && fields.length > 8) {
+            const pc = Number(fields[1]);
+            let name = names.get(pc);
+            if (name === undefined) {
+                name = '(unknown code)';
+                for (let i = codes.length - 1; i >= 0; i--) {
+                    if (pc >= codes[i][0] && pc < codes[i][1]) {
+                        name = codes[i][2];
+                        break;
+                    }
+                }
+                names.set(pc, name);
+            }
+            const place = `${fields[0]} in ${name} at ${fields[3]}:${fields[4]}${fields[8] ? ` (key ${fields[8]})` : ''}`;
+            counts.set(place, (counts.get(place) ?? 0) + 1);
+        }
+    }
+    return counts;
 }
 
 (async () => {

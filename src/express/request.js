@@ -53,10 +53,18 @@ req.range = function range(size, options) {
     return (parseRange ??= require('./lib/range-parser'))(size, value, options);
 };
 
-/* Parsed on every read, as in Express */
+/* Parsed on every read, as in Express. Before the first read by node's own parser, and every 65,536 after it, that
+ * parser is shown other keys than the one every request may bring: showOtherKeys() in utils.js says why */
+const { simpleQueryParser, showOtherKeys } = require('./utils');
+let readsUntilShown = 0;
+
 defineGetter('query', function query() {
     const queryparse = this.app.get('query parser fn');
     if (!queryparse) return Object.create(null);
+    if (queryparse === simpleQueryParser && showOtherKeys !== null && --readsUntilShown < 0) {
+        readsUntilShown = 65536;
+        showOtherKeys();
+    }
     return queryparse(parse(this).query);
 });
 
