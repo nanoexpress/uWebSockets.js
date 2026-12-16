@@ -186,7 +186,8 @@ handler: 259 pieces of 512 KiB before, 515 of 256 KiB now). Over TCP the pieces 
 ### Timeouts
 
 A connection has 10 s (8 to 12 in fact, as the timer has ticks of 4 s) to send more of a body or to take more of a
-response.
+response. Since [timeouts.md](timeouts.md) that is the default of `app.setTimeouts()`, and on the Express layer the limits
+are those of `node:http`: there neither of the two has one of its own.
 
 - While paused there is none for the body: it is the program that makes the client wait. On the base a body that was held
   back for 13.5 s lost its connection after 10.8 s.

@@ -164,6 +164,9 @@ byte of the file and writing that was not tried further: it is two calls, and a 
 
 ### 3. The timeout
 
+(This is how it is on an app of uWS. On the Express layer a response has no such timeout since
+[timeouts.md](timeouts.md), as with `node:http`, and no sweep looks at a file.)
+
 A response that is sent has an idle timeout of 10 seconds, which uWS counts in sweeps of 4: each write that the
 socket takes starts it again, and a client that takes nothing is closed after 8 to 12 seconds. A file is written when
 the socket is writable, and Linux says so only when a third of the socket's buffer is free. For that the client may have
