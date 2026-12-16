@@ -609,7 +609,8 @@ const probes = {
         return [server instanceof http.Server, server instanceof net.Server, server.constructor.name, server.listeners('close').length, server.listeners('error').length];
     },
 
-    /* Whether the process ends. Each gives "ends" or "stays" */
+    /* Whether the process ends. Each gives "ends" or "stays". A client in a process of its own ends by itself: under
+       Bun a connection that sent nothing is not accepted, and nothing tells its client that the server is gone */
     'unref() after listen()': { program: () => { application().listen(0).unref(); } },
     'unref() when listening': { program: async () => { (await listening(0, host)).unref(); } },
     'unref() before a listen() on a host': { program: () => { application().listen(0, 'localhost').unref(); } },
@@ -627,7 +628,7 @@ const probes = {
     'unref() with a connection open': {
         program: async () => {
             const server = await listening(0, host);
-            const client = spawn(process.execPath, ['-e', `require('net').connect(${server.address().port}, '${host}', () => console.log()); setTimeout(() => {}, 3000)`],
+            const client = spawn(process.execPath, ['-e', `require('net').connect(${server.address().port}, '${host}', () => console.log()); setTimeout(() => process.exit(), 3000)`],
                 { stdio: ['ignore', 'pipe', 'ignore'] });
             await event(client.stdout, 'data');
             await wait(50);
@@ -642,7 +643,7 @@ const probes = {
             const server = await listening(0, host);
             const client = spawn(process.execPath, ['-e', `
                 const socket = require('net').connect(${server.address().port}, '${host}', () => socket.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'));
-                socket.on('data', () => console.log()); setTimeout(() => {}, 3000)`], { stdio: ['ignore', 'pipe', 'ignore'] });
+                socket.on('data', () => console.log()); setTimeout(() => process.exit(), 3000)`], { stdio: ['ignore', 'pipe', 'ignore'] });
             await event(client.stdout, 'data');
             client.stdout.destroy();
             client.unref();
