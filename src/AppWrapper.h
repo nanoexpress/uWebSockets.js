@@ -127,7 +127,14 @@ static inline void callRouteHandler(PerContextData *perContextData, Isolate *iso
         MicrotasksScope::PerformCheckpoint(isolate);
         perContextData->ticksPending = true;
     } else {
+#if NODE_MAJOR_VERSION < 24
+        /* AsyncLocalStorage.enterWith() keeps its store on the object a callback is made for, until Node.js 24: that is
+         * the res of the request, as what is kept on the global object the next requests would find there */
+        node::CallbackScope scope(isolate, argv[0].As<Object>(), {0, 0});
+        f->Call(isolate->GetCurrentContext(), global, argc, argv).IsEmpty();
+#else
         node::MakeCallback(isolate, global, f, argc, argv, {0, 0});
+#endif
     }
     --*insideCork;
 }

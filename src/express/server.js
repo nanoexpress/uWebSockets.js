@@ -6,14 +6,40 @@
  * or from the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the
  * caller's. This is how it serves; how it listens and closes is in the class it extends */
 
-const Listener = process.versions.bun !== undefined || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
+const { channel } = require('diagnostics_channel');
+const { emit } = require('events').prototype;
+const isBun = process.versions.bun !== undefined;
+const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
 const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive } = require('./http');
+const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
 /* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
  * middleware looks for "POST". CONNECT is for proxies, and Node serves it only to a 'connect' listener */
 const METHODS = new Set(methods.map((method) => method.toUpperCase()));
 METHODS.delete('CONNECT');
+
+/* The channels node:http and node:net publish on, by which tools trace a server. Those of Bun do not, and tools that
+ * know it listen there and trace its servers in another way: it would be twice */
+const published = (name) => (isBun ? { hasSubscribers: false, publish() {} } : channel(name));
+const connected = published('net.server.socket');
+const created = published('http.server.response.created');
+const started = published('http.server.request.start');
+const finished = published('http.server.response.finish');
+
+function publish(server, req, res) {
+    const { socket } = req;
+    created.publish({ request: req, response: res });
+    started.publish({ request: req, response: res, socket, server });
+    if (finished.hasSubscribers) {
+        /* until the response is out uWS knows it */
+        socket._readAddress();
+        res.on('finish', () => finished.publish({ request: req, response: res, socket, server }));
+    }
+}
+
+/* https, loaded by a server that serves TLS */
+let https = null;
 
 /* An expectation node:http knows: uWS answers it itself */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
@@ -51,8 +77,14 @@ class Server extends Listener {
         this._responseProto = null;
         this._Request = null;
         this._Response = null;
-        this._onRequest = (uwsRes, uwsReq) => this._serve(uwsRes, uwsReq);
-        this._onUpgrade = (uwsRes, uwsReq) => this._serveUpgrade(uwsRes, uwsReq);
+        this._onRequest = (uwsRes, uwsReq) => {
+            tracing.look();
+            this._serve(uwsRes, uwsReq);
+        };
+        this._onUpgrade = (uwsRes, uwsReq) => {
+            tracing.look();
+            this._serveUpgrade(uwsRes, uwsReq);
+        };
         /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
         this.shouldUpgradeCallback = function () {
             return this.listenerCount('upgrade') > 0;
@@ -67,6 +99,16 @@ class Server extends Listener {
         /* these do nothing: uWS takes up to 100 headers */
         this.maxHeadersCount = null;
         this.maxRequestsPerSocket = 0;
+    }
+
+    /* Tools trace the requests of node:http and node:https by patching emit() of http.Server and of https.Server, and
+     * tell one from the other by whose was called: over TLS it is that of https.Server */
+    get emit() {
+        return this._ssl ? (https ??= require('https')).Server.prototype.emit : super.emit;
+    }
+
+    set emit(value) {
+        Object.defineProperty(this, 'emit', { value, writable: true, enumerable: true, configurable: true });
     }
 
     /* The application is the catch-all route of the app, which counts its connections (Bun.serve has
@@ -171,10 +213,15 @@ class Server extends Listener {
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
         setCurrent(res);
         try {
-            if (this._connects && !this._connect(req, res)) return;
+            if ((this._connects || connected.hasSubscribers) && !this._connect(req, res)) return;
+            if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(this, req, res);
+            /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
+             * response, which is not emitted when no one listens to it */
+            const traced = this.emit !== emit;
+            if (traced) res._events ??= { __proto__: null };
             if (!get && method !== 'HEAD' && unexpected(req)) {
                 this._expectation(req, res);
-            } else if (this._events.request === this._direct) {
+            } else if (!traced && this._events.request === this._direct) {
                 app(req, res);
             } else {
                 this._emitRequest(req, res);
@@ -208,6 +255,7 @@ class Server extends Listener {
         const socket = req.socket;
         res.once('close', () => socket._gone());
         this.emit('connection', socket);
+        connected.publish({ socket });
         return !socket.destroyed;
     }
 

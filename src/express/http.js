@@ -16,6 +16,7 @@
  * of a Readable is only made when the body is read; a response does not use Node's writing at all */
 
 const fs = require('fs');
+const { AsyncResource } = require('async_hooks');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
@@ -552,9 +553,13 @@ IncomingMessage.prototype._received = 0;
 /* pauses and resumes the body: what uWS's req.onData() gave, which the end of the response leaves valid, or
  * under Bun uWS's res, which it does not */
 IncomingMessage.prototype._bodyFlow = null;
+/* what its events run in where uWS causes them, see inScope() */
+IncomingMessage.prototype._scope = null;
 
 function startReadable(req) {
     req._streaming = true;
+    /* only its end is to come: what reads it has another, see _read(), and so has who ends the response, see finished() */
+    if (req._taken !== NOT_TAKEN || req._response._ended) req._scope = new AsyncResource('uWS.HttpRequest');
     Readable.call(req);
     /* the client left before anyone looked */
     if (req.aborted) req._readableState.destroyed = true;
@@ -568,6 +573,12 @@ function startReadable(req) {
         /* the body ended before anyone read it */
         req.push(null);
     }
+}
+
+/* What uWS calls has the AsyncLocalStorage of no request: there what the stream of a request emits has that of who
+ * reads it, or ended the response */
+function inScope(req, fn, ...args) {
+    return req._scope === null ? fn(...args) : req._scope.runInAsyncScope(fn, undefined, ...args);
 }
 
 /* The state of a stream that ended and closed with no one listening */
@@ -658,10 +669,11 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) 
 function deliverTaken(req, body, deliver, a, b) {
     deliver(body, a, b);
     req._taken = TAKEN_DONE;
-    if (req._streaming) req.destroy();
+    if (req._streaming) inScope(req, () => req.destroy());
 }
 
 IncomingMessage.prototype._read = function _read() {
+    if (!this._consuming && !this.complete) this._scope = new AsyncResource('uWS.HttpRequest');
     /* someone reads: Node's server leaves the rest of the body to them when the response is out */
     this._consuming = true;
     readOn(this);
@@ -712,11 +724,20 @@ function requestSignal() {
  * read too slowly then ends as if the client had gone */
 const MAX_UNPAUSED_BODY = 16 * 1024 * 1024;
 
+const ENTER_STAYS = Number.parseInt(process.versions.node, 10) < 24;
+
 /* uWS gives the body to onBody, from when its handler returns. Also when the response is out: its req takes the
- * handler then, where its res is of no use any more */
+ * handler then, where its res is of no use any more. Before Node 24 it runs in what enterWith() left in the handler,
+ * as the parser of Node does (AsyncResource.bind() would do that for 25 times the price) */
 function receive(req, uwsReq) {
-    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast) => onBody(req, chunk, isLast));
+    const scope = ENTER_STAYS ? new AsyncResource('uWS.HttpRequest') : null;
+    req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData((chunk, isLast) => {
+        if (scope === null) onBody(req, chunk, isLast);
+        else scope.runInAsyncScope(onBody, undefined, req, chunk, isLast);
+    });
 }
+
+const push = (req, part) => req.push(part);
 
 /* A part of the body from uWS. The ArrayBuffer is gone when this returns, so it is copied */
 function onBody(req, chunk, isLast) {
@@ -725,10 +746,14 @@ function onBody(req, chunk, isLast) {
     const late = res._ended || res._uwsDone;
     /* as in Node, what arrives after the response is dropped when nobody reads the body */
     if (chunk.byteLength !== 0 && !(late && (req.readableFlowing === null || req.destroyed))) {
+        const isFirst = req._received === 0;
         req._received += chunk.byteLength;
         req._bodyStarted = true;
         /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
-        if (!req.push(Buffer.from(new Uint8Array(chunk))) && !isLast) {
+        const part = Buffer.from(new Uint8Array(chunk));
+        /* who reads the body has its own AsyncLocalStorage in Node for what came with the head */
+        const takesMore = isFirst ? inScope(req, push, req, part) : req.push(part);
+        if (!takesMore && !isLast) {
             if (isBun && res._uwsDone) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
             } else if (!req._paused) {
@@ -1082,7 +1107,9 @@ function waitWritable(res) {
     const stream = res._stream;
     if (stream.waiting) return;
     stream.waiting = true;
-    res._uws.onWritable(() => onWritable(res));
+    /* in the AsyncLocalStorage of the write that waits, as the write of a socket of Node */
+    const scope = new AsyncResource('uWS.HttpResponse');
+    res._uws.onWritable(() => scope.runInAsyncScope(onWritable, undefined, res));
 }
 
 /* uWS can send again: the rest of the part it did not take, what was queued meanwhile, the end */
@@ -1591,7 +1618,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     this._ended = true;
     if (this._aborted) return this;
     if (isBun && this._heldEnd === null && waitsForBody(this)) {
-        this._heldEnd = [chunk, encoding, tagging];
+        this._heldEnd = [chunk, encoding, tagging, new AsyncResource('uWS.HttpResponse')];
         return this;
     }
     /* uWS reads on with the end of the response: onBody pauses the rest of the body again */
@@ -1623,15 +1650,15 @@ function waitsForBody(res) {
     return length > 0 && length <= 1024 * 1024;
 }
 
-/* What end() held back, with what endTagged() had told it: null before, false after */
+/* What end() held back, with what endTagged() had told it and the AsyncLocalStorage it ran in: null before, false after */
 ServerResponse.prototype._heldEnd = null;
 
 function endHeld(res) {
-    const [chunk, encoding, tag] = res._heldEnd;
+    const [chunk, encoding, tag, scope] = res._heldEnd;
     res._heldEnd = res._ended = false;
     tagging = tag;
     try {
-        ServerResponse.prototype.end.call(res, chunk, encoding);
+        scope.runInAsyncScope(ServerResponse.prototype.end, res, chunk, encoding);
     } finally {
         tagging = NOT_TAGGING;
     }
@@ -1696,6 +1723,7 @@ let deferred = null;
  * is running and no one listens, the rest when the handler returns, for what listens by then */
 function finished(res) {
     settle(res);
+    if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
     const events = res._events;
     if (events === undefined) {
         if (current === res) deferred = res;
@@ -1935,7 +1963,7 @@ function release(req) {
     deferred = null;
     /* _serve inlines this: what most responses need is here, the rest is not called */
     if (req._streaming || (res !== null && res._events !== undefined)) {
-        releaseRest(req, res, uwsReq);
+        inScope(req, releaseRest, req, res, uwsReq);
     } else {
         /* nobody looked at the body: uWS drops it */
         req.complete = true;

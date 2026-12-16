@@ -6,8 +6,9 @@
 
 const EventEmitter = require('events');
 const dns = require('dns');
+const http = require('http');
 const net = require('net');
-const { promisify } = require('util');
+const { promisify, types } = require('util');
 const uWS = require('../index.js');
 const { linkNodeHttp } = require('./http');
 const { isUwsApp, isSslApp, onClose } = require('./uws-app');
@@ -19,6 +20,9 @@ const LISTEN_EXCLUSIVE_PORT = 1;
 const isClusterWorker = () => process.channel !== undefined && require('cluster').isWorker;
 
 const errorOf = (Base, code, message) => Object.assign(new Base(message), { code });
+
+/* Whether a tool traces what Bun.serve() serves, for which it has put a function or a Proxy in its place */
+const isServeTraced = () => typeof Bun !== 'undefined' && (types.isProxy(Bun.serve) || !String(Bun.serve).includes('[native code]'));
 
 /* (port, host, backlog, callback), (path, callback), (options, callback), (callback) as net.Server.listen takes them */
 function listenArguments(args) {
@@ -118,6 +122,8 @@ class Listener extends EventEmitter {
     _bind(given, port, host, path) {
         const app = given ?? uWS.App();
         this._serveOn(app);
+        /* such a tool has patched the emit() of http.Server as well, and would trace each request twice */
+        if (isServeTraced()) this.emit = EventEmitter.prototype.emit;
         let listenSocket = listenOn(app, port, host, path);
         /* uSockets lets only a port asked for by number be listened on again while connections closed
          * on it wait (TIME_WAIT), as closeAllConnections() does with an app of its own: so the port it
@@ -258,5 +264,9 @@ class Listener extends EventEmitter {
         return this;
     }
 }
+
+/* So that it is an instance of http.Server, and that an emit() patched there is called. Of what that has, all
+ * that concerns sockets of Node is replaced above */
+Object.setPrototypeOf(Listener.prototype, http.Server.prototype);
 
 module.exports = Listener;

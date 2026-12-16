@@ -11,6 +11,7 @@
 const Layer = require('./router-layer');
 const Route = require('./router-route');
 const { STATIC, PATTERN } = require('./router-path');
+const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 const parseUrl = require('./lib/parseurl');
 
@@ -226,6 +227,9 @@ class Walk {
         this.inner = '';
         this.sync = 0;
         this.paramCalled = null;
+        /* whether tools trace the routers, and the pattern restore() puts back then */
+        this.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
+        this.parentPattern = this.traced ? req[tracing.PATTERN] : undefined;
         this.next = (err) => advance(this, err);
     }
 }
@@ -252,6 +256,7 @@ function restore(walk, err) {
     req.baseUrl = walk.savedBaseUrl;
     req.next = walk.savedNext;
     req.params = walk.parentParams;
+    if (walk.traced) req[tracing.PATTERN] = walk.parentPattern;
     callback(err);
 }
 
@@ -373,6 +378,7 @@ function advance(walk, err) {
         const layer = nextLayer(walk);
         if (layer === null) return finish(walk, error);
         if (layer.slash && walk.index.allOwn) {
+            if (walk.traced) req[tracing.PATTERN] = layer.rawPath;
             req.params = withParent(walk, {});
             if (error) layer.handleError(error, req, walk.res, walk.next);
             else layer.handleRequest(req, walk.res, walk.next);
@@ -388,6 +394,7 @@ function advance(walk, err) {
 function comeBack(walk, err) {
     const { route } = walk;
     let error = err === 'route' ? null : err;
+    if (walk.traced) tracing.noteError(walk.req, err);
     if (route !== null) {
         walk.route = null;
         if (walk.handled < route.stack.length) {
@@ -411,6 +418,7 @@ function visit(walk, layer, error) {
     const isPassed = isRoute && (error || !(route._handlesMethod(req.method) || req.method === 'HEAD'));
     let prefix = '';
     let params;
+    let pattern;
     /* the names of the parameters, when there are router.param callbacks: mergeParams() renumbers them */
     let keys;
     if (walk.index.allOwn && (kind === STATIC || (kind === PATTERN && walk.plain))) {
@@ -420,17 +428,20 @@ function visit(walk, layer, error) {
         else while (i < paths.length && (prefix = paths[i].prefix(path)) === null) i++;
         if (i === paths.length) return error;
         params = paths[i].params(path);
+        if (walk.traced) pattern = Array.isArray(layer.rawPath) ? layer.rawPath[i] : layer.rawPath;
         if (kind === PATTERN && hasCallbacks(walk.router)) keys = Object.keys(params);
     } else {
         let match;
         try {
             match = layer.match(path);
         } catch (err) {
+            if (walk.traced) tracing.noteError(req, err);
             return error || err;
         }
         if (!match) return error;
         prefix = match.path;
         params = match.params;
+        pattern = match.pattern;
         if (hasCallbacks(walk.router)) keys = match.keys;
     }
     if (isPassed) {
@@ -438,12 +449,13 @@ function visit(walk, layer, error) {
         return error;
     }
     if (isRoute) req.route = route;
+    if (walk.traced) req[tracing.PATTERN] = pattern;
     req.params = withParent(walk, params);
     if (keys === undefined) {
         call(walk, layer, error, path, prefix);
         return DONE;
     }
-    processParams(walk, keys, (paramError) => {
+    processParams(walk, layer, keys, (paramError) => {
         if (paramError) advance(walk, error || paramError);
         else call(walk, layer, error, path, prefix);
         walk.sync = 0;
@@ -510,7 +522,7 @@ function leaveMount(walk) {
 
 /* The router.param callbacks of the parameters of a layer, in order. One called before with the
  * same value in this request is not called again */
-function processParams(walk, keys, finish) {
+function processParams(walk, layer, keys, finish) {
     const { req, res } = walk;
     const paramCallbacks = walk.router.params;
     const paramCalled = (walk.paramCalled ??= Object.create(null));
@@ -546,6 +558,7 @@ function processParams(walk, keys, finish) {
             return;
         }
         if (!fn) return param();
+        if (walk.traced) return tracing.traceParam(layer, fn, req, res, paramCallback, called.match, key);
         try {
             const ret = fn(req, res, paramCallback, called.match, key);
             if (Layer.isPromise(ret)) {

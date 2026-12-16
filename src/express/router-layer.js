@@ -3,6 +3,7 @@
 /* A layer of a router or of a route: a path, how it matches, and the handler it calls, as in router 2 */
 
 const { compile } = require('./router-path');
+const tracing = require('./router-tracing');
 
 /* depd, loaded by the first deprecation */
 let deprecate;
@@ -67,6 +68,8 @@ function onRejected(next) {
 Layer.prototype.handleRequest = function handleRequest(req, res, next) {
     const fn = this.handle;
     if ((fn === this._handle ? this._length : fn.length) > 3) return next();
+    /* of a route its handlers are traced, not the layer that leads to them */
+    if (tracing.isOn && this.route === undefined) return tracing.traceRequest(this, fn, req, res, next);
     try {
         const ret = fn(req, res, next);
         if (ret !== undefined && isPromise(ret)) ret.then(noop, onRejected(next));
@@ -78,6 +81,7 @@ Layer.prototype.handleRequest = function handleRequest(req, res, next) {
 Layer.prototype.handleError = function handleError(error, req, res, next) {
     const fn = this.handle;
     if (fn.length !== 4) return next(error);
+    if (tracing.isOn) return tracing.traceError(this, fn, error, req, res, next);
     try {
         const ret = fn(error, req, res, next);
         if (isPromise(ret)) ret.then(noop, onRejected(next));

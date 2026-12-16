@@ -83,14 +83,6 @@ module.exports = [
 
     /* The layer, as the bindings of uWS let it be */
     {
-        difference: 'http-terminator does not have the answers it waits for say Connection: close',
-        reason: "It asks it of the sockets whose server (socket.server) is an instance of node:http's Server, which the server of the layer "
-            + 'is not under Bun. They are closed once the answers are out, and at its timeout, all the same',
-        engines: ['bun'],
-        scenarios: ['software/http-terminator'],
-        lines: ['exchange 2 (GET /slow HTTP/1.1) header connection: reference "close" | target (absent)'],
-    },
-    {
         difference: 'One socket object per request, not per connection',
         reason: 'The bindings of uWS give no object for a connection, only for a request; filter() tells that one opened or closed, '
             + "with nothing to know it by again. req.socket is made for each request, and the server's 'connection' event emitted with "

@@ -1336,6 +1336,28 @@ export interface Socket extends SocketBase {
  * io.attachApp(uwsApp);                          // socket.io
  * app.listen(uwsApp, 3000);
  * ```
+ *
+ * Tracing: tools that trace a server of node:http (OpenTelemetry, dd-trace, Sentry) trace this one, when they are
+ * loaded first: it publishes on the diagnostics channels of Node, emits 'request' through an emit() patched on
+ * http.Server (over TLS on https.Server), and their context is there in the handlers. What they know of Express itself
+ * they do not find, also where this package is installed under the name express: they look for a version 4 or 5 or for
+ * its files. OpenTelemetry's instrumentation is given the package by hand:
+ *
+ * ```
+ * const instrumentation = new ExpressInstrumentation();   // @opentelemetry/instrumentation-express
+ * registerInstrumentations({ instrumentations: [new HttpInstrumentation(), instrumentation] });
+ * for (const definition of instrumentation.getModuleDefinitions()) definition.patch(require('express'));
+ * ```
+ *
+ * For other tools the routers publish each call of a handler, as those of Express 5.3 do:
+ *
+ * ```
+ * tracingChannel('express.router.request').start.subscribe(({ req }) => {   // of node:diagnostics_channel
+ *   if (req.route) tracer.scope().active()?.setTag('http.route', req.baseUrl + req.route.path);   // dd-trace
+ * });
+ * ```
+ *
+ * Bun's node:http has no such channels, nor has this server there: tools trace Bun.serve() instead.
  */
 export interface Server extends ServerBase {}
 
