@@ -26,12 +26,12 @@ compiles unchanged.
 ## What it is measured against
 
 - **Express's own tests** (tag `v5.3.0`): 1261 of 1261 pass on Node 22, 24 and 26.
-- **312 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
-  event (`tests/express/compat/`): the API (57), patterns of applications (78), middleware (83: body parsers,
+- **314 scenarios, each run on Express over node:http and on this package and compared** byte for byte and event for
+  event (`tests/express/compat/`): the API (57), patterns of applications (80), middleware (83: body parsers,
   sessions, CORS, helmet, compression, multer, passport, proxies, loggers, rate limiters, …), programs built on
   Express (65: Apollo Server, tRPC, GraphQL Yoga, Feathers, Slack Bolt, MCP servers, server rendering with Vite,
   React Router and Angular, …) and what takes a connection over (29: `ws`, `socket.io`, SockJS, WebSocket proxies).
-  302 behave the same on Node 26, 303 on Node 24 and 300 on Node 22; the others differ as listed below and in
+  304 behave the same on Node 26, 305 on Node 24 and 302 on Node 22; the others differ as listed below and in
   `tests/express/compat/known.js`, each with its reason.
 
 ## The server
@@ -48,7 +48,8 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
 - **Timeouts**: `server.keepAliveTimeout`, `headersTimeout`, `requestTimeout` and `timeout` do what they do on
   node:http, with its defaults. Behind a load balancer or proxy set `server.keepAliveTimeout` longer than it keeps its
   idle connections, as with Express (`server.keepAliveTimeout = 65000` for the usual 60 s)
-  ([timeouts.md](../benchmark/optimizations/timeouts.md)).
+  ([timeouts.md](../benchmark/optimizations/timeouts.md)). On Bun `keepAliveTimeout` is 251 s at most and clients are
+  not told of it, and `headersTimeout` does nothing: a connection has 8 to 12 s there for its first request.
 - **`req.socket` and `'connection'`** are of the connection: one socket for all of its requests, the event once when it
   opens ([express-connection.md](../benchmark/optimizations/express-connection.md)).
 - **ETag**: on by default, as in Express, and switched as in Express: `app.disable('etag')`,
@@ -67,13 +68,13 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   ([express-node-http.md](../benchmark/optimizations/express-node-http.md)).
 - **Where the addon does not load** (a platform or Node version without a binary), `app.listen()` serves through
   node:http and warns once (`UWS_NO_ADDON`): the application runs, at Express's speed.
-- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 198 of
-  the 312 scenarios behave the same; what `Bun.serve` decides differently is listed in
+- **Bun**: the same code runs on `Bun.serve` through `src/bun.js`. Express's tests pass 1251 of 1261 there and 200 of
+  the 314 scenarios behave the same; what `Bun.serve` decides differently is listed in
   [bun-parity.md](../benchmark/optimizations/bun-parity.md).
 
 ## What differs from Express on node:http
 
-On Node, over plain TCP, in the 312 scenarios:
+On Node, over plain TCP, in the 314 scenarios:
 
 - A request that the server refuses by itself (one without `Host`) is answered 400 without a `Date`; `CONNECT` is
   answered 400, where Node closes the connection.
@@ -90,7 +91,7 @@ On Node, over plain TCP, in the 312 scenarios:
 - On Node 22 only: the response emits `'close'` before the request does, and `writableFinished` is true before
   `'finish'`.
 
-Over TLS six more scenarios differ on Node 26 (296 of 312 behave the same), which `known.js` lists.
+Over TLS six more scenarios differ on Node 26 (298 of 314 behave the same), which `known.js` lists.
 
 ## How fast
 

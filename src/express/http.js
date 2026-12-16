@@ -521,9 +521,9 @@ function setIdleTimeout(res, msecs) {
 const seconds = (msecs) => (Number.isFinite(msecs) && msecs > 0 ? Math.min(Math.ceil(msecs / 1000), 2 ** 30) : 0);
 
 /* Before the last of a response goes to uWS: with it the timer ends, and what the client has not taken then is for uWS to
- * time (under Bun it has its own time) */
+ * time */
 function leaveTimeout(res) {
-    if (res._timeout !== null && !isBun) res._uws.setStall(seconds(res._timeout._idleTimeout));
+    if (res._timeout !== null) res._uws.setStall(seconds(res._timeout._idleTimeout));
 }
 
 /* What Node's server does with a connection that timed out: the request (while it is received), the
@@ -937,7 +937,7 @@ function onBody(req, chunk, isLast) {
         if (!takesMore && !isLast) {
             if (isBun && res._uwsDone) {
                 if (req.readableLength > MAX_UNPAUSED_BODY) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
-            } else if (!req._paused) {
+            } else if (!req._paused && !res._heldEnd) {
                 req._paused = true;
                 req._bodyFlow.pause();
             }
@@ -1013,7 +1013,7 @@ function headerLines(res, uws, framed) {
 /* The application's Connection goes instead of uWS's Connection and Keep-Alive, its Keep-Alive instead of the latter
  * alone: then the former is the line this returns */
 function ownConnection(res, uws, key) {
-    if (!isBun) uws.omitKeepAlive();
+    uws.omitKeepAlive();
     return key === 'keep-alive' && res._headers.connection === undefined && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
 }
 
@@ -1800,6 +1800,8 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (this._aborted) return this;
     if (isBun && this._heldEnd === null && waitsForBody(this)) {
         this._heldEnd = [chunk, encoding, tagging, new AsyncResource('uWS.HttpResponse')];
+        /* read or not, all of it has to come now: onBody pauses it no more */
+        if (!this._uwsDone) this._uws.resume();
         return this;
     }
     keepClient(this);
@@ -1822,9 +1824,9 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     return this;
 };
 
-/* Under Bun nothing more comes of a body once the response is complete. One with a Content-Length of up to 1 MB comes
- * whole, read or not (src/bun.js): the end of the response waits for it, when the stream of the request is there, or
- * may be when its handler returns */
+/* Under Bun nothing more comes of a body once the response is complete. The end of the response waits for one with a
+ * Content-Length of up to 1 MB, when the stream of the request is there, or may be when its handler returns: so much
+ * can be kept for a reader that does not read on */
 function waitsForBody(res) {
     const req = res.req;
     if (req === undefined || req.complete || req.method === 'GET' || !(req._streaming || current === res)) return false;

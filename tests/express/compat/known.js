@@ -84,17 +84,17 @@ module.exports = [
     /* The layer, as the bindings of uWS let it be */
     {
         difference: 'A connection that sent nothing is not ended with the server',
-        reason: "Bun.serve tells of no connection that has no request, so there is no 'connection' event for it; closeIdleConnections() of the "
-            + 'server leaves it to Bun, which closes it when it was silent for a while',
+        reason: "Bun.serve tells of no connection that has no request, so there is no 'connection' event for it and nothing to close it "
+            + 'by. Bun closes it itself 8 to 12 s after it opened, and not at all once the server has stopped',
         engines: ['bun'],
         scenarios: ['software/lil-http-terminator'],
         lines: ['exchange 7 value: reference true | target false'],
     },
     {
         difference: 'One socket object per request, not per connection',
-        reason: 'Bun.serve tells of no connection: not when one opens, is idle or closes, and nothing that two requests of one have in '
-            + "common. Under Bun req.socket is made for each request, and the server's 'connection' event emitted with it; on Node both "
-            + 'are of the connection (benchmark/optimizations/express-connection.md)',
+        reason: 'Bun.serve tells of no connection: not when one opens, is idle or closes. Two requests of one have the address and port of '
+            + 'the client in common, which the next connection may have as well. Under Bun req.socket is made for each request, and the '
+            + "server's 'connection' event emitted with it; on Node both are of the connection (benchmark/optimizations/express-connection.md)",
         engines: ['bun'],
         scenarios: ['api/server-connections', 'patterns/keepalive-requests'],
         lines: [
@@ -112,8 +112,9 @@ module.exports = [
     },
     {
         difference: 'close() closes a busy connection after its answer',
-        reason: 'Under Bun, Bun.serve closes the idle connection at once, as node:http does; the busy one is closed after its answer, '
-            + 'where node:http leaves it open',
+        reason: 'Under Bun the idle connection is closed at once, as with node:http, and the busy one gets its answer. With the last '
+            + 'answer the layer closes its App and with it every connection left (_closeConnections() of src/express/uws-listener.js), '
+            + 'as Bun.serve tells of none to wait for; node:http leaves it open',
         engines: ['bun'],
         scenarios: ['api/shutdown-keepalive'],
         lines: ['exchange 4 value: reference false | target true'],
@@ -199,16 +200,6 @@ module.exports = [
             'record 3: reference "drain" | target (none)',
         ],
     },
-    {
-        difference: 'write() returns false later than with node:http while the client reads slowly',
-        reason: `Writing 16 KB at a time to a client that does not read yet, under Bun false comes at the 16th write, with node:http at the 4th. ${WRITING}`,
-        engines: ['bun'],
-        scenarios: ['patterns/stream-backpressure'],
-        lines: [
-            /^exchange 1 \(GET \/ HTTP\/1\.1\) body at 65536 \(lengths 65539, 262147\): /,
-            'record 1 "writes until false (64: never false)": reference 4 | target 16',
-        ],
-    },
 
     /* Node 22 */
     {
@@ -244,8 +235,8 @@ module.exports = [
     {
         difference: 'Pipelined requests behind an answer still pending get no answer: the connection is closed',
         reason: 'The client writes five requests at once, the first answered after 40 ms: node:http answers them in order, as uWS '
-            + 'does; Bun.serve closes the connection when a request comes while the answer to the one before is pending (src/bun.js '
-            + 'and Bun.serve, not looked into)',
+            + 'does; Bun.serve closes the connection when a request comes while the answer to the one before is pending, before '
+            + 'src/bun.js is told of it',
         engines: ['bun'],
         scenarios: ['patterns/pipelining'],
         lines: [
@@ -254,11 +245,29 @@ module.exports = [
         ],
     },
     {
+        difference: 'A request with a body of more than a packet gets no answer when something follows the body at once',
+        reason: 'The client sends two requests in one write, then one with a line end behind its body, as some old clients do, with bodies of '
+            + '200 and of 3,000 bytes: node:http answers all. src/bun.js reads a body of up to 1,460 bytes in the handler, where its answer '
+            + 'is out before Bun.serve reads on, and looks at a longer one at the next turn of the event loop, as it can tell a whole one from '
+            + 'its first part only there (_read() and _arrive()). By then Bun.serve has read on: it closes the connection as above, and '
+            + 'answers 400 to the line end. An application that waits for anything before it answers has both with any body',
+        engines: ['bun'],
+        scenarios: ['patterns/pipelining-bodies'],
+        lines: [
+            /^exchange [45] \(POST \/json HTTP\/1\.1\) error: reference \(none\) \| target "closed without a response"$/,
+            /^exchange [45] \(POST \/json HTTP\/1\.1\) (status: reference "HTTP\/1\.1 200 OK"|body: reference .+) \| target \(none\)$/,
+            /^exchange [456] \(POST \/json HTTP\/1\.1\) header [a-z-]+: reference .+ \| target \(absent\)$/,
+            'exchange 6 (POST /json HTTP/1.1) status: reference "HTTP/1.1 200 OK" | target "HTTP/1.1 400 Bad Request"',
+            'exchange 6 (POST /json HTTP/1.1) header connection: reference (absent) | target "close"',
+            'exchange 6 (POST /json HTTP/1.1) body at 0 (lengths 1, 0): reference "3" | target ""',
+        ],
+    },
+    {
         difference: 'An upload of more than 1 MB, or in chunks, that is answered before it has come does not come',
         reason: 'node:http gives a reader all of a body, also after the response; Bun.serve gives nothing more of one once its response is '
-            + 'complete. The layer has the end of the response wait for a body with a Content-Length of up to 1 MB, which src/bun.js reads '
-            + 'whole (waitsForBody of src/express/http.js); a longer one may not be read on by the application, and one in chunks need not '
-            + "end. What is left of those is lost: the request gets no 'end', as from a client that left after the response",
+            + 'complete. The layer has the end of the response wait for a body with a Content-Length of up to 1 MB, and keeps what the '
+            + 'application does not read on (waitsForBody of src/express/http.js); that would be too much of a longer one, and one in chunks '
+            + "need not end. What is left of those is lost: the request gets no 'end', as from a client that left after the response",
         engines: ['bun'],
         scenarios: ['patterns/early-answer'],
         lines: [
@@ -490,15 +499,14 @@ module.exports = [
         lines: ['exchange 16 (GET /head/end HTTP/1.1) header connection: reference "close" | target (absent)'],
     },
     {
-        difference: 'An upload that is aborted hands over none of its body',
-        reason: 'node:http hands over the body as it comes, until the abort, and so does Bun.serve. src/bun.js reads a body with a '
-            + 'Content-Length of up to 1 MiB in one piece (request.arrayBuffer()), of which nothing comes when the client leaves '
-            + 'before its end: in parts a JSON POST of 200 bytes costs 67 to 86 % more CPU on the raw API and 53 % more through '
-            + 'the layer (benchmark/optimizations/bun-parity.md, fifth round). It stays until that is decided',
+        difference: 'An upload of up to 1,460 bytes that is aborted hands over none of its body',
+        reason: 'node:http hands over the body as it comes, until the abort, and so does Bun.serve. src/bun.js reads one that fits into a '
+            + 'packet in one piece, of which nothing comes when the client leaves before its end. As a stream it costs 67 to 86 % more '
+            + 'CPU on the raw API and 53 % more through the layer; looked at a turn later, as a longer one is, it costs 44 % less, but a '
+            + 'request behind it in the same packet gets no answer (benchmark/optimizations/bun-parity.md, sixth round)',
         engines: ['bun'],
-        scenarios: ['patterns/abort-upload', 'patterns/abort-upload-json', 'software/tus-upload'],
+        scenarios: ['patterns/abort-upload', 'patterns/abort-upload-json'],
         lines: [
-            'exchange 5 (HEAD /files/upload-1 HTTP/1.1) header upload-offset: reference "180000" | target "100000"',
             'record 1: reference "got the first half" | target (none)',
             'record 1 of the target: reference (none) | target "waitFor timed out" "got the first half"',
             'record 5 "req close".received: reference 500 | target 0',
@@ -506,9 +514,9 @@ module.exports = [
         ],
     },
     {
-        difference: "A body sent in two pieces comes in one 'data' event",
-        reason: 'node:http emits the pieces as they come, and Bun.serve hands them over so; src/bun.js reads a body with a '
-            + 'Content-Length of up to 1 MiB in one piece, for its cost (the difference above)',
+        difference: "A body of up to 1,460 bytes that is sent in two pieces comes in one 'data' event",
+        reason: 'node:http emits the pieces as they come, and Bun.serve hands them over so; src/bun.js reads a body that fits into a '
+            + 'packet in one piece, for its cost (the difference above)',
         engines: ['bun'],
         scenarios: ['patterns/events-order'],
         lines: [/^record 1 "order": reference \["req resume","req data","req data","req end",.+ \| target \["req resume","req data","req end",/],
@@ -555,27 +563,33 @@ module.exports = [
             /^record \d+: reference "sent" "ECONNABORTED" \| target \(none\)$/,
             /^record \d+ of the target: reference \(none\) \| target "sent" \{"#":"undefined"\}$/,
             /^record \d+(: reference "\w+ on the way" \{.*\} \| target \(none\)| of the target: reference \(none\) \| target "\w+ on the way" \{"headersSent":true,"ended":true,.*\}| "\w+ on the way"\.ended: reference false \| target true)$/,
-            /^record \d+: reference "\/huge\/(leaving|destroyed|closed) callback" \{"error":"ECONNABORTED","headersSent":true,"ended":false\} \| target \(none\)$/,
-            /^record \d+ of the target: reference \(none\) \| target "\/huge\/((leaving|destroyed|closed) callback" \{"error":"none",|(destroyed|closed) finish" \{)"headersSent":true,"ended":true\}$/,
-            /^record \d+ "(\/huge\/(destroyed|closed) close"\.ended|(destroyed|closed): complete"): reference false \| target true$/,
+            /^record \d+: reference "\/huge\/((leaving|destroyed|closed) callback" \{"error":"ECONNABORTED",|(destroyed|closed) close" \{)"headersSent":true,"ended":false\} \| target \(none\)$/,
+            /^record \d+ of the target: reference \(none\) \| target "\/huge\/((leaving|destroyed|closed) callback" \{"error":"none",|(destroyed|closed) (finish|close)" \{)"headersSent":true,"ended":true\}$/,
+            /^record \d+ "(destroyed|closed): complete": reference false \| target true$/,
         ],
     },
 
     {
-        difference: 'The timeouts of the server do nothing under Bun but timeout',
-        reason: 'Bun.serve has one timeout, idleTimeout, which src/bun.js sets to 10 s and lifts while the application works on a request: '
-            + 'an idle connection, an upload that stalls, a response that is not taken and half a head end there, whatever '
-            + 'keepAliveTimeout, headersTimeout and requestTimeout say, and without a 408. What src/bun.js would need is in '
-            + 'benchmark/optimizations/timeouts.md',
+        difference: 'The head of a request has no time of its own under Bun',
+        reason: 'Bun.serve gives a connection 10 s (8 to 12) until its first request is there, which no option changes, and the head of a '
+            + 'later one what is left of the idle timeout: it closes the connection then, without a 408, whatever headersTimeout and, for a '
+            + 'connection that sends nothing, timeout say. What src/bun.js has the request for it can time, and does: keepAliveTimeout, '
+            + 'and the 408 of requestTimeout to a body that does not come, to which Bun adds a Date and a Content-Length of 0. A body in '
+            + 'parts goes in chunks, whatever Content-Length the application set (exchange 9)',
         engines: ['bun'],
         scenarios: ['api/timeouts', 'api/timeouts-none'],
-        lines: [/^/],
+        lines: [
+            /^exchange [56] \(/,
+            /^exchange [78] \(\(written by hand\)\) header (content-length: reference \(absent\) \| target "0"|date: reference \(absent\) \| target "<date>")$/,
+            /^exchange 9 \(\(written by hand\)\) header (connection|content-length|keep-alive|transfer-encoding): /,
+            /^exchange 10 \(\(written by hand\)\) /,
+        ],
     },
 
     /* Over TLS: the reference on https.createServer, the target on app.listen(express.SSLApp(...)) */
     {
         difference: 'closeAllConnections() closes no connection',
-        reason: `${SSL_APP}: its connections end when their clients close them, at the idle timeout (10 s), or with the close() `
+        reason: `${SSL_APP}: its connections end when their clients close them, when they were idle for keepAliveTimeout, or with the close() `
             + 'of the SSLApp, which ends its WebSockets too. closeIdleConnections() closes those that are idle, with the '
             + 'closeIdleConnections() of Bun.serve; Bun.serve has nothing that closes the others and goes on listening. '
             + 'node:https closes them',

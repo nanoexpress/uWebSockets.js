@@ -146,6 +146,7 @@ module.exports = async (t) => {
     await t.waitFor('/huge/leaving callback');
     for (const what of ['destroyed', 'closed']) {
         const response = await ask(`/huge/${what}`);
+        await t.waitFor(`${what} on the way`);
         await t.waitFor(`/huge/${what} callback`);
         response.resume();
         await new Promise((resolve) => response.on('close', resolve).on('error', () => {}));

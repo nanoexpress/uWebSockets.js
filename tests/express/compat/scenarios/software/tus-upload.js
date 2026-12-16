@@ -48,7 +48,6 @@ module.exports = async (t) => {
     const cut = t.connect();
     cut.write(`PATCH ${path} HTTP/1.1\r\nHost: compat.test\r\nTus-Resumable: 1.0.0\r\nUpload-Offset: 100000\r\nContent-Type: application/offset+octet-stream\r\nContent-Length: 200000\r\n\r\n`);
     cut.write(content.subarray(100000, 180000));
-    /* Bun hands over nothing of it */
     for (let waited = 0; waited < 1000 && fs.statSync(`${t.dir}/uploads/upload-1`).size < 180000; waited += 10) await t.sleep(10);
     cut.abort();
     await t.sleep(150);

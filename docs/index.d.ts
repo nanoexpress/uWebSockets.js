@@ -315,11 +315,11 @@ export interface HttpResponse {
     */
     omitDate() : HttpResponse;
     /** How many seconds the client may take to take more of this response (or to send more of its body), in place of stall of
-     * TemplatedApp.setTimeouts; 0 for as long as it likes. Holds from what is written next on. Not under Bun.
+     * TemplatedApp.setTimeouts; 0 for as long as it likes. Holds from what is written next on.
     */
     setStall(seconds: number) : HttpResponse;
     /** Leaves out what keepAlive of TemplatedApp.setTimeouts has in every response, for one with a Connection or Keep-Alive
-     * of its own. Call before anything of the body is written. Not under Bun, which has no setTimeouts.
+     * of its own. Call before anything of the body is written.
     */
     omitKeepAlive() : HttpResponse;
 
@@ -354,9 +354,11 @@ export interface HttpResponse {
      * The body comes also when the response ends before it, once the handler of the request has returned:
      * HttpRequest.onData is for that.
      *
-     * Under Bun a body with a Content-Length of up to 1 MiB comes in one chunk once it is whole, and none of it when the
-     * client leaves before its end. What is left of a body when the response ends is dropped, as Bun.serve reads no body
-     * after its response: handler gets no more of it, and no last chunk. */
+     * Under Bun a body with a Content-Length of up to 1460 bytes, which fits into a packet, comes in one chunk once it is
+     * whole, and none of it when the client leaves before its end. A longer one comes as it arrives, in one chunk if all
+     * of it is there at once and it has no more than 1 MiB; a client that sends its next request behind it, without
+     * waiting for the response, is disconnected by Bun. What is left of a body when the response ends is dropped, as
+     * Bun.serve reads no body after its response: handler gets no more of it, and no last chunk. */
     onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void) : HttpResponse;
     
     /** Holds the body of the request back: the connection is not read until resume, so that TCP makes the client wait.
@@ -769,7 +771,10 @@ export interface TemplatedApp {
     /** Sets how long clients may take, where uWS gives them about 10 seconds each time; what is left out is as if never set.
      * A request that is there has no timeout while the program works on it. Also holds for the connections that are open:
      * from the next thing they are waited for on, and for a request that is coming in within half a minute. WebSockets
-     * have their idleTimeout, RawSockets none. Not under Bun.
+     * have their idleTimeout, RawSockets none.
+     *
+     * Bun gives a connection 8 to 12 seconds until its first request is there. Under it open and head do nothing, idle and
+     * stall are 251 at most, and request is for a request whose body is read.
      *
      *   app.setTimeouts({ idle: 65, stall: 30, head: 10, request: 120 });
      */
@@ -2218,7 +2223,8 @@ interface OwnServer extends OwnEmitter {
      * later, and up to 8 seconds after that, as uWS looks every 4. Behind a load balancer or proxy it has to be longer
      * than that keeps its connections, 65000 for the 60 s that are usual: else it sends requests into connections that
      * are being closed, and answers 502. Of a uWS app the caller gave, these four and timeout hold for all its routes. On Bun
-     * these four do nothing: it closes a connection after 10 s without traffic. */
+     * it is 251000 at most, and the client is not told; a connection has 8 to 12 seconds for its first request, and
+     * headersTimeout does nothing. */
     keepAliveTimeout: number;
     keepAliveTimeoutBuffer: number;
     /** How many milliseconds a client may take to send the head of a request, 60000 at first, and all of it, 300000; 0 for as

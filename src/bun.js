@@ -13,13 +13,22 @@ const decoder = new TextDecoder();
 
 /* what a response is set to by upgrade(): fetch then returns nothing */
 const UPGRADED = {};
-/* bodies with a content-length up to this are read in one piece, and sent in one */
+/* bodies with a content-length up to this are read in one piece if they come so, and sent in one */
 const WHOLE_BODY_LIMIT = 1024 * 1024;
-const STREAM_HIGH_WATER_MARK = 256 * 1024;
-/* how long the first parts of such a body wait for the last one */
+/* a body up to this fits into a packet: unless its client sends it in pieces, it comes whole or not at all */
+const PACKET = 1460;
+/* how long the first parts of a body to send wait for the last one */
 const HOLD_MS = 100;
-/* how long a connection may be silent while it is the client's turn, as with the addon */
-const IDLE_SECONDS = 10;
+/* write() says so once this much waits for the handler to return, as a socket of Node does */
+const STREAM_HIGH_WATER_MARK = 64 * 1024;
+/* how many request bodies are looked at one after the other, see arrived() */
+const BODIES_AT_ONCE = 16;
+/* Bun looks at its connections every 4 seconds, as uWS does: with one look more no time is over early. It takes
+ * up to 255 seconds, and 0 for none */
+const LOOK_SECONDS = 4;
+const timeoutOf = (seconds) => (seconds === 0 ? 0 : Math.min(seconds + LOOK_SECONDS, 255));
+/* how long a connection may be silent while it is the client's turn, as with the addon, see setTimeouts() */
+const IDLE_SECONDS = timeoutOf(6);
 /* of a WebSocket message, where ws() gives none */
 const MAX_PAYLOAD_LENGTH = 16 * 1024;
 /* the option of listen() for a port that is not shared with other processes */
@@ -51,6 +60,9 @@ const REPORTED_INVALID = 'uWS.HttpResponse.endWithoutBody: the reported content 
 const MAX_SIZE_INVALID = 'uWS.HttpResponse.collectBody: the maximum size must be a number from 0 up.';
 const BEHAVIOR_INVALID = 'uWS.App.ws: the behavior must be an object.';
 const BEHAVIOR_HANDLER_INVALID = 'uWS.App.ws: the handlers of the behavior must be functions.';
+const TIMEOUTS_INVALID = 'uWS.App.setTimeouts: an object is expected.';
+const KEEP_ALIVE_INVALID = 'uWS.App.setTimeouts: keepAlive must not have a line break.';
+const STALL_INVALID = 'setStall takes a whole number of seconds, from 0 to 2^31 - 1.';
 const IDLE_TIMEOUT_INVALID = 'uWS.App.ws: idleTimeout must be 0, or from 8 to 960 seconds.';
 const HEADER_LEFT_OUT = 'Warning: uWS.HttpResponse.writeHeader leaves out a header whose name is not a token (RFC 9110 5.1).';
 const BODY_LEFT_OUT = 'Warning: Bun does not give the body of a GET, HEAD or TRACE request. It is read as empty.';
@@ -150,11 +162,13 @@ const isFraming = ([key]) => {
     return name === 'content-length' || name === 'transfer-encoding';
 };
 const isCoding = ([key]) => key.length === 17 && key.toLowerCase() === 'transfer-encoding';
-const untyped = (body) => new ReadableStream({
+const untyped = (body, waits) => new ReadableStream({
     type: 'direct',
     pull(controller) {
         controller.write(body);
-        controller.end();
+        /* a promise where the client did not take all at once */
+        const rest = controller.end();
+        return rest instanceof Promise ? waits(rest) : undefined;
     },
     /* what is below the mark is sent in one piece at the end, with its length */
 }, { highWaterMark: Buffer.byteLength(body) + 1 });
@@ -170,6 +184,9 @@ const notFound = (head) => (head ? dated(NOT_FOUND_RESPONSE.clone()) : NOT_FOUND
 
 /* the addon's answer to a request target it cannot take, after which it closes the connection */
 const badRequest = () => new Response(null, { status: 400, headers: { connection: 'close' } });
+
+/* uWS's answer to a request that did not come in within its time, after which it closes the connection */
+const requestTimeout = () => new Response(null, { status: 408, headers: { connection: 'close' } });
 
 /* what is written to a body that is not sent */
 const NOWHERE = { write() {}, flush() {}, end() {} };
@@ -196,6 +213,8 @@ const lengthOf = (value, message) => {
     if (!Number.isSafeInteger(length) || length < 0) throw new RangeError(message);
     return length;
 };
+
+const isSeconds = (value) => Number.isInteger(value) && value >= 0 && value < 2 ** 31;
 
 const callback = (handler) => {
     if (typeof handler !== 'function') throw new TypeError(HANDLER_INVALID);
@@ -758,11 +777,28 @@ class HttpRequest {
     }
 }
 
+/* Kept once what came with the head of a request is here: Bun hands it over after the handler has returned, and tells
+ * nobody. Up to 16 requests of a turn share one, so that their bodies are read one after the other: with one for each
+ * a POST costs up to a third more CPU time, and more at once gain nothing while their answers wait for each other */
+let arrival = null;
+let arriving = 0;
+const arrived = () => {
+    if (arriving === 0) {
+        arrival = new Promise((resolve) => setImmediate(() => {
+            arriving = 0;
+            resolve();
+        }));
+    }
+    arriving = (arriving + 1) % BODIES_AT_ONCE;
+    return arrival;
+};
+
 class HttpResponse {
     /* head is whether the request is HEAD: its answer has no body, whatever is written */
-    constructor(request, server, head) {
+    constructor(request, server, app, head) {
         this._request = request;
         this._server = server;
+        this._app = app;
         this._head = head;
         /* 0 until a status is written, which is 200 then */
         this._status = 0;
@@ -780,21 +816,48 @@ class HttpResponse {
     }
 
     _respond(response) {
+        if (this._app._keepAlive !== undefined && !this._unannounced && response !== UPGRADED) this._app._announce(response, this._request);
         if (this._resolve === null) this._response = response;
         else this._resolve(response === UPGRADED ? undefined : response);
     }
 
-    /* Bun closes a connection that is silent for IDLE_SECONDS. The addon does so only while it is the
-     * client's turn: not while the app works on the answer, or has nothing to write for now */
+    /* Bun closes a connection that is silent for as long as its server was started with. The addon does so only
+     * while it is the client's turn: not while the app works on the answer, or has nothing to write for now */
     _idle(seconds) {
-        this._lifted = seconds === 0;
+        if (seconds === (this._seconds ?? this._app._servedSeconds)) return;
+        this._seconds = seconds;
         this._server.timeout(this._request, seconds);
     }
 
+    /* it is the client's turn, to send more of its body or to take more of the answer */
+    _wait() {
+        this._idle(this._stall ?? this._app._stallSeconds);
+    }
+
     /* nothing more will be written: the connection is the client's again */
-    _finish(closeConnection) {
+    _finish() {
         this._done = true;
-        if (this._lifted) this._idle(closeConnection ? 1 : IDLE_SECONDS);
+        this._idle(this._app._idleSeconds);
+    }
+
+    /* The end of a body in parts, once the client has taken them: Bun takes no time for the idle connection after it.
+     * One that is to close has the shortest there is, as its head does not say so */
+    _endParts() {
+        this._idle(this._closing ? 1 : this._app._idleSeconds);
+        this._controller.end();
+        if (this._ended !== null) this._ended();
+    }
+
+    /* The client has not taken all of a body sent in one piece, and Bun tells of it only when the response has ended:
+     * the time set last is then that of the idle connection. So it is set anew while the client may take its time */
+    _outlast(rest) {
+        const idle = this._app._idleSeconds;
+        const stall = this._stall ?? this._app._stallSeconds;
+        if (stall !== 0) this._idle(Math.max(stall, idle));
+        if (stall !== 0 || idle === 0) return rest;
+        const again = setInterval(() => this._server.timeout(this._request, idle), LOOK_SECONDS * 1000);
+        again.unref();
+        return rest.then(() => clearInterval(again));
     }
 
     /* Appending to the headers of the Response is cheaper on Bun than a headers array in its init,
@@ -832,8 +895,8 @@ class HttpResponse {
         const full = this._blocked;
         this._blocked = false;
         for (let i = 0; i < waiting.length; i++) this._send(waiting[i]);
-        if (this._done && !this._leftOpen) {
-            controller.end();
+        if (this._closing !== undefined && !this._blocked) {
+            this._endParts();
             return undefined;
         }
         return new Promise((resolve, reject) => {
@@ -847,24 +910,30 @@ class HttpResponse {
     _send(chunk) {
         const written = this._controller.write(chunk);
         this._controller.flush();
-        /* a promise when the socket takes no more: the client has IDLE_SECONDS to read */
+        /* a promise when the socket takes no more */
         if (written instanceof Promise && !this._blocked) {
             this._blocked = true;
-            this._idle(IDLE_SECONDS);
+            this._wait();
             written.then(() => this._drained());
         }
     }
 
     _drained() {
         this._blocked = false;
-        if (this._done) return;
-        this._idle(0);
-        if (this._onWritable === null) return;
-        try {
-            this._onWritable(this._offset);
-        } catch (e) {
-            uncaught(e);
+        if (this._done) {
+            if (this._closing !== undefined) this._endParts();
+            return;
         }
+        this._idle(0);
+        if (this._onWritable !== null) {
+            try {
+                this._onWritable(this._offset);
+            } catch (e) {
+                uncaught(e);
+            }
+        }
+        /* with nothing left to offer, an app may not have called tryEnd() again */
+        if (this._allTried && !this._done && !this._blocked) this.end();
     }
 
     _part(chunk) {
@@ -897,7 +966,9 @@ class HttpResponse {
         for (let i = 0; i < held.length; i++) this._part(held[i]);
     }
 
-    _abort() {
+    /* answer is that of a request that did not come in */
+    _abort(answer) {
+        this._closing = undefined;
         if (this._done) return;
         this._done = true;
         this._waiting = null;
@@ -909,7 +980,13 @@ class HttpResponse {
                 uncaught(e);
             }
         }
-        if (this._resolve !== null) this._resolve(this._refusal());
+        if (this._resolve !== null) this._resolve(answer ?? this._refusal());
+    }
+
+    /* The request did not come in within its time: 408, as uWS, or where the answer has begun its connection is closed */
+    _late() {
+        this._abort(this._headOut() ? undefined : requestTimeout());
+        if (this._failed !== null) this._failed();
     }
 
     /* Closes the connection without an answer. Bun answers HEAD without a look at the body: such a
@@ -979,9 +1056,9 @@ class HttpResponse {
         }
         if (this._waiting !== null || (this._controller !== null && this._controller !== NOWHERE)) {
             if (body !== undefined && body.length !== 0) this._part(body);
-            this._finish(closeConnection);
-            if (this._controller !== null) this._controller.end();
-            if (this._ended !== null) this._ended();
+            this._done = true;
+            this._closing = !!closeConnection;
+            if (this._controller !== null && !this._blocked) this._endParts();
             return this;
         }
         /* the head of an answer without a body, kept since write() */
@@ -995,14 +1072,20 @@ class HttpResponse {
         }
         /* not where a head or the client has said so, as the addon: a client's Connection value of 5 characters */
         if (closeConnection && !this._closes && this._request.headers.get('connection')?.length !== 5) this.writeHeader('connection', 'close');
-        if (body !== undefined && (inParts || isMarkup(body)) && !this._headers?.some(isType) && !this._head && !BODILESS.has(this._status)) {
+        if (body !== undefined && !this._head && !BODILESS.has(this._status) && (this._outlasts(body) || ((inParts || isMarkup(body)) && !this._headers?.some(isType)))) {
             /* a copy of bytes that are the caller's: they are sent once the handler has returned */
-            body = untyped(inParts || typeof body === 'string' ? body : new Uint8Array(body));
+            body = untyped(inParts || typeof body === 'string' ? body : new Uint8Array(body), (rest) => this._outlast(rest));
         }
         const response = this._make(body);
-        this._finish(closeConnection);
+        this._finish();
         this._respond(response);
         return this;
+    }
+
+    /* whether the client may take longer for a body than its connection may be idle: one that it takes at once has no
+     * need of it */
+    _outlasts(body) {
+        return body.length > WHOLE_BODY_LIMIT && (this._stall ?? this._app._stallSeconds) !== this._app._idleSeconds;
     }
 
     /* Status and header lines in one call, both read before any is taken */
@@ -1083,7 +1166,7 @@ class HttpResponse {
             /* the type of the head alone, where it is in the head: Bun gave the body the one of its name */
             response.headers.delete('content-type');
             appendAll(response.headers, this._headers);
-            this._finish(closeConnection);
+            this._finish();
             this._respond(response);
         }
         cb(true);
@@ -1112,6 +1195,19 @@ class HttpResponse {
         return this;
     }
 
+    omitKeepAlive() {
+        this._open();
+        this._unannounced = true;
+        return this;
+    }
+
+    setStall(seconds) {
+        this._open();
+        if (!isSeconds(seconds)) throw new RangeError(STALL_INVALID);
+        this._stall = timeoutOf(seconds);
+        return this;
+    }
+
     endWithoutBody(reportedContentLength, closeConnection) {
         /* read first, as the addon reads it: its valueOf may end the response */
         if (reportedContentLength !== undefined) reportedContentLength = lengthOf(reportedContentLength, REPORTED_INVALID);
@@ -1124,7 +1220,8 @@ class HttpResponse {
     }
 
     /* Takes the whole chunk, where the addon may take a part of it: getWriteOffset() says so, which
-     * is what a caller resumes from in onWritable() */
+     * is what a caller resumes from in onWritable(). As with the addon, the response is not done while
+     * the last part waits for the client, who may leave: that is an abort */
     tryEnd(fullBodyOrChunk, totalSize) {
         /* read first, as the addon reads it: its valueOf may end the response */
         totalSize = totalSize === undefined ? 0 : lengthOf(totalSize, TOTAL_INVALID);
@@ -1149,9 +1246,10 @@ class HttpResponse {
         const part = this._within(chunk);
         if (this._waiting === null && this._controller === null) this._hold(part);
         else if (part.length !== 0) this._part(part);
-        const done = this._offset === this._total;
+        this._allTried = this._offset === this._total;
+        const done = this._allTried && !this._blocked;
         if (done) this.end();
-        return [done || !this._blocked, done];
+        return [!this._blocked, done];
     }
 
     /* After a first tryEnd() that did not end it, the body is as long as its total, as the head of the
@@ -1169,9 +1267,8 @@ class HttpResponse {
     _leaveOpen(body) {
         if (this._held !== null) this._release();
         if (body.length !== 0) this._part(body);
-        this._leftOpen = true;
         this._done = true;
-        this._idle(IDLE_SECONDS);
+        this._wait();
     }
 
     close() {
@@ -1222,24 +1319,53 @@ class HttpResponse {
         const request = this._request;
         const length = declaredLength(request);
         this._receiving = true;
-        if (length <= WHOLE_BODY_LIMIT) {
-            /* not request.body first: making that stream costs more than the read. A request without
-             * a body reads as empty. One that fails is reported by onAborted() */
+        if (length <= (this._collects ? WHOLE_BODY_LIMIT : PACKET)) {
+            this._awaitBody();
+            /* Asked for here, the body comes before Bun reads on. So the answer can be out when Bun comes to a request
+             * behind it in the same packet: it closes the connection at one that finds an answer pending. Not
+             * request.body first: making that stream costs more than the read. A request without a body reads as
+             * empty. One that fails is reported by onAborted() */
             request.arrayBuffer().then((body) => {
                 if (body.byteLength === 0 && length > 0) warnOnce(BODY_LEFT_OUT);
                 this._receive(body.byteLength === 0 ? EMPTY : body, true);
             }, () => {});
+        } else if (length <= WHOLE_BODY_LIMIT) {
+            arrived().then(() => this._arrive());
         } else if (request.body === null) {
             if (length > 0 || request.headers.has('transfer-encoding')) warnOnce(BODY_LEFT_OUT);
             queueMicrotask(() => this._receive(EMPTY, true));
         } else {
-            this._readParts(request.body, length).catch(() => {});
+            this._readParts(length).catch(() => {});
         }
     }
 
+    /* The body in one piece if it is here: a stream of it costs more than all else. Nothing in Bun tells whether it is,
+     * and one that is read whole is not read in parts any more. So a copy of the request is read whole, and where that
+     * has to wait the body is read as it comes */
+    _arrive() {
+        if (this._done) return;
+        const whole = this._request.clone().arrayBuffer();
+        if (Bun.peek.status(whole) === 'fulfilled') {
+            const body = Bun.peek(whole);
+            /* that of a GET, HEAD or TRACE */
+            if (body.byteLength === 0) warnOnce(BODY_LEFT_OUT);
+            this._receive(body, true);
+        } else {
+            whole.catch(() => {});
+            this._readParts(declaredLength(this._request)).catch(() => {});
+        }
+    }
+
+    /* it is the client's turn, for as long as it has to send a request */
+    _awaitBody() {
+        this._wait();
+        if (this._app._requestSeconds !== 0) this._app._expect(this);
+    }
+
     /* each chunk as it comes. The last one is known by the length, where there is none an empty one follows */
-    async _readParts(body, left) {
-        for await (const chunk of body) {
+    async _readParts(left) {
+        this._awaitBody();
+        for await (const chunk of this._request.body) {
             /* paused while this one was on its way */
             if (this._paused !== null) await this._paused;
             left -= chunk.byteLength;
@@ -1251,7 +1377,10 @@ class HttpResponse {
     }
 
     _receive(chunk, isLast) {
-        if (isLast) this._receiving = false;
+        if (isLast) {
+            this._receiving = false;
+            if (this._at !== -1) this._app._came(this);
+        }
         try {
             this._onData(chunk, isLast);
         } catch (e) {
@@ -1269,6 +1398,7 @@ class HttpResponse {
         callback(handler);
         const chunks = [];
         let size = 0;
+        this._collects = true;
         return this.onData((chunk, isLast) => {
             if (size > maxSize) return;
             size += chunk.byteLength;
@@ -1303,7 +1433,7 @@ class HttpResponse {
         if (this._paused !== null) {
             this._paused = null;
             this._unpause();
-            if (this._receiving) this._idle(IDLE_SECONDS);
+            if (this._receiving) this._wait();
         }
         return this;
     }
@@ -1383,12 +1513,20 @@ HttpResponse.prototype._ended = null;
 HttpResponse.prototype._failed = null;
 HttpResponse.prototype._offset = 0;
 HttpResponse.prototype._total = null;
-HttpResponse.prototype._leftOpen = false;
+HttpResponse.prototype._allTried = false;
+HttpResponse.prototype._closing = undefined;
 HttpResponse.prototype._onWritable = null;
 HttpResponse.prototype._blocked = false;
-HttpResponse.prototype._lifted = false;
+/* the time the connection has, where it was set for this response, and that of setStall() */
+HttpResponse.prototype._seconds = undefined;
+HttpResponse.prototype._stall = undefined;
+HttpResponse.prototype._unannounced = false;
 HttpResponse.prototype._onData = null;
 HttpResponse.prototype._receiving = false;
+HttpResponse.prototype._collects = false;
+/* where it is among the requests that are expected, see _expect() of the app, and for how many seconds at least */
+HttpResponse.prototype._at = -1;
+HttpResponse.prototype._expected = 0;
 HttpResponse.prototype._paused = null;
 HttpResponse.prototype._unpause = null;
 
@@ -1675,6 +1813,15 @@ class TemplatedApp {
         this._ownDefault = false;
         this._servers = [];
         this._fetch = (request, server) => this._handle(request, server);
+        /* what setTimeouts() sets, as Bun takes it, and what the servers were started with: Bun does not change that */
+        this._idleSeconds = IDLE_SECONDS;
+        this._stallSeconds = IDLE_SECONDS;
+        this._requestSeconds = 0;
+        this._servedSeconds = undefined;
+        this._keepAlive = undefined;
+        /* the responses to requests that have not come in, and the timer that looks at them */
+        this._coming = [];
+        this._looks = null;
     }
 
     _handle(request, server) {
@@ -1684,8 +1831,8 @@ class TemplatedApp {
         const tree = this._methods.get(method);
         const early = this._early.children.length !== 0;
         /* no handler for the method anywhere: not found, whatever the url, which is not read */
-        if (tree === undefined && this._any === null && !early) return notFound(method === 'HEAD');
-        const res = new HttpResponse(request, server, method === 'HEAD');
+        if (tree === undefined && this._any === null && !early) return this._notFound(request, method === 'HEAD');
+        const res = new HttpResponse(request, server, this, method === 'HEAD');
         const req = new HttpRequest(request, null, null, true);
         bounds.length = 0;
         let handled;
@@ -1744,7 +1891,7 @@ class TemplatedApp {
                 continue;
             }
             const run = (request, server) => {
-                const res = new HttpResponse(request, server, method === 'HEAD');
+                const res = new HttpResponse(request, server, this, method === 'HEAD');
                 const req = fixed ? new HttpRequest(request, pattern, segments, false) : new HttpRequest(request, null, null, false);
                 let handled = false;
                 try {
@@ -1834,6 +1981,52 @@ class TemplatedApp {
         return true;
     }
 
+    _notFound(request, head) {
+        const response = notFound(head);
+        if (this._keepAlive !== undefined) this._announce(response, request);
+        return response;
+    }
+
+    /* keepAlive of setTimeouts(): its fields in an answer that keeps its connection. Whether it does is asked here alone,
+     * as that makes Bun build the Headers of the request */
+    _announce(response, request) {
+        if (response.headers.has('connection') || /(?:^|\W)close(?:$|\W)/i.test(request.headers.get('connection') ?? '')) return;
+        response.headers.append('connection', 'keep-alive');
+        if (this._keepAlive !== '') response.headers.append('keep-alive', this._keepAlive);
+    }
+
+    /* A request has the time that setTimeouts() gives it to come in, from here on as its head is here, if its body is read */
+    _expect(res) {
+        res._at = this._coming.push(res) - 1;
+        if (this._looks !== null) return;
+        this._looks = setInterval(() => this._look(), LOOK_SECONDS * 1000);
+        this._looks.unref();
+    }
+
+    /* it came in, or is not waited for any longer: the last one takes its place */
+    _came(res) {
+        const last = this._coming.pop();
+        if (last !== res) {
+            this._coming[res._at] = last;
+            last._at = res._at;
+        }
+        res._at = -1;
+    }
+
+    _look() {
+        if (this._coming.length === 0) {
+            clearInterval(this._looks);
+            this._looks = null;
+        }
+        for (const res of [...this._coming]) {
+            const late = this._requestSeconds !== 0 && res._expected >= this._requestSeconds;
+            res._expected += LOOK_SECONDS;
+            if (!late && !res._done) continue;
+            this._came(res);
+            if (!res._done) res._late();
+        }
+    }
+
     _answer(res, req, handled) {
         req._request = null;
 
@@ -1844,7 +2037,7 @@ class TemplatedApp {
                 return res._response;
             }
             res._done = true;
-            return notFound(res._head);
+            return this._notFound(res._request, res._head);
         }
         const response = res._response;
         if (response !== undefined) {
@@ -2000,7 +2193,7 @@ class TemplatedApp {
                     dhParamsFile: options.dh_params_file_name,
                     ciphers: options.ssl_ciphers,
                 } : undefined,
-                idleTimeout: IDLE_SECONDS,
+                idleTimeout: this._servedSeconds ??= this._idleSeconds,
                 /* the addon has no limit: an app that reads a body sets its own */
                 maxRequestBodySize: Number.MAX_SAFE_INTEGER,
                 routes: this._routes(),
@@ -2030,6 +2223,26 @@ class TemplatedApp {
 
     /* there are no server names: all of it is the one router */
     domain() {
+        return this;
+    }
+
+    /* The addon's, as far as Bun lets them be set: it gives a connection 10 seconds (8 to 12) until its first request is
+     * there, whatever open and head say, and of a later one the head has what is left of idle */
+    setTimeouts(timeouts) {
+        if (timeouts === null || (typeof timeouts !== 'object' && typeof timeouts !== 'function')) throw new TypeError(TIMEOUTS_INVALID);
+        const given = { open: 6, idle: 6, stall: 6, head: 0, request: 0 };
+        for (const name in given) {
+            const seconds = timeouts[name];
+            if (seconds === undefined) continue;
+            if (!isSeconds(seconds)) throw new RangeError(`uWS.App.setTimeouts: ${name} must be a whole number of seconds, from 0 to 2^31 - 1.`);
+            given[name] = seconds;
+        }
+        const keepAlive = timeouts.keepAlive === undefined ? undefined : headerValue(timeouts.keepAlive);
+        if (keepAlive !== undefined && /[\r\n]/.test(keepAlive)) throw new TypeError(KEEP_ALIVE_INVALID);
+        this._idleSeconds = timeoutOf(given.idle);
+        this._stallSeconds = timeoutOf(given.stall);
+        this._requestSeconds = given.request;
+        this._keepAlive = keepAlive;
         return this;
     }
 

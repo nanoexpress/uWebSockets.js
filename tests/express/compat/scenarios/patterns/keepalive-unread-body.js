@@ -11,8 +11,9 @@ module.exports = async (t) => {
     await c.response();
     c.send({ method: 'POST', path: '/read', headers: { 'Content-Type': 'text/plain' }, body: 'y'.repeat(3000) });
     await c.response();
-    c.send({ method: 'POST', path: '/ignore', chunked: true, body: ['abc', { delay: 10 }, 'def'] });
+    const sent = c.send({ method: 'POST', path: '/ignore', chunked: true, body: ['abc', { delay: 10 }, 'def'] });
     await c.response();
+    await sent;
     c.send({ path: '/missing' });
     await c.response();
 };

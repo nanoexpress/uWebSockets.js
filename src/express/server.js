@@ -125,7 +125,8 @@ class Server extends Listener {
 
     /* Called when the server begins to listen and when one of its timeouts is set. uWS keeps them, for all connections
      * of the app; the time without traffic while a request is worked on is that of _serve(). As with node:http a body
-     * that stalls and a response that is not taken have no limit but these (Bun.serve has timeouts of its own) */
+     * that stalls and a response that is not taken have no limit but these. On Bun no answer tells the clients of
+     * keepAliveTimeout: the two fields take 5 % of the instructions of a small one there */
     _setTimeouts() {
         if (typeof this._routed?.setTimeouts !== 'function') return;
         const idle = seconds(this._keepAliveTimeout);
@@ -138,7 +139,7 @@ class Server extends Listener {
             /* Node takes the shorter of the two for the head, whichever it is */
             head: request > 0 ? Math.min(headers, request) : headers,
             request: request > 0 ? Math.max(headers, request) : 0,
-            keepAlive: keepAlive(this),
+            keepAlive: isBun ? undefined : keepAlive(this),
         });
     }
 

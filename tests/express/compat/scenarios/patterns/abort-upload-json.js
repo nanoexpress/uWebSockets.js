@@ -3,8 +3,11 @@ const express = require('express');
 
 module.exports = async (t) => {
     const app = express();
+    let arrived;
+    const arrival = new Promise((resolve) => { arrived = resolve; });
     app.post('/', (req, res, next) => {
         req.on('aborted', () => t.record('aborted'));
+        arrived();
         next();
     }, express.json(), (req, res) => {
         t.record('handler reached');
@@ -17,6 +20,7 @@ module.exports = async (t) => {
     await t.listen(app);
     const c = t.connect();
     c.send({ method: 'POST', path: '/', headers: { 'Content-Type': 'application/json', 'Content-Length': '100' }, body: ['{"a": "'] });
+    await arrival;
     await t.sleep(30);
     c.abort();
     await t.waitFor('error middleware');

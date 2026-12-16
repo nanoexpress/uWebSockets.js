@@ -5,9 +5,9 @@
  * app.setTimeouts() makes of the timeouts, and that what write() could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
  * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 18 s.
- * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked: src/bun.js
- * takes all of a tryEnd() at once, and Bun.serve answers no request behind a pending one and gives no body after its
- * response */
+ * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked, and the
+ * timeouts Bun lets src/bun.js set: that takes all of a tryEnd() at once, and Bun.serve answers no request behind a
+ * pending one and gives no body after its response */
 const { Worker, isMainThread, parentPort } = require('worker_threads');
 const net = require('net');
 const tls = require('tls');
@@ -710,6 +710,10 @@ async function timeouts({ over, on, client }) {
     ]);
 }
 
+/* What Bun.serve decides of the timeouts: a connection has 8 to 12 s until its first request is there, the head of a
+ * later one has no time of its own, and a body in parts goes in chunks, whatever its length was said to be */
+const BUN_DECIDES = /^(open|head|no limit: (a client that sends nothing|half a head)|request: half a body once the response has begun)\b/;
+
 /* The timeouts of app.setTimeouts(). Each server has one kind of them: limits of 1 s, which come out as up to 8 where uWS
  * looks every 4, 408 among them, and none at all, where clients are silent for longer than without setTimeouts() */
 async function configured(serve, secure) {
@@ -743,7 +747,7 @@ async function configured(serve, secure) {
             res.onAborted(() => {});
             setTimeout(() => end(res, 'late'), 9500);
         });
-        on('/file', (res) => res.respondWithFile('200 OK', undefined, file, 0, 32 * MB, false, () => {}));
+        on('/file', (res) => res.respondWithFile('200 OK', 'Content-Type: text/plain\r\n', file, 0, 32 * MB, false, () => {}));
         on('/own', (res) => res.omitKeepAlive().writeHeader('Keep-Alive', 'timeout=9').end('own'));
         on('/parts', (res) => res.cork(() => {
             res.write('parts');
@@ -751,10 +755,11 @@ async function configured(serve, secure) {
         }));
     }
 
-    const limited = (what, server, job, said) => server.client({ limit: 17000, answers: 2, ...job }).then((got) => {
+    const limited = (what, server, job, said) => (isBun && BUN_DECIDES.test(what) ? undefined : server.client({ limit: 17000, answers: 2, ...job }).then((got) => {
         check(`${what}, ${over}`, `${got.said} after ${within(got.ms / 1000, 1, 9.5)}`, `${said} after 1 to 9.5`);
-    });
-    const unlimited = (what, server, job, said) => server.client({ limit: 25000, waits: 13500, ...job }).then((got) => check(`${what}, ${over}`, got.said, said));
+    }));
+    const unlimited = (what, server, job, said) => (isBun && BUN_DECIDES.test(what) ? undefined
+        : server.client({ limit: 25000, waits: 13500, ...job }).then((got) => check(`${what}, ${over}`, got.said, said)));
     const fields = (what, server, job, expected) => server.client(job).then((got) => check(`the Connection and Keep-Alive of ${what}, ${over}`, got.fields, expected));
     const large = `200 ${32 * MB} bytes, answered`;
 
@@ -762,12 +767,13 @@ async function configured(serve, secure) {
         limited('open: a client that sends nothing', stalling, { before: '' }, 'closed'),
         limited('open: half a head', stalling, { before: 'GET / HT' }, 'closed'),
         limited('stall: half a body', stalling, { before: post('/upload', 100), body: [50] }, 'closed'),
-        /* a client that does not read does not see the end */
-        ...[['a response that is not taken', stalling, (res) => stream(res, 32 * MB)], ['setStall(): a response that is not taken', waiting, (res) => stream(res.setStall(1), 32 * MB)]].map(async ([what, server, respond]) => {
+        /* a client that does not read does not see the end. Under Bun it is written: a tryEnd() of all is the end there */
+        ...[['a response that is not taken', stalling, (res) => res], ['setStall(): a response that is not taken', waiting, (res) => res.setStall(1)]].map(async ([what, server, set]) => {
             const aborted = new Promise((resolve) => server.on('/not-taken', (res) => {
                 const started = Date.now();
                 res.onAborted(() => resolve((Date.now() - started) / 1000));
-                respond(res);
+                if (isBun) set(res).write(BODY);
+                else stream(set(res), 32 * MB);
             }));
             server.client({ before: get('/not-taken'), readsAfter: -1, limit: 17000 });
             check(`${what}, ${over}`, within(await aborted, 1, 9.5), '1 to 9.5');
@@ -884,15 +890,16 @@ async function main() {
     if (!isBun) {
         await connections(uWS);
         await lateUpgrade(uWS);
-        await Promise.all([...servers.map(timeouts), configured(serve, false), configured(serve, true), setTimeouts(uWS)]);
     }
+    await Promise.all([...(isBun ? [] : servers.map(timeouts)), configured(serve, false), configured(serve, true), setTimeouts(uWS)]);
 
     if (failures) {
         console.error(`${failures} of ${failures + passes} flow control tests failed`);
         process.exit(1);
     }
     console.log(`All ${passes} flow control tests passed${isBun ? '. Skipped: all that goes on while a body is held back, where Bun differs: '
-        + 'src/bun.js takes all of a tryEnd() at once, so its response ends there, and Bun.serve answers no request behind a pending one' : ''}`);
+        + 'src/bun.js takes all of a tryEnd() at once, so its response ends there, and Bun.serve answers no request behind a pending one; '
+        + 'and the timeouts that Bun.serve decides' : ''}`);
     process.exit(0);
 }
 

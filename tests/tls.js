@@ -110,9 +110,10 @@ function addRoutes(app) {
         });
     });
     /* a large answer: /large/<size>/<how>, how is tryEnd (the whole body, again from where it stopped), chunks
-     * (tryEnd in pieces of 64 KiB, as a file is read) or write (pieces of 64 KiB, the next one once it drained) */
+     * (tryEnd in pieces of 64 KiB, as a file is read) or write (pieces of 64 KiB, the next one once it drained). The
+     * last two take any size: the pieces of LARGE over again */
     app.get('/large/:size/:how', (res, req) => {
-        const body = LARGE.subarray(0, Number(req.getParameter(0)));
+        const size = Number(req.getParameter(0));
         const how = req.getParameter(1);
         let aborted = false;
         res.onAborted(() => {
@@ -120,15 +121,16 @@ function addRoutes(app) {
             seen.aborted++;
         });
         const piece = 64 * 1024;
+        const part = (from, to) => LARGE.subarray(from % LARGE.length, from % LARGE.length + to - from);
         if (how === 'tryEnd') {
-            const send = (offset) => res.tryEnd(body.subarray(offset), body.length)[0];
+            const send = (offset) => res.tryEnd(LARGE.subarray(offset, size), size)[0];
             res.cork(() => send(0) || (seen.writeFailed++, res.onWritable(send)));
         } else if (how === 'chunks') {
             /* a piece that did not go all is offered again from where it stopped to its end */
             let start = 0;
             const send = (offset) => {
-                while (start < body.length) {
-                    const [ok, done] = res.tryEnd(body.subarray(offset, start + piece), body.length);
+                while (start < size) {
+                    const [ok, done] = res.tryEnd(part(offset, Math.min(start + piece, size)), size);
                     if (done) return true;
                     if (!ok) return false;
                     start += piece;
@@ -138,12 +140,10 @@ function addRoutes(app) {
             };
             res.cork(() => send(0) || (seen.writeFailed++, res.onWritable(send)));
         } else {
-            /* any size: the pieces of LARGE over again */
-            const size = Number(req.getParameter(0));
             let offset = 0;
             const send = () => {
                 while (offset < size) {
-                    const ok = res.write(LARGE.subarray(offset % LARGE.length, Math.min(offset % LARGE.length + piece, offset % LARGE.length + size - offset)));
+                    const ok = res.write(part(offset, Math.min(offset + piece, size)));
                     offset += piece;
                     if (!ok) return false;
                 }
@@ -173,7 +173,8 @@ function addRoutes(app) {
             if (!isLast) return;
             const respond = () => !aborted && res.cork(() => answer(res, path, info, Buffer.concat(chunks).toString('latin1')));
             if (path.startsWith('/slow')) later(respond);
-            else respond();
+            /* /pending is not answered: its client goes away */
+            else if (path !== '/pending') respond();
         });
     });
     return app;
@@ -878,17 +879,19 @@ async function main() {
                 received += chunk.length;
                 if (received > 1000000 && !tlsSocket.destroyed) goAway(tlsSocket);
             });
-            /* written in pieces as the client reads, the answer by write is longer: its pieces are taken while they wait */
-            tlsSocket.write(get(`/large/${how === 'write' ? 256 * 1024 * 1024 : 8 * 1024 * 1024}/${how}`));
+            /* the server writes once more before it reads that the client left: an answer in pieces is longer than what
+             * the kernel takes then (10 MB here, 4 to send and 6 received), or it would be complete, and no abort */
+            tlsSocket.write(get(`/large/${how === 'tryEnd' ? 8 * 1024 * 1024 : 256 * 1024 * 1024}/${how}`));
             report(`a client that goes away in the middle of an answer by ${how}, ${what}`, await until(() => seen.aborted === before + 1), `  ${seen.aborted - before} aborted`);
             tlsSocket.destroy();
         }
         {
             const before = seen.aborted;
+            const served = seen.served;
             const { tlsSocket } = await connect(ports.uws, { mode: 'direct' });
             tlsSocket.on('error', () => {});
-            tlsSocket.write(get('/slow'));
-            await sleep(5);
+            tlsSocket.write(get('/pending'));
+            await until(() => seen.served > served);
             goAway(tlsSocket);
             report(`a client that goes away while its answer is pending, ${what}`, await until(() => seen.aborted === before + 1), `  ${seen.aborted - before} aborted`);
         }

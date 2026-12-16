@@ -28,6 +28,7 @@ module.exports = async (t) => {
     await t.listen(app);
     const c = t.connect();
     c.send({ path: '/events', headers: { 'Accept-Encoding': 'gzip' } });
+    await t.waitFor('flush is a function');
     await t.sleep(30);
     next();
     await t.sleep(30);

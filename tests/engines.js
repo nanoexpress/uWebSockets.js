@@ -1,6 +1,7 @@
 /* What an app sees of a request, a response and a WebSocket has to be the same with the addon on
  * Node.js and with src/bun.js on Bun. Run with both: node engines.js, bun engines.js */
 const uWS = require('../dist/index.js');
+const { AsyncLocalStorage } = require('async_hooks');
 const http = require('http');
 const net = require('net');
 const WebSocket = require('ws');
@@ -36,6 +37,11 @@ function request(method, path, body, headers = {}) {
 
 const big = Buffer.alloc(3 * 1024 * 1024);
 for (let i = 0; i < big.length; i++) big[i] = i % 251;
+
+/* waits for what the server is to see, for 10 s at most */
+async function eventually(seen) {
+    for (const end = Date.now() + 10000; !seen() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 10));
+}
 
 let aborted = 0;
 let wsClosed;
@@ -329,6 +335,9 @@ const uncaught = () => new Promise((resolve) => process.once('uncaughtException'
 
 let abortedInParts = 0;
 const onServer = {};
+const storage = new AsyncLocalStorage();
+/* longer than what the kernel takes for a client that reads nothing */
+const LONG = Buffer.alloc(16 * 1024 * 1024, 'long');
 
 app.any('/wire/status/:code', (res, req) => {
     res.writeStatus(`${req.getParameter(0)} Custom`).writeHeader('x-custom', 'yes').end('the body');
@@ -350,6 +359,28 @@ app.any('/wire/status/:code', (res, req) => {
     res.onAborted(() => {});
     res.tryEnd('one ', 100);
     res.tryEnd('two', 2000000);
+}).get('/wire/last-part', (res) => {
+    /* all that is left in one part, more than the kernel takes: the response waits for the client with it */
+    const tried = onServer.lastPart = [];
+    res.onAborted(() => { tried.push('aborted'); });
+    const send = () => {
+        const [ok, done] = res.tryEnd(LONG.subarray(res.getWriteOffset()), LONG.length);
+        tried.push(done ? 'done' : 'waits');
+        return ok;
+    };
+    res.onWritable(send);
+    res.cork(() => {
+        res.tryEnd(LONG.subarray(0, 1000), LONG.length);
+        send();
+    });
+}).get('/wire/last-part-once', (res) => {
+    /* as above, for an app whose onWritable() has nothing left to offer, as it never has on Node */
+    res.onAborted(() => {});
+    res.onWritable((offset) => (offset < LONG.length ? res.tryEnd(LONG.subarray(offset), LONG.length)[0] : true));
+    res.cork(() => {
+        res.tryEnd(LONG.subarray(0, 1000), LONG.length);
+        res.tryEnd(LONG.subarray(res.getWriteOffset()), LONG.length);
+    });
 }).get('/wire/page', (res) => {
     res.end('\n<h1>page</h1>');
 }).get('/wire/page-bytes', (res) => {
@@ -387,6 +418,23 @@ app.any('/wire/status/:code', (res, req) => {
         seen.push(`${chunk.byteLength}/${left}`);
         if (left === 0n) res.cork(() => res.end(seen.join(' ')));
     });
+}).post('/wire/parts', (res) => {
+    onServer.received = 0;
+    res.onAborted(() => { onServer.received += ', aborted'; });
+    res.onData((chunk, isLast) => {
+        onServer.received += chunk.byteLength;
+        if (isLast) res.cork(() => res.end(String(onServer.received)));
+    });
+}).post('/wire/whole', (res) => {
+    res.onAborted(() => {});
+    res.collectBody(1024, (body) => res.cork(() => res.end(body)));
+}).post('/wire/store/:name', (res, req) => {
+    const name = req.getParameter(0);
+    res.onAborted(() => {});
+    storage.run(name, () => res.onData(() => {
+        const store = storage.getStore() ?? name;
+        res.cork(() => res.end(store === name ? 'its own' : store));
+    }));
 }).post('/wire/throws', (res) => {
     res.onAborted(() => {});
     res.onData(() => { throw new Error('from onData'); });
@@ -446,6 +494,15 @@ async function engineParity() {
         });
     }), true);
     total.destroy();
+    const leaving = net.connect(port, '127.0.0.1', () => leaving.pause().write('GET /wire/last-part HTTP/1.1\r\nHost: x\r\n\r\n'));
+    await eventually(() => onServer.lastPart?.includes('waits'));
+    leaving.destroy();
+    await eventually(() => onServer.lastPart.includes('aborted'));
+    check('wire: a client that leaves while the last part of tryEnd() waits for it is an abort', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits aborted');
+    for (const path of ['/wire/last-part', '/wire/last-part-once']) {
+        check(`wire: the last part of tryEnd() waits, then all of it has come: ${path}`, (await request('GET', path)).body.equals(LONG), true);
+    }
+    check('wire: tryEnd() is done once the last part went', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits done');
     check('wire: a page without a content-type has none', await framing('/wire/page'), '14 undefined undefined \n<h1>page</h1>');
     check('wire: a page in bytes', await framing('/wire/page-bytes'), '13 undefined undefined <h1>page</h1>');
 
@@ -470,6 +527,35 @@ async function engineParity() {
     const post = (path, headers, body) => wire(`POST ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${headers}\r\n\r\n${body}`).then((answer) => answer.slice(answer.indexOf('\r\n\r\n') + 4));
     check('wire: the last onData() counts', await post('/wire/twice', 'Content-Length: 4', 'body'), 'the last');
     check('wire: onDataV2()', await post('/wire/left', 'Content-Length: 4', 'body'), '4/0');
+    /* (on Bun one that fits into a packet comes whole) */
+    for (const size of [2000, 100000]) {
+        /* half of a body, as it reaches the app */
+        const half = async () => {
+            const socket = net.connect(port, '127.0.0.1');
+            socket.write(`POST /wire/parts HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${size}\r\n\r\n`);
+            socket.write(Buffer.alloc(size / 2));
+            onServer.received = 0;
+            await eventually(() => onServer.received === size / 2);
+            return socket;
+        };
+        const leaves = await half();
+        leaves.destroy();
+        await eventually(() => onServer.received !== size / 2);
+        check(`wire: what came of ${size} bytes before an abort`, onServer.received, `${size / 2}, aborted`);
+        const goesOn = await half();
+        check(`wire: the first half of ${size} bytes`, onServer.received, size / 2);
+        goesOn.write(Buffer.alloc(size / 2));
+        const answer = await new Promise((resolve) => goesOn.once('data', (data) => resolve(String(data).split('\r\n\r\n')[1])));
+        check(`wire: the second half of ${size} bytes`, answer, String(size));
+    }
+    const collected = net.connect(port, '127.0.0.1', () => {
+        collected.write('POST /wire/whole HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbo');
+        setTimeout(() => collected.write('dy'), 50);
+    });
+    check('wire: collectBody() of a body in two halves', await new Promise((resolve) => collected.once('data', (data) => resolve(String(data).split('\r\n\r\n')[1]))), 'body');
+    /* sent at once, as src/bun.js reads several bodies in one go. The addon has no store there */
+    const stores = await Promise.all(Array.from({ length: 40 }, (_, i) => post(`/wire/store/${i}`, 'Content-Length: 4', 'body')));
+    check('wire: no body is read in the AsyncLocalStorage of another request', [...new Set(stores)].join(), 'its own');
     /* the upload goes on: the answer does not wait for its end */
     check('wire: collectBody() over the limit', await post('/wire/limit', 'Transfer-Encoding: chunked', `800\r\n${'x'.repeat(2048)}\r\n`), 'null');
     const thrown = uncaught();
