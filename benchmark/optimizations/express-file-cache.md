@@ -14,6 +14,8 @@ Base: `c267d242` with what waited on it. Engines: Node 26.15, 24.23, 22.23, Bun 
 - With `cache` a response costs what it costs without, and without it nothing changed.
 - `precompressed` sends a minified script in a third of its bytes: 73,234 of `lodash.min.js` are 23,030 as `.br`, 24,463 as
   `.zst`, 25,894 as `.gz`. The lookup beside the file makes the request dearer for the server: 115 µs where it was 88.
+- A form that is not there is looked for without an error being made for it: a quarter fewer instructions for such a
+  request ([the lookups beside the file](#the-lookups-beside-the-file)).
 
 ## What it costs
 
@@ -64,6 +66,37 @@ object in the call, and would miss a change of one that is kept.
 
 The client is on the same machine, where 50 kB cost next to nothing. At 10 Mbit/s they take 40 ms. Compressing at each
 request was not compared.
+
+### The lookups beside the file
+
+Each form that the client takes is looked for beside the file, one after the other, and every lookup is a turn of the loop.
+A script sent as `.gz` where there is no `.br` takes three (the file, `.br`, `.gz`); with neither there it takes four, the
+last of which reads the file. One call of `uWS.readFile()` alone in its turn, Node 26, 200,000 in a row, in µs:
+
+| | tmpfs | ZFS |
+| --- | ---: | ---: |
+| a file, its stat alone | 6.7 | 9.7 |
+| a file of 1 kB, read (by the thread pool on both, see [express-files-in-memory.md](express-files-in-memory.md)) | 41 | 59.7 |
+| no such file, told with nothing | 10.6 | 4.0 |
+| no such file, told with an error | 15.4 | 8.0 |
+
+A file that is not there was told with an error, which the addon makes (`node::UVException`), and the error of a
+compressed form that is looked for is read by nobody. `lookup()` in `send.js` now asks for these as it asks while a request
+may fall through: to be told with nothing. Three of the 71 kinds of request (`tests/express/tier-up.js`), Node 26, 32
+connections, medians of 9 rounds, the server's CPU per request in µs and its instructions in user space:
+
+| | before | now | Express |
+| --- | ---: | ---: | ---: |
+| `precompressed`, sent as `.gz`, no `.br` | 84.18 µs, 117,206 | 76.55 µs, 86,503 | 257.50 µs, 305,868 |
+| `precompressed`, neither there | 85.37 µs, 123,010 | 77.26 µs, 91,922 | 251.89 µs, 305,059 |
+| the file without the option | 59.59 µs, 53,563 | 61.19 µs, 54,366 | 261.68 µs, 305,776 |
+
+The file without the option runs the code it ran before. Its 1.5 % are less than one server process differs from the next:
+48 processes of each ran 52,440 instructions (47,258–56,239) before and 52,972 (46,115–56,045) now, and a copy of the same
+build against itself had −1.2 % and +1.5 % for the two kinds of plain file.
+
+Left: the lookups come one after the other, and three of them cost about 16 µs more than the plain file. A table of the
+forms that a folder has, kept for a short time, would make them one lookup. Not done.
 
 ## Decisions
 

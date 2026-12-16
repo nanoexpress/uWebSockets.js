@@ -533,8 +533,9 @@ class SendStream extends Stream {
             this.contentError = err;
             found(null, statsOf(values));
         };
-        /* with nothing to tell but that there is no such file, it is called with nothing */
-        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null ? undefined : answer);
+        /* with nothing to tell but that there is no such file, it is called with nothing: while the request may fall
+         * through, and for a compressed file, which is looked for, and whose error nobody gets to see */
+        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null && this.encoding === null ? undefined : answer);
     }
 
     /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
