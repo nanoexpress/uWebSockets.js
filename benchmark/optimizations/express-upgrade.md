@@ -83,8 +83,6 @@ What differs from node:http, for a listener of 'upgrade':
   Node's own: `resetAndDestroy()` closes in order, `ref()` and `unref()` do nothing, and `setKeepAlive()` takes no
   interval and no count. Over TLS it has the certificate of the client (`authorized`, `getPeerCertificate()`), as
   `req.socket` of any request; the cipher, the protocol, `servername` and `alpnProtocol` cannot be asked for.
-- On Node 26 the body of a request that upgrades is at the beginning of `head`, as on Node 22 and 24, and not in
-  `req`.
 - A client that sends `Expect: 100-continue` with its request gets the `100 Continue` first.
 
 What does not differ, and is easily forgotten: `server.close()` leaves the upgraded connections open and calls back
@@ -102,7 +100,8 @@ Found by probes on 22.23, 24.23 and 26.15 and in `lib/_http_server.js` of each, 
   'upgrade' has a listener. False: the request goes to the application as any other. True without a listener: the
   connection is destroyed. If it throws, the exception is uncaught and the connection stays open.
 - **What `head` is.** On 22 and 24 everything that came behind the head of the request, a body included. 26 reads a
-  body that the request announces into `req` first.
+  body that the request announces into `req` first. The layer did as 22 and 24 on every version at first, and does as the
+  version it runs on since [protocol-edges.md](protocol-edges.md).
 - **Before it** comes 'connection' with the same socket, over TLS 'secureConnection'.
 - **Afterwards** the connection has no parser and no timeout of HTTP; `server.timeout` is still its idle timeout,
   which only emits 'timeout'. `closeAllConnections()` leaves it open, `server.close()` waits for it with 'close',
@@ -326,7 +325,8 @@ it.
   request, and the new WebSocket does not know. `res.upgradeRaw()` gives it to `open`. And `res.upgrade()` on a
   connection that has just closed, as from the last call of `filter()`, ends the process, where `res.upgradeRaw()`
   throws. So in the tree without this.
-- **A `CONNECT` request** is closed, as on a server of Node without a 'connect' listener; the event is not emitted.
+- **A `CONNECT` request** went to nobody at first. It has the 'connect' event since
+  [protocol-edges.md](protocol-edges.md), on the socket described here.
 - **Smaller differences of the socket from Node's**, beyond those in the section for users: a pipelined upgrade is
   answered in its turn (in Node the 101 may overtake the answers before it); the callback of a write that met a
   client already gone gets `ECANCELED` and after 'error' (Node: `EPIPE`, before it), over TLS it may report success

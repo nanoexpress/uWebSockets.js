@@ -304,7 +304,7 @@ Estimates are marked as such; the rest was measured.
 - **The order of the head**: uWS writes Date and Content-Length last; Node writes the application's
   Content-Length where it was set, and Date before Connection. Not changed.
 - **Node behaviours not reproduced**: trailers (`addTrailers`, which needs a chunked end with trailer lines in
-  uWS); backpressure as Node reports it (`write()` returns false only when uWS cannot take more, and
+  uWS; there since [protocol-edges.md](protocol-edges.md)); backpressure as Node reports it (`write()` returns false only when uWS cannot take more, and
   `writableLength` is 0); a Content-Length that does not match the body (uWS frames the real length); the
   head of an HTTP/1.0 request (Node does not chunk it, which changes its encoding rule); `removeHeader('date')`
   and `removeHeader('content-length')`, which in Node also switch off the Date and the length; a first empty

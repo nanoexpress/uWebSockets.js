@@ -150,7 +150,7 @@ The one changed assertion of the existing tests is here: `uWebSockets/tests/Http
 - **HEAD, 1xx, 204 and 304** (RFC 9110 6.4.1). No body goes out for them, whatever the app gives. For HEAD, `end()`
   and `tryEnd()` write the length of what they are given, as the same response to GET would have it (RFC 9110
   9.3.2), unless `write()` came first. For a status without a body they write none.
-- What stays red in the scenarios, and why:
+- What stays red in the scenarios, and why (the last two are done since [protocol-edges.md](protocol-edges.md)):
   - `content-length-mismatch`: Node leaves a body shorter than the app's Content-Length hanging and refuses to send a
     longer one. uWS sends what it is given. Deliberate.
   - `keepalive-requests`: two requests on one connection do not get the same socket object in the Express layer. Not
@@ -210,7 +210,7 @@ about 60 more (see "Speed").
 
 Not done: llhttp also refuses a Transfer-Encoding or Content-Length inside the trailers. uWS reads trailers and drops
 them, so they cannot change how uWS frames anything, and RFC 9110 6.5.1 forbids a recipient to merge them into the
-head.
+head. (Since [protocol-edges.md](protocol-edges.md) it hands trailers over, and refuses these two.)
 
 ## Evidence
 
@@ -429,6 +429,9 @@ with a Content-Length.
 
 ## What still differs from Node.js
 
+As of these items. A request without Host, `Transfer-Encoding` and `Content-Length` in trailers and a connection that ends in
+the middle of a request were in this list, and are answered as by Node since [protocol-edges.md](protocol-edges.md).
+
 Deliberate, each a case with its reason in `tests/protocol.js`:
 
 - Behind `Connection: close`, uWS sends the responses in front and closes. Node answers 400 to what follows.
@@ -438,7 +441,6 @@ Deliberate, each a case with its reason in `tests/protocol.js`:
   app's Transfer-Encoding is left out for 1.0, where Node sends chunks.
 - `HTTP/2.0` is refused, as before. Node takes it and closes.
 - 431 between 16385 and about 16410 bytes of head (uWS counts all bytes).
-- An absolute URL without Host, and no Host: uWS's own 400. Node sends a 400 of its own too, chunked.
 - `GET *` and two Host headers are refused. Node takes them.
 - HEAD says the Content-Length of the body it does not send.
 - `Transfer-Encoding: xchunked`, `chunked, chunked`, `chunked, identity` and a second Transfer-Encoding are refused
@@ -448,9 +450,7 @@ Not changed here:
 
 - An empty method or any token as method is taken (another task).
 - DEL in a header value is taken, as is any byte above 127 in a chunk extension.
-- Transfer-Encoding or Content-Length inside the trailers is taken and dropped (10).
 - Empty lines in front of a request: Node skips them, uWS waits for a request line.
-- A connection that ends in the middle of a request: Node answers 400, uWS closes.
 - `res.close()` drops answers that are corked behind it in the same read, as on the base. Node has written them.
 - `getBody()` still checks two Content-Lengths and the end of the codings. The parser now refuses such requests
   before any handler, so those checks no longer find anything. Its comment ("One that the parser refuses once the
