@@ -3,12 +3,12 @@
  * written, until res.resume() or the end of the response; the requests behind it wait. After the response, what
  * req.onData() returns holds the rest of the body back. And req.collectBody(), which puts a body together, in all the parts
  * it may come in. Also here: what the client has a timeout for meanwhile, what
- * app.setTimeouts() makes of the timeouts, and that what write() could not send at once is sent.
+ * app.setTimeouts() makes of the timeouts, and that what write() or a WebSocket could not send at once is sent.
  * Everything runs over TCP and over TLS, with the clients in a thread of their own, where they send as fast as the
  * server takes it: in the thread of the server each would wait for the other. The timeouts at the end take 18 s.
- * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back is checked, and the
- * timeouts Bun lets src/bun.js set: that takes all of a tryEnd() at once, and Bun.serve answers no request behind a
- * pending one and gives no body after its response */
+ * Run with both: node flow.js, bun flow.js. Under Bun only that pause() holds the client back and what a WebSocket
+ * sends are checked, and the timeouts Bun lets src/bun.js set: that takes all of a tryEnd() at once, and Bun.serve
+ * answers no request behind a pending one and gives no body after its response */
 const { Worker, isMainThread, parentPort } = require('worker_threads');
 const net = require('net');
 const tls = require('tls');
@@ -157,6 +157,7 @@ async function held({ over, on, client }) {
     let got = await client({ before: post('/hold', length), body: [length] });
     check(`a body that was paused once, ${over}`, got.said, `200 got ${length}, answered`);
     check(`what comes in of it after pause(), ${over}`, within(after - before, 0, ahead), within(0, 0, ahead));
+    if (!isBun) check(`what comes in of it after pause(), of the read it paused in, ${over}`, after - before, 0);
 
     let waiting = 0, most = 0;
     on('/slow', (res) => {
@@ -1056,6 +1057,32 @@ async function lateUpgrade(uWS) {
     app.close();
 }
 
+/* A message that drain() sends goes out whole too, where the socket does not take it at once: BODY in messages of 4 MB,
+ * each once nothing of the one before waits */
+async function drained(uWS) {
+    let sent = 0;
+    const send = (ws) => {
+        while (sent < BODY.length && ws.getBufferedAmount() === 0) {
+            ws.send(BODY.subarray(sent, sent + 4 * MB), true);
+            sent += 4 * MB;
+        }
+    };
+    const app = uWS.App().ws('/*', { open: send, drain: send });
+    const port = await new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))));
+    const received = await new Promise((resolve) => {
+        let length = 0;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        ws.binaryType = 'arraybuffer';
+        ws.onmessage = ({ data }) => {
+            if (isBody(Buffer.from(data), length)) length += data.byteLength;
+            if (length === BODY.length) resolve(length);
+        };
+        setTimeout(() => resolve(length), 10000);
+    });
+    check('the messages that a WebSocket sends in drain', received, BODY.length);
+    app.close();
+}
+
 async function main() {
     const uWS = require('../dist/index.js');
     /* a handler that throws is a failure, and the others still run */
@@ -1093,6 +1120,7 @@ async function main() {
         await pipelined(server);
         await goneAway(server);
     }
+    await drained(uWS);
     if (!isBun) {
         await connections(uWS);
         await lateUpgrade(uWS);

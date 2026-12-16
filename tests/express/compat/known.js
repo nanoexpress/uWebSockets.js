@@ -582,21 +582,6 @@ module.exports = [
         lines: [/^record [56] "closed"\.complete: reference true \| target false$/],
     },
     {
-        difference: "A request followed by the client's close_notify is not answered",
-        reason: 'The client sends its request and half-closes: over TLS a close_notify alert right behind the request, in one read. '
-            + "uSockets takes SSL_read's SSL_ERROR_ZERO_RETURN for an error and closes the connection without handing over what it "
-            + 'decrypted before (uWebSockets/uSockets/src/crypto/openssl.c, lines 245-253, upstream; U2 in '
-            + 'benchmark/optimizations/tls.md); node:https answers, as uWS does over TCP',
-        engines: ['node'],
-        tls: true,
-        scenarios: ['patterns/client-half-close'],
-        lines: [
-            'exchange 1 (GET /now HTTP/1.1) error: reference (none) | target "closed without a response"',
-            exchange(1, 'GET /now '),
-            'record 1: reference "req close" | target (none)',
-        ],
-    },
-    {
         difference: "The error event of a second end() comes after the callback of the first",
         reason: `${TLS_FINISH}, after the error a second end() emits on the next tick`,
         engines: ['node', 'bun'],

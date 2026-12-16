@@ -37,17 +37,6 @@ const random = (n) => {
     return Math.floor((state / 2147483648) * n);
 };
 
-/* Defects of uSockets (not of this repository, see benchmark/optimizations/tls.md) that these cases show: counted, not
- * failed. One that no longer shows is said, so that its case can become a check */
-const KNOWN = {
-    U2: 'at a close_notify uSockets closes without handing over what came in front of it in the same read',
-};
-const shownDefects = new Set();
-function known(id, shows, detail) {
-    if (shows) shownDefects.add(id);
-    else console.error(`Known defect ${id} of uSockets did not show (${KNOWN[id]}): ${detail}`);
-}
-
 function report(name, ok, message) {
     if (isBun && notOnBun.has(name.replace(/, low memory$/, ''))) return;
     checked++;
@@ -502,7 +491,7 @@ function cut(request, mode) {
 
 /* Sends the request and gives what came back, and whether the connection was closed, once nothing more came for a
  * while after all was sent and the answers expected came (a slow server, as a build with sanitizers, gets the time) */
-async function send(port, request, { mode = 'records', idle = 200, end = null, answers = 0, ...options } = {}) {
+async function send(port, request, { mode = 'records', idle = 200, end = null, behind = null, answers = 0, ...options } = {}) {
     let connection;
     try {
         connection = await connect(port, { mode, ...options });
@@ -549,6 +538,7 @@ async function send(port, request, { mode = 'records', idle = 200, end = null, a
                     const queued = wire ? wire.out.length : 0;
                     tlsSocket.end();
                     if (wire && wire.held) await until(() => wire.out.length > queued, 1000);
+                    if (wire && behind) wire.out = Buffer.concat([wire.out, behind]);
                 }
                 if (wire) {
                     wire.release();
@@ -905,13 +895,15 @@ async function main() {
     await compare('a request, then close_notify', ports, get('/echo'), '200 closed', null, { end: 'close_notify' });
     if (!isBun) {
         await compare('a request and a FIN without close_notify in one read', ports, get('/echo'), '200 closed', null, { mode: 'one', end: 'fin' });
-        const u = await send(ports.uws, get('/echo'), { mode: 'one', end: 'close_notify' });
-        known('U2', outcome(u) === 'closed', `a request and close_notify in one read: ${outcome(u)} (Node.js answers it)`);
+        await compare('a request and close_notify in one read', ports, get('/echo'), '200 closed', null, { mode: 'one', end: 'close_notify' });
+        await compare('requests with bodies and close_notify in one read', ports, chunked('3\r\nabc\r\n0\r\n\r\n') + post('/echo', 'Content-Length: 3\r\n', 'def') + get('/echo'), '200*3 closed', null,
+            { mode: 'one', end: 'close_notify' });
+        await compare('a request, close_notify and a record behind it in one read', ports, get('/echo'), '200 closed', null, { mode: 'one', end: 'close_notify', behind: Buffer.from([23, 3, 3, 0, 5, 1, 2, 3, 4, 5]) });
     }
 
-    /* a pipelined flood larger than a read of uSockets (512 KiB), answered as it comes: uSockets drops what is left of
-     * a read it has decrypted in part when something is written, unless it never has to stop there. Bun.serve still
-     * closes such a connection. Client and server share a thread: a second may pass between two answers */
+    /* a pipelined flood larger than a read of uSockets (512 KiB), answered as it comes: nothing of a read may be lost
+     * when something is written in the middle of it. Bun.serve still closes such a connection. Client and server share a
+     * thread: a second may pass between two answers */
     if (!isBun) {
         const count = 100000;
         const u = await send(ports.uws, get('/echo').repeat(count), { mode: 'direct', idle: 5000 });
@@ -929,6 +921,19 @@ async function main() {
         await ws.until(() => ws.messages.length >= messages.length, 60000);
         report('echo of 5 B, 70 kB, 1 MB and 16 MB', messages.every((message, i) => ws.messages[i] && ws.messages[i].equals(message)),
             `  ${ws.messages.length} messages: ${ws.messages.map((m) => m.length).join(' ')}`);
+
+        /* a message and close_notify in one read */
+        if (!isBun) {
+            const last = await webSocket(ports.uws, { mode: 'one' });
+            last.wire.held = true;
+            last.send('hello');
+            const queued = last.wire.out.length;
+            last.tlsSocket.end();
+            await until(() => last.wire.out.length > queued, 1000);
+            last.wire.release();
+            await last.until(() => last.closed);
+            report('echo of a message and close_notify in one read', String(last.messages) === 'hello' && last.closed, `  ${last.messages.length} messages, closed ${last.closed}`);
+        }
 
         /* as the pipelined flood */
         if (!isBun) {
@@ -992,13 +997,13 @@ async function main() {
     console.log(isBun
         ? `tls (bun): ${checked} checked, ${notOnBun.size} cases left out as Bun.serve answers them otherwise, and server names and client certificates, ${failures} failed`
         : `tls: ${checked} checked, ${same} byte for byte as node:https, ${differences} cases different on purpose (×${modes.length} ways to send), ` +
-          `known defects of uSockets shown: ${[...shownDefects].join(' ') || 'none'}, seed ${seed}, ${failures} failed`);
+          `seed ${seed}, ${failures} failed`);
     process.exit(failures ? 1 : 0);
 }
 
-/* uWS hands a long read to uSockets in two parts (AsyncSocket::splitTlsReads), and the first may close the connection,
- * shut it down or make it a WebSocket. Where a read ends is up to the system: each case comes behind bodies of different
- * lengths, in one TCP write, and what is checked holds wherever that is */
+/* A read that fills the buffer of uSockets is followed by the next one in the same turn, and the first may close the
+ * connection, shut it down or make it a WebSocket. Where a read ends is up to the system: each case comes behind bodies
+ * of different lengths, in one TCP write, and what is checked holds wherever that is */
 async function partsOfReads() {
     let over = false;
     let behind = 0;
@@ -1127,6 +1132,21 @@ async function serverNames() {
     report('server name: a connection of a name that was removed', data.endsWith('routes of a.test') && !closed, `  ${JSON.stringify(data)} ${closed ? 'closed' : 'open'}`);
     tlsSocket.destroy();
     app.close();
+
+    /* the handler writes to another connection, in the middle of the handshake of this one */
+    let other = null;
+    const writing = uWS.SSLApp({ key_file_name: KEY, cert_file_name: CERT });
+    writing.ws('/ws', { open: (ws) => { other = ws; }, close: () => { other = null; } }).get('/*', (res) => res.end('ok'));
+    writing.missingServerName((hostname) => other?.send(hostname));
+    const second = await listen(writing);
+    const ws = await webSocket(second);
+    const answers = [];
+    for (const hostname of ['c.test', 'd.test']) answers.push(await ask(second, hostname).then(({ body }) => body, (error) => error.code));
+    await ws.until(() => ws.messages.length === 2, 500);
+    report('a message sent by missingServerName', String(answers) === 'ok,ok' && String(ws.messages) === 'c.test,d.test' && !ws.closed,
+        `  answers ${JSON.stringify(answers)}, messages ${JSON.stringify(String(ws.messages))}, ${ws.closed ? 'closed' : 'open'}`);
+    ws.tlsSocket.destroy();
+    writing.close();
 }
 
 /* Client certificates: with ca_file_name the server asks for one, and getX509Certificate() gives it */

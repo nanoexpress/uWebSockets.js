@@ -128,6 +128,24 @@ const cases = {
         log(seen, await readAll(client));
     },
 
+    async 'a client that ends right behind its request, in one read'({ server, port, log }) {
+        for (const behind of ['', 'last words']) {
+            const given = event(server, 'upgrade');
+            const client = tls.connect({ port, host, rejectUnauthorized: false });
+            await event(client, 'secureConnect');
+            client.end(REQUEST + behind);
+            const [, socket, head] = await given;
+            const seen = [];
+            for (const name of ['end', 'finish', 'error', 'close']) socket.on(name, () => seen.push(name));
+            const closed = event(socket, 'close');
+            socket.resume().on('end', () => socket.end('answer'));
+            log(String(head), await read(client, 6));
+            client.resume();
+            await closed;
+            log(seen);
+        }
+    },
+
     async 'the server ends first'({ server, log }) {
         const { client, socket, seen } = await open(server);
         socket.on('data', (data) => seen.push(String(data)));

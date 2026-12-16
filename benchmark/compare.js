@@ -113,7 +113,7 @@ const pinned = (options, bin, args) => (options.cpus ? ['taskset', ['-c', option
 const generator = (arm, scenario, options) => {
   const target = [options.connections, '127.0.0.1', arm.port].map(String);
   if (scenario.tool === 'load_test') return [options.loadTest, [...target, '0', '0', String(scenario.size)]];
-  return [options.httpLoadTest, scenario.method === 'POST' ? [...target, '1', '1'] : target];
+  return [options.httpLoadTest, scenario.method === 'POST' ? [...target, '/', '1', '1'] : target];
 };
 
 // the generator is started, left alone for the round and killed: what it sent is counted on the

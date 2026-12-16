@@ -8,6 +8,7 @@
 const uWS = require('../dist/index.js');
 const net = require('net');
 const os = require('os');
+const path = require('path');
 const { spawnSync } = require('child_process');
 
 const port = 9021;
@@ -278,9 +279,9 @@ routes.use('/u', (res, req) => {
 routes.post('/u', (res) => res.end('post'));
 
 /* A calls that ended the process: run in a process of its own, which prints the name of what it threw */
-function inChild(what, code, expected) {
+function inChild(what, code, expected, command = [process.execPath, '-e']) {
     const script = `const uWS = require(${JSON.stringify(require.resolve('../dist/index.js'))});\n${code}`;
-    const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+    const child = spawnSync(command[0], [...command.slice(1), script], { encoding: 'utf8', timeout: 10000 });
     const out = child.stdout.trim().split('\n').pop();
     check(what, child.status === 0 ? out : `exit ${child.status ?? child.signal}: ${(child.stderr || '').split('\n').find((l) => l.trim()) || ''}`.slice(0, 200), expected);
 }
@@ -383,6 +384,26 @@ uWS.App().get('/', (res) => res.end('x')).listen('127.0.0.1', 0, (token) => {
     if (!isBun) sockets();
 }
 
+/* Two apps over TLS, 64 clients that connect to them at once, and what to do when the first is through: most still wait
+ * then, as uSockets takes five handshakes in each turn of the loop */
+const handshakes = (then) => `(async () => {
+const uWS = require(${JSON.stringify(require.resolve('../dist/index.js'))});
+const [key_file_name, cert_file_name] = ${JSON.stringify(['a.test-key.pem', 'a.test.pem'].map((name) => path.join(__dirname, 'tls', name)))};
+const apps = [0, 1].map(() => uWS.SSLApp({ key_file_name, cert_file_name }).get('/*', (res) => res.end('x')));
+const ports = await Promise.all(apps.map((app) => new Promise((resolve) => app.listen('127.0.0.1', 0, (token) => resolve(uWS.us_socket_local_port(token))))));
+const answered = [0, 0];
+let done = 0;
+await Promise.all(Array.from({ length: 64 }, (_, i) => new Promise((resolve) => {
+    const client = require('tls').connect({ port: ports[i % 2], host: '127.0.0.1', rejectUnauthorized: false }, () => {
+        if (done++ === 0) ${then};
+        client.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n');
+    });
+    client.on('data', () => resolve(answered[i % 2]++)).on('error', () => {}).on('close', resolve);
+})));
+console.log(...answered);
+process.exit();
+})();`;
+
 /* Listening on a descriptor, connections taken over by theirs, the connections of an app, and whether a listen socket
  * keeps the process going: what net.Server and node:cluster hand to an app. None of it is on Bun, nor the first two on Windows */
 function sockets() {
@@ -410,6 +431,27 @@ const server = net.createServer({ pauseOnConnect: true }, (socket) => {
     server.close();
     console.log(adopted);
 }).listen(0, '127.0.0.1', async () => console.log(await ask(server.address().port)));`, '127.0.0.1');
+        /* files take all descriptors but 40, and 30 of these go to the clients, so that some connections find none */
+        inChild('connections of two listen sockets that find no descriptor wait for one, and the processor is not busy', `${start}
+const fs = require('fs');
+app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, (b) => {
+    const files = [];
+    try { for (;;) files.push(fs.openSync('/dev/null')); } catch {}
+    files.splice(0, 40).forEach((fd) => fs.closeSync(fd));
+    let served = 0;
+    for (let i = 0; i < 30; i++) {
+        net.connect(uWS.us_socket_local_port(i % 2 ? a : b), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('data', () => { served++; });
+    }
+    setTimeout(() => {
+        const before = process.cpuUsage();
+        setTimeout(() => {
+            const { user, system } = process.cpuUsage(before);
+            const results = [served > 0 && served < 30, user + system < 150000];
+            files.forEach((fd) => fs.closeSync(fd));
+            setTimeout(() => { console.log(...results, served); process.exit(); }, 200);
+        }, 500);
+    }, 300);
+}));`, 'true true 30', ['sh', '-c', 'ulimit -n 120; exec "$0" -e "$1"', process.execPath]);
     }
     inChild('app.getConnections, closeIdleConnections and closeAllConnections, of the app and of a port', `${start}
 app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, async (b) => {
@@ -449,6 +491,26 @@ app.ws('/ws', {
 app.listen('127.0.0.1', 0, (token) => {
     for (let i = 0; i < 6; i++) net.connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET /ws HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'); }).on('error', () => {});
 });`, '6 0 0 3');
+    inChild('app.close, when each connection that closes closes the one behind it', `
+const pending = [];
+const app = uWS.App();
+app.listen('127.0.0.1', 0, (token) => {
+    const connect = () => void require('net').connect(uWS.us_socket_local_port(token), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('error', () => {});
+    app.get('/*', (res) => {
+        const i = pending.push(res) - 1;
+        res.onAborted(() => {
+            pending[i] = null;
+            pending[i ^ 1]?.close();
+        });
+        if (pending.length < 6) return connect();
+        setImmediate(() => {
+            app.close();
+            console.log(pending.filter(Boolean).length, 'open');
+            process.exit();
+        });
+    });
+    connect();
+});`, '0 open');
     inChild('what filter() gives for a connection that closed: res.upgrade and res.upgradeRaw throw, and later on every method does', `${start}
 const messageOf = (call) => { try { call(); return 'nothing'; } catch (e) { return e.message.slice(0, 43); } };
 let context;
@@ -545,6 +607,9 @@ const addon = ${JSON.stringify(require.resolve('../dist/index.js'))};
     }
     console.log(...seen);
 })();`, '1 3 thrown 1');
+    inChild('app.close closes the connections whose handshake waits for its turn, and those of no other app', handshakes('apps[0].close()'), '0 32');
+    inChild('a thread that ends while handshakes wait for their turn: the process goes on', `
+new (require('worker_threads').Worker)(${JSON.stringify(handshakes('process.exit()'))}, { eval: true }).on('exit', (code) => console.log('ended', code));`, 'ended 0');
     inChild('us_listen_socket_unref of a closed listen socket does nothing, of none throws', `
 uWS.App().listen('127.0.0.1', 0, (token) => {
     uWS.us_listen_socket_close(token);

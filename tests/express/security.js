@@ -676,10 +676,44 @@ test('connections for which there is no descriptor do not keep the processor bus
     const before = await processorTime();
     await sleep(500);
     const spent = await processorTime() - before;
+    /* those that have one are served, and others once these are gone */
+    let served = 0;
+    for (const socket of others) socket.once('data', () => served++).write(head('GET', '/'));
+    await sleep(300);
+    for (const socket of others) socket.destroy();
+    await sleep(100);
+    const { status } = await request(port, '/');
     child.kill();
-    for (const socket of [first, ...others]) socket.destroy();
+    first.destroy();
     assert.ok(spent < 250, `${spent.toFixed(0)} ms of processor time in 500 ms`);
-}, { node: 'uSockets/src/loop.c polls the listen socket again and again', bun: 'Bun polls the listen socket again and again' });
+    assert.ok(served > 50, `${served} of the connections were served`);
+    assert.strictEqual(status, 200);
+}, { bun: 'Bun polls the listen socket again and again' });
+
+test('servers without a free descriptor and without a connection go on, and serve once there is one', async () => {
+    const main = original ? require.resolve('express') : path.resolve(options.target);
+    /* a file that is only open does not keep the process going */
+    const code = `const express = require(${JSON.stringify(main)}), fs = require('fs'), files = [];
+        process.on('SIGUSR2', () => files.forEach((fd) => fs.closeSync(fd)));
+        let left = 2;
+        const servers = [1, 2].map(() => express().get('/', (req, res) => res.send('ok')).listen(0, '127.0.0.1', () => {
+            if (--left) return;
+            try { for (;;) files.push(fs.openSync(process.execPath)); } catch {}
+            console.log(servers.map((server) => server.address().port).join());
+        }));`;
+    const child = spawn('sh', ['-c', 'ulimit -n 60; exec "$0" -e "$1"', process.execPath, code], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const ports = String(await new Promise((resolve) => child.stdout.once('data', resolve))).split(',').map(Number);
+    const others = ports.map((port) => net.connect(port, '127.0.0.1').on('error', () => {}));
+    await sleep(500);
+    const { exitCode } = child;
+    child.kill('SIGUSR2');
+    await sleep(100);
+    const answers = exitCode === null ? await Promise.all(ports.map((port) => request(port, '/'))) : [];
+    child.kill();
+    for (const socket of others) socket.destroy();
+    assert.strictEqual(exitCode, null);
+    assert.deepStrictEqual(answers.map((answer) => answer.body), ['ok', 'ok']);
+});
 
 /* ---- responses ---- */
 
