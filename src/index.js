@@ -123,7 +123,14 @@ module.exports.SSLApp = function SSLApp(options) {
   return Object.defineProperty(uWS.SSLApp(options), sslAppMark, { value: true });
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'json', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+/* A form with files read from the res of the raw API, loaded when first called */
+let readForm;
+module.exports.readForm = (res, contentType, options, callback) => {
+  readForm ??= require('./express/lib/read-form.js');
+  readForm(res, contentType, options, callback);
+};
+
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'json', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
   const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
   Object.defineProperty(module.exports, name, {
     configurable: true,

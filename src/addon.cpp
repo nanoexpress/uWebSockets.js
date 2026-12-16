@@ -647,6 +647,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), HttpRequestWrapper::initHeadersObject(isolate)).ToChecked();
     /* For express.compression(), not part of the API */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
+    /* For src/express/lib/multipart-native.js only */
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.forms", NewStringType::kNormal).ToLocalChecked()), FormReader::init(isolate)).ToChecked();
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();

@@ -980,6 +980,8 @@ class HttpResponse {
                 uncaught(e);
             }
         }
+        /* for who reads the body, which ends here */
+        if (this._lost !== null) this._lost();
         if (this._resolve !== null) this._resolve(answer ?? this._refusal());
     }
 
@@ -1335,22 +1337,28 @@ class HttpResponse {
             request.arrayBuffer().then((body) => {
                 if (body.byteLength === 0 && length > 0) warnOnce(BODY_LEFT_OUT);
                 this._receive(body.byteLength === 0 ? EMPTY : body, true);
-            }, () => {});
+            }, () => this._readNoFurther());
         } else if (length <= WHOLE_BODY_LIMIT) {
             arrived().then(() => this._arrive());
         } else if (request.body === null) {
             if (length > 0 || request.headers.has('transfer-encoding')) warnOnce(BODY_LEFT_OUT);
             queueMicrotask(() => this._receive(EMPTY, true));
         } else {
-            this._readParts(length).catch(() => {});
+            this._readParts(length).catch(() => this._readNoFurther());
         }
+    }
+
+    /* The rest of the body does not come: the client has left, which _abort() tells, or Bun drops it once the answer is
+     * out, which only who reads it has to know */
+    _readNoFurther() {
+        if (this._done && this._lost !== null) this._lost();
     }
 
     /* The body in one piece if it is here: a stream of it costs more than all else. Nothing in Bun tells whether it is,
      * and one that is read whole is not read in parts any more. So a copy of the request is read whole, and where that
      * has to wait the body is read as it comes */
     _arrive() {
-        if (this._done) return;
+        if (this._done) return this._readNoFurther();
         const whole = this._request.clone().arrayBuffer();
         if (Bun.peek.status(whole) === 'fulfilled') {
             const body = Bun.peek(whole);
@@ -1359,7 +1367,7 @@ class HttpResponse {
             this._receive(body, true);
         } else {
             whole.catch(() => {});
-            this._readParts(declaredLength(this._request)).catch(() => {});
+            this._readParts(declaredLength(this._request)).catch(() => this._readNoFurther());
         }
     }
 
@@ -1518,6 +1526,7 @@ HttpResponse.prototype._held = null;
 HttpResponse.prototype._holding = null;
 HttpResponse.prototype._ended = null;
 HttpResponse.prototype._failed = null;
+HttpResponse.prototype._lost = null;
 HttpResponse.prototype._offset = 0;
 HttpResponse.prototype._total = null;
 HttpResponse.prototype._allTried = false;

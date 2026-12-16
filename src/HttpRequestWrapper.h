@@ -17,6 +17,7 @@
 
 #include "App.h"
 #include "Utilities.h"
+#include "FormReader.h"
 #include "HttpConnectionWrapper.h"
 
 #include <charconv>
@@ -910,6 +911,7 @@ struct HttpRequestWrapper {
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_resume<SSL>, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "take", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_take, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_onData, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_readForm", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, FormReader::readForm<SSL>, Local<Value>(), signature));
         Local<Object> bodyObjectLocal = bodyTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
         setInternalPointer(bodyObjectLocal, nullptr);
         setInternalPointer(bodyObjectLocal, nullptr, 2);

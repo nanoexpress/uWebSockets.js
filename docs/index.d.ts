@@ -27,6 +27,8 @@ import type { PeerCertificate as NodePeerCertificate } from 'node:tls';
 import type { EventEmitter as NodeEventEmitter } from 'node:events';
 // @ts-ignore: as above
 import type { Buffer as NodeBuffer } from 'node:buffer';
+// @ts-ignore: as above
+import type { Readable as NodeReadable } from 'node:stream';
 
 /** Makes an Express application, which app.listen() serves on uWS. The uWS API, App() and the others, is next to it.
  * Where the addon does not load (musl libc, a Node.js or a platform it has no binary for, an x64 processor without
@@ -1082,6 +1084,93 @@ export interface ReadFileError extends Error {
  */
 export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined) => void, missing?: () => void) : void;
 
+/** A file of a form, as readForm() has it. */
+export interface FormFile {
+    /** The name of the field. */
+    name: string;
+    /** The name of the file, without a path. The client chooses it: do not use it in a path as it is. */
+    filename: string;
+    /** Its Content-Type, "text/plain" when the client says none. */
+    type: string;
+    /** Its size in bytes, when all of it has come: 0 before. */
+    size: number;
+    /** Where it is, when file() gave a path. */
+    path?: string;
+}
+
+/** What takes a file of a form: the path of the file to write, a function that is given its bytes, or nothing, which
+ * leaves it out. */
+export type FormFileReceiver = string | ((piece: BodyBuffer, isLast: boolean) => void | PromiseLike<void>) | void | undefined | null;
+
+/** Why readForm() could not read a form. code is one of
+ *  - ABORTED: the client left. The response is gone, as after onAborted. It comes also when all of the form had come, or
+ *    something else was wrong with it (the cause) before the client left, and under Bun for a form of more than 1 MiB when you
+ *    ended the response before it had come, as Bun does not read the rest;
+ *  - MALFORMED_FORM: the body is no form, or not a whole one (400);
+ *  - LIMIT_FIELD_VALUE, LIMIT_FIELD_COUNT, LIMIT_FILE_SIZE, LIMIT_FILE_COUNT, LIMIT_PART_COUNT: a limit was passed (413);
+ * or that of a file that could not be written, as fs has it (ENOENT, ENOSPC). What field(), file() or a receiver threw or
+ * rejected with comes as it is. */
+export interface FormError extends Error {
+    code: string;
+    /** The name of the field that passed a limit. */
+    field?: string;
+    /** With ABORTED: the error there was before the client left. */
+    cause?: unknown;
+    /** When files that had come before the error could not be removed: why. */
+    storageErrors?: Error[];
+}
+
+export interface FormOptions {
+    /** Infinity is no limit. */
+    limits?: {
+        /** The most bytes of the value of a field. Default 1 MiB. */
+        fieldSize?: number | undefined;
+        /** The most fields that are no files. Default Infinity. */
+        fields?: number | undefined;
+        /** The most bytes of a file. Default Infinity. */
+        fileSize?: number | undefined;
+        /** The most files. Default Infinity. */
+        files?: number | undefined;
+        /** The most fields and files together. Default Infinity. */
+        parts?: number | undefined;
+    } | undefined;
+    /** Called for each field that is no file, in the order of the form. */
+    field?(name: string, value: string): void;
+    /** Called when a file begins: returns who takes it, or a promise of that. Meanwhile no more of the body is read than 64 kB
+     * and what was on its way. */
+    file?(file: FormFile): FormFileReceiver | PromiseLike<FormFileReceiver>;
+}
+
+/** Reads a form with files (multipart/form-data) while it arrives, of any size in the same memory: nothing is kept of the
+ * body but what waits for the disk or for a receiver, about 1 MB of the file that is being read and 1 MB of all those before
+ * it, and while that is behind, the connection is not read. contentType is the Content-Type of the request. Call it in the
+ * handler of the request, before anything asynchronous, as onData.
+ *
+ * A file goes to the path that file() returned for it, written over what is there, without a call into JavaScript per piece.
+ * Or a function takes it: called with each piece, a Buffer of its own, and once more with isLast and an empty one when all of
+ * the file has come. A file that is cut off, by a limit, another error or the client, has no such last call. When the
+ * function returns a promise, the next call waits for it; when it throws, or the promise is rejected, there is none.
+ *
+ * callback is called once, whatever happens, when all files are closed: with null and the files that were taken, or with an
+ * error, and then the files written are removed. The rest of the body is dropped after an error, so respond at once. As a
+ * client that leaves is an error too (ABORTED), there need not be an onAborted handler; one that is attached is called
+ * before. From the callback on there is nobody to tell: attach one if you respond later than that. Names are taken as UTF-8,
+ * and values too where the part names no charset.
+ *
+ * Not for the responses of H3App. Under Bun each piece goes through JavaScript.
+ *
+ *     app.post('/photos', (res, req) => {
+ *         uWS.readForm(res, req.getHeader('content-type'), {
+ *             limits: { fileSize: 100 * 1024 * 1024, files: 10 },
+ *             file: (file) => file.type === 'image/jpeg' ? path.join('photos', `${crypto.randomUUID()}.jpg`) : undefined,
+ *         }, (error, files) => {
+ *             if (error?.code === 'ABORTED') return;
+ *             res.cork(() => error ? res.writeStatus('400 Bad Request').end(error.message) : res.end(JSON.stringify(files)));
+ *         });
+ *     });
+ */
+export function readForm(res: HttpResponse, contentType: string, options: FormOptions, callback: (error: FormError | null, files: FormFile[] | undefined) => void) : void;
+
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;
 /** No compression (always a good idea if you operate using an efficient binary protocol) */
@@ -1840,6 +1929,118 @@ export namespace compression {
 }
 /** Serves the files under root. */
 export var static: (root: string, options?: ServeStaticOptions) => RequestHandler;
+/** Reads forms with files (multipart/form-data) with the interface and the results of multer 2: the fields into req.body,
+ * the files into req.file or req.files, kept in memory or, with dest or a storage, written to the disk. The same options,
+ * the same errors (multipart.MulterError), and after one the files stored are removed. A storage engine made for multer is
+ * one here. The files of the two storages below go to the disk or into their Buffer without a stream, and with uWS as the
+ * server (not under Bun) without a call into JavaScript for their bytes. */
+export function multipart(options?: multipart.Options): multipart.Multer;
+export namespace multipart {
+    /** What makes the middleware. A file it does not expect is an error, LIMIT_UNEXPECTED_FILE. */
+    interface Multer {
+        /** One file, of the field given: req.file. */
+        single(fieldName: string): RequestHandler;
+        /** Files of one field, maxCount at most: req.files, an array. */
+        array(fieldName: string, maxCount?: number): RequestHandler;
+        /** Files of several fields: req.files, an object with an array for each field. */
+        fields(fields: readonly Field[]): RequestHandler;
+        /** Any files: req.files, an array. */
+        any(): RequestHandler;
+        /** No files. */
+        none(): RequestHandler;
+    }
+
+    /** Stores files in a directory, under random names or those that filename() gives. */
+    function diskStorage(options: DiskStorageOptions): StorageEngine;
+    /** Keeps files in memory, in file.buffer: the default. */
+    function memoryStorage(): StorageEngine;
+
+    /** (Those of the types of multer. There are also LIMIT_FIELD_NESTING, LIMIT_FIELD_ARRAY_INDEX, INVALID_FIELD_NAME and
+     * STREAM_DESTROYED) */
+    type ErrorCode =
+        | 'LIMIT_PART_COUNT'
+        | 'LIMIT_FILE_SIZE'
+        | 'LIMIT_FILE_COUNT'
+        | 'LIMIT_FIELD_KEY'
+        | 'LIMIT_FIELD_VALUE'
+        | 'LIMIT_FIELD_COUNT'
+        | 'LIMIT_UNEXPECTED_FILE'
+        | 'MISSING_FIELD_NAME';
+
+    class MulterError extends Error {
+        constructor(code: ErrorCode, field?: string);
+        name: string;
+        code: ErrorCode;
+        message: string;
+        /** The name of the field. */
+        field?: string | undefined;
+        /** The files that could not be removed after the error: why. */
+        storageErrors?: Error[] | undefined;
+    }
+
+    interface FileFilterCallback {
+        (error: Error): void;
+        (error: null, acceptFile: boolean): void;
+    }
+
+    interface Options {
+        /** Who stores the files: diskStorage(), memoryStorage(), or another. */
+        storage?: StorageEngine | undefined;
+        /** The directory to store files in, under random names. */
+        dest?: string | undefined;
+        /** Infinity is no limit. */
+        limits?: {
+            /** The most characters of the name of a field. Default Infinity. */
+            fieldNameSize?: number | undefined;
+            /** The most bytes of the value of a field. Default 1 MiB. */
+            fieldSize?: number | undefined;
+            /** The most fields that are no files. Default Infinity. */
+            fields?: number | undefined;
+            /** How deep names may nest: 2 for a[b][c]. By default the names of a form may make 1000 objects and arrays in
+             * req.body, or 4 for each of its fields if that is more, whatever their depth. (multer has no limit then; Infinity
+             * is none here, too) */
+            fieldNestingDepth?: number | undefined;
+            /** The largest index of an array in a name: 7 for a[7]. Default Infinity. */
+            fieldArrayIndexLimit?: number | undefined;
+            /** The most bytes of a file. Default Infinity. */
+            fileSize?: number | undefined;
+            /** The most files. Default Infinity. */
+            files?: number | undefined;
+            /** The most fields and files together. Default Infinity. */
+            parts?: number | undefined;
+            /** Taken and not used, as multer does: 2000 headers of a part are read. */
+            headerPairs?: number | undefined;
+        } | undefined;
+        /** Keeps the path in the name of a file. Default false. */
+        preservePath?: boolean | undefined;
+        /** What the names of fields and files are in, where they do not say: "latin1" (the default) or "utf8", which is what
+         * browsers send. */
+        defParamCharset?: string | undefined;
+        /** Called for each file: whether it is stored. */
+        fileFilter?(req: core.Request, file: Express.Multer.File, callback: FileFilterCallback): void;
+    }
+
+    /** Stores files elsewhere. */
+    interface StorageEngine {
+        /** Reads file.stream to its end, and calls back with what is to be added to the file. */
+        _handleFile(req: core.Request, file: Express.Multer.File, callback: (error?: any, info?: Partial<Express.Multer.File>) => void): void;
+        /** Removes a file after an error. */
+        _removeFile(req: core.Request, file: Express.Multer.File, callback: (error: Error | null) => void): void;
+    }
+
+    interface DiskStorageOptions {
+        /** The directory, which is made if it is a string. Default os.tmpdir(). */
+        destination?: string | ((req: core.Request, file: Express.Multer.File, callback: (error: Error | null, destination: string) => void) => void) | undefined;
+        /** The name of the file. Default 32 random hexadecimal digits. */
+        filename?(req: core.Request, file: Express.Multer.File, callback: (error: Error | null, filename: string) => void): void;
+    }
+
+    interface Field {
+        name: string;
+        /** Default Infinity. */
+        maxCount?: number | undefined;
+    }
+}
 
 /** The types requests, responses and applications have in handlers and from express(), as @types/express has
  * them in express-serve-static-core. What the global namespace Express declares is part of them; what
@@ -1904,6 +2105,10 @@ export namespace core {
         readonly xhr: boolean;
         /** What a body parser read; undefined before. */
         body: ReqBody;
+        /** The file that single() of express.multipart(), or of multer, read. (Where another typing declares it, as that) */
+        file?: RequestFile;
+        /** The files that array(), any() (an array) and fields() (an object of arrays) read. */
+        files?: RequestFiles;
         /** The cookies cookie-parser parsed. */
         cookies: any;
         method: string;
@@ -2079,8 +2284,37 @@ declare global {
         interface Response {}
         interface Locals {}
         interface Application {}
+        /** (The name that the types of multer have for it) */
+        namespace Multer {
+            /** A file that express.multipart() or multer read. */
+            interface File {
+                /** The name of the field. */
+                fieldname: string;
+                /** The name of the file at the client's. */
+                originalname: string;
+                /** Its Content-Transfer-Encoding. */
+                encoding: string;
+                /** Its Content-Type. */
+                mimetype: string;
+                /** Its size in bytes. */
+                size: number;
+                /** Its content, for a storage engine. */
+                stream: BodyReadable;
+                /** Of diskStorage: the directory, the name in it, and both. */
+                destination: string;
+                filename: string;
+                path: string;
+                /** Of memoryStorage: its content. */
+                buffer: BodyBuffer;
+            }
+        }
     }
 }
+
+/* What req.file and req.files are, unless another typing (of multer, of express-fileupload) says it for all requests */
+type MemberOf<T, K, Default> = K extends keyof T ? T[K] : Default;
+type RequestFile = MemberOf<Express.Request, 'file', Express.Multer.File | undefined>;
+type RequestFiles = MemberOf<Express.Request, 'files', { [fieldname: string]: Express.Multer.File[] } | Express.Multer.File[] | undefined>;
 
 interface GlobalRequest extends Express.Request {}
 interface GlobalResponse extends Express.Response {}
@@ -2120,6 +2354,7 @@ type ServerBase = (HasNode extends true ? Partly<NodeServer, ServerKeys | Emitte
 type EmitterBase = HasNode extends true ? NodeEventEmitter : OwnEmitter;
 /* What express.raw() reads, and the verify option of the parsers is given: a Buffer */
 type BodyBuffer = HasNode extends true ? NodeBuffer : Uint8Array;
+type BodyReadable = HasNode extends true ? NodeReadable : any;
 /* What a server of node:http hands an application it serves, as http.createServer(app) does */
 type NodeHttpRequest = HasNode extends true ? NodeIncomingMessage : never;
 type NodeHttpResponse = HasNode extends true ? NodeServerResponse : never;

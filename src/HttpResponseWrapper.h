@@ -18,6 +18,7 @@
 #include "App.h"
 #include "Utilities.h"
 #include "FileSender.h"
+#include "FormReader.h"
 #include "HttpConnectionWrapper.h"
 #include "RawSocketWrapper.h"
 
@@ -218,6 +219,14 @@ struct HttpResponseWrapper {
         }
     }
 
+    /* For uWS.readForm() and the layer of Express: the body goes to a parser of forms, see FormReader.h */
+    template <int SSL>
+    static void res_readForm(const FunctionCallbackInfo<Value> &args) {
+        if (getHttpResponse<SSL>(args)) {
+            FormReader::readForm<SSL>(args);
+        }
+    }
+
     /* Takes integer maxSize and function of fullData. Accumulates all data chunks and calls handler with the complete
      * body as an ArrayBuffer once all data has arrived. If the body exceeds maxSize bytes, handler is called with
      * null instead. Fast path: if all data arrives in a single chunk no allocation is made and the ArrayBuffer is
@@ -360,7 +369,10 @@ struct HttpResponseWrapper {
                 /* Mark this resObject invalid */
                 setInternalPointer(resLocal, nullptr);
 
-                CallJS(isolate, Local<Function>::Cast(resLocal->GetInternalField(1).As<Value>()), 0, nullptr);
+                /* With null in its place the object tells why, see FormReader::isAborted() */
+                Local<Function> handler = Local<Function>::Cast(resLocal->GetInternalField(1).As<Value>());
+                resLocal->SetInternalField(1, Null(isolate));
+                CallJS(isolate, handler, 0, nullptr);
             });
 
             args.GetReturnValue().Set(args.This());
@@ -1236,6 +1248,7 @@ struct HttpResponseWrapper {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitKeepAlive", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitKeepAlive<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onDataV2", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_onDataV2<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collectBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_collectBody<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_readForm", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_readForm<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getWriteOffset", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getWriteOffset<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "beginWrite", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_beginWrite<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getRemoteAddress", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_getRemoteAddress<SSL>, Local<Value>(), signature));

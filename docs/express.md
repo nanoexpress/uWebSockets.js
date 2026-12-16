@@ -111,6 +111,75 @@ The server stays the one of Node that the application made, with everything it s
   What is set later counts as well: for the next connection, and for an open one from its next request on.
 - **To say no**: `app.enable('node http')` before the server listens leaves the servers of that application to
   node:http, `UWS_NODE_HTTP=1` in the environment those of the whole process. `app.listen()` is not affected.
+## Forms and uploads: which way
+
+The package reads `multipart/form-data` itself. `express.multipart()` takes what `multer()` 2.5 takes and gives what it
+gives: the options, the methods, the storages, the errors (`express.multipart.MulterError`), `req.body`, `req.file` and
+`req.files`. Switching is one line:
+
+```js
+const upload = express.multipart({ dest: 'uploads/', limits: { fileSize: 100e6 } });   // was: multer({ … })
+
+app.post('/profile', upload.single('avatar'), (req, res) => {
+  res.json({ name: req.body.name, path: req.file.path, size: req.file.size });
+});
+```
+
+| Node 26 | a form of 5 fields | a file of 100 kB, to memory | a file of 8 MB, to the disk | memory during an upload of 4 GiB |
+| --- | ---: | ---: | ---: | ---: |
+| `express.multipart()` | 66 µs | 250 µs | 11.1 ms | 59 MB |
+| multer on this package | 192 µs | 327 µs | 15.3 ms | 135 MB |
+| multer on Express | 274 µs | 547 µs | 27.0 ms | 132 MB |
+
+(Server CPU per request, and the most resident memory of the process.)
+
+- **Storage engines written for multer**, such as `multer-s3`, work as they are.
+- **What a form may cost is bounded**, with no limit set: what waits for a slow disk or storage engine stays with the client
+  (1 MB of the file that is being read, 1 MB of all those before it), and many small files let other requests in between.
+  Files kept in memory are yours to limit: `limits: { fileSize, files }`.
+- **One default that multer does not have**: names such as `a[b][c]` may make 1000 objects and arrays in `req.body`, or 4
+  for each field if that is more; a form beyond that fails with `LIMIT_FIELD_NESTING`. (With multer a form of 1 MB can
+  become some 300 MB in that way.) `limits.fieldNestingDepth` takes its place: a depth, or `Infinity` for none.
+- **What differs from multer** is mostly that malformed forms that multer never answers are errors; the list is in
+  [multipart.md](../benchmark/optimizations/multipart.md#where-it-differs-from-multer).
+- **Staying with `multer`, `busboy`, `formidable` or `express-fileupload`** works too, without a change: `req` is the stream
+  they expect. They cost about what the table says for multer.
+
+**On the raw uWS API** there is no stream to give to them. `uWS.readForm()` reads a form while it comes, of any size in the
+same memory: each field goes to `field()`, each file to the path that `file()` returns (or to a function), and a disk that is
+slow makes the client wait. The callback comes once, whatever happens, when all files are closed; after an error they are
+removed. A client that leaves is such an error, `ABORTED`, also when it leaves behind its last byte: the response is gone then.
+
+```js
+app.post('/upload', (res, req) => {
+  uWS.readForm(res, req.getHeader('content-type'), {
+    limits: { fileSize: 100e6, files: 10 },
+    field(name, value) { /* … */ },
+    file: (file) => path.join('uploads', crypto.randomUUID()),
+  }, (error, files) => {
+    if (error?.code === 'ABORTED') return;   // the client has left: there is nobody to answer
+    res.cork(() => error ? res.writeStatus('400 Bad Request').end(error.message) : res.end(JSON.stringify(files)));
+  });
+});
+```
+
+Those who feed `busboy` from the raw API have three rules to keep. Without the first the files are wrong, without the second
+the server holds what the disk has not taken, without the third the beginning of the body can be lost:
+
+```js
+const form = busboy({ headers: { 'content-type': req.getHeader('content-type') } });   // and its 'file', 'close' and 'error'
+form.on('drain', () => res.resume());
+res.onAborted(() => form.destroy());                          // destroy it also when you answer before the end
+res.onData((chunk, isLast) => {                               // 3. attached before the first await
+  try {
+    const hasRoom = form.write(Buffer.from(chunk.slice(0)));  // 1. a copy: Buffer.from(chunk) alone shares its memory
+    if (isLast) form.end();
+    else if (!hasRoom) res.pause();                           // 2. until 'drain'
+  } catch (error) {
+    form.destroy(error);                                      // what write() throws here, nobody else catches
+  }
+});
+```
 
 ## What differs from Express on node:http
 

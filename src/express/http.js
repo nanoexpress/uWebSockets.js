@@ -560,6 +560,13 @@ function timedOut(res) {
             return;
         }
     }
+    /* nor does what the parser of the body gets */
+    const { req } = res;
+    if (req !== undefined && req._parser !== null && !req.complete && req._parser.received !== req._parser.receivedBefore) {
+        req._parser.receivedBefore = req._parser.received;
+        res._timeout.refresh();
+        return;
+    }
     res._timeout = null;
     socketTimedOut(socketOf(res));
 }
@@ -945,6 +952,9 @@ IncomingMessage.prototype.on = function on(name, listener) {
 };
 IncomingMessage.prototype.addListener = IncomingMessage.prototype.on;
 
+/* what gets the body instead of the stream, see _feed() */
+IncomingMessage.prototype._parser = null;
+
 function startReadable(req) {
     req._streaming = true;
     if (req._awaited !== null) {
@@ -1223,6 +1233,23 @@ function closeAwaited(req) {
     req.emit('close');
 }
 
+/* What is still to come of the body goes from the socket to a parser of the addon (through FormReader in
+ * lib/multipart-reader.js), past the stream, which ends when that has it all. Not from a call of onBody. Returns false, and
+ * nothing changed, when all of it has come, or somebody reads the stream beside the one pipe() of the parser's */
+IncomingMessage.prototype._feed = function _feed(parser) {
+    if (this._bodyFlow === null || this.complete || this.destroyed || this.readableLength !== 0) return false;
+    if (this.listenerCount('data') !== 1 || this.listenerCount('readable') !== 0) return false;
+    readOn(this);
+    this._parser = parser;
+    return parser.read(this._bodyFlow, () => onBody(this, NO_BYTES, true), () => cutOff(this));
+};
+
+/* The rest of a body does not come. That is for aborted() to tell, unless the response is out: then only who reads the
+ * request has to know */
+function cutOff(req) {
+    if (req._response._uwsDone && req._consuming && !req.destroyed) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
+}
+
 IncomingMessage.prototype._read = _read;
 function _read() {
     if (!this._consuming && !this.complete) this._scope = new AsyncResource('uWS.HttpRequest');
@@ -1301,6 +1328,8 @@ function receive(req, uwsReq) {
         }
     }
     req._bodyFlow = (isBun ? req._response._uws : uwsReq).onData(onPart);
+    /* (Bun reads no further once the response is out) */
+    if (isBun) req._bodyFlow._lost = () => cutOff(req);
 }
 
 /* All of a body that uWS collected, a small one into the pool as in _takeBody(). It is shorter than length where the
@@ -2957,8 +2986,10 @@ function releaseRest(req, res, uwsReq) {
             req.push(null);
         } else if (!isBun) {
             receive(req, uwsReq);
+        } else {
+            /* its reader gets none of it (see waitsForBody), and no 'end' that says it got all */
+            process.nextTick(cutOff, req);
         }
-        /* else its reader gets none of it (see waitsForBody), and no 'end' that says it got all */
     }
     if (res !== null) finish(res);
 }
