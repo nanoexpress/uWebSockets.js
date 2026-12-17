@@ -210,7 +210,8 @@ async function sent({ over, on, client }) {
         },
         'paused while the response waits': (res) => {
             stream(res, length);
-            res.pause();
+            /* Windows may take all of it at once: then the response is done */
+            if (!streamed.has(res)) res.pause();
         },
         'paused and resumed in onWritable()': (res) => {
             let calls = 0;
@@ -1102,7 +1103,7 @@ async function drained(uWS) {
 async function main() {
     const uWS = require('../dist/index.js');
     /* a handler that throws is a failure, and the others still run */
-    process.on('uncaughtException', (e) => check(`a handler threw ${e && e.message}${e && e.stack ? ` at ${e.stack.split('\n').filter((line) => line.includes('flow.js')).slice(0, 2).join(' ').trim()}` : ''}`, true, false));
+    process.on('uncaughtException', (e) => check(`a handler threw ${e && e.message}${e && e.stack ? ` at ${e.stack.split('\n').filter((line) => line.includes('flow.js')).slice(0, 4).join(' ').trim()}` : ''}`, true, false));
     /* CI's Intel Macs run it some three times as slowly */
     const deadline = process.platform === 'darwin' ? 400 : 150;
     setTimeout(() => {
