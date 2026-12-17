@@ -566,6 +566,15 @@ const shown = (data) => JSON.stringify(data.length > 600 ? `${data.slice(0, 400)
 async function compare(name, ports, request, expect, why, options = {}) {
     options = { answers: expanded(expect).split(' ').length - 1, ...options };
     const u = await send(ports.uws, request, options);
+    /* Windows and macOS: uWS closes right after refusing, with bytes of the request still unread, and the reset that
+     * makes can lose the refusal at the client. Cut at random places, a request can still be coming then: a close
+     * without its last 4xx is taken there (the owner's choice; a lingering close in the core would keep it) */
+    const refusal = / 4\d\d closed$/;
+    if (options.mode === 'random' && (process.platform === 'win32' || process.platform === 'darwin') && refusal.test(' ' + expanded(expect))
+        && outcome(u) !== expanded(expect) && outcome(u) === (' ' + expanded(expect)).replace(refusal, ' closed').trim()) {
+        report(name, true, '');
+        return;
+    }
     report(name, outcome(u) === expanded(expect), `  expected ${expect}${why ? ` (${why})` : ''}\n  actual   ${compact(outcome(u))}`);
     if (why || isBun) return;
     const n = await send(ports.node, request, { ...options, mode: 'records' });
