@@ -9,7 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const MOST_MS = 5000, MOST_MB = 500, N = 16000, BYTES = 300000;
+/* CI's Intel Macs take 7 to 8 s for what a Linux runner does in under 1: growth out of bounds takes minutes */
+const MOST_MS = process.platform === 'darwin' ? 15000 : 5000, MOST_MB = 500, N = 16000, BYTES = 300000;
 const range = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 const object = (n, name, value) => Object.fromEntries(range(n, (i) => [name + i, value(i)]));
 
