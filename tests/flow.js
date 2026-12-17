@@ -826,7 +826,9 @@ async function timeouts({ over, on, client }) {
             resolve('answered');
         });
     }));
-    const timed = within(8, 8, 16.5);
+    /* the macOS kernel takes more of a response some seconds in, which counts as progress (CI: 16.8 s) */
+    const MOST = process.platform === 'darwin' ? 26 : 16.5;
+    const timed = within(8, 8, MOST);
     const upload = { before: post('/', 200000), body: [100000, 100000], limit: 17000 };
     const on_ = (url) => ({ ...upload, before: post(url, 200000) });
 
@@ -867,7 +869,7 @@ async function timeouts({ over, on, client }) {
                 });
             });
             client({ ...on_('/not-taken'), readsAfter: -1 });
-            check(`a body held back, and a client that does not take the response, ${over}`, within(await ended, 8, 16.5), timed);
+            check(`a body held back, and a client that does not take the response, ${over}`, within(await ended, 8, MOST), timed);
         })(),
         (async () => {
             const ended = until('/not-sent', (res) => {
@@ -876,7 +878,7 @@ async function timeouts({ over, on, client }) {
                 setTimeout(() => res.resume(), 100);
             });
             client({ ...on_('/not-sent'), body: [100000] });
-            check(`a client that sends no more after resume(), ${over}`, within(await ended, 8, 16.5), timed);
+            check(`a client that sends no more after resume(), ${over}`, within(await ended, 8, MOST), timed);
         })(),
         (async () => {
             const ended = until('/whole', (res, answer) => {
@@ -899,7 +901,7 @@ async function timeouts({ over, on, client }) {
                 });
             });
             client({ ...on_('/whole-not-taken'), readsAfter: -1 });
-            check(`a whole body, and a client that does not take the response, ${over}`, within(await ended, 8, 16.5), timed);
+            check(`a whole body, and a client that does not take the response, ${over}`, within(await ended, 8, MOST), timed);
         })(),
         (async () => {
             on('/ended-early', (res) => {
@@ -911,7 +913,7 @@ async function timeouts({ over, on, client }) {
                 });
             });
             const got = await client({ ...on_('/ended-early'), answers: 2 });
-            check(`a connection with nothing on it after a response that ended before its body, ${over}`, `${got.said} after ${within(got.ms / 1000, 8, 16.5)}`, `200 early, closed after ${timed}`);
+            check(`a connection with nothing on it after a response that ended before its body, ${over}`, `${got.said} after ${within(got.ms / 1000, 8, MOST)}`, `200 early, closed after ${timed}`);
         })(),
     ]);
 }
