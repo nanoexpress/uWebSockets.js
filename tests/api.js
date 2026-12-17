@@ -329,7 +329,7 @@ function children() {
     inChild('app.ws with null for the behavior throws a TypeError', 'try { uWS.App().ws("/ws", null); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('app.ws with an idleTimeout of 5 throws a RangeError', 'try { uWS.App().ws("/ws", { idleTimeout: 5 }); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'RangeError');
     inChild('app.ws with a handler that is no function throws a TypeError', 'try { uWS.App().ws("/ws", { message: 5 }); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
-    inChild('app.adoptSocket of what is no socket throws a TypeError', 'try { uWS.App().adoptSocket(require("fs").openSync("/dev/null", "r")); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
+    inChild('app.adoptSocket of what is no socket throws a TypeError', 'try { uWS.App().adoptSocket(require("fs").openSync(process.platform === "win32" ? "NUL" : "/dev/null", "r")); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('app.addChildAppDescriptor of a made up descriptor throws a TypeError', 'try { uWS.App().addChildAppDescriptor(12345); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('a declarative response without end() throws a TypeError', 'try { uWS.App().get("/d", new ArrayBuffer(0)); console.log("none"); } catch (e) { console.log(e.constructor.name); }', 'TypeError');
     inChild('a listen socket closed twice', 'uWS.App().listen("127.0.0.1", 0, (token) => { uWS.us_listen_socket_close(token); uWS.us_listen_socket_close(token); console.log(uWS.us_socket_local_port(token)); });', '-1');
@@ -449,7 +449,8 @@ app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, (b) => {
     files.splice(0, 40).forEach((fd) => fs.closeSync(fd));
     let served = 0;
     for (let i = 0; i < 30; i++) {
-        net.connect(uWS.us_socket_local_port(i % 2 ? a : b), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('data', () => { served++; });
+        net.connect(uWS.us_socket_local_port(i % 2 ? a : b), '127.0.0.1', function () { this.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); }).on('data', () => { served++; })
+            .on('error', (error) => console.error('client:', error.code));
     }
     setTimeout(() => {
         const before = process.cpuUsage();
