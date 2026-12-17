@@ -238,9 +238,11 @@ async function main() {
                 (...args) => resolve(['missing', args.length, sync, als.getStore()].join()));
             sync = false;
         });
+        /* missing when fs.stat says ENOENT, as Windows does of the last two; else the callback, with its code */
+        const statSays = (file) => new Promise((resolve) => fs.stat(file, (error) => resolve(error?.code === 'ENOENT' ? 'missing,0,false,b' : `callback,${error ? error.code : ''}`)));
         for (const [what, file, expected] of [['a missing file', at('missing'), 'missing,0,false,b'], ['a dangling symbolic link', at('dangling'), 'missing,0,false,b'],
-            ['a file', at('hello.txt'), 'callback,'], ['a directory', at('dir'), 'callback,'], ['a path through a file', at('hello.txt/x'), 'callback,ENOTDIR'],
-            ['a name too long', at('x'.repeat(300)), 'callback,ENAMETOOLONG']]) {
+            ['a file', at('hello.txt'), 'callback,'], ['a directory', at('dir'), 'callback,'], ['a path through a file', at('hello.txt/x'), await statSays(at('hello.txt/x'))],
+            ['a name too long', at('x'.repeat(300)), await statSays(at('x'.repeat(300)))]]) {
             check(`${what}, with missing: the one of the two that is called, and how`, await als.run('b', called, file), expected);
         }
 

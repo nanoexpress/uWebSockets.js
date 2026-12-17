@@ -24,7 +24,13 @@ const uWS = (() => {
 	 * gcompat it loads it and dies inside dlopen. A Node.js built for musl has no RTLD_DEEPBIND, which only glibc has */
 	const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
 	try {
-		return require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
+		const native = require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
+		/* fs.stat() resolves a path on Windows before libuv sees it: . and .. go as text, and \\?\ lets it be long */
+		if (process.platform === 'win32') {
+			const { readFile } = native, { toNamespacedPath } = require('path');
+			native.readFile = (path, ...rest) => readFile(typeof path === 'string' ? toNamespacedPath(path) : path, ...rest);
+		}
+		return native;
 	} catch (e) {
 		return withoutAddon(e, libc);
 	}
@@ -70,7 +76,7 @@ function withoutAddon(cause, libc) {
 			return (crypto ??= require('crypto')).createHmac('sha256', bytesOf(key)).update(bytesOf(data)).digest('base64').slice(0, 43);
 		},
 		getParts: (body, contentType) => require('./bun.js').getParts(body, contentType),
-		readFile: (path, maxSize, callback, missing) => require('./bun.js').readFile(path, maxSize, callback, missing),
+		readFile: (path, maxSize, callback, missing, forms) => require('./bun.js').readFile(path, maxSize, callback, missing, forms),
 		DISABLED: 0, SHARED_COMPRESSOR: 1, SHARED_DECOMPRESSOR: 256, DEDICATED_COMPRESSOR: 248, DEDICATED_DECOMPRESSOR: 3840,
 		DEDICATED_COMPRESSOR_3KB: 145, DEDICATED_COMPRESSOR_4KB: 146, DEDICATED_COMPRESSOR_8KB: 163, DEDICATED_COMPRESSOR_16KB: 180,
 		DEDICATED_COMPRESSOR_32KB: 197, DEDICATED_COMPRESSOR_64KB: 214, DEDICATED_COMPRESSOR_128KB: 231, DEDICATED_COMPRESSOR_256KB: 248,
