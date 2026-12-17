@@ -11,6 +11,12 @@ const UNOPENED = 'Invalid access of uWS.RawSocket before its open handler is cal
 
 let failures = 0;
 
+/* A connection that never ends would hold CI for hours */
+setTimeout(() => {
+    console.error('Test failed: connect.js did not finish in 120 s');
+    process.exit(1);
+}, 120000).unref();
+
 function check(what, actual, expected) {
     if (actual !== expected) {
         failures++;
