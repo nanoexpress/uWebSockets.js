@@ -1547,25 +1547,31 @@ void uWS_App_adoptSocket(const FunctionCallbackInfo<Value> &args) {
     if (!args[0]->Int32Value(isolate->GetCurrentContext()).To(&fd)) {
         return;
     }
-#ifndef _WIN32
     /* The event loop ends the process on what it cannot poll: only a connected stream socket is taken */
+#ifdef _WIN32
+    /* a SOCKET, as uSockets takes it there; getsockopt says WSAENOTSOCK of anything else */
+    SOCKET handle = (SOCKET) (intptr_t) fd;
+    typedef int optionLength;
+#else
+    int handle = fd;
+    typedef socklen_t optionLength;
+#endif
     int type = 0, listening = 0;
-    socklen_t length = sizeof(type);
+    optionLength length = sizeof(type);
     /* macOS has no SO_ACCEPTCONN for getsockopt: there a socket that listens is one without a peer */
-    auto isListening = [fd, &listening, &length]() {
+    auto isListening = [handle, &listening, &length]() {
         length = sizeof(listening);
-        if (!getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &length)) {
+        if (!getsockopt(handle, SOL_SOCKET, SO_ACCEPTCONN, (char *) &listening, &length)) {
             return listening != 0;
         }
         sockaddr_storage peer;
-        socklen_t peerLength = sizeof(peer);
-        return getpeername(fd, (sockaddr *) &peer, &peerLength) != 0;
+        optionLength peerLength = sizeof(peer);
+        return getpeername(handle, (sockaddr *) &peer, &peerLength) != 0;
     };
-    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) || type != SOCK_STREAM || isListening()) {
+    if (fd < 0 || getsockopt(handle, SOL_SOCKET, SO_TYPE, (char *) &type, &length) || type != SOCK_STREAM || isListening()) {
         args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.App.adoptSocket: the descriptor must be of a connected stream socket.", NewStringType::kNormal).ToLocalChecked())));
         return;
     }
-#endif
 
     NativeString ip(isolate, args[1]);
     if (ip.isInvalid(args)) {
