@@ -1,0 +1,152 @@
+'use strict';
+
+/* The prototype of requests: what lib/request.js of Express defines, over http.js */
+
+const typeis = require('./lib/type-is');
+const fresh = require('./lib/fresh');
+const parse = require('./lib/parseurl');
+const proxyaddr = require('./lib/proxy-addr');
+const { IncomingMessage, keyOf, conditionsOf, requestField } = require('./http');
+
+/* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
+let accepts;
+let parseRange;
+
+const negotiation = () => (accepts ??= require('./lib/accepts').of);
+
+const req = Object.create(IncomingMessage.prototype);
+
+module.exports = req;
+
+function defineGetter(name, getter) {
+    Object.defineProperty(req, name, { configurable: true, enumerable: true, get: getter });
+}
+
+req.get = req.header = function header(name) {
+    if (!name) throw new TypeError('name argument is required to req.get');
+    if (typeof name !== 'string') throw new TypeError('name must be a string to req.get');
+    /* name.toLowerCase(), kept for the next request */
+    const lc = keyOf(name);
+    if (lc === 'referer' || lc === 'referrer') return this.headers.referrer || this.headers.referer;
+    return this.headers[lc];
+};
+
+req.accepts = function (...types) {
+    return negotiation().type(requestField(this, 'accept'), types);
+};
+
+req.acceptsEncodings = function (...encodings) {
+    return negotiation().encoding(requestField(this, 'accept-encoding'), encodings);
+};
+
+req.acceptsCharsets = function (...charsets) {
+    return negotiation().charset(requestField(this, 'accept-charset'), charsets);
+};
+
+req.acceptsLanguages = function (...languages) {
+    return negotiation().language(requestField(this, 'accept-language'), languages);
+};
+
+req.range = function range(size, options) {
+    const value = this.get('Range');
+    if (!value) return undefined;
+    return (parseRange ??= require('./lib/range-parser'))(size, value, options);
+};
+
+/* Parsed on every read, as in Express. Before the first read by node's own parser, and every 65,536 after it, that
+ * parser is shown other keys than the one every request may bring: showOtherKeys() in utils.js says why */
+const { simpleQueryParser, showOtherKeys } = require('./utils');
+let readsUntilShown = 0;
+
+defineGetter('query', function query() {
+    const queryparse = this.app.get('query parser fn');
+    if (!queryparse) return Object.create(null);
+    if (queryparse === simpleQueryParser && showOtherKeys !== null && --readsUntilShown < 0) {
+        readsUntilShown = 65536;
+        showOtherKeys();
+    }
+    return queryparse(parse(this).query);
+});
+
+req.is = function is(...types) {
+    return typeis(this, Array.isArray(types[0]) ? types[0] : types);
+};
+
+defineGetter('protocol', function protocol() {
+    const proto = this.socket.encrypted ? 'https' : 'http';
+    const trust = this.app.get('trust proxy fn');
+    if (!trust(this.socket.remoteAddress, 0)) return proto;
+    /* X-Forwarded-Proto is normally one value, but may be a list */
+    const value = this.get('X-Forwarded-Proto') || proto;
+    const index = value.indexOf(',');
+    return index !== -1 ? value.substring(0, index).trim() : value.trim();
+});
+
+defineGetter('secure', function secure() {
+    return this.protocol === 'https';
+});
+
+defineGetter('ip', function ip() {
+    return proxyaddr(this, this.app.get('trust proxy fn'));
+});
+
+defineGetter('ips', function ips() {
+    const addresses = proxyaddr.all(this, this.app.get('trust proxy fn'));
+    /* farthest to closest, without the socket address */
+    addresses.reverse().pop();
+    return addresses;
+});
+
+defineGetter('subdomains', function subdomains() {
+    const hostname = this.hostname;
+    if (!hostname) return [];
+    const offset = this.app.get('subdomain offset');
+    const parts = !require('net').isIP(hostname) ? hostname.split('.').reverse() : [hostname];
+    return parts.slice(offset);
+});
+
+defineGetter('path', function path() {
+    return parse(this).pathname;
+});
+
+defineGetter('host', function host() {
+    const trust = this.app.get('trust proxy fn');
+    let value = this.get('X-Forwarded-Host');
+    if (!value || !trust(this.socket.remoteAddress, 0)) {
+        value = this.get('Host');
+    } else if (value.indexOf(',') !== -1) {
+        value = value.substring(0, value.indexOf(',')).trimEnd();
+    }
+    return value || undefined;
+});
+
+defineGetter('hostname', function hostname() {
+    const host = this.host;
+    if (!host) return undefined;
+    /* an IPv6 literal is in brackets */
+    const offset = host[0] === '[' ? host.indexOf(']') + 1 : 0;
+    const index = host.indexOf(':', offset);
+    return index !== -1 ? host.substring(0, index) : host;
+});
+
+defineGetter('fresh', function () {
+    const method = this.method;
+    const res = this.res;
+    const status = res.statusCode;
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') return false;
+    if ((status >= 200 && status < 300) || status === 304) {
+        const validators = { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') };
+        const conditions = conditionsOf(this);
+        return conditions !== null && fresh(conditions, validators);
+    }
+    return false;
+});
+
+defineGetter('stale', function stale() {
+    return !this.fresh;
+});
+
+defineGetter('xhr', function xhr() {
+    const value = this.get('X-Requested-With') || '';
+    return value.toLowerCase() === 'xmlhttprequest';
+});

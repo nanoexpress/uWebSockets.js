@@ -1,0 +1,774 @@
+/* send 1.x, the version express@5.3.0 resolves: send(req, path, options).pipe(res) answers a request
+ * with a file, with conditional and range requests, and emits error, directory, file, headers, stream
+ * and end. Written against the req/res interface of node:http, so it serves node:http and the layer. */
+
+'use strict';
+
+const fs = require('fs');
+const { extname, join, normalize, resolve, sep, toNamespacedPath } = require('path');
+const Stream = require('stream');
+const { cachePolicy, durationOf, MAX_MAXAGE } = require('./cache-policy');
+const createError = require('./http-errors');
+const encodeUrl = require('./encodeurl');
+const escapeHtml = require('./escape-html');
+const etag = require('./etag');
+const fresh = require('./fresh');
+const mime = require('./mime-types');
+const { EXTENSION_OF, precompressedOption, rankedEncodings } = require('./precompressed');
+const parseRange = require('./range-parser');
+const statuses = require('./statuses');
+const vary = require('./vary');
+const { hasValidators } = require('../http');
+
+/* a ".." segment, between either separator */
+const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+/* Any path but one like /a/b.c, which only has to be put behind the root: normalize() and join() change nothing in it,
+ * and there is nothing to decode or to refuse */
+const UNUSUAL_PATH = sep === '/' ? /^[^/]|[%\\\0]|\/[/.]/ : /^/;
+const BYTES_RANGE = /^ *bytes=/;
+
+/* uWS.readFile of the addon (of src/bun.js under Bun): the stat of a file and, up to a size, its bytes, in one trip
+ * to the thread pool, or none for what the kernel has in memory on Linux. Not there under Node when this file is loaded
+ * from src/, where no addon is built next to index.js: there files are stated and streamed */
+const readFile = (() => {
+    try {
+        return require('../../index.js').readFile;
+    } catch {
+        return undefined;
+    }
+})();
+
+/* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is sent from the
+ * file by uWS, or streamed */
+const WHOLE_MAX = 64 * 1024;
+
+/* The error of a path that does not exist when falling through, where nobody gets to see it */
+const NOT_FOUND = { code: 'ENOENT' };
+
+/* fs.Stats as this engine makes them, from the numbers of uWS.readFile (dev, mode, nlink, uid, gid, rdev, blksize,
+ * ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within their
+ * second): the prototype of fs.Stats and the own fields, set in the order the engine sets them. Node has them in
+ * the order of the numbers, Node 26 the nanoseconds after them under four symbols of its own; Bun starts dev, ino,
+ * mode. null on an engine whose stats are made otherwise, where files are stated with fs.stat and streamed */
+const StatsPrototype = fs.Stats.prototype;
+let atimeNs, mtimeNs, ctimeNs, birthtimeNs;
+
+function nodeStats(values) {
+    const stat = Object.create(StatsPrototype);
+    stat.dev = values[0];
+    stat.mode = values[1];
+    stat.nlink = values[2];
+    stat.uid = values[3];
+    stat.gid = values[4];
+    stat.rdev = values[5];
+    stat.blksize = values[6];
+    stat.ino = values[7];
+    stat.size = values[8];
+    stat.blocks = values[9];
+    stat.atimeMs = values[10];
+    stat.mtimeMs = values[11];
+    stat.ctimeMs = values[12];
+    stat.birthtimeMs = values[13];
+    if (atimeNs !== undefined) {
+        stat[atimeNs] = values[14];
+        stat[mtimeNs] = values[15];
+        stat[ctimeNs] = values[16];
+        stat[birthtimeNs] = values[17];
+    }
+    return stat;
+}
+
+function bunStats(values) {
+    const stat = Object.create(StatsPrototype);
+    stat.dev = values[0];
+    stat.ino = values[7];
+    stat.mode = values[1];
+    stat.nlink = values[2];
+    stat.uid = values[3];
+    stat.gid = values[4];
+    stat.rdev = values[5];
+    stat.size = values[8];
+    stat.blksize = values[6];
+    stat.blocks = values[9];
+    stat.atimeMs = values[10];
+    stat.mtimeMs = values[11];
+    stat.ctimeMs = values[12];
+    stat.birthtimeMs = values[13];
+    return stat;
+}
+
+const statsOf = (() => {
+    const model = fs.statSync(__dirname);
+    const fields = Object.keys(model).join();
+    const symbols = Object.getOwnPropertySymbols(model);
+    if (fields === 'dev,ino,mode,nlink,uid,gid,rdev,size,blksize,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') {
+        return symbols.length === 0 ? bunStats : null;
+    }
+    if (fields !== 'dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') return null;
+    if (symbols.length === 0) return nodeStats;
+    const times = ['atime', 'mtime', 'ctime', 'birthtime'];
+    if (symbols.length !== 4 || symbols.some((symbol, i) => !String(symbol.description).toLowerCase().includes(times[i] + 'ns'))) return null;
+    [atimeNs, mtimeNs, ctimeNs, birthtimeNs] = symbols;
+    return nodeStats;
+})();
+
+/* The time value of the Date stat.mtime is, from stat.mtimeMs, without the getter, which keeps the Date it makes on
+ * the stat at a cost: Node rounds the milliseconds, Bun leaves out their fraction (a Date's time value is NaN beyond
+ * 8.64e15 ms, and never -0). null where the getter is neither, which is used then */
+const mtimeOf = (() => {
+    const rounded = (ms) => {
+        const time = Math.round(Number(ms));
+        return Math.abs(time) <= 8.64e15 ? time + 0 : NaN;
+    };
+    const truncated = (ms) => {
+        const time = Number(ms);
+        return Math.abs(time) <= 8.64e15 ? Math.trunc(time) + 0 : NaN;
+    };
+    const samples = [0, -0, 0.5, 1.5, -0.5, -1.5, -0.4, 1000.4999, 1767225600000.5, 1797295521294.835, -8.64e15, 8.64e15, 8.64e15 + 1,
+        -8.64e15 - 1, 8.64e15 - 0.5, Infinity, -Infinity, NaN];
+    const getter = (ms) => {
+        const stat = Object.create(StatsPrototype);
+        stat.mtimeMs = ms;
+        return stat.mtime.getTime();
+    };
+    for (const candidate of [rounded, truncated]) {
+        if (samples.every((ms) => Object.is(candidate(ms), getter(ms)))) return candidate;
+    }
+    return null;
+})();
+
+/* Last-Modified, and the time in the ETag, of each time value seen: what toUTCString() and toString(16) make of it,
+ * which cost more than the rest of the headers of a file. TIMES_MAX of them at most, forgotten all at once */
+const TIMES_MAX = 256;
+const timeTexts = new Map();
+
+function timeText(time) {
+    let text = timeTexts.get(time);
+    if (text === undefined) {
+        if (timeTexts.size >= TIMES_MAX) timeTexts.clear();
+        text = { utc: new Date(time).toUTCString(), hex: time.toString(16) };
+        timeTexts.set(time, text);
+    }
+    return text;
+}
+
+/* Options a read stream takes from send's options, which change what it reads or sends, or that it may throw on:
+ * with any of them, own or inherited, the file is streamed as the reference streams it */
+function hasStreamOptions(options) {
+    return 'start' in options || 'end' in options || 'encoding' in options || 'fd' in options || 'fs' in options
+        || 'flags' in options || 'mode' in options || 'signal' in options || 'highWaterMark' in options
+        || 'objectMode' in options || 'autoClose' in options || 'emitClose' in options || 'autoDestroy' in options
+        || 'read' in options || 'construct' in options || 'destroy' in options;
+}
+
+function send(req, path, options) {
+    return new SendStream(req, path, options);
+}
+
+/* Roots that resolve() leaves as they are, as it does that of express.static(), for which it takes a microsecond each
+ * time (100 characters). ROOTS_MAX of them at most */
+const ROOTS_MAX = 256;
+const resolvedRoots = new Set();
+
+function resolveRoot(root) {
+    if (resolvedRoots.has(root)) return root;
+    const resolved = resolve(root);
+    if (resolvedRoots.size < ROOTS_MAX) resolvedRoots.add(resolved);
+    return resolved;
+}
+
+/* The options as the methods use them. Invalid ones throw here, so on each send() call */
+class Settings {
+    constructor(opts) {
+        this.acceptRanges = opts.acceptRanges !== undefined ? Boolean(opts.acceptRanges) : true;
+        this.cacheControl = opts.cacheControl !== undefined ? Boolean(opts.cacheControl) : true;
+        this.etag = opts.etag !== undefined ? Boolean(opts.etag) : true;
+        this.dotfiles = opts.dotfiles !== undefined ? opts.dotfiles : 'ignore';
+        if (this.dotfiles !== 'ignore' && this.dotfiles !== 'allow' && this.dotfiles !== 'deny') {
+            throw new TypeError('dotfiles option must be "allow", "deny", or "ignore"');
+        }
+        this.extensions = opts.extensions !== undefined ? listOption(opts.extensions, 'extensions option') : [];
+        this.immutable = opts.immutable !== undefined ? Boolean(opts.immutable) : false;
+        this.index = opts.index !== undefined ? listOption(opts.index, 'index option') : ['index.html'];
+        this.lastModified = opts.lastModified !== undefined ? Boolean(opts.lastModified) : true;
+        this.maxAge = maxAgeOption(opts.maxAge || opts.maxage);
+        this.root = opts.root ? resolveRoot(opts.root) : null;
+        this.precompressed = precompressedOption(opts.precompressed);
+        this.cache = opts.cache !== undefined ? cachePolicy(opts) : null;
+        if (this.cache !== null && !this.cache.stored) this.etag = this.lastModified = false;
+    }
+}
+
+function listOption(value, name) {
+    const list = [].concat(value || []);
+    for (let i = 0; i < list.length; i++) {
+        if (typeof list[i] !== 'string') throw new TypeError(name + ' must be array of strings or false');
+    }
+    return list;
+}
+
+function maxAgeOption(value) {
+    let ms;
+    if (typeof value === 'string') {
+        /* what ms throws for the one string it does not take */
+        if (value === '') throw new Error('val is not a non-empty string or a valid number. val=""');
+        ms = durationOf(value);
+    } else {
+        ms = Number(value);
+    }
+    return isNaN(ms) ? 0 : Math.min(Math.max(0, ms), MAX_MAXAGE);
+}
+
+class SendStream extends Stream {
+    constructor(req, path, options) {
+        super();
+        this.options = options || {};
+        this.path = path;
+        this.req = req;
+        this.res = undefined;
+        this.settings = new Settings(this.options);
+        /* the file found: its path, its stat as uWS.readFile gives it, and its bytes when they were read with it (a
+         * Buffer), or why they could not be (the error of open or read) */
+        this.foundPath = undefined;
+        this.statValues = undefined;
+        this.content = undefined;
+        this.contentError = null;
+        /* true from where the reference emits 'stream', also when uWS sends the file: res.sendFile() tells an aborted
+         * request by it */
+        this.streaming = false;
+        /* next() of serve-static with its option fallthrough, until a file is found, else null: called in the place of
+         * 'error' for a status below 500, for which no error is made then */
+        this.fallThrough = null;
+        /* the encodings to look for a compressed file with, and the one of the file that is sent; null for none */
+        this.encodings = null;
+        this.encoding = null;
+        /* Cache-Control says what the option `cache` does */
+        this.policySet = false;
+    }
+
+    /* Emits the error when there are listeners, else answers with a page of the status */
+    error(status, err) {
+        if (this.fallThrough !== null && status < 500) {
+            const next = this.fallThrough;
+            next();
+            return;
+        }
+        const res = this.res;
+        /* the policy is of the file: a cache would keep a 416 or a 500 as long */
+        if (this.policySet && !res.headersSent) res.setHeader('Cache-Control', 'no-store');
+        if (this.encoding !== null && !res.headersSent) res.removeHeader('Content-Encoding');
+        if (this.listenerCount('error') !== 0) {
+            return this.emit('error', httpError(status, err));
+        }
+        const doc = htmlDocument('Error', escapeHtml(statuses.message[status] || String(status)));
+        for (const name of res.getHeaderNames()) res.removeHeader(name);
+        if (err && err.headers) {
+            for (const name of Object.keys(err.headers)) res.setHeader(name, err.headers[name]);
+        }
+        res.statusCode = status;
+        res.setHeader('Content-Type', 'text/html; charset=UTF-8');
+        res.setHeader('Content-Length', Buffer.byteLength(doc));
+        res.setHeader('Content-Security-Policy', "default-src 'none'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.end(doc);
+    }
+
+    hasTrailingSlash() {
+        return this.path[this.path.length - 1] === '/';
+    }
+
+    pipe(res) {
+        const root = this.settings.root;
+        this.res = res;
+        const path = root === null || root === '/' || UNUSUAL_PATH.test(this.path) ? this.unusualPath(root) : root + this.path;
+        if (path === null) return res;
+        if (this.settings.precompressed !== null) this.encodings = this.acceptedEncodings();
+        if (this.settings.index.length !== 0 && this.hasTrailingSlash()) {
+            this.sendIndex(path, 0, null);
+        } else {
+            this.sendFile(path);
+        }
+        return res;
+    }
+
+    /* The path in the file system, or null once an error is told */
+    unusualPath(root) {
+        let path = decode(this.path);
+        if (path === -1 || path.indexOf('\0') !== -1) {
+            this.error(400);
+            return null;
+        }
+
+        let parts;
+        if (root !== null) {
+            if (path) path = normalize('.' + sep + path);
+            if (UP_PATH.test(path)) {
+                this.error(403);
+                return null;
+            }
+            parts = path.split(sep);
+            path = join(root, path);
+        } else {
+            if (UP_PATH.test(path)) {
+                this.error(403);
+                return null;
+            }
+            parts = normalize(path).split(sep);
+            path = resolve(path);
+        }
+
+        if (this.settings.dotfiles !== 'allow' && containsDotFile(parts)) {
+            this.error(this.settings.dotfiles === 'deny' ? 403 : 404);
+            return null;
+        }
+        return path;
+    }
+
+    /* Which compressed files to look for, best first; null for none. Not for a part that the application chose, nor for
+     * what it says is encoded already */
+    acceptedEncodings() {
+        const header = this.req.headers['accept-encoding'];
+        if (!header || this.options.start !== undefined || this.options.end !== undefined || this.res.getHeader('Content-Encoding')) return null;
+        const encodings = rankedEncodings(header, this.settings.precompressed);
+        return encodings.length === 0 ? null : encodings;
+    }
+
+    /* A file is found at `path`: sends it, or in its place the first file beside it with one of this.encodings. From here
+     * on errors are told when falling through too */
+    found(path, stat) {
+        this.fallThrough = null;
+        this.emit('file', path, stat);
+        if (this.encodings === null) this.send(path, stat);
+        else this.sendCompressed(path, stat, 0);
+    }
+
+    sendCompressed(path, stat, i) {
+        if (i === this.encodings.length) {
+            this.encoding = null;
+            this.send(path, stat);
+            return;
+        }
+        this.encoding = this.encodings[i];
+        this.lookup(path + EXTENSION_OF[this.encoding], (err, compressed) => {
+            if (compressed !== undefined && compressed.isFile()) this.send(path, compressed);
+            else this.sendCompressed(path, stat, i + 1);
+        });
+    }
+
+    /* Sends the file found at `path`, or the one of this.encoding beside it, whose stat it is then; the 'file' listeners
+     * may replace this method */
+    send(path, stat) {
+        const res = this.res;
+        const req = this.req;
+        const options = this.options;
+        let len = stat.size;
+        let offset = options.start || 0;
+
+        if (res.headersSent) {
+            this.error(500, new Error('Can\'t set headers after they are sent.'));
+            return;
+        }
+
+        this.setHeader(path, stat);
+
+        /* Content-Type is set after the conditions: a 304 would remove it again */
+        const headers = req.headers;
+        if (headers['if-match'] || headers['if-unmodified-since'] || headers['if-none-match'] || headers['if-modified-since']) {
+            if (this.isPreconditionFailure()) {
+                this.type(path);
+                this.error(412);
+                return;
+            }
+            const status = res.statusCode;
+            if (((status >= 200 && status < 300) || status === 304) && this.isFresh()) {
+                this.notModified();
+                return;
+            }
+        }
+        this.type(path);
+
+        len = Math.max(0, len - offset);
+        if (options.end !== undefined) {
+            const bytes = options.end - offset + 1;
+            if (len > bytes) len = bytes;
+        }
+
+        let range = headers.range;
+        if (this.settings.acceptRanges && BYTES_RANGE.test(range)) {
+            range = parseRange(len, range, { combine: true });
+            if (!this.isRangeFresh()) range = -2;
+            if (range === -1) {
+                res.setHeader('Content-Range', 'bytes */' + len);
+                this.error(416, { headers: { 'Content-Range': res.getHeader('Content-Range') } });
+                return;
+            }
+            /* a malformed range, or several, gets the whole file */
+            if (range !== -2 && range.length === 1) {
+                res.statusCode = 206;
+                res.setHeader('Content-Range', 'bytes ' + range[0].start + '-' + range[0].end + '/' + len);
+                offset += range[0].start;
+                len = range[0].end - range[0].start + 1;
+            }
+        }
+
+        res.setHeader('Content-Length', len);
+        if (req.method === 'HEAD') {
+            res.end();
+            return;
+        }
+        const file = this.encoding === null ? path : path + EXTENSION_OF[this.encoding];
+        /* a 'stream' listener gets the read stream there is then. A 'file' listener may have send() send another path */
+        if (this.listenerCount('stream') === 0 && file === this.foundPath) {
+            if (this.content !== undefined) {
+                this.sendContent(offset, len);
+                return;
+            }
+            if (this.contentError !== null) {
+                this.onStatError(this.contentError);
+                return;
+            }
+            if (isRegularFile(this.statValues)) {
+                if (this.statValues[8] <= WHOLE_MAX) {
+                    this.readAndSend(file, offset, len);
+                    return;
+                }
+                if (res._sendFile(file, offset, len, () => this.emit('end'))) {
+                    this.streaming = true;
+                    return;
+                }
+            }
+        }
+        this.stream(file, this.readOptions(offset, len));
+    }
+
+    /* The read stream gets the options too, own and inherited, as the reference passes them on */
+    readOptions(offset, len) {
+        const options = this.options;
+        const readOptions = {};
+        for (const name in options) readOptions[name] = options[name];
+        readOptions.start = offset;
+        readOptions.end = Math.max(offset, offset + len - 1);
+        return readOptions;
+    }
+
+    /* Sends `path`, or the first of path.<extension> that is a file when `path` does not exist */
+    sendFile(path) {
+        this.lookup(path, (err, stat) => {
+            const endsWithSep = path[path.length - 1] === sep;
+            if (stat === undefined) {
+                if (err.code === 'ENOENT' && this.settings.extensions.length !== 0 && !extname(path) && !endsWithSep) {
+                    this.sendWithExtension(path, 0, err);
+                } else {
+                    this.onStatError(err);
+                }
+            } else if (stat.isDirectory()) {
+                this.redirect(path);
+            } else if (endsWithSep) {
+                this.error(404);
+            } else {
+                this.found(path, stat);
+            }
+        });
+    }
+
+    /* Tries extension `i` on; `err` is the error of the last try, null when it was a directory */
+    sendWithExtension(path, i, err) {
+        const extensions = this.settings.extensions;
+        if (i >= extensions.length) {
+            if (err !== null) this.onStatError(err);
+            else this.error(404);
+            return;
+        }
+        const file = path + '.' + extensions[i];
+        this.lookup(file, (err, stat) => {
+            if (stat === undefined) {
+                this.sendWithExtension(path, i + 1, err);
+            } else if (stat.isDirectory()) {
+                this.sendWithExtension(path, i + 1, null);
+            } else {
+                this.found(file, stat);
+            }
+        });
+    }
+
+    /* Sends the first index file from `i` on that is a file; `err` as in sendWithExtension */
+    sendIndex(path, i, err) {
+        const index = this.settings.index;
+        if (i >= index.length) {
+            if (err !== null) this.onStatError(err);
+            else this.error(404);
+            return;
+        }
+        const file = join(path, index[i]);
+        this.lookup(file, (err, stat) => {
+            if (stat === undefined) {
+                this.sendIndex(path, i + 1, err);
+            } else if (stat.isDirectory()) {
+                this.sendIndex(path, i + 1, null);
+            } else {
+                this.found(file, stat);
+            }
+        });
+    }
+
+    /* Stats `path`: found(err, stat), stat undefined when the stat failed. A file that may go in one piece is read in
+     * the same call, into this.content (this.contentError when it could not be opened or read),
+     * but for a request that mostly sends none of it (wholeMax), and with options for the read stream that change what
+     * it sends (hasStreamOptions). Only for a response of the layer (_uws, set when it is made): one of Node's own,
+     * where an application is a server of Node's, is answered as the reference answers it, the file stated and
+     * streamed. A path with a null byte makes fs.stat throw, as it does for the reference */
+    lookup(path, found) {
+        if (readFile === undefined || statsOf === null || this.res._uws === undefined || path.indexOf('\0') !== -1 || hasStreamOptions(this.options)) {
+            fs.stat(path, (err, stat) => found(err, stat));
+            return;
+        }
+        const answer = (err, data, values) => {
+            if (values === undefined) {
+                found(err === undefined ? NOT_FOUND : err, undefined);
+                return;
+            }
+            this.foundPath = path;
+            this.statValues = values;
+            this.content = data === undefined ? undefined : Buffer.from(data);
+            this.contentError = err;
+            found(null, statsOf(values));
+        };
+        /* with nothing to tell but that there is no such file, it is called with nothing: while the request may fall
+         * through, and for a compressed file, which is looked for, and whose error nobody gets to see */
+        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null && this.encoding === null ? undefined : answer);
+    }
+
+    /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
+     * validators, which mostly is answered 304 Not Modified, nor while a compressed file may take its place: when it is
+     * sent all the same, the file is read then (readAndSend) */
+    wholeMax() {
+        return this.req.method === 'HEAD' || (this.encodings !== null && this.encoding === null) || hasValidators(this.req) ? 0 : WHOLE_MAX;
+    }
+
+    /* The file was stated without being read: read it now, and send it when it is the file the head was made of (the
+     * same stat), else stream it as the reference does */
+    readAndSend(path, offset, len) {
+        const values = this.statValues;
+        readFile(toNamespacedPath(path), WHOLE_MAX, (err, data, now) => {
+            if (data !== undefined && sameFile(values, now)) {
+                this.content = Buffer.from(data);
+                this.sendContent(offset, len);
+            } else {
+                this.stream(path, this.readOptions(offset, len));
+            }
+        });
+    }
+
+    /* The bytes read, from offset on, with the head. As a read stream is destroyed when the response already
+     * closed (stream() below), nothing is sent then and there is no 'end' */
+    sendContent(offset, len) {
+        const res = this.res;
+        if (res.destroyed) {
+            this.streaming = true;
+            return;
+        }
+        const content = this.content;
+        const start = Math.min(offset, content.length);
+        res.end(content.subarray(start, Math.min(start + len, content.length)));
+        this.emit('end');
+    }
+
+    /* The file as the body, read by fs.createReadStream(path, options): the one place that reads a file.
+     * The read stream is destroyed when the response closes, finished or with the client gone, which
+     * may have happened while the file was looked up. */
+    stream(path, options) {
+        const res = this.res;
+        this.streaming = true;
+        const file = fs.createReadStream(path, options);
+        this.emit('stream', file);
+        file.pipe(res);
+        if (res.destroyed) file.destroy();
+        else res.once('close', () => file.destroy());
+        file.on('error', (err) => {
+            file.destroy();
+            this.onStatError(err);
+        });
+        file.on('end', () => this.emit('end'));
+    }
+
+    onStatError(err) {
+        const code = err.code;
+        this.error(code === 'ENOENT' || code === 'ENAMETOOLONG' || code === 'ENOTDIR' ? 404 : 500, err);
+    }
+
+    /* A directory was asked for: 'directory' listeners answer, else a redirect to the path with a
+     * slash, or 403 when it has one */
+    redirect(path) {
+        const res = this.res;
+        if (this.listenerCount('directory') !== 0) {
+            this.emit('directory', res, path);
+            return;
+        }
+        if (this.hasTrailingSlash()) {
+            this.error(403);
+            return;
+        }
+        const location = encodeUrl(collapseLeadingSlashes(this.path + '/'));
+        const doc = htmlDocument('Redirecting', 'Redirecting to ' + escapeHtml(location));
+        res.statusCode = 301;
+        res.setHeader('Content-Type', 'text/html; charset=UTF-8');
+        res.setHeader('Content-Length', Buffer.byteLength(doc));
+        res.setHeader('Content-Security-Policy', "default-src 'none'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Location', location);
+        res.end(doc);
+    }
+
+    /* Emits 'headers', then sets the headers of the file that are not set yet */
+    setHeader(path, stat) {
+        const res = this.res;
+        const settings = this.settings;
+        this.emit('headers', res, path, stat);
+        if (settings.precompressed !== null) vary(res, 'Accept-Encoding');
+        if (this.encoding !== null) res.setHeader('Content-Encoding', this.encoding);
+        if (settings.acceptRanges && !res.getHeader('Accept-Ranges')) {
+            res.setHeader('Accept-Ranges', 'bytes');
+        }
+        if (settings.cacheControl && !res.getHeader('Cache-Control')) {
+            if (settings.cache !== null) {
+                res.setHeader('Cache-Control', settings.cache.control);
+                this.policySet = true;
+            } else {
+                const cacheControl = 'public, max-age=' + Math.floor(settings.maxAge / 1000);
+                res.setHeader('Cache-Control', settings.immutable ? cacheControl + ', immutable' : cacheControl);
+            }
+        }
+        /* the time of stat.mtime, which a 'headers' listener may have read or set: the reference's way then */
+        const time = mtimeOf === null || Object.hasOwn(stat, 'mtime') ? undefined : mtimeOf(stat.mtimeMs);
+        if (settings.lastModified && !res.getHeader('Last-Modified')) {
+            res.setHeader('Last-Modified', time === undefined ? stat.mtime.toUTCString() : timeText(time).utc);
+        }
+        if (settings.etag && !res.getHeader('ETag')) {
+            /* the weak tag etag() gives fs.Stats */
+            res.setHeader('ETag', time === undefined ? etag(stat) : 'W/"' + stat.size.toString(16) + '-' + timeText(time).hex + '"');
+        }
+    }
+
+    type(path) {
+        const res = this.res;
+        if (res.getHeader('Content-Type')) return;
+        res.setHeader('Content-Type', mime.contentType(extname(path)) || 'application/octet-stream');
+    }
+
+    /* If-Match and If-Unmodified-Since */
+    isPreconditionFailure() {
+        const req = this.req;
+        const res = this.res;
+        const match = req.headers['if-match'];
+        if (match) {
+            const tag = res.getHeader('ETag');
+            return !tag || (match !== '*' && !matchesTag(match, tag));
+        }
+        const unmodifiedSince = parseHttpDate(req.headers['if-unmodified-since']);
+        if (!isNaN(unmodifiedSince)) {
+            const lastModified = parseHttpDate(res.getHeader('Last-Modified'));
+            return isNaN(lastModified) || lastModified > unmodifiedSince;
+        }
+        return false;
+    }
+
+    isFresh() {
+        return fresh(this.req.headers, {
+            etag: this.res.getHeader('ETag'),
+            'last-modified': this.res.getHeader('Last-Modified'),
+        });
+    }
+
+    isRangeFresh() {
+        const ifRange = this.req.headers['if-range'];
+        if (!ifRange) return true;
+        if (ifRange.indexOf('"') !== -1) {
+            const tag = this.res.getHeader('ETag');
+            return Boolean(tag && ifRange.indexOf(tag) !== -1);
+        }
+        return parseHttpDate(this.res.getHeader('Last-Modified')) <= parseHttpDate(ifRange);
+    }
+
+    notModified() {
+        const res = this.res;
+        res.removeHeader('Content-Encoding');
+        res.removeHeader('Content-Language');
+        res.removeHeader('Content-Length');
+        res.removeHeader('Content-Range');
+        res.removeHeader('Content-Type');
+        res.statusCode = 304;
+        res.end();
+    }
+}
+
+/* By the numbers of its stat */
+function isRegularFile(values) {
+    return (values[1] & fs.constants.S_IFMT) === fs.constants.S_IFREG;
+}
+
+/* The same file, unchanged, as far as two stats tell: device, inode, size, and modification and change times */
+function sameFile(a, b) {
+    return a[0] === b[0] && a[7] === b[7] && a[8] === b[8] && a[11] === b[11] && a[12] === b[12] && a[15] === b[15] && a[16] === b[16];
+}
+
+function httpError(status, err) {
+    if (!err) return createError(status);
+    return err instanceof Error ? createError(status, err, { expose: false }) : createError(status, err);
+}
+
+function htmlDocument(title, body) {
+    return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>' + title +
+        '</title>\n</head>\n<body>\n<pre>' + body + '</pre>\n</body>\n</html>\n';
+}
+
+function collapseLeadingSlashes(str) {
+    let i = 0;
+    while (i < str.length && str.charCodeAt(i) === 0x2f) i++;
+    return i > 1 ? '/' + str.slice(i) : str;
+}
+
+/* a segment of more than one character that starts with a dot */
+function containsDotFile(parts) {
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (part.length > 1 && part.charCodeAt(0) === 0x2e) return true;
+    }
+    return false;
+}
+
+function decode(path) {
+    try {
+        return decodeURIComponent(path);
+    } catch {
+        return -1;
+    }
+}
+
+/* Whether a token of the If-Match list equals `tag`, weak or not. Tokens are split at commas, with
+ * the spaces around them dropped */
+function matchesTag(list, tag) {
+    let start = 0;
+    let end = 0;
+    for (let i = 0, length = list.length; i <= length; i++) {
+        const code = i === length ? 0x2c : list.charCodeAt(i);
+        if (code === 0x20) {
+            if (start === end) start = end = i + 1;
+        } else if (code === 0x2c) {
+            if (start !== end) {
+                const token = list.slice(start, end);
+                if (token === tag || 'W/' + token === tag || token === 'W/' + tag) return true;
+            }
+            start = end = i + 1;
+        } else {
+            end = i + 1;
+        }
+    }
+    return false;
+}
+
+function parseHttpDate(date) {
+    const timestamp = date && Date.parse(date);
+    return typeof timestamp === 'number' ? timestamp : NaN;
+}
+
+module.exports = send;

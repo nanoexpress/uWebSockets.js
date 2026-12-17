@@ -1,0 +1,312 @@
+'use strict';
+
+/* What app.listen() returns: a uWS app serving the application, with the surface of a node:http
+ * server that applications and tests use (listen, address, close, the timeouts, getConnections, the
+ * listening, connection, request, upgrade, timeout, error and close events). It serves from an App of its own,
+ * or from the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the
+ * caller's. This is how it serves; how it listens and closes is in the class it extends */
+
+const { channel } = require('diagnostics_channel');
+const { emit } = require('events').prototype;
+const isBun = process.versions.bun !== undefined;
+const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField } = require('./http');
+const tracing = require('./router-tracing');
+const { methods } = require('./utils');
+
+/* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
+ * middleware looks for "POST". CONNECT is for proxies: it goes to the 'connect' listeners */
+const METHODS = new Set(methods.map((method) => method.toUpperCase()));
+METHODS.delete('CONNECT');
+
+/* The channels node:http and node:net publish on, by which tools trace a server. Those of Bun do not, and tools that
+ * know it listen there and trace its servers in another way: it would be twice */
+const published = (name) => (isBun ? { hasSubscribers: false, publish() {} } : channel(name));
+const connected = published('net.server.socket');
+const created = published('http.server.response.created');
+const started = published('http.server.request.start');
+const finished = published('http.server.response.finish');
+
+function publish(server, req, res) {
+    const { socket } = req;
+    created.publish({ request: req, response: res });
+    started.publish({ request: req, response: res, socket, server });
+    if (finished.hasSubscribers) {
+        /* while the connection is open uWS knows it */
+        socket._getpeername();
+        res.on('finish', () => finished.publish({ request: req, response: res, socket, server }));
+    }
+}
+
+/* https, loaded by a server that serves TLS */
+let https = null;
+
+/* An expectation node:http knows: uWS answers it itself */
+const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
+
+/* Whether the request expects what node:http does not know. Asked of a request that can have a body, which
+ * reads its headers anyway: not of GET and HEAD. One that has none as a rule may not: there it is the one field */
+function unexpected(req) {
+    const expect = req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
+    return expect !== undefined && !CONTINUE.test(expect);
+}
+
+class Server extends Listener {
+    /* front: a server of node:http whose connections it serves, see take-over.js */
+    constructor(app, front) {
+        super();
+        /* the server that the program has: its events and settings count */
+        this._front = front ?? this;
+        this._app = app;
+        /* the application is a listener of 'request', as of node:http's server, and nearly always the only one: then
+         * it is called without the cost of emit(), see _serve(). Null while the server closes */
+        this._direct = app;
+        if (front === undefined) this.on('request', app);
+        /* the last app the application was added to as the catch-all route */
+        this._routed = null;
+        this._requests = 0;
+        /* the connections open, as filter() of uWS counts them, see _connections; and those of them that 'upgrade'
+         * listeners have */
+        this._counted = 0;
+        this._upgrades = 0;
+        /* on Bun, whether 'connection' was listened for, see _connect(): noted then, as a look into the listeners at
+         * each request costs about 130 instructions */
+        this._connects = false;
+        if (isBun) {
+            this.on('newListener', (name) => {
+                if (name === 'connection') this._connects = true;
+            });
+        }
+        /* the constructors of requests and responses, for the prototypes of the application */
+        this._requestProto = null;
+        this._responseProto = null;
+        this._Request = null;
+        this._Response = null;
+        this._onRequest = (uwsRes, uwsReq, connection) => {
+            tracing.look();
+            this._serve(uwsRes, uwsReq, connection);
+        };
+        this._onUpgrade = (uwsRes, uwsReq, connection) => {
+            tracing.look();
+            this._serveUpgrade(uwsRes, uwsReq, connection);
+        };
+        this._onConnect = (uwsRes, uwsReq) => {
+            tracing.look();
+            if (this._front.listenerCount('connect') > 0) require('./upgrade').upgrade(this, uwsRes, uwsReq, 'CONNECT');
+            else uwsRes.close();
+        };
+        /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
+        this.shouldUpgradeCallback = function () {
+            return this.listenerCount('upgrade') > 0;
+        };
+        this._onConnection = (uwsRes, count) => this._connection(uwsRes, count);
+        /* node:http's, with its defaults, see _setTimeouts() */
+        this._timeout = 0;
+        this._keepAliveTimeout = 5000;
+        this._keepAliveTimeoutBuffer = 1000;
+        this._headersTimeout = 60000;
+        this._requestTimeout = 300000;
+        /* these do nothing: uWS takes up to 100 headers */
+        this.maxHeadersCount = null;
+        this.maxRequestsPerSocket = 0;
+    }
+
+    /* Tools trace the requests of node:http and node:https by patching emit() of http.Server and of https.Server, and
+     * tell one from the other by whose was called: over TLS it is that of https.Server */
+    get emit() {
+        return this._ssl ? (https ??= require('https')).Server.prototype.emit : super.emit;
+    }
+
+    set emit(value) {
+        Object.defineProperty(this, 'emit', { value, writable: true, enumerable: true, configurable: true });
+    }
+
+    /* The application is the catch-all route of the app, which counts its connections (Bun.serve has
+     * no filter, and nothing for upgrades and tunnels: there they are requests as any other) */
+    _serveOn(app) {
+        if (this._routed === app) return;
+        app.any('/*', this._onRequest, this._onUpgrade);
+        if (typeof app.filter === 'function') {
+            app.connect('/*', this._onConnect);
+            app.filter(this._onConnection);
+        }
+        this._routed = app;
+        this._setTimeouts();
+    }
+
+    /* Called when the server begins to listen and when one of its timeouts is set. uWS keeps them, for all connections
+     * of the app; the time without traffic while a request is worked on is that of _serve(). As with node:http a body
+     * that stalls and a response that is not taken have no limit but these. On Bun no answer tells the clients of
+     * keepAliveTimeout: the two fields take 5 % of the instructions of a small one there */
+    _setTimeouts() {
+        if (typeof this._routed?.setTimeouts !== 'function') return;
+        const idle = seconds(this._keepAliveTimeout);
+        const headers = seconds(this._headersTimeout);
+        const request = seconds(this._requestTimeout);
+        this._routed.setTimeouts({
+            open: seconds(this._timeout),
+            idle: idle > 0 ? idle + seconds(this._keepAliveTimeoutBuffer) : seconds(this._timeout),
+            stall: 0,
+            /* Node takes the shorter of the two for the head, whichever it is */
+            head: request > 0 ? Math.min(headers, request) : headers,
+            request: request > 0 ? Math.max(headers, request) : 0,
+            keepAlive: isBun ? undefined : keepAlive(this),
+        });
+    }
+
+    /* A connection opened (count 1) or closed (-1). One over maxConnections is closed at once */
+    _connection(uwsRes, count) {
+        this._counted += count;
+        if (count < 0) {
+            noteClose();
+            if (this._closing) this._emitCloseIfDrained();
+        } else if (this.maxConnections != null && this._connections > this.maxConnections) {
+            uwsRes.close();
+        } else if (this.listenerCount('connection') !== 0 || connected.hasSubscribers) {
+            const connection = uwsRes.getConnection();
+            /* an app the caller gave may listen elsewhere as well */
+            if (this._ownApp || connection.getLocalPort() === (this._port ?? -1)) {
+                const socket = socketOn(connection, this);
+                this.emit('connection', socket);
+                /* as net.Server tells the tools of it, after the listeners */
+                if (connected.hasSubscribers) connected.publish({ socket });
+            }
+        }
+    }
+
+    /* An upgraded connection closed. It left HTTP, and uWS tells filter() of those in HTTP only */
+    _upgradeClosed() {
+        this._upgrades--;
+        this._connection(null, -1);
+    }
+
+    /* What net.Server and node:cluster compare with maxConnections. uWS does not tell when a connection becomes a
+     * WebSocket, as on an app the caller gave: there they are counted anew when they seem to be as many */
+    get _connections() {
+        if (!this._ownApp && this._counted >= this.maxConnections) this._counted = this._uws.getConnections() + this._upgrades;
+        return this._counted;
+    }
+
+    set _connections(count) {
+        this._counted = count;
+    }
+
+    /* The connections open, without WebSockets of uWS; on Bun, where uWS does not count them, the requests in flight */
+    getConnections(callback) {
+        let count = this._requests;
+        if (typeof this._routed?.filter === 'function') count = this._ownApp ? this._connections : this._uws.getConnections() + this._upgrades;
+        if (typeof callback === 'function') process.nextTick(callback, null, count);
+        return this;
+    }
+
+    setTimeout(msecs, callback) {
+        this.timeout = msecs;
+        if (callback) this.on('timeout', callback);
+        return this;
+    }
+
+    _requestDone() {
+        this._requests--;
+        if (this._requests === 0 && this._closing) this._closeConnections();
+    }
+
+    /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for */
+    _serve(uwsRes, uwsReq, connection) {
+        const method = uwsReq.getCaseSensitiveMethod();
+        /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
+        const get = method === 'GET';
+        /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
+         * what its parser refuses, or for CONNECT, which comes here on Bun only, the connection closed */
+        if (!get && !METHODS.has(method)) {
+            if (method === 'CONNECT') uwsRes.close();
+            else uwsRes.omitDate().respond('400 Bad Request', undefined, undefined, true);
+            return;
+        }
+        const app = this._app;
+        if (app.request !== this._requestProto) {
+            this._requestProto = app.request;
+            this._Request = requestType(app.request);
+        }
+        if (app.response !== this._responseProto) {
+            this._responseProto = app.response;
+            this._Response = responseType(app.response);
+        }
+        const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
+        const req = new this._Request(uwsReq, res, method, uwsReq.getFullUrl());
+        res.req = req;
+        this._requests++;
+        if (this._timeout > 0) setIdleTimeout(res, this._timeout);
+        if (connection !== undefined) assignConnection(res, connection);
+        const front = this._front;
+        setCurrent(res, uwsReq);
+        try {
+            if (this._connects && !this._connect(req, res)) return;
+            if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(front, req, res);
+            /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
+             * response, which is not emitted when no one listens to it */
+            const traced = front.emit !== emit;
+            if (traced) res._events ??= { __proto__: null };
+            if (!get && method !== 'HEAD' && unexpected(req)) {
+                this._expectation(req, res);
+            } else if (!traced && front._events.request === this._direct) {
+                app(req, res);
+            } else {
+                this._emitRequest(req, res);
+            }
+        } finally {
+            setCurrent(null);
+            if (res._uwsDone) release(req);
+            else attachLate(req, res, uwsReq);
+        }
+    }
+
+    /* A request that asks for an upgrade. With a method that is not served it is no more than that */
+    _serveUpgrade(uwsRes, uwsReq, connection) {
+        const method = uwsReq.getCaseSensitiveMethod();
+        let taken = false;
+        try {
+            taken = METHODS.has(method) && require('./upgrade').upgrade(this, uwsRes, uwsReq, method);
+        } catch (err) {
+            /* as Node leaves the connection when shouldUpgradeCallback throws: open, and without an answer */
+            uwsRes.onAborted(() => {});
+            throw err;
+        }
+        if (!taken) this._serve(uwsRes, uwsReq, connection);
+    }
+
+    /* 'connection' on Bun, where it is listened for, one per request: Bun.serve tells of no connection. It closes with
+     * the response, so that what ends a server by its connections (stoppable, http-terminator) holds those in flight
+     * alone. False when a listener closed it */
+    _connect(req, res) {
+        const socket = req.socket;
+        res.once('close', () => socket._gone());
+        this.emit('connection', socket);
+        return !socket.destroyed;
+    }
+
+    /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for */
+    _expectation(req, res) {
+        if (this._front.listenerCount('checkExpectation') !== 0) {
+            this._front.emit('checkExpectation', req, res);
+        } else {
+            res.writeHead(417);
+            res.end();
+        }
+    }
+}
+
+for (const name of ['timeout', 'keepAliveTimeout', 'keepAliveTimeoutBuffer', 'headersTimeout', 'requestTimeout']) {
+    const field = '_' + name;
+    Object.defineProperty(Server.prototype, name, {
+        configurable: true,
+        get() {
+            return this[field];
+        },
+        set(msecs) {
+            this[field] = msecs;
+            this._setTimeouts();
+        },
+    });
+}
+
+module.exports = Server;

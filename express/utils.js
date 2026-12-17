@@ -1,0 +1,120 @@
+'use strict';
+
+/* What lib/utils.js of Express provides: the method list, the compilers of the "etag", "query parser"
+ * and "trust proxy" settings, and the content type helpers of res.format and res.send */
+
+const querystring = require('querystring');
+const contentType = require('./lib/content-type');
+const etag = require('./lib/etag');
+const mime = require('./lib/mime-types');
+const proxyaddr = require('./lib/proxy-addr');
+
+/* http.METHODS, the same on Node 22, 24, 26 and Bun, lowercased */
+exports.methods = ['acl', 'bind', 'checkout', 'connect', 'copy', 'delete', 'get', 'head', 'link', 'lock', 'm-search', 'merge',
+    'mkactivity', 'mkcalendar', 'mkcol', 'move', 'notify', 'options', 'patch', 'post', 'propfind', 'proppatch', 'purge', 'put',
+    'query', 'rebind', 'report', 'search', 'source', 'subscribe', 'trace', 'unbind', 'unlink', 'unlock', 'unsubscribe'];
+
+const etagGenerator = (options) => (body, encoding) => etag(Buffer.isBuffer(body) ? body : Buffer.from(body, encoding), options);
+
+exports.etag = etagGenerator({ weak: false });
+exports.wetag = etagGenerator({ weak: true });
+
+/* "html" or "text/html;q=0.5" as res.format() compares them: { value, quality, params } */
+function acceptParams(str) {
+    const length = str.length;
+    const semicolon = str.indexOf(';');
+    let index = semicolon === -1 ? length : semicolon;
+    const result = { value: str.slice(0, index).trim(), quality: 1, params: {} };
+    while (index < length) {
+        const equals = str.indexOf('=', index);
+        if (equals === -1) break;
+        const next = str.indexOf(';', index);
+        const end = next === -1 ? length : next;
+        if (equals > end) {
+            index = str.lastIndexOf(';', equals - 1) + 1;
+            continue;
+        }
+        const key = str.slice(index, equals).trim();
+        const value = str.slice(equals + 1, end).trim();
+        if (key === 'q') result.quality = parseFloat(value);
+        else result.params[key] = value;
+        index = end + 1;
+    }
+    return result;
+}
+
+exports.normalizeType = (type) => (type.indexOf('/') !== -1
+    ? acceptParams(type)
+    : { value: mime.lookup(type) || 'application/octet-stream', params: {} });
+
+exports.normalizeTypes = (types) => types.map(exports.normalizeType);
+
+exports.compileETag = function compileETag(val) {
+    if (typeof val === 'function') return val;
+    switch (val) {
+        case true:
+        case 'weak':
+            return exports.wetag;
+        case false:
+            return undefined;
+        case 'strong':
+            return exports.etag;
+        default:
+            throw new TypeError('unknown value for etag function: ' + val);
+    }
+};
+
+/* What keeps node's query parser fast for a server whose requests all bring the same one key (`?name=…`).
+ *
+ * querystring.parse() stores each pair with `obj[key] = value` on an object without a prototype, which to V8 is a hash
+ * table, and the inline cache of that store knows a key by identity. While a process has parsed one key only, every
+ * parse misses the cache and takes the slow way: 1 µs where it takes 0.4 (the mechanism and the numbers are in
+ * benchmark/optimizations/express-tier-up.md; V8 15.1 looks the key up, and has it no more). Once the store has seen
+ * another key, V8 stops caching by key there, for as long as it keeps the feedback of the function. So the parser is
+ * shown four keys, often enough for V8 to be recording by then: before the first query is parsed, and now and again
+ * after (request.js). It is node's function as it was when this module loaded that is called, with a decoder of its
+ * own: nothing a program put into querystring.parse or querystring.unescape runs for these keys */
+const v8 = process.versions.bun === undefined && process.versions.v8 ? process.versions.v8.split('.').map(Number) : null;
+const OTHER_KEYS = ['aa=1', 'bb=1', 'cc=1', 'dd=1'];
+const AS_IT_IS = { decodeURIComponent: (text) => text };
+const nodeParse = querystring.parse;
+
+exports.simpleQueryParser = nodeParse;
+exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1)) ? function showOtherKeys() {
+    for (let i = 0; i < 32; i++) for (const text of OTHER_KEYS) nodeParse(text, '&', '=', AS_IT_IS);
+} : null;
+
+exports.compileQueryParser = function compileQueryParser(val) {
+    if (typeof val === 'function') return val;
+    switch (val) {
+        case true:
+        case 'simple':
+            return querystring.parse;
+        case false:
+            return undefined;
+        case 'extended': {
+            /* qs is loaded when a setting asks for it */
+            const qs = require('./lib/qs');
+            return function parseExtendedQueryString(str) {
+                return qs.parse(str, { allowPrototypes: true });
+            };
+        }
+        default:
+            throw new TypeError('unknown value for query parser function: ' + val);
+    }
+};
+
+exports.compileTrust = function compileTrust(val) {
+    if (typeof val === 'function') return val;
+    if (val === true) return () => true;
+    if (typeof val === 'number') return (address, i) => i < val;
+    if (typeof val === 'string') val = val.split(',').map((v) => v.trim());
+    return proxyaddr.compile(val || []);
+};
+
+exports.setCharset = function setCharset(type, charset) {
+    if (!type || !charset) return type;
+    const parsed = contentType.parse(type);
+    parsed.parameters.charset = charset;
+    return contentType.format(parsed);
+};
