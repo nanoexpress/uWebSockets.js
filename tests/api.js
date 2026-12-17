@@ -279,11 +279,17 @@ routes.use('/u', (res, req) => {
 routes.post('/u', (res) => res.end('post'));
 
 /* A calls that ended the process: run in a process of its own, which prints the name of what it threw */
+/* The message of what the child threw, else its first line: the first line of a throw is where it was */
+const errorLine = (text = '') => {
+    const lines = text.split('\n').filter((l) => l.trim());
+    const message = lines.find((l) => /^\w*(Error|Exception)\b/.test(l) || l.startsWith('(libuv)'));
+    return message && message !== lines[0] ? `${lines[0]} ${message}` : lines[0] || '';
+};
 function inChild(what, code, expected, command = [process.execPath, '-e']) {
     const script = `const uWS = require(${JSON.stringify(require.resolve('../dist/index.js'))});\n${code}`;
     const child = spawnSync(command[0], [...command.slice(1), script], { encoding: 'utf8', timeout: 10000 });
     const out = child.stdout.trim().split('\n').pop();
-    check(what, child.status === 0 ? out : `exit ${child.status ?? child.signal}: ${(child.stderr || '').split('\n').find((l) => l.trim()) || ''}`.slice(0, 200), expected);
+    check(what, child.status === 0 ? out : `exit ${child.status ?? child.signal}: ${errorLine(child.stderr)}`.slice(0, 300), expected);
 }
 
 /* In the handler of a request made to the app of the child, and printed */
@@ -434,6 +440,8 @@ const server = net.createServer({ pauseOnConnect: true }, (socket) => {
         /* files take all descriptors but 40, and 30 of these go to the clients, so that some connections find none */
         inChild('connections of two listen sockets that find no descriptor wait for one, and the processor is not busy', `${start}
 const fs = require('fs');
+/* on macOS libuv opens a kqueue for a pipe when stdout is first used: before the descriptors run out */
+process.stdout;
 app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, (b) => {
     const files = [];
     try { for (;;) files.push(fs.openSync('/dev/null')); } catch {}
