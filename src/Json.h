@@ -1064,7 +1064,8 @@ static std::string resolveUri(std::string_view base, std::string_view reference)
                 path = from.path;
                 if (uri.query.empty()) uri.query = from.query;
             } else if (path[0] != '/') {
-                path = (from.authority.size() && from.path.empty() ? "/" : std::string(from.path.substr(0, from.path.rfind('/') + 1))) + path;
+                /* in front of it, in place: one allocation, as a long base is copied for each $id and $ref */
+                path.insert(0, from.authority.size() && from.path.empty() ? std::string_view("/") : from.path.substr(0, from.path.rfind('/') + 1));
             }
         }
     }
@@ -1080,12 +1081,15 @@ static std::string resolveUri(std::string_view base, std::string_view reference)
         if (segment == ".." && segments.size() > absolute) segments.pop_back();
         if (end == path.size()) segments.push_back("");
     }
-    std::string out = std::string(uri.scheme) + std::string(uri.authority);
+    std::string out;
+    out.reserve(uri.scheme.size() + uri.authority.size() + path.size() + 1 + uri.query.size());
+    out.append(uri.scheme).append(uri.authority);
     for (size_t k = 0; k < segments.size(); k++) {
         if (k) out += '/';
-        out += segments[k];
+        out.append(segments[k]);
     }
-    return out + std::string(uri.query);
+    out.append(uri.query);
+    return out;
 }
 
 /* Whether a reference has a fragment. None for Ajv is an empty one, and /, which would be a member named "" */
