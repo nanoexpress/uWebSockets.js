@@ -128,6 +128,41 @@ async function main() {
         check('a symbolic link: the file it points to', r.data && text(r.data), 'Hello, World!');
         checkStat('a symbolic link', r.stat, at('hello.txt'), before);
 
+        /* forms: files beside a regular file that take its place */
+        write('hello.txt.gz', 'gzipped');
+        fs.mkdirSync(at('hello.txt.br'));
+        fs.mkdirSync(at('dir.gz'));
+        const withForms = (file, maxSize, forms) => new Promise((resolve) => {
+            uWS.readFile(file, maxSize, (...args) => resolve(args), undefined, forms);
+        });
+        const gzBefore = fs.statSync(at('hello.txt.gz')), pathBefore = fs.statSync(at('hello.txt'));
+        let f = await withForms(at('hello.txt'), 1024, ['.zst', '.br', '.gz']);
+        check('forms: called back with five arguments', f.length, 5);
+        check('forms: the first that is a regular file (not a missing one, nor a directory)', f[3], 2);
+        check('forms: its bytes', f[1] && text(f[1]), 'gzipped');
+        checkStat('forms: its stat', f[2], at('hello.txt.gz'), gzBefore);
+        checkStat('forms: the stat of the path', f[4], at('hello.txt'), pathBefore);
+        f = await withForms(at('hello.txt'), 0, ['.gz']);
+        check('forms, maxSize 0: the form stated, not read', `${f[3]} ${f[1]} ${f[2] && f[2][8]}`, '0 undefined 7');
+        f = await withForms(at('hello.txt'), 1024, ['.zst']);
+        check('forms, none there: the file itself', `${f[3]} ${f[4]} ${f[1] && text(f[1])}`, '-1 undefined Hello, World!');
+        f = await withForms(at('dir'), 1024, ['.gz']);
+        check('forms of a directory: not looked for', `${f[3]} ${f[1]}`, '-1 undefined');
+        f = await new Promise((resolve) => uWS.readFile(at('nothing'), 1024, () => resolve('callback'), () => resolve('missing'), ['.gz']));
+        check('forms of a missing file: missing is called', f, 'missing');
+        for (const [what, forms] of [['not an array', '.gz'], ['not strings', [1]], ['an empty suffix', ['']], ['a slash', ['/x']], ['a null byte', ['.g\0z']]]) {
+            let thrown;
+            try {
+                uWS.readFile(at('hello.txt'), 1024, () => {}, undefined, forms);
+            } catch (error) {
+                thrown = error;
+            }
+            check(`forms, ${what}: a TypeError`, thrown instanceof TypeError, true);
+        }
+        fs.unlinkSync(at('hello.txt.gz'));
+        fs.rmdirSync(at('hello.txt.br'));
+        fs.rmdirSync(at('dir.gz'));
+
         before = fs.statSync(at('dir'));
         r = await read(at('dir'), 1024);
         check('a directory: no error', r.error, null);
