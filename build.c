@@ -224,12 +224,13 @@ void copy_files() {
     run("copy \"src\\bun.js\" dist /Y");
     run("copy \"src\\json.js\" dist /Y");
     run("copy \"src\\s3.js\" dist /Y");
+    run("copy \"src\\redis.js\" dist /Y");
     run("if exist \"dist\\express\" rmdir /S /Q \"dist\\express\"");
     run("xcopy \"src\\express\" \"dist\\express\" /E /I /Y /Q");
     run("if exist \"dist\\sql\" rmdir /S /Q \"dist\\sql\"");
     run("xcopy \"src\\sql\" \"dist\\sql\" /E /I /Y /Q");
 #else
-    run("cp src/index.js src/bun.js src/json.js src/s3.js dist");
+    run("cp src/index.js src/bun.js src/json.js src/s3.js src/redis.js dist");
     run("rm -rf dist/express dist/sql && cp -R src/express src/sql dist");
 #endif
     /* The ESM entry is written from what dist/index.js exports, so it cannot go out of date */

@@ -22,6 +22,7 @@
 #include <openssl/x509.h>
 #include <bit>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <v8.h>
@@ -209,6 +210,11 @@ struct PerContextData {
     /* We hold all apps until free */
     std::vector<std::unique_ptr<uWS::App>> apps;
     std::vector<std::unique_ptr<uWS::SSLApp>> sslApps;
+
+    /* Of uWS.connect, made by the first call */
+    std::unique_ptr<uWS::RawClient> rawClient;
+    /* A RespConnection::Environment */
+    std::shared_ptr<void> respEnvironment;
 };
 
 template <class APP>

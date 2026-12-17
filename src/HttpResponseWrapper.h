@@ -1178,7 +1178,7 @@ struct HttpResponseWrapper {
         PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
         /* First: a getter of the behavior may end the response */
         Local<Object> rawSocketObject;
-        if (!RawSocketWrapper::create(isolate, perContextData->rawTemplate[SSL].Get(isolate), args[0]).ToLocal(&rawSocketObject)) {
+        if (!RawSocketWrapper::create(isolate, perContextData->rawTemplate[SSL].Get(isolate), args[0], "uWS.HttpResponse.upgradeRaw").ToLocal(&rawSocketObject)) {
             return;
         }
         auto *res = getHttpResponse<SSL, CONNECTION>(args);

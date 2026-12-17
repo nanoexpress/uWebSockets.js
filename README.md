@@ -16,6 +16,7 @@ We aren't in the NPM registry but you can easily install it with the NPM client:
 * In this fork the main export is also Express 5: an application gets it by changing `require('express')` to this package. See [docs/express.md](docs/express.md).
 * It also has the S3 client of Bun, for Node.js too. See [docs/s3.md](docs/s3.md).
 * It also has a PostgreSQL client with the API of Bun's: `sql` and `SQL`. See [docs/sql.md](docs/sql.md).
+* It also has a Redis client, with the API of Bun's. See [docs/redis.md](docs/redis.md).
 
 ### :dart: In essence
 

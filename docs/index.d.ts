@@ -508,7 +508,8 @@ export interface HttpConnection {
     [key: string]: any;
 }
 
-/** A connection that HttpResponse.upgradeRaw took out of HTTP. It is valid until its close handler was called: after that
+/** A connection that HttpResponse.upgradeRaw took out of HTTP, or that connect() opened: for that one the client is the
+ * server it is connected to. It is valid until its close handler was called: after that
  * its methods throw. What a handler writes is sent together when the handler returns. */
 export interface RawSocket {
     /** Writes bytes, or several pieces of them in one call, and returns how many bytes of them the connection took. When
@@ -541,7 +542,7 @@ export interface RawSocket {
     [key: string]: any;
 }
 
-/** The handlers of a connection taken out of HTTP, see HttpResponse.upgradeRaw. All of them are required. The ArrayBuffers
+/** The handlers of a connection taken out of HTTP, see HttpResponse.upgradeRaw, or opened by connect(). All of them are required. The ArrayBuffers
  * they are given can be kept. */
 export interface RawSocketBehavior {
     /** Called once, after the handler that called upgradeRaw has returned. head is what came of the client behind its
@@ -885,6 +886,378 @@ export function us_listen_socket_ref(listenSocket: us_listen_socket) : void;
 
 /** Gets local port of socket (or listenSocket) or -1, also for a listen socket that is closed. */
 export function us_socket_local_port(socket: us_socket | us_listen_socket) : number;
+
+/** Where uWS.connect() connects to: an IPv4 or IPv6 address (no name: that is for dns.lookup() first, which does not
+ * block) and a port, or the path of a Unix domain socket. */
+export type ConnectOptions = { address: string; port: number; path?: undefined } | { path: string };
+
+/** Opens a connection to a server, for a protocol of your own, and returns its RawSocket. The handlers are those of
+ * HttpResponse.upgradeRaw: open is called once the connection is there, with an empty head, or close, with true, when
+ * there will be none. Until open only close() of the socket works: the other methods throw.
+ * Throws when the options are wrong, when a handler is missing and when the system has no socket left. There is no TLS
+ * (node:tls has it), and nothing times out: for a limit, call close() from a timer.
+ *
+ *     uWS.connect({ address: '127.0.0.1', port: 7 }, {
+ *       open: (socket) => socket.write('hello'),
+ *       data: (socket, data) => socket.end(),
+ *       drain: () => {}, end: () => {}, close: (socket, failed) => {},
+ *     });
+ */
+export function connect(options: ConnectOptions, behavior: RawSocketBehavior) : RawSocket;
+
+/** An argument of a Redis command: text, sent as UTF-8, a number, sent as its text, or bytes. */
+export type RedisArgument = string | number | ArrayBuffer | ArrayBufferView;
+
+/** What is sent as the text it converts to: hset() and its like do not take bytes as such. */
+export type RedisText = string | number | boolean;
+
+/** See RedisClient. */
+export interface RedisOptions {
+    /** How many milliseconds a connection may take, with its HELLO. 0 is no limit. 10000 by default. */
+    connectionTimeout?: number;
+    /** After how many milliseconds in which the server sent nothing the connection is closed, also while a command waits
+     * for its reply. The client does not connect again by itself then. 0, the default, is never. */
+    idleTimeout?: number;
+    /** Whether a connection that breaks is opened again: after 50 ms, then 100, 200 and so on up to 2 s. true by default. */
+    autoReconnect?: boolean;
+    /** How many times in a row that is tried, before the commands that wait are rejected and onclose is called. 20 by default. */
+    maxRetries?: number;
+    /** Whether commands wait for the connection when there is none. If not they are rejected. true by default. */
+    enableOfflineQueue?: boolean;
+    /** Whether commands are sent together and without waiting for the replies to those before. true by default. */
+    enableAutoPipelining?: boolean;
+    /** TLS, which rediss:// has without this. The options are those of tls.connect() of Node.js; the certificate and the
+     * name in it are verified unless they say otherwise. serverName is the name to verify, when it is not that of the URL. */
+    tls?: boolean | RedisTLSOptions;
+}
+
+export interface RedisTLSOptions {
+    serverName?: string;
+    rejectUnauthorized?: boolean;
+    ca?: string | ArrayBuffer | ArrayBufferView | Array<string | ArrayBuffer | ArrayBufferView>;
+    cert?: string | ArrayBuffer | ArrayBufferView | Array<string | ArrayBuffer | ArrayBufferView>;
+    key?: string | ArrayBuffer | ArrayBufferView | Array<string | ArrayBuffer | ArrayBufferView>;
+    /** Any other option of tls.connect(), under Node.js */
+    [option: string]: unknown;
+}
+
+/** What a command is rejected with: code is ERR_REDIS_SERVER_ERROR when the server answered with an error, which message is
+ * then, ERR_REDIS_CONNECTION_CLOSED when the connection broke or is closed, and so on. */
+export interface RedisError extends Error {
+    name: 'RedisError';
+    code: string;
+}
+
+export type RedisListener = (message: string, channel: string) => void;
+
+type RedisWhen = 'NX' | 'XX' | 'GT' | 'LT';
+type RedisSide = 'LEFT' | 'RIGHT';
+type RedisCursor = [cursor: string, items: string[]];
+type RedisScored = [member: string, score: number];
+
+/** A client for Redis, Valkey and what else speaks their protocol RESP3 (Redis from version 6 on): that of Bun (Bun.RedisClient), with the
+ * same methods, replies and errors, under Node.js as well. Under Bun it is Bun's own. See docs/redis.md.
+ *
+ * It connects with the first command, and again when the connection breaks. Commands that are sent already are rejected
+ * then, since nobody knows whether they were carried out; those that were not wait for the new connection. After onclose
+ * without a new connection every command is rejected until connect().
+ *
+ * A command is a method of its name, which resolves with the reply: a string, a number, null, an array, for a map an object
+ * without a prototype. A command that has none is sent with send().
+ *
+ *     const client = new uWS.RedisClient('redis://localhost:6379');
+ *     await client.set('greeting', 'hello');
+ *     await client.get('greeting');
+ */
+export class RedisClient {
+    /** url is redis://, rediss:// (TLS), redis+unix://, or the same with valkey, with the user, password and number of the
+     * database in it as in redis://user:password@host:6379/2. Without one it is REDIS_URL or VALKEY_URL of the environment, or
+     * localhost:6379. Throws for a URL or an option that is wrong. */
+    constructor(url?: string, options?: RedisOptions);
+
+    /** Whether commands go out at once. */
+    readonly connected: boolean;
+    /** How many bytes are held that are not sent or not read to the end. */
+    readonly bufferedAmount: number;
+    /** Called for every connection, also one after a break. */
+    onconnect: ((this: RedisClient, client: RedisClient, hello: any) => void) | null | undefined;
+    /** Called when the connection is closed for good: by close(), a timeout or a refusal, or when it could not be opened again. */
+    onclose: ((this: RedisClient, error: Error) => void) | null | undefined;
+
+    /** Connects now rather than with the first command, or again after onclose. Rejects when that fails for good. */
+    connect(): Promise<void>;
+    /** Closes the connection. The commands that wait are rejected. */
+    close(): void;
+    /** A new client with the same URL and options, connected when this one is. A client that has subscribed takes hardly
+     * any other commands, so this is how to get one for them. */
+    duplicate(): Promise<RedisClient>;
+    /** Any command, with all its arguments: send('OBJECT', ['ENCODING', 'key']). */
+    send(command: string, args: RedisArgument[]): Promise<any>;
+
+    /** Subscribes to one channel or several. Resolves with the number of channels there is a listener for. A client that has
+     * subscribed takes no other commands, but ping() and those of send(). */
+    subscribe(channels: string | string[], listener: RedisListener): Promise<number>;
+    /** Removes a listener, all of some channels, or all. */
+    unsubscribe(channel: string, listener: RedisListener): Promise<void>;
+    unsubscribe(channels?: string | string[]): Promise<void>;
+    /** Resolves with how many have got the message. */
+    publish(channel: string, message: string): Promise<number>;
+    spublish(channel: RedisArgument, message: RedisArgument): Promise<number>;
+    /** There is no listener for patterns and shards yet, in Bun either: these only send the command. */
+    psubscribe(...patterns: RedisArgument[]): Promise<any>;
+    punsubscribe(...patterns: RedisArgument[]): Promise<any>;
+    pubsub(...args: RedisArgument[]): Promise<any>;
+
+    get(key: RedisArgument): Promise<string | null>;
+    /** As get, with the value as bytes. */
+    getBuffer(key: RedisArgument): Promise<Uint8Array | null>;
+    set(key: RedisArgument, value: RedisArgument): Promise<'OK'>;
+    set(key: RedisArgument, value: RedisArgument, expiry: 'EX' | 'PX' | 'EXAT' | 'PXAT', time: number): Promise<'OK'>;
+    set(key: RedisArgument, value: RedisArgument, option: 'NX' | 'XX'): Promise<'OK' | null>;
+    set(key: RedisArgument, value: RedisArgument, option: 'KEEPTTL'): Promise<'OK'>;
+    set(key: RedisArgument, value: RedisArgument, ...options: RedisArgument[]): Promise<string | null>;
+    append(key: RedisArgument, value: RedisArgument): Promise<number>;
+    decr(key: RedisArgument): Promise<number>;
+    decrby(key: RedisArgument, decrement: RedisArgument): Promise<number>;
+    getdel(key: RedisArgument): Promise<string | null>;
+    getex(key: RedisArgument, ...options: RedisArgument[]): Promise<string | null>;
+    getrange(key: RedisArgument, start: RedisArgument, end: RedisArgument): Promise<string>;
+    getset(key: RedisArgument, value: RedisArgument): Promise<string | null>;
+    incr(key: RedisArgument): Promise<number>;
+    incrby(key: RedisArgument, increment: RedisArgument): Promise<number>;
+    incrbyfloat(key: RedisArgument, increment: RedisArgument): Promise<string>;
+    lcs(key1: RedisArgument, key2: RedisArgument, ...options: RedisArgument[]): Promise<any>;
+    mget(...keys: RedisArgument[]): Promise<Array<string | null>>;
+    mset(...keysAndValues: RedisArgument[]): Promise<'OK'>;
+    msetnx(...keysAndValues: RedisArgument[]): Promise<number>;
+    psetex(key: RedisArgument, milliseconds: RedisArgument, value: RedisArgument): Promise<'OK'>;
+    setex(key: RedisArgument, seconds: RedisArgument, value: RedisArgument): Promise<'OK'>;
+    setnx(key: RedisArgument, value: RedisArgument): Promise<number>;
+    setrange(key: RedisArgument, offset: RedisArgument, value: RedisArgument): Promise<number>;
+    strlen(key: RedisArgument): Promise<number>;
+    substr(key: RedisArgument, start: RedisArgument, end: RedisArgument): Promise<string>;
+
+    bitcount(key: RedisArgument): Promise<number>;
+    bitfield(key: RedisArgument, ...operations: RedisArgument[]): Promise<Array<number | null>>;
+    bitop(operation: string, destination: RedisArgument, ...keys: RedisArgument[]): Promise<number>;
+    bitpos(key: RedisArgument, bit: 0 | 1, ...range: RedisArgument[]): Promise<number>;
+    getbit(key: RedisArgument, offset: RedisArgument): Promise<number>;
+    setbit(key: RedisArgument, offset: RedisArgument, value: RedisArgument): Promise<number>;
+
+    copy(source: RedisArgument, destination: RedisArgument, ...options: RedisArgument[]): Promise<number>;
+    del(...keys: RedisArgument[]): Promise<number>;
+    dump(key: RedisArgument): Promise<string | null>;
+    /** Of one key, as a boolean. */
+    exists(key: RedisArgument): Promise<boolean>;
+    /** seconds must be a whole number. */
+    expire(key: RedisArgument, seconds: number): Promise<number>;
+    expireat(key: RedisArgument, timestamp: RedisArgument): Promise<number>;
+    expiretime(key: RedisArgument): Promise<number>;
+    keys(pattern: RedisArgument): Promise<string[]>;
+    object(subcommand: string, ...args: RedisArgument[]): Promise<any>;
+    persist(key: RedisArgument): Promise<number>;
+    pexpire(key: RedisArgument, milliseconds: RedisArgument): Promise<number>;
+    pexpireat(key: RedisArgument, timestamp: RedisArgument): Promise<number>;
+    pexpiretime(key: RedisArgument): Promise<number>;
+    pttl(key: RedisArgument): Promise<number>;
+    randomkey(): Promise<string | null>;
+    rename(key: RedisArgument, newKey: RedisArgument): Promise<'OK'>;
+    renamenx(key: RedisArgument, newKey: RedisArgument): Promise<number>;
+    scan(cursor: string | number, ...options: RedisArgument[]): Promise<RedisCursor>;
+    sort(key: RedisArgument, ...options: RedisArgument[]): Promise<Array<string | null> | number>;
+    touch(...keys: RedisArgument[]): Promise<number>;
+    ttl(key: RedisArgument): Promise<number>;
+    type(key: RedisArgument): Promise<'none' | 'string' | 'list' | 'set' | 'zset' | 'hash' | 'stream'>;
+    unlink(...keys: RedisArgument[]): Promise<number>;
+
+    hdel(key: RedisArgument, field: RedisArgument, ...fields: RedisArgument[]): Promise<number>;
+    hexists(key: RedisArgument, field: RedisArgument): Promise<boolean>;
+    hexpire(key: RedisArgument, seconds: number, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hexpire(key: RedisArgument, seconds: number, when: RedisWhen, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hexpireat(key: RedisArgument, timestamp: number, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hexpireat(key: RedisArgument, timestamp: number, when: RedisWhen, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hexpiretime(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hget(key: RedisArgument, field: RedisArgument): Promise<string | null>;
+    /** An object without a prototype, empty when there is no such key. */
+    hgetall(key: RedisArgument): Promise<Record<string, string>>;
+    hgetdel(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<Array<string | null>>;
+    hgetex(key: RedisArgument, ...args: RedisArgument[]): Promise<Array<string | null>>;
+    hincrby(key: RedisText, field: RedisText, increment: RedisText): Promise<number>;
+    hincrbyfloat(key: RedisText, field: RedisText, increment: RedisText): Promise<string>;
+    hkeys(key: RedisArgument): Promise<string[]>;
+    hlen(key: RedisArgument): Promise<number>;
+    hmget(key: RedisArgument, fields: RedisArgument[]): Promise<Array<string | null>>;
+    hmget(key: RedisArgument, ...fields: RedisArgument[]): Promise<Array<string | null>>;
+    hmset(key: RedisText, fields: Record<string, RedisText> | RedisText[]): Promise<'OK'>;
+    hmset(key: RedisText, field: RedisText, value: RedisText, ...more: RedisText[]): Promise<'OK'>;
+    hpersist(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpexpire(key: RedisArgument, milliseconds: number, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpexpire(key: RedisArgument, milliseconds: number, when: RedisWhen, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpexpireat(key: RedisArgument, timestamp: number, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpexpireat(key: RedisArgument, timestamp: number, when: RedisWhen, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpexpiretime(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hpttl(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hrandfield(key: RedisArgument): Promise<string | null>;
+    hrandfield(key: RedisArgument, count: number): Promise<string[]>;
+    hrandfield(key: RedisArgument, count: number, withValues: 'WITHVALUES'): Promise<Array<[field: string, value: string]>>;
+    hscan(key: RedisArgument, cursor: string | number, ...options: RedisArgument[]): Promise<RedisCursor>;
+    /** The fields and their values: an object, an array, or one after the other. */
+    hset(key: RedisText, fields: Record<string, RedisText> | RedisText[]): Promise<number>;
+    hset(key: RedisText, field: RedisText, value: RedisText, ...more: RedisText[]): Promise<number>;
+    hsetex(key: RedisArgument, ...args: RedisArgument[]): Promise<number>;
+    hsetnx(key: RedisArgument, field: RedisArgument, value: RedisArgument): Promise<boolean>;
+    hstrlen(key: RedisArgument, field: RedisArgument): Promise<number>;
+    httl(key: RedisArgument, fields: 'FIELDS', count: number, ...names: RedisArgument[]): Promise<number[]>;
+    hvals(key: RedisArgument): Promise<string[]>;
+
+    /** The last argument of the commands that block (those with a b) is how many seconds to wait, 0 for as long as it takes.
+     * Meanwhile no other command of this client is answered. */
+    blmove(source: RedisArgument, destination: RedisArgument, from: RedisSide, to: RedisSide, timeout: number): Promise<string | null>;
+    blmpop(timeout: number, count: number, ...args: RedisArgument[]): Promise<[key: string, elements: string[]] | null>;
+    blpop(...keysAndTimeout: RedisArgument[]): Promise<[key: string, element: string] | null>;
+    brpop(...keysAndTimeout: RedisArgument[]): Promise<[key: string, element: string] | null>;
+    brpoplpush(source: RedisArgument, destination: RedisArgument, timeout: RedisArgument): Promise<string | null>;
+    lindex(key: RedisArgument, index: RedisArgument): Promise<string | null>;
+    linsert(key: RedisArgument, position: 'BEFORE' | 'AFTER', pivot: RedisArgument, element: RedisArgument): Promise<number>;
+    llen(key: RedisArgument): Promise<number>;
+    lmove(source: RedisArgument, destination: RedisArgument, from: RedisSide, to: RedisSide): Promise<string | null>;
+    lmpop(count: number, ...args: RedisArgument[]): Promise<[key: string, elements: string[]] | null>;
+    lpop(key: RedisArgument): Promise<string | null>;
+    lpop(key: RedisArgument, count: number): Promise<string[] | null>;
+    lpos(key: RedisArgument, element: RedisArgument, ...options: RedisArgument[]): Promise<number | number[] | null>;
+    lpush(key: RedisArgument, ...elements: RedisArgument[]): Promise<number>;
+    lpushx(key: RedisArgument, ...elements: RedisArgument[]): Promise<number>;
+    lrange(key: RedisArgument, start: RedisArgument, stop: RedisArgument): Promise<string[]>;
+    lrem(key: RedisArgument, count: RedisArgument, element: RedisArgument): Promise<number>;
+    lset(key: RedisArgument, index: RedisArgument, element: RedisArgument): Promise<'OK'>;
+    ltrim(key: RedisArgument, start: RedisArgument, stop: RedisArgument): Promise<'OK'>;
+    rpop(key: RedisArgument): Promise<string | null>;
+    rpop(key: RedisArgument, count: number): Promise<string[] | null>;
+    rpoplpush(source: RedisArgument, destination: RedisArgument): Promise<string | null>;
+    rpush(key: RedisArgument, ...elements: RedisArgument[]): Promise<number>;
+    rpushx(key: RedisArgument, ...elements: RedisArgument[]): Promise<number>;
+
+    sadd(key: RedisArgument, ...members: RedisArgument[]): Promise<number>;
+    scard(key: RedisArgument): Promise<number>;
+    sdiff(...keys: RedisArgument[]): Promise<string[]>;
+    sdiffstore(destination: RedisArgument, ...keys: RedisArgument[]): Promise<number>;
+    sinter(...keys: RedisArgument[]): Promise<string[]>;
+    sintercard(count: number, ...args: RedisArgument[]): Promise<number>;
+    sinterstore(destination: RedisArgument, ...keys: RedisArgument[]): Promise<number>;
+    sismember(key: RedisArgument, member: RedisArgument): Promise<boolean>;
+    smembers(key: RedisArgument): Promise<string[]>;
+    smismember(key: RedisArgument, ...members: RedisArgument[]): Promise<number[]>;
+    smove(source: RedisArgument, destination: RedisArgument, member: RedisArgument): Promise<boolean>;
+    spop(key: RedisArgument): Promise<string | null>;
+    spop(key: RedisArgument, count: number): Promise<string[]>;
+    srandmember(key: RedisArgument): Promise<string | null>;
+    srandmember(key: RedisArgument, count: number): Promise<string[]>;
+    srem(key: RedisArgument, ...members: RedisArgument[]): Promise<number>;
+    sscan(key: RedisArgument, cursor: string | number, ...options: RedisArgument[]): Promise<RedisCursor>;
+    sunion(...keys: RedisArgument[]): Promise<string[]>;
+    sunionstore(destination: RedisArgument, ...keys: RedisArgument[]): Promise<number>;
+
+    bzmpop(timeout: number, count: number, ...args: RedisArgument[]): Promise<[key: string, members: RedisScored[]] | null>;
+    bzpopmax(...keysAndTimeout: RedisArgument[]): Promise<[key: string, member: string, score: number] | null>;
+    bzpopmin(...keysAndTimeout: RedisArgument[]): Promise<[key: string, member: string, score: number] | null>;
+    zadd(key: RedisArgument, ...args: RedisArgument[]): Promise<number>;
+    zcard(key: RedisArgument): Promise<number>;
+    zcount(key: RedisArgument, min: RedisArgument, max: RedisArgument): Promise<number>;
+    zdiff(count: number, ...args: [...keys: RedisArgument[], withScores: 'WITHSCORES']): Promise<RedisScored[]>;
+    zdiff(count: number, ...keys: RedisArgument[]): Promise<string[]>;
+    zdiffstore(destination: RedisArgument, count: number, ...keys: RedisArgument[]): Promise<number>;
+    zincrby(key: RedisArgument, increment: RedisArgument, member: RedisArgument): Promise<number>;
+    zinter(count: number, ...args: [...args: RedisArgument[], withScores: 'WITHSCORES']): Promise<RedisScored[]>;
+    zinter(count: number, ...args: RedisArgument[]): Promise<string[]>;
+    zintercard(count: number, ...args: RedisArgument[]): Promise<number>;
+    zinterstore(destination: RedisArgument, count: number, ...args: RedisArgument[]): Promise<number>;
+    zlexcount(key: RedisArgument, min: RedisArgument, max: RedisArgument): Promise<number>;
+    zmpop(count: number, ...args: RedisArgument[]): Promise<[key: string, members: RedisScored[]] | null>;
+    zmscore(key: RedisArgument, ...members: RedisArgument[]): Promise<Array<number | null>>;
+    zpopmax(key: RedisArgument): Promise<RedisScored | []>;
+    zpopmax(key: RedisArgument, count: number): Promise<RedisScored[]>;
+    zpopmin(key: RedisArgument): Promise<RedisScored | []>;
+    zpopmin(key: RedisArgument, count: number): Promise<RedisScored[]>;
+    zrandmember(key: RedisArgument): Promise<string | null>;
+    zrandmember(key: RedisArgument, count: number): Promise<string[]>;
+    zrandmember(key: RedisArgument, count: number, withScores: 'WITHSCORES'): Promise<RedisScored[]>;
+    zrange(key: RedisArgument, start: RedisArgument, stop: RedisArgument, withScores: 'WITHSCORES'): Promise<RedisScored[]>;
+    zrange(key: RedisArgument, start: RedisArgument, stop: RedisArgument, ...options: RedisArgument[]): Promise<string[]>;
+    zrangebylex(key: RedisArgument, min: RedisArgument, max: RedisArgument, ...limit: RedisArgument[]): Promise<string[]>;
+    zrangebyscore(key: RedisArgument, min: RedisArgument, max: RedisArgument, withScores: 'WITHSCORES', ...limit: RedisArgument[]): Promise<RedisScored[]>;
+    zrangebyscore(key: RedisArgument, min: RedisArgument, max: RedisArgument, ...options: RedisArgument[]): Promise<string[]>;
+    zrangestore(destination: RedisArgument, source: RedisArgument, start: RedisArgument, stop: RedisArgument, ...options: RedisArgument[]): Promise<number>;
+    zrank(key: RedisArgument, member: RedisArgument): Promise<number | null>;
+    zrank(key: RedisArgument, member: RedisArgument, withScore: 'WITHSCORE'): Promise<[rank: number, score: number] | null>;
+    zrem(key: RedisArgument, member: RedisArgument, ...members: RedisArgument[]): Promise<number>;
+    zremrangebylex(key: RedisArgument, min: RedisArgument, max: RedisArgument): Promise<number>;
+    zremrangebyrank(key: RedisArgument, start: RedisArgument, stop: RedisArgument): Promise<number>;
+    zremrangebyscore(key: RedisArgument, min: RedisArgument, max: RedisArgument): Promise<number>;
+    zrevrange(key: RedisArgument, start: RedisArgument, stop: RedisArgument, withScores: 'WITHSCORES'): Promise<RedisScored[]>;
+    zrevrange(key: RedisArgument, start: RedisArgument, stop: RedisArgument, ...options: RedisArgument[]): Promise<string[]>;
+    zrevrangebylex(key: RedisArgument, max: RedisArgument, min: RedisArgument, ...limit: RedisArgument[]): Promise<string[]>;
+    zrevrangebyscore(key: RedisArgument, max: RedisArgument, min: RedisArgument, withScores: 'WITHSCORES', ...limit: RedisArgument[]): Promise<RedisScored[]>;
+    zrevrangebyscore(key: RedisArgument, max: RedisArgument, min: RedisArgument, ...options: RedisArgument[]): Promise<string[]>;
+    zrevrank(key: RedisArgument, member: RedisArgument): Promise<number | null>;
+    zrevrank(key: RedisArgument, member: RedisArgument, withScore: 'WITHSCORE'): Promise<[rank: number, score: number] | null>;
+    zscan(key: RedisArgument, cursor: string | number, ...options: RedisArgument[]): Promise<RedisCursor>;
+    zscore(key: RedisArgument, member: RedisArgument): Promise<number | null>;
+    zunion(count: number, ...args: [...args: RedisArgument[], withScores: 'WITHSCORES']): Promise<RedisScored[]>;
+    zunion(count: number, ...args: RedisArgument[]): Promise<string[]>;
+    zunionstore(destination: RedisArgument, count: number, ...args: RedisArgument[]): Promise<number>;
+
+    geoadd(key: RedisArgument, ...args: RedisArgument[]): Promise<number>;
+    geodist(key: RedisArgument, member1: RedisArgument, member2: RedisArgument, ...unit: RedisArgument[]): Promise<string | null>;
+    geohash(key: RedisArgument, ...members: RedisArgument[]): Promise<Array<string | null>>;
+    geopos(key: RedisArgument, ...members: RedisArgument[]): Promise<Array<[longitude: number, latitude: number] | null>>;
+    geosearch(key: RedisArgument, ...args: RedisArgument[]): Promise<any[]>;
+    geosearchstore(destination: RedisArgument, source: RedisArgument, ...args: RedisArgument[]): Promise<number>;
+    pfadd(key: RedisArgument, element: RedisArgument): Promise<number>;
+    pfcount(...keys: RedisArgument[]): Promise<number>;
+    pfmerge(destination: RedisArgument, ...sources: RedisArgument[]): Promise<'OK'>;
+
+    xack(key: RedisArgument, group: RedisArgument, ...ids: RedisArgument[]): Promise<number>;
+    xadd(key: RedisArgument, ...args: RedisArgument[]): Promise<string | null>;
+    xautoclaim(key: RedisArgument, group: RedisArgument, consumer: RedisArgument, minIdleTime: number, start: RedisArgument, ...options: RedisArgument[]): Promise<any>;
+    xclaim(key: RedisArgument, group: RedisArgument, consumer: RedisArgument, minIdleTime: number, id: RedisArgument, ...rest: RedisArgument[]): Promise<any>;
+    xdel(key: RedisArgument, ...ids: RedisArgument[]): Promise<number>;
+    xgroup(subcommand: string, ...args: RedisArgument[]): Promise<any>;
+    xinfo(subcommand: string, ...args: RedisArgument[]): Promise<any>;
+    xlen(key: RedisArgument): Promise<number>;
+    xpending(key: RedisArgument, group: RedisArgument, ...args: RedisArgument[]): Promise<any>;
+    xrange(key: RedisArgument, start: RedisArgument, end: RedisArgument, ...count: RedisArgument[]): Promise<Array<[id: string, fields: string[]]>>;
+    xread(...args: RedisArgument[]): Promise<any>;
+    xreadgroup(...args: RedisArgument[]): Promise<any>;
+    xrevrange(key: RedisArgument, end: RedisArgument, start: RedisArgument, ...count: RedisArgument[]): Promise<Array<[id: string, fields: string[]]>>;
+    xsetid(key: RedisArgument, id: RedisArgument, ...options: RedisArgument[]): Promise<'OK'>;
+    xtrim(key: RedisArgument, strategy: string, ...args: RedisArgument[]): Promise<number>;
+
+    eval(script: string, keyCount: number, ...keysAndArgs: RedisArgument[]): Promise<any>;
+    evalsha(sha1: string, keyCount: number, ...keysAndArgs: RedisArgument[]): Promise<any>;
+    fcall(name: string, keyCount: number, ...keysAndArgs: RedisArgument[]): Promise<any>;
+    function(...args: RedisArgument[]): Promise<any>;
+    script(...args: RedisArgument[]): Promise<any>;
+
+    client(...args: RedisArgument[]): Promise<any>;
+    command(...args: RedisArgument[]): Promise<any>;
+    config(...args: RedisArgument[]): Promise<any>;
+    dbsize(): Promise<number>;
+    debug(...args: RedisArgument[]): Promise<any>;
+    echo(message: RedisArgument): Promise<string>;
+    flushall(...mode: RedisArgument[]): Promise<'OK'>;
+    flushdb(...mode: RedisArgument[]): Promise<'OK'>;
+    info(...sections: RedisArgument[]): Promise<string>;
+    lastsave(): Promise<number>;
+    ping(): Promise<'PONG'>;
+    ping(message: RedisArgument): Promise<string>;
+    /** Until the next connection: the number of the database belongs into the URL. */
+    select(database: RedisArgument): Promise<'OK'>;
+    time(): Promise<[seconds: string, microseconds: string]>;
+    wait(replicas: RedisArgument, timeout: RedisArgument): Promise<number>;
+}
+
+/** The client of the environment: REDIS_URL or VALKEY_URL, or localhost:6379, read when it is used for the first time. */
+export const redis: RedisClient;
 
 export interface MultipartField {
     data: ArrayBuffer;

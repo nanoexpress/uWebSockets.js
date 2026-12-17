@@ -93,9 +93,12 @@ function withoutAddon(cause, libc) {
 	};
 	for (const name of ['App', 'SSLApp', 'H3App', 'us_listen_socket_close', 'us_socket_local_port', 'getString', 'setString', 'getInteger',
 		'setInteger', 'incInteger', 'getIntegerKeys', 'getStringKeys', 'deleteString', 'deleteInteger', 'deleteStringCollection',
-		'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout', 'arm', '_cfg', 'us_listen_socket_ref', 'us_listen_socket_unref', 'getHeadersObject']) {
+		'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout', 'arm', '_cfg', 'us_listen_socket_ref', 'us_listen_socket_unref', 'getHeadersObject',
+		'connect', '_resp', 'RedisClient']) {
 		api[name] = unavailable;
 	}
+	/* a client whose methods and properties throw */
+	api.redis = new Proxy({}, { get: unavailable });
 	return api;
 }
 
@@ -175,6 +178,25 @@ Object.defineProperty(module.exports, 'sqlite', {
 /* The PostgreSQL client of Bun, SQL and sql: on Bun its own, elsewhere the one of ./sql, which needs no addon */
 for (const name of ['SQL', 'sql']) {
   lazy(name, () => (process.versions.bun ? Bun : require('./sql/index.js'))[name]);
+}
+
+/* The Redis client (redis.js), on Bun its own. Without the addon see withoutAddon */
+if (!('RedisClient' in uWS)) {
+  for (const name of ['redis', 'RedisClient']) {
+    Object.defineProperty(module.exports, name, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (!process.versions.bun) return require('./redis.js')[name];
+        try {
+          return Bun[name];
+        } catch {
+          /* Bun.redis throws for a bad REDIS_URL, and index.mjs reads every export: let it throw when it is used */
+          return new Proxy({}, { get: () => Bun[name] });
+        }
+      },
+    });
+  }
 }
 
 const MAX_U8 = Math.pow(2, 8) - 1;

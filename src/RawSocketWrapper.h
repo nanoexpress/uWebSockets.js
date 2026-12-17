@@ -22,8 +22,8 @@
 #include <v8.h>
 using namespace v8;
 
-/* The connection of a request, once res.upgradeRaw took it out of HTTP. The native side has a persistent handle to the
- * object, as its user data, until the connection closes */
+/* The connection of a request, once res.upgradeRaw took it out of HTTP, or one that uWS.connect opened. The native side
+ * has a persistent handle to the object, as its user data, until the connection closes */
 struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
 
     /* The internal fields: the native socket, null from close on, and the handlers */
@@ -34,8 +34,9 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
     static inline uWS::RawSocket<SSL> *getSocket(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *rawSocket = (uWS::RawSocket<SSL> *) getInternalPointer(args.This());
-        if (!rawSocket) {
-            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, "Invalid access of closed uWS.RawSocket.", NewStringType::kNormal).ToLocalChecked())));
+        if (!rawSocket || rawSocket->isConnecting()) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::Error(String::NewFromUtf8(isolate, rawSocket ? "Invalid access of uWS.RawSocket before its open handler is called." : "Invalid access of closed uWS.RawSocket.", NewStringType::kNormal).ToLocalChecked())));
+            return nullptr;
         }
         return rawSocket;
     }
@@ -90,10 +91,13 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
         }
     }
 
-    /* Takes nothing, returns nothing. Calls the close handler */
+    /* Takes nothing, returns nothing. Calls the close handler. Also for a socket that is being connected */
     template <bool SSL>
     static void close(const FunctionCallbackInfo<Value> &args) {
-        if (auto *rawSocket = getSocket<SSL>(args)) {
+        auto *rawSocket = (uWS::RawSocket<SSL> *) getInternalPointer(args.This());
+        if (rawSocket && rawSocket->isConnecting()) {
+            rawSocket->close();
+        } else if ((rawSocket = getSocket<SSL>(args))) {
             rawSocket->close();
         }
     }
@@ -115,7 +119,7 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
     }
 
     /* A new raw socket with the handlers of a behavior. Empty when one is missing or reading one threw: then this throws */
-    static MaybeLocal<Object> create(Isolate *isolate, Local<Object> templateObject, Local<Value> behavior) {
+    static MaybeLocal<Object> create(Isolate *isolate, Local<Object> templateObject, Local<Value> behavior, const char *function) {
         Local<Object> object = templateObject->Clone();
         for (int i = OPEN; i < FIELDS; i++) {
             Local<Value> handler = Undefined(isolate);
@@ -123,7 +127,7 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
                 return {};
             }
             if (!handler->IsFunction()) {
-                std::string message = std::string("uWS.HttpResponse.upgradeRaw: the behavior must have the handler ") + HANDLERS[i] + ".";
+                std::string message = std::string(function) + ": the behavior must have the handler " + HANDLERS[i] + ".";
                 isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, message.c_str(), NewStringType::kNormal).ToLocalChecked()));
                 return {};
             }
@@ -171,6 +175,50 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
             call(isolate, object, CLOSE, Boolean::New(isolate, failed));
         };
         return behavior;
+    }
+
+    /* uWS.connect(options, behavior): opens a connection, returns its raw socket. Throws when there cannot be one */
+    static void connect(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        Local<Context> context = isolate->GetCurrentContext();
+        PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+        auto fail = [isolate](Local<Value> (*error)(Local<String>, Local<Value>), const std::string &message) {
+            isolate->ThrowException(error(String::NewFromUtf8(isolate, ("uWS.connect: " + message).c_str(), NewStringType::kNormal).ToLocalChecked(), {}));
+        };
+        if (!args[0]->IsObject()) {
+            return fail(v8::Exception::TypeError, "the options must be an object with an address and a port, or with a path.");
+        }
+        Local<Value> values[3];
+        const char *names[] = {"path", "address", "port"};
+        for (int i = 0; i < 3; i++) {
+            if (!args[0].As<Object>()->Get(context, String::NewFromUtf8(isolate, names[i], NewStringType::kNormal).ToLocalChecked()).ToLocal(&values[i])) {
+                return;
+            }
+        }
+        auto [path, address, port] = values;
+        if (!path->IsString() && !(address->IsString() && port->IsUint32() && port.As<Uint32>()->Value() - 1 < 65535)) {
+            return fail(v8::Exception::TypeError, "the options must have an address and a port from 1 to 65535, or a path.");
+        }
+        Local<Object> object;
+        if (!create(isolate, perContextData->rawTemplate[0].Get(isolate), args[1], "uWS.connect").ToLocal(&object)) {
+            return;
+        }
+
+        if (!perContextData->rawClient) {
+            perContextData->rawClient = std::make_unique<uWS::RawClient>(behavior<false>(isolate));
+        }
+        NativeString target(isolate, path->IsString() ? path : address);
+        std::string text(target.getString());
+        auto *persistent = new NoexceptPersistent<Object>(isolate, object);
+        uWS::RawSocket<false> *rawSocket = path->IsString() ? perContextData->rawClient->connect(text, persistent)
+            : perContextData->rawClient->connect(text, (int) port.As<Uint32>()->Value(), persistent);
+        if (!rawSocket) {
+            delete persistent;
+            return fail(v8::Exception::Error, path->IsString() ? "the path is too long for that of a socket, or the system has no socket left."
+                : "the address is not an IPv4 or IPv6 address (a name is for dns.lookup first), or the system has no socket left.");
+        }
+        setInternalPointer(object, rawSocket);
+        args.GetReturnValue().Set(object);
     }
 
     template <bool SSL>

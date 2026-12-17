@@ -32,6 +32,7 @@ using namespace v8;
 #include "HttpResponseWrapper.h"
 #include "HttpRequestWrapper.h"
 #include "AppWrapper.h"
+#include "RespConnection.h"
 
 #include <numeric>
 #include <functional>
@@ -649,7 +650,12 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
     /* For src/express/lib/multipart-native.js only */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.forms", NewStringType::kNormal).ToLocalChecked()), FormReader::init(isolate)).ToChecked();
-    
+
+    /* Connections to others. _resp is for redis.js */
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "connect", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, RawSocketWrapper::connect, externalPerContextData)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    perContextData->respEnvironment = std::make_shared<RespConnection::Environment>();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "_resp", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, RespConnection::init, External::New(isolate, perContextData->respEnvironment.get()))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_ref", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_ref<true>)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
@@ -719,6 +725,8 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
         for (auto &app : perContextData->sslApps) {
             app->close().closeRaw();
         }
+        perContextData->rawClient.reset();
+        perContextData->respEnvironment.reset();
         us_internal_free_closed_sockets((us_loop_t *) uWS::Loop::get());
         perContextData->apps.clear();
         perContextData->sslApps.clear();
