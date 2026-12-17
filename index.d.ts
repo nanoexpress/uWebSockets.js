@@ -1491,6 +1491,10 @@ export interface ReadFileError extends Error {
  * left open, whatever happens; reads in flight when the process or worker ends call back no more. Throws a TypeError
  * when the path is not a string or has a null byte, maxSize is not such a number, or the callback or missing is not a
  * function.
+ * With forms, suffixes such as ['.br', '.gz'] best first, a regular file at the path makes the same call look for the
+ * files path + suffix: the first that is a regular file takes the place of the path (the data, the stat and the error
+ * are its own), and the callback gets two more arguments, the index of that suffix (-1 for none) and the stat of the
+ * path when one did. A suffix must not be empty nor have a slash or a null byte (a TypeError).
  * Under Bun the same steps are those of its fs, a trip each, and the nanoseconds are taken from the milliseconds.
  *
  *     uWS.readFile(file, 64 * 1024, (error, data, stat) => {
@@ -1498,7 +1502,7 @@ export interface ReadFileError extends Error {
  *         res.cork(() => data ? res.writeHeader('Last-Modified', new Date(stat[11]).toUTCString()).end(data) : ...);
  *     });
  */
-export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined) => void, missing?: () => void) : void;
+export function readFile(path: string, maxSize: number, callback: (error: ReadFileError | null, data: ArrayBuffer | undefined, stat: number[] | undefined, form?: number, pathStat?: number[]) => void, missing?: () => void, forms?: string[]) : void;
 
 /** A file of a form, as readForm() has it. */
 export interface FormFile {
