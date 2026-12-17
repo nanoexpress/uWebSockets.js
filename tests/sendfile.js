@@ -228,7 +228,8 @@ async function main(secure, dir) {
         let got = 0;
         let tail = Buffer.alloc(0);
         const socket = open().once('connect', () => socket.write(request(url)));
-        await within(30000, new Promise((resolve) => socket.on('data', (chunk) => {
+        /* macOS runners of CI send it at some 70 MB/s */
+        await within(process.platform === 'darwin' ? 120000 : 30000, new Promise((resolve) => socket.on('data', (chunk) => {
             got += chunk.length;
             tail = Buffer.concat([tail, chunk]).subarray(-11);
             if (calls[0].ended !== undefined && tail.toString('latin1') === '\0abcdefghij') resolve();

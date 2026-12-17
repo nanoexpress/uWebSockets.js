@@ -474,7 +474,8 @@ async function main() {
             const u = await send(uwsPort, request);
             checked++;
             report(name, outcome(u) === expanded(expect), `  expected ${expect}${why ? ` (${why})` : ''}\n  actual   ${outcome(u)}`);
-            if (why || isBun) return;
+            /* on Windows node:http closes while the head still comes in, and the reset loses its 431 */
+            if (why || isBun || (process.platform === 'win32' && name === 'head of 70000 bytes')) return;
             const n = await send(nodePort, request);
             const ok = tidy(u.data) === tidy(n.data) && u.closed === n.closed;
             if (ok) same++;
