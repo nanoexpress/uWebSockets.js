@@ -440,8 +440,9 @@ const server = net.createServer({ pauseOnConnect: true }, (socket) => {
         /* files take all descriptors but 40, and 30 of these go to the clients, so that some connections find none */
         inChild('connections of two listen sockets that find no descriptor wait for one, and the processor is not busy', `${start}
 const fs = require('fs');
-/* on macOS libuv opens a kqueue for a pipe when stdout is first used: before the descriptors run out */
+/* on macOS libuv opens a kqueue for a pipe when stdout or stderr is first used: before the descriptors run out */
 process.stdout;
+process.stderr;
 app.listen('127.0.0.1', 0, (a) => app.listen('127.0.0.1', 0, (b) => {
     const files = [];
     try { for (;;) files.push(fs.openSync('/dev/null')); } catch {}
