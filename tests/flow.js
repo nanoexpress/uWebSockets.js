@@ -792,8 +792,7 @@ async function connections(uWS) {
 async function goneAway({ over, on, client }) {
     for (const [what, respond] of [['a response that waits', (res) => stream(res, 32 * MB)], ['nothing to send, after resume()', (res) => setTimeout(() => res.resume(), 400)]]) {
         const aborted = new Promise((resolve) => {
-            /* on macOS with reading paused and the response waiting, the departure is seen later (CI: not in 3 s) */
-            setTimeout(resolve, process.platform === 'darwin' ? 15000 : 3000, 'not aborted');
+            setTimeout(resolve, 3000, 'not aborted');
             on('/gone', (res) => {
                 res.onAborted(() => resolve('aborted'));
                 let first = true;
