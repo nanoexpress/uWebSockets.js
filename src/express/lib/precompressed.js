@@ -19,19 +19,24 @@ function precompressedOption(value) {
     return value;
 }
 
-/* What to look for, best first, for each Accept-Encoding seen: browsers send a handful. HEADERS_MAX of them at most,
- * forgotten all at once */
+/* What to look for, best first, for each Accept-Encoding seen with each list of encodings: browsers send a handful.
+ * HEADERS_MAX of them at most for a list, and as many lists, forgotten all at once. The list of `true` is not joined */
 const HEADERS_MAX = 256;
-const rankedByHeader = new Map();
+const rankedByList = new Map();
 
 function rankedEncodings(header, encodings) {
     if (header.length > 100) return rankEncodings(header, encodings);
-    const key = encodings.join() + ' ' + header;
-    let ranked = rankedByHeader.get(key);
+    const list = encodings === ENCODINGS ? '' : encodings.join();
+    let rankedByHeader = rankedByList.get(list);
+    if (rankedByHeader === undefined) {
+        if (rankedByList.size >= HEADERS_MAX) rankedByList.clear();
+        rankedByList.set(list, (rankedByHeader = new Map()));
+    }
+    let ranked = rankedByHeader.get(header);
     if (ranked === undefined) {
         if (rankedByHeader.size >= HEADERS_MAX) rankedByHeader.clear();
         ranked = rankEncodings(header, encodings);
-        rankedByHeader.set(key, ranked);
+        rankedByHeader.set(header, ranked);
     }
     return ranked;
 }

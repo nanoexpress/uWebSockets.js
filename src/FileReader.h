@@ -110,10 +110,29 @@ struct Job {
     char *data = nullptr;
     size_t length = 0;
     bool read = false;
+    /* forms: the suffixes of files that may take the place of a regular file at the path, best first (uWS.readFile's
+     * fifth argument). The first one that is a regular file does: its stat and bytes are told, the one of the path in
+     * pathStat, and form is its index. formsTried once that was looked at */
+    std::vector<std::string> forms;
+    bool formsTried = false;
+    int form = -1;
+    uv_stat_t pathStat;
 };
 
 static bool isReadable(const uv_stat_t &stat, uint64_t maxSize) {
     return (stat.st_mode & S_IFMT) == S_IFREG && stat.st_size <= maxSize;
+}
+
+static bool isRegular(const uv_stat_t &stat) {
+    return (stat.st_mode & S_IFMT) == S_IFREG;
+}
+
+/* The form i, a regular file of this stat, takes the place of the one at the path */
+static void takeForm(Job *job, size_t i, const uv_stat_t &stat) {
+    job->pathStat = job->stat;
+    job->stat = stat;
+    job->path += job->forms[i];
+    job->form = (int) i;
 }
 
 /* The bytes of the open file, up to the size its stat says: fewer when it was cut short meanwhile */
@@ -163,11 +182,23 @@ static void work(uv_work_t *work) {
             return;
         }
         job->stated = true;
-        if (!isReadable(job->stat, job->maxSize)) {
-            return;
+    }
+    if (!job->formsTried) {
+        job->formsTried = true;
+        for (size_t i = 0; isRegular(job->stat) && i < job->forms.size(); i++) {
+            int result = uv_fs_stat(job->loop, &req, (job->path + job->forms[i]).c_str(), nullptr);
+            uv_stat_t stat = req.statbuf;
+            uv_fs_req_cleanup(&req);
+            if (result == 0 && isRegular(stat)) {
+                takeForm(job, i, stat);
+                break;
+            }
         }
     }
     if (job->fd < 0) {
+        if (!isReadable(job->stat, job->maxSize)) {
+            return;
+        }
         /* Not blocking: a FIFO put at the path since the stat would hold the thread in open() until a writer comes.
          * The flag does not apply to the reads of a regular file (it is 0 on Windows) */
         job->fd = uv_fs_open(job->loop, &req, job->path.c_str(), UV_FS_O_RDONLY | UV_FS_O_NONBLOCK | UV_FS_O_NOCTTY, 0, nullptr);
@@ -319,6 +350,33 @@ static bool readCached(State *state, Job *job) {
     return true;
 }
 
+/* On the event loop: the form that takes the place of the regular file stated, if one does. False when that is not
+ * known without waiting */
+static bool pickForm(State *state, Job *job) {
+    job->formsTried = true;
+    for (size_t i = 0; isRegular(job->stat) && i < job->forms.size(); i++) {
+        std::string path = job->path + job->forms[i];
+        int fd = openCached(path, O_PATH);
+        if (fd < 0) {
+            if (errno == ENOENT || (errno == EAGAIN && isMissing(state, path))) {
+                continue;
+            }
+            return false;
+        }
+        uv_stat_t stat;
+        bool stated = statCached(fd, stat);
+        close(fd);
+        if (!stated) {
+            return false;
+        }
+        if (isRegular(stat)) {
+            takeForm(job, i, stat);
+            break;
+        }
+    }
+    return true;
+}
+
 /* On the event loop: does the job when the kernel has in memory all that it takes. False when the thread pool has to go
  * on with it, because something is not, or is refused or unexpected */
 static bool fromMemory(State *state, Job *job) {
@@ -342,6 +400,11 @@ static bool fromMemory(State *state, Job *job) {
     }
     job->stated = statCached(fd, job->stat);
     close(fd);
+    if (job->stated && !pickForm(state, job)) {
+        /* the thread pool does it all again */
+        job->stated = false;
+        return false;
+    }
     if (!job->stated || !isReadable(job->stat, job->maxSize)) {
         return job->stated;
     }
@@ -423,7 +486,7 @@ static void after(uv_work_t *work, int) {
         Local<Context> context = state->context.Get(isolate);
         Context::Scope contextScope(context);
         Local<Function> instead;
-        Local<Value> argv[3] = {Null(isolate), Undefined(isolate), Undefined(isolate)};
+        Local<Value> argv[5] = {Null(isolate), Undefined(isolate), Undefined(isolate), Integer::New(isolate, job->form), Undefined(isolate)};
         if (job->error == UV_ENOENT && !job->stated && !job->missing.IsEmpty()) {
             instead = job->missing.Get(isolate);
         } else if (job->error) {
@@ -442,8 +505,11 @@ static void after(uv_work_t *work, int) {
         }
         if (job->stated) {
             argv[2] = statOf(isolate, job->stat);
+            if (job->form >= 0) {
+                argv[4] = statOf(isolate, job->pathStat);
+            }
         }
-        job->callback->call(instead.IsEmpty() ? 3 : 0, argv, instead);
+        job->callback->call(instead.IsEmpty() ? (job->forms.empty() ? 3 : 5) : 0, argv, instead);
     }
     free(job->data);
     delete job->callback;
@@ -489,7 +555,8 @@ static void throwTypeError(Isolate *isolate, const char *message) {
     isolate->ThrowException(Exception::TypeError(String::NewFromUtf8(isolate, message).ToLocalChecked()));
 }
 
-/* readFile(path: string, maxSize: number, callback, missing?) */
+/* readFile(path: string, maxSize: number, callback, missing?, forms?: string[]): with forms the callback gets two more
+ * arguments, the index of the form told (-1 for none) and the stat of the path when it is one */
 static void readFile(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     if (!args[0]->IsString()) {
@@ -504,9 +571,28 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     if (!args[3]->IsUndefined() && !args[3]->IsFunction()) {
         return throwTypeError(isolate, "readFile: missing must be a function");
     }
+    if (!args[4]->IsUndefined() && !args[4]->IsArray()) {
+        return throwTypeError(isolate, "readFile: forms must be an array of strings");
+    }
     String::Utf8Value path(isolate, args[0]);
     if (strlen(*path) != (size_t) path.length()) {
         return throwTypeError(isolate, "readFile: path must not contain null bytes");
+    }
+    std::vector<std::string> forms;
+    if (args[4]->IsArray()) {
+        Local<Array> array = args[4].As<Array>();
+        Local<Context> context = isolate->GetCurrentContext();
+        for (uint32_t i = 0; i < array->Length(); i++) {
+            Local<Value> element;
+            if (!array->Get(context, i).ToLocal(&element) || !element->IsString()) {
+                return throwTypeError(isolate, "readFile: forms must be an array of strings");
+            }
+            String::Utf8Value form(isolate, element);
+            if (form.length() == 0 || strlen(*form) != (size_t) form.length() || strchr(*form, '/')) {
+                return throwTypeError(isolate, "readFile: a form must be a suffix without null bytes or slashes");
+            }
+            forms.emplace_back(*form, (size_t) form.length());
+        }
     }
     State *state = threadState;
     double maxSize = args[1].As<Number>()->Value();
@@ -515,6 +601,7 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     job->loop = state->loop;
     job->path.assign(*path, (size_t) path.length());
     job->maxSize = maxSize < 9007199254740992.0 ? (uint64_t) maxSize : UINT64_MAX;
+    job->forms = std::move(forms);
     job->callback = new AsyncCallback(isolate, args[2].As<Function>(), "uWS.readFile");
     if (args[3]->IsFunction()) {
         job->missing.Reset(isolate, args[3].As<Function>());

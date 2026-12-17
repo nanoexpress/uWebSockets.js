@@ -2378,18 +2378,43 @@ const statValues = (stat) => {
         ...times, ...nanoseconds].map(Number);
 };
 
-const readFile = (path, maxSize, callback, missing) => {
+/* forms, as with the addon: the suffixes of files that may take the place of a regular file at the path, best first; the
+ * first that is a regular file does, and the callback gets two more arguments, its index (-1 for none) and the stat of
+ * the path when it is one */
+const readFile = (path, maxSize, callback, missing, forms) => {
     if (typeof path !== 'string') throw new TypeError('readFile: path must be a string');
     if (typeof maxSize !== 'number' || !(maxSize >= 0)) throw new TypeError('readFile: maxSize must be a number, 0 or more');
     if (typeof callback !== 'function') throw new TypeError('readFile: callback must be a function');
     if (missing !== undefined && typeof missing !== 'function') throw new TypeError('readFile: missing must be a function');
     if (path.includes('\0')) throw new TypeError('readFile: path must not contain null bytes');
+    if (forms !== undefined && (!Array.isArray(forms) || forms.some((form) => typeof form !== 'string'))) {
+        throw new TypeError('readFile: forms must be an array of strings');
+    }
+    if (forms !== undefined && forms.some((form) => form === '' || form.includes('\0') || form.includes('/'))) {
+        throw new TypeError('readFile: a form must be a suffix without null bytes or slashes');
+    }
     const fs = require('fs');
+    let form = -1;
+    let pathValues;
     /* this is the callback, as with the addon, whose async resource it is */
-    const tell = (err, data, values) => Reflect.apply(callback, callback, [err, data, values]);
+    const tell = (err, data, values) => Reflect.apply(callback, callback, forms === undefined ? [err, data, values] : [err, data, values, form, pathValues]);
     fs.stat(path, (err, stat) => {
         if (err && err.code === 'ENOENT' && missing) return Reflect.apply(missing, callback, []);
         if (err) return tell(err, undefined, undefined);
+        if (forms === undefined || forms.length === 0 || !stat.isFile()) return read(stat);
+        const tryForm = (i) => {
+            if (i === forms.length) return read(stat);
+            fs.stat(path + forms[i], (err, formStat) => {
+                if (err || !formStat.isFile()) return tryForm(i + 1);
+                form = i;
+                pathValues = statValues(stat);
+                path += forms[i];
+                read(formStat);
+            });
+        };
+        tryForm(0);
+    });
+    const read = (stat) => {
         if (!stat.isFile() || stat.size > maxSize) return tell(null, undefined, statValues(stat));
         /* not blocking, as the addon: a FIFO put at the path since the stat would hold a thread in open() */
         const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
@@ -2413,7 +2438,7 @@ const readFile = (path, maxSize, callback, missing) => {
                 readFrom(0);
             });
         });
-    });
+    };
 };
 
 const RAW_CLOSED = 'Invalid access of closed uWS.RawSocket.';
