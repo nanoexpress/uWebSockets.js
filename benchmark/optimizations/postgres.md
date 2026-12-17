@@ -69,6 +69,12 @@ slept for the answer. On this machine each µs of CPU shows up as about two of t
 meanwhile. To get below Bun here the socket itself would have to be another: uSockets in the addon, as Bun has it, at the
 price of an addon for a client that runs without one today. Not done.
 
+Measured since (`.tools/goal/ref-rtt/rtt.js`, Node 26.15, client and an echo server of `node:net` on a core each, 30
+bytes each way, 40,000 round trips, three turns): `node:net` with `onread` 19.8–24.3 µs of CPU per round trip, the
+addon's own socket (`uws.connect()`, uSockets) 22.2–25.4. The addon's socket is no faster for one round trip at a time,
+so moving the client onto it would not close this gap. Redis is faster through the addon because it reads the replies
+in C++, not because of the socket.
+
 ### What made it faster
 
 | Change | Effect |

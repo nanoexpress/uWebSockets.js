@@ -35,3 +35,9 @@ Kinds 0, 1 and 2, 5 rounds, against the commit before: 15,249 → 14,638 instruc
 The rest was not changed: each of those is something Express gives the application (`res.locals` an own property with no
 prototype, `req.params` a fresh object, `req.next`), and a lighter form of any of them is one an application can
 tell apart. `Object.setPrototypeOf({}, null)` stays in fast mode at half the size but takes 137 ns against 23.
+
+Sampled again after that (`.tools/goal/ref-alloc/sample.js`, kind 0, scavenged objects included): 1,384 bytes per
+request. `_serve` 643 (the request with 28 fields, the response with 31, the URL), `Router.handle` 328 (the walk and
+its `next`), `visit` 185 (`req.params`), the head and the body 128. The fields are those of node:http and Express or
+flags the common path writes; making them prototype defaults would give the objects a second shape on the paths that
+write them, and folding the eight flags of the response into one bit field saves some 60 bytes. Left as it is.
