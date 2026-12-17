@@ -71,8 +71,7 @@ function logerror(app, err) {
 }
 
 function finalhandler(req, res, app) {
-    const env = app.get('env') || process.env.NODE_ENV || 'development';
-
+    /* the setting is read when an error is answered, not for every request: most end before this is called */
     return function (err) {
         if (!err && res.headersSent) return;
         let status;
@@ -85,7 +84,7 @@ function finalhandler(req, res, app) {
             } else if (err.headers && typeof err.headers === 'object') {
                 headers = { ...err.headers };
             }
-            if (env !== 'production') {
+            if ((app.get('env') || process.env.NODE_ENV || 'development') !== 'production') {
                 message = err.stack;
                 if (!message && typeof err.toString === 'function') message = err.toString();
             }

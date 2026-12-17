@@ -1906,6 +1906,19 @@ function closesConnection(res) {
 
 /* What the application set shouldKeepAlive to, as NestJS does while it shuts down */
 ServerResponse.prototype._keepAlive = undefined;
+/* res.locals as Express has it, an object with no prototype, made only when an application reads it: most never do, and
+ * Object.create(null) is a dictionary of some 200 bytes for every request. Not an own property, so not in Object.keys(res) */
+ServerResponse.prototype._locals = undefined;
+Object.defineProperty(ServerResponse.prototype, 'locals', {
+    configurable: true,
+    enumerable: true,
+    get() {
+        return this._locals ??= Object.create(null);
+    },
+    set(value) {
+        this._locals = value;
+    },
+});
 
 /* The same with what the request asks for. To HTTP/1.0 Node keeps the connection only when it was asked to and the
  * application set a Content-Length */
@@ -2281,7 +2294,8 @@ const responseType = perPrototype((proto) => {
         this.statusCode = 200;
         this.statusMessage = undefined;
         this.req = undefined;
-        this.locals = undefined;
+        /* res.locals, made when first read (see the accessor on ServerResponse.prototype) */
+        this._locals = undefined;
         this.sendDate = true;
         this._uws = uws;
         this._server = server;

@@ -20,6 +20,18 @@ response), `app.handle` 36 % (`res.locals`, an `Object.create(null)` that V8 mak
 bytes, and the closure of finalhandler), the router's `visit` and `Walk` 18 % (`req.params`, the walk and its
 `next`). The kernel time is 0.8 µs higher too, as a slower server reads fewer requests per wake-up.
 
-Not changed: each of those is something Express gives the application (`res.locals` an own property with no
+Changed later, by the owner's choice to trade a little of what an application can see:
+
+- `res.locals` is made when it is first read: an accessor on the response's prototype over a field `_locals`, so it
+  is not an own property of the response (`Object.keys(res)` lacks it, `res.hasOwnProperty('locals')` is false). Its
+  value is still an object without a prototype, and assigning it works as before. Responses of node:http (an
+  application on a server that is not this package's) still get it at once, as Express gives it.
+- finalhandler reads the `env` setting when it answers an error or a 404, not for every request.
+
+Kinds 0, 1 and 2, 5 rounds, against the commit before: 15,249 → 14,638 instructions (−4.0 %), 17,168 → 16,440
+(−4.2 %), 20,130 → 19,385 (−3.7 %); CPU per request 15.62 → 15.31, 16.94 → 16.67, 21.82 → 21.13 µs. Of that, the
+`env` setting was about three quarters: `app.get('env')` costs some 450 instructions.
+
+The rest was not changed: each of those is something Express gives the application (`res.locals` an own property with no
 prototype, `req.params` a fresh object, `req.next`), and a lighter form of any of them is one an application can
 tell apart. `Object.setPrototypeOf({}, null)` stays in fast mode at half the size but takes 137 ns against 23.
