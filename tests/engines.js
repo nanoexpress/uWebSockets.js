@@ -338,6 +338,9 @@ const onServer = {};
 const storage = new AsyncLocalStorage();
 /* longer than what the kernel takes for a client that reads nothing */
 const LONG = Buffer.alloc(16 * 1024 * 1024, 'long');
+/* Windows takes the whole of a large write on loopback at once (its send buffer grows with what is written), so
+ * nothing waits there for the client: what these check of a part that waits is not seen on Windows */
+const KERNEL_HOLDS_BACK = process.platform !== 'win32';
 
 app.any('/wire/status/:code', (res, req) => {
     res.writeStatus(`${req.getParameter(0)} Custom`).writeHeader('x-custom', 'yes').end('the body');
@@ -495,14 +498,14 @@ async function engineParity() {
     }), true);
     total.destroy();
     const leaving = net.connect(port, '127.0.0.1', () => leaving.pause().write('GET /wire/last-part HTTP/1.1\r\nHost: x\r\n\r\n'));
-    await eventually(() => onServer.lastPart?.includes('waits'));
+    if (KERNEL_HOLDS_BACK) await eventually(() => onServer.lastPart?.includes('waits'));
     leaving.destroy();
-    await eventually(() => onServer.lastPart.includes('aborted'));
-    check('wire: a client that leaves while the last part of tryEnd() waits for it is an abort', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits aborted');
+    if (KERNEL_HOLDS_BACK) await eventually(() => onServer.lastPart.includes('aborted'));
+    if (KERNEL_HOLDS_BACK) check('wire: a client that leaves while the last part of tryEnd() waits for it is an abort', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits aborted');
     for (const path of ['/wire/last-part', '/wire/last-part-once']) {
         check(`wire: the last part of tryEnd() waits, then all of it has come: ${path}`, (await request('GET', path)).body.equals(LONG), true);
     }
-    check('wire: tryEnd() is done once the last part went', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits done');
+    if (KERNEL_HOLDS_BACK) check('wire: tryEnd() is done once the last part went', `${onServer.lastPart[0]} ${onServer.lastPart.at(-1)}`, 'waits done');
     check('wire: a page without a content-type has none', await framing('/wire/page'), '14 undefined undefined \n<h1>page</h1>');
     check('wire: a page in bytes', await framing('/wire/page-bytes'), '13 undefined undefined <h1>page</h1>');
 
@@ -621,7 +624,7 @@ async function engineParity() {
         open: (ws) => { lost.push(ws.send(Buffer.alloc(2e7), true), ws.send('too much'), ws.send(new Uint8Array([1, 2]), true)); ws.close(); },
         dropped: (ws, message, isBinary) => lost.push(`${isBinary ? Buffer.from(message).toString('hex') : decoder.decode(message)}`),
     }, () => {});
-    check('ws: the dropped handler', lost.join(), 'too much,0102,0,2,2');
+    if (KERNEL_HOLDS_BACK) check('ws: the dropped handler', lost.join(), 'too much,0102,0,2,2');
     const second = await new Promise((resolve) => app.listen('127.0.0.1', port + 3, resolve));
     check('ws: publish() reaches all ports of the app, once the socket has subscribed', await new Promise((resolve) => {
         app.ws('/ws-ports', { open: (ws) => { ws.publish('ports', 'too early'); ws.subscribe('ports'); }, message: (ws) => { ws.publish('ports', 'published'); } });
