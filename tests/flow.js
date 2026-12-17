@@ -792,7 +792,8 @@ async function connections(uWS) {
 async function goneAway({ over, on, client }) {
     for (const [what, respond] of [['a response that waits', (res) => stream(res, 32 * MB)], ['nothing to send, after resume()', (res) => setTimeout(() => res.resume(), 400)]]) {
         const aborted = new Promise((resolve) => {
-            setTimeout(resolve, 3000, 'not aborted');
+            /* on macOS with reading paused and the response waiting, the departure is seen later (CI: not in 3 s) */
+            setTimeout(resolve, process.platform === 'darwin' ? 15000 : 3000, 'not aborted');
             on('/gone', (res) => {
                 res.onAborted(() => resolve('aborted'));
                 let first = true;
@@ -982,7 +983,9 @@ async function configured(serve, secure) {
                 else stream(set(res), 32 * MB);
             }));
             server.client({ before: get('/not-taken'), readsAfter: -1, limit: 17000 });
-            check(`${what}, ${over}`, within(await aborted, 1, 9.5), '1 to 9.5');
+            /* the macOS kernel takes more of a response some seconds in, which counts as progress (CI: 11.7 to 15.8 s) */
+            const most = process.platform === 'darwin' ? 26 : 9.5;
+            check(`${what}, ${over}`, within(await aborted, 1, most), `1 to ${most}`);
         }),
         unlimited('setStall(): a response that is not taken for 13.5 s', stalling, { before: get('/patient'), readsAfter: 13500 }, large),
         limited('idle: after a response', stalling, { before: get('/') }, '200 next, closed'),
@@ -1087,10 +1090,12 @@ async function main() {
     const uWS = require('../dist/index.js');
     /* a handler that throws is a failure, and the others still run */
     process.on('uncaughtException', (e) => check(`a handler threw ${e && e.message}`, true, false));
+    /* CI's Intel Macs run it some three times as slowly */
+    const deadline = process.platform === 'darwin' ? 400 : 150;
     setTimeout(() => {
-        console.error('Test failed: not done after 150 s');
+        console.error(`Test failed: not done after ${deadline} s`);
         process.exit(1);
-    }, 150000);
+    }, deadline * 1000);
 
     const worker = new Worker(__filename);
     const jobs = [];
