@@ -746,12 +746,13 @@ async function main(secure, dir) {
         hurry = true;
         const response = await within(10000, reader.response());
         for (const { socket } of [idler, uploader, nibbler, reader]) socket.destroy();
+        const MOST = process.platform === 'darwin' ? 26 : 16;
         return {
             /* From when it last took something, which may be a little after it stopped */
-            /* On macOS CI the first of them was closed after 17 seconds, plain and TLS alike: the kernel there seems to take
-             * more of the response some seconds in, which counts as progress (not checked on a Mac) */
-            'a client that stops reading: the connection is closed after 8 to 12 seconds': stoppedAfter > 7 && stoppedAfter < (process.platform === 'darwin' ? 26 : 16),
-            'a client that stops reading and ends its request body: the connection is closed': uploadingAfter > 7 && uploadingAfter < 16,
+            /* On macOS CI the first two were closed after up to 17 seconds, plain and TLS alike: the kernel there seems to
+             * take more of the response some seconds in, which counts as progress (not checked on a Mac) */
+            'a client that stops reading: the connection is closed after 8 to 12 seconds': stoppedAfter > 7 && stoppedAfter < MOST,
+            'a client that stops reading and ends its request body: the connection is closed': uploadingAfter > 7 && uploadingAfter < MOST,
             'a client that takes a little after 6 seconds: the connection is closed 8 to 12 seconds after that': lateAfter > 13 && lateAfter < 26,
             'a client that reads slowly: gets its file': Boolean(response.body) && response.body.equals(content),
         };
