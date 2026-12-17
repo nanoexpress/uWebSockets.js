@@ -353,7 +353,7 @@ static bool readCached(State *state, Job *job) {
 /* On the event loop: the form that takes the place of the regular file stated, if one does. False when that is not
  * known without waiting */
 static bool pickForm(State *state, Job *job) {
-    job->formsTried = true;
+    /* formsTried only once all were looked at: the thread pool looks again at those this could not */
     for (size_t i = 0; isRegular(job->stat) && i < job->forms.size(); i++) {
         std::string path = job->path + job->forms[i];
         int fd = openCached(path, O_PATH);
@@ -374,6 +374,7 @@ static bool pickForm(State *state, Job *job) {
             break;
         }
     }
+    job->formsTried = true;
     return true;
 }
 
