@@ -24,18 +24,14 @@ class AsyncCallback {
     v8::Isolate *isolate;
     /* the callback is its resource */
     node::AsyncResource async;
-#if NODE_MAJOR_VERSION < 26
-    /* The async context frame of the call, where AsyncLocalStorage keeps its stores on Node 24 (and on Node 22 with
-     * --experimental-async-context-frame); the AsyncResource of Node 26 keeps it itself */
+    /* The async context frame of the call, where AsyncLocalStorage keeps its stores on Node 24 and 26 (and on Node 22
+     * with --experimental-async-context-frame). The AsyncResource of Node 26.15 keeps it itself, that of 26.13 not */
     v8::Global<v8::Value> frame;
-#endif
 
 public:
     AsyncCallback(v8::Isolate *isolate, v8::Local<v8::Function> callback, const char *name)
         : isolate(isolate), async(isolate, callback, name) {
-#if NODE_MAJOR_VERSION < 26
         frame.Reset(isolate, isolate->GetContinuationPreservedEmbedderData());
-#endif
     }
 
     /* Needs a HandleScope and a context. What process.nextTick and promises have queued runs afterwards, unless this is
@@ -44,9 +40,9 @@ public:
     void call(int argc, v8::Local<v8::Value> *argv, v8::Local<v8::Function> instead = v8::Local<v8::Function>()) {
         v8::Local<v8::Object> resource = async.get_resource();
         v8::Local<v8::Function> callback = instead.IsEmpty() ? resource.As<v8::Function>() : instead;
-#if NODE_MAJOR_VERSION < 26
-        /* What AsyncResource::MakeCallback does, in the frame of the call, which MakeCallback of Node 22 and 24 leaves
-         * out. CallbackScope takes every exception for uncaught: one that goes on to JavaScript is kept from it */
+        /* What AsyncResource::MakeCallback does, in the frame of the call, which MakeCallback of Node 22, 24 and of 26
+         * before 26.15 leaves out. CallbackScope takes every exception for uncaught: one that goes on to JavaScript is
+         * kept from it */
         bool fromJavaScript = v8::StackTrace::CurrentStackTrace(isolate, 1)->GetFrameCount() != 0;
         v8::Local<v8::Value> exception;
         {
@@ -68,9 +64,6 @@ public:
         if (!exception.IsEmpty()) {
             isolate->ThrowException(exception);
         }
-#else
-        async.MakeCallback(callback, argc, argv).IsEmpty();
-#endif
     }
 };
 
