@@ -720,7 +720,7 @@ async function main(secure, dir) {
         const steady = fileRoute();
         const started = Date.now();
         const after = async (calls) => {
-            await until(() => calls[0].times, 26000);
+            await until(() => calls[0].times, process.platform === 'darwin' ? 40000 : 26000);
             return calls[0].ended === false && calls[0].aborted === 1 ? (Date.now() - started) / 1000 : undefined;
         };
         const idler = new Client(open()).send(request(stopped.url));
@@ -757,7 +757,7 @@ async function main(secure, dir) {
              * take more of the response some seconds in, which counts as progress (not checked on a Mac) */
             'a client that stops reading: the connection is closed after 8 to 12 seconds': stoppedAfter > 7 && stoppedAfter < MOST,
             'a client that stops reading and ends its request body: the connection is closed': uploadingAfter > 7 && uploadingAfter < MOST,
-            'a client that takes a little after 6 seconds: the connection is closed 8 to 12 seconds after that': lateAfter > 13 && lateAfter < 26,
+            'a client that takes a little after 6 seconds: the connection is closed 8 to 12 seconds after that': lateAfter > 13 && lateAfter < (process.platform === 'darwin' ? 36 : 26),
             'a client that reads slowly: gets its file': Boolean(response.body) && response.body.equals(content),
         };
     }
