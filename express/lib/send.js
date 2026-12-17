@@ -42,6 +42,18 @@ const readFile = (() => {
  * file by uWS, or streamed */
 const WHOLE_MAX = 64 * 1024;
 
+/* The suffixes of the files of these encodings, for uWS.readFile, once for each list of encodings */
+const formsByEncodings = new Map();
+function formsOf(encodings) {
+    let forms = formsByEncodings.get(encodings);
+    if (forms === undefined) {
+        if (formsByEncodings.size >= 256) formsByEncodings.clear();
+        forms = encodings.map((encoding) => EXTENSION_OF[encoding]);
+        formsByEncodings.set(encodings, forms);
+    }
+    return forms;
+}
+
 /* The error of a path that does not exist when falling through, where nobody gets to see it */
 const NOT_FOUND = { code: 'ENOENT' };
 
@@ -242,6 +254,8 @@ class SendStream extends Stream {
         /* the encodings to look for a compressed file with, and the one of the file that is sent; null for none */
         this.encodings = null;
         this.encoding = null;
+        /* once the lookup looked for the compressed files too: the stat of the one found, null for none */
+        this.formStat = undefined;
         /* Cache-Control says what the option `cache` does */
         this.policySet = false;
     }
@@ -339,6 +353,7 @@ class SendStream extends Stream {
         this.fallThrough = null;
         this.emit('file', path, stat);
         if (this.encodings === null) this.send(path, stat);
+        else if (this.formStat !== undefined) this.send(path, this.formStat === null ? stat : this.formStat);
         else this.sendCompressed(path, stat, 0);
     }
 
@@ -522,27 +537,39 @@ class SendStream extends Stream {
             fs.stat(path, (err, stat) => found(err, stat));
             return;
         }
-        const answer = (err, data, values) => {
+        /* the compressed files beside a regular file are looked for in the same call: the first there is is told in its
+         * place, with the stat of the file at the path after it */
+        const encodings = this.encodings !== null && this.encoding === null ? this.encodings : null;
+        const answer = (err, data, values, form, pathValues) => {
             if (values === undefined) {
                 found(err === undefined ? NOT_FOUND : err, undefined);
                 return;
             }
-            this.foundPath = path;
             this.statValues = values;
             this.content = data === undefined ? undefined : Buffer.from(data);
             this.contentError = err;
-            found(null, statsOf(values));
+            if (form === undefined || form < 0) {
+                this.foundPath = path;
+                if (encodings !== null) this.formStat = null;
+                found(null, statsOf(values));
+                return;
+            }
+            this.encoding = encodings[form];
+            this.foundPath = path + EXTENSION_OF[this.encoding];
+            this.formStat = statsOf(values);
+            found(null, statsOf(pathValues));
         };
         /* with nothing to tell but that there is no such file, it is called with nothing: while the request may fall
          * through, and for a compressed file, which is looked for, and whose error nobody gets to see */
-        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null && this.encoding === null ? undefined : answer);
+        readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null && this.encoding === null ? undefined : answer,
+            encodings === null ? undefined : formsOf(encodings));
     }
 
     /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
-     * validators, which mostly is answered 304 Not Modified, nor while a compressed file may take its place: when it is
-     * sent all the same, the file is read then (readAndSend) */
+     * validators, which mostly is answered 304 Not Modified. Of the compressed file when one takes the place of the
+     * file: the lookup reads the one it tells */
     wholeMax() {
-        return this.req.method === 'HEAD' || (this.encodings !== null && this.encoding === null) || hasValidators(this.req) ? 0 : WHOLE_MAX;
+        return this.req.method === 'HEAD' || hasValidators(this.req) ? 0 : WHOLE_MAX;
     }
 
     /* The file was stated without being read: read it now, and send it when it is the file the head was made of (the

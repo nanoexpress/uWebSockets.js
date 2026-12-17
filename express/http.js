@@ -962,6 +962,8 @@ IncomingMessage.prototype._parkedParts = null;
 IncomingMessage.prototype._parkedLength = 0;
 IncomingMessage.prototype._parkedBody = null;
 IncomingMessage.prototype._parkedTaken = false;
+/* a parked body whose response finished in this tick, see finished() */
+IncomingMessage.prototype._parkedLate = false;
 
 function startReadable(req) {
     req._streaming = true;
@@ -977,6 +979,10 @@ function startReadable(req) {
     if (req._parkedParts !== null || req._parkedBody !== null) unpark(req);
     if (req._taken !== NOT_TAKEN) {
         endTaken(req);
+    } else if (req._parkedLate) {
+        /* as the stream made when the response finished would be by now, see finished() */
+        req._parkedLate = false;
+        dump(req);
     } else if (req._response._finished) {
         /* made after the response: Node's server read the request to its end then (dump()), unread */
         if (req.complete) endDumped(req._readableState);
@@ -1407,7 +1413,7 @@ function unpark(req) {
     req._parkedBody = null;
     if (body !== null) {
         /* (as Node drops what nobody read once the response is out, see startReadable()) */
-        if (req._response._finished || req.aborted) return;
+        if ((req._response._finished && !req._parkedLate) || req.aborted) return;
         outside.runInAsyncScope(pushParked, undefined, req, body, true);
         return;
     }
@@ -1906,6 +1912,19 @@ function closesConnection(res) {
 
 /* What the application set shouldKeepAlive to, as NestJS does while it shuts down */
 ServerResponse.prototype._keepAlive = undefined;
+/* res.locals as Express has it, an object with no prototype, made only when an application reads it: most never do, and
+ * Object.create(null) is a dictionary of some 200 bytes for every request. Not an own property, so not in Object.keys(res) */
+ServerResponse.prototype._locals = undefined;
+Object.defineProperty(ServerResponse.prototype, 'locals', {
+    configurable: true,
+    enumerable: true,
+    get() {
+        return this._locals ??= Object.create(null);
+    },
+    set(value) {
+        this._locals = value;
+    },
+});
 
 /* The same with what the request asks for. To HTTP/1.0 Node keeps the connection only when it was asked to and the
  * application set a Content-Length */
@@ -1957,15 +1976,21 @@ function writeEnd(res, chunk, encoding) {
     if (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res))) {
         respond(res, uws, undefined);
     } else if (endsChunked(res)) {
-        /* chunked, even when empty; uWS writes the Transfer-Encoding */
-        writeHead(res, uws);
-        uws.beginWrite();
-        endChunks(res, uws, chunk ? bodyOf(chunk, encoding) : undefined);
+        corked(res, writeChunked, chunk, encoding);
     } else {
         respond(res, uws, chunk ? bodyOf(chunk, encoding) : '');
     }
     /* only now: a response that failed half way is still closed by socket.destroy() */
     res._uwsDone = true;
+    return true;
+}
+
+/* chunked, even when empty; uWS writes the Transfer-Encoding. In several writes, which go together corked */
+function writeChunked(res, chunk, encoding) {
+    const uws = res._uws;
+    writeHead(res, uws);
+    uws.beginWrite();
+    endChunks(res, uws, chunk ? bodyOf(chunk, encoding) : undefined);
     return true;
 }
 
@@ -2281,7 +2306,8 @@ const responseType = perPrototype((proto) => {
         this.statusCode = 200;
         this.statusMessage = undefined;
         this.req = undefined;
-        this.locals = undefined;
+        /* res.locals, made when first read (see the accessor on ServerResponse.prototype) */
+        this._locals = undefined;
         this.sendDate = true;
         this._uws = uws;
         this._server = server;
@@ -2740,7 +2766,9 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (this.req !== undefined) readOn(this.req);
     const stream = this._stream;
     if (stream === null) {
-        if (!this._uwsDone && !corked(this, isKept(chunk) ? writeKept : writeEnd, chunk, encoding)) return endLater(this, callback);
+        /* writeEnd() corks what takes more than one call; respond() corks itself, and needs no cork() of its own, a call into
+         * the addon and one back into JavaScript, most of what an answer that comes after the handler costs more */
+        if (!this._uwsDone && !(isKept(chunk) || isBun ? corked(this, isKept(chunk) ? writeKept : writeEnd, chunk, encoding) : writeEnd(this, chunk, encoding))) return endLater(this, callback);
     } else if (stream.pending !== null || stream.queue.length !== 0) {
         /* the rest goes when uWS has sent what it holds */
         stream.endChunk = chunk;
@@ -2867,7 +2895,18 @@ let deferred = null;
 function finished(res) {
     settle(res);
     /* nobody is told of a client that leaves after the response: who waits for the body reads it as a stream then */
-    if (res.req !== undefined && (res.req._awaited !== null || (res.req._streaming === false && hasParked(res.req)))) startReadable(res.req);
+    const req = res.req;
+    if (req !== undefined && (req._awaited !== null || (req._streaming === false && hasParked(req)))) {
+        /* a whole parked body that nobody looked at, where the response finishes now and nobody is told: the stream that
+         * dump() reads and drops is made only for one who looks before the second tick from now, see startReadable(); then the
+         * body is dropped, and a stream made later is one that ended so */
+        if (req._parkedBody !== null && req._awaited === null && res._events === undefined && current !== res) {
+            req._parkedLate = true;
+            process.nextTick(dropParkedLater, req);
+        } else {
+            startReadable(req);
+        }
+    }
     if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
     const events = res._events;
     if (events === undefined) {
@@ -2877,6 +2916,14 @@ function finished(res) {
     }
     if (events.prefinish !== undefined) res.emit('prefinish');
     finish(res);
+}
+
+/* (a tick later, where a look in the next tick still sees the body flow by, as with Node's server) */
+const dropParkedLater = (req) => process.nextTick(dropParked, req);
+
+function dropParked(req) {
+    req._parkedLate = false;
+    if (req._streaming === false) req._parkedBody = null;
 }
 
 /* 'finish', then 'close' on a later tick, as Node's server emits them, after it dropped what the

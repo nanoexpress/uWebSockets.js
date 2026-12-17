@@ -86,7 +86,8 @@ app.handle = function handle(req, res, callback) {
     res.req = req;
     if (Object.getPrototypeOf(req) !== this.request) Object.setPrototypeOf(req, this.request);
     if (Object.getPrototypeOf(res) !== this.response) Object.setPrototypeOf(res, this.response);
-    if (!res.locals) res.locals = Object.create(null);
+    /* the layer's responses make res.locals when it is first read (see http.js); others, those of node:http, get it now */
+    if (res._uws === undefined && res.locals === undefined) res.locals = Object.create(null);
     this.router.handle(req, res, done);
 };
 
