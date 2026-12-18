@@ -127,6 +127,20 @@ async function main() {
     check('a port nobody listens on', await outcome(new RedisClient('redis://127.0.0.1:1', { maxRetries: 1 }).get('a')),
         'RedisError ERR_REDIS_CONNECTION_CLOSED: Max reconnection attempts reached');
 
+    /* A reply that the server sends right before it resets the connection is read, as in Bun */
+    await serve((_, socket) => {
+        setImmediate(() => socket.resetAndDestroy());
+        return '+PONG\r\n';
+    }, async (port) => {
+        const outcomes = [];
+        for (let i = 0; i < 20; i++) {
+            const client = new RedisClient(`redis://127.0.0.1:${port}`, { autoReconnect: false });
+            outcomes.push(await outcome(client.ping()));
+            client.close();
+        }
+        check('a reply right before a reset', outcomes, Array(20).fill('PONG'));
+    });
+
     /* Long and short replies, cut at every byte; keys of a map are text for getBuffer too */
     const reply = '%2\r\n$1\r\na\r\n*2\r\n:1\r\n$2\r\nhi\r\n+b\r\n_\r\n';
     await serve((_, socket) => {
