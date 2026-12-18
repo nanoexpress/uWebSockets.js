@@ -246,6 +246,12 @@ const tests = {
     }
     if (isBun) return;
 
+    /* After the last blob of a shared buffer there are zeros, not bytes of freed memory */
+    for (let k = 0; k < 20; k++) {
+      const { a } = db.query("select randomblob(5000) as a").get();
+      assert(new Uint8Array(a.buffer, a.byteOffset + a.length).every((byte) => byte === 0));
+    }
+
     /* It cannot be taken away from the others. Only transfer() on Node.js 22 can, also that of Buffer.from(). Then there is a new one */
     const { buffer } = db.query("select x'01' as a").get().a;
     assert.throws(() => structuredClone(buffer, { transfer: [buffer] }));

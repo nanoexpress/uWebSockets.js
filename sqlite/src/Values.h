@@ -158,6 +158,8 @@ struct SharedBlobs {
             if (CAN_LOCK) next->SetDetachKey(Symbol::New(isolate));
             buffer.Reset(isolate, next);
             bytes = (uint8_t *) next->Data();
+            /* blob.buffer shows what is between and after the blobs: not bytes of freed memory (V8 12 has cleared it) */
+            if (V8_MAJOR_VERSION >= 13) memset(bytes, 0, BUFFER_LENGTH);
             used = 0;
         }
         if (length) memcpy(bytes + used, blob, length);

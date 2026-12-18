@@ -48,8 +48,8 @@ hold the two against each other call by call.
   and a `DOMException` are refused as a value with a `TypeError`. Bun stores NULL for them.
 - The values of an object with named parameters are all read before the first one is bound. When a getter throws, the
   statement still has the values of its last run.
-- The `buffer` of a blob of up to 8 KiB may be shared with other blobs, as that of what `Buffer.from()` returns. So read it
-  with its place: `new Float32Array(blob.buffer, blob.byteOffset, blob.length / 4)`. It cannot be transferred to another
+- The `buffer` of a blob of up to 8 KiB may be shared with other blobs, as that of what `Buffer.from()` returns (in Bun
+  each has its own: that takes V8 five times as long). Bytes of it that no blob has are 0. So read it with its place: `new Float32Array(blob.buffer, blob.byteOffset, blob.length / 4)`. It cannot be transferred to another
   thread, but `blob.slice()` has a buffer of its own.
 - `db.prepare(sql)` with SQL that was prepared before takes over what SQLite compiled for the older statement, and that one
   is compiled again when it is used after all. Nobody sees that but in one case, when the schema has changed in between:
