@@ -181,7 +181,8 @@ Object.defineProperty(module.exports, 'sqlite', {
   },
 });
 
-/* The PostgreSQL client of Bun, SQL and sql: on Bun its own, elsewhere the one of ./sql, which needs no addon */
+/* The PostgreSQL and SQLite client of Bun, SQL and sql: on Bun its own, elsewhere the one of ./sql, which needs no addon
+ * (SQLite the package that uWS.sqlite is) */
 for (const name of ['SQL', 'sql']) {
   lazy(name, () => (process.versions.bun ? Bun : require('./sql/index.js'))[name]);
 }

@@ -20,13 +20,14 @@
 const { AsyncLocalStorage } = require('async_hooks');
 const { postgresError, invalidArgValue, invalidArgType } = require('./errors.js');
 const { Query, SQLResultArray, FLAG } = require('./query.js');
-const { runOn, closeTimeout, connectionClosed } = require('./pool.js');
+const { runOn, closeTimeout } = require('./pool.js');
 
 const noop = () => {};
 
 const RESERVATION = 'reservation', TRANSACTION = 'transaction', SAVEPOINT = 'savepoint';
 
-const invalidState = message => postgresError('INVALID_TRANSACTION_STATE', message);
+const connectionClosed = pool => pool.error('CONNECTION_CLOSED', 'Connection closed');
+const invalidState = (pool, message) => pool.error('INVALID_TRANSACTION_STATE', message);
 
 /* What the end of a scope fails with when the one around it ended first. Nobody outside sees it */
 const NOTHING_TO_END = Symbol('nothing to end');
@@ -64,9 +65,11 @@ class Scope {
     this.isAnswerDue = false;
   }
 
-  /* A query of the program */
+  /* A query of the program. Not in a transaction that a statement of the program has ended, which SQLite tells */
   run(request) {
-    if (this.isOpen) return this.runNow(request);
+    if (this.isOpen && (this.kind === RESERVATION || this.client.pool.isInTransaction?.(this.connection) !== false)) {
+      return this.runNow(request);
+    }
     request.quiet();
     request.fail(this.refusal());
   }
@@ -94,8 +97,9 @@ class Scope {
     for (let scope = this; scope !== null; scope = scope.parent) {
       if (scope.error !== null) return scope.error;
     }
-    return this.kind === RESERVATION ? connectionClosed()
-      : invalidState('cannot run a query after its transaction or savepoint ended');
+    const { pool } = this.client;
+    return this.kind === RESERVATION ? connectionClosed(pool)
+      : invalidState(pool, 'cannot run a query after its transaction or savepoint ended');
   }
 
   /* A savepoint is a part of its transaction. A transaction is no part of its reservation */
@@ -117,13 +121,18 @@ class Scope {
       else this.runNow(request);
     });
   }
-  /* The first statement of the end. What the program has started before is in front of it, what it starts now is refused */
-  sendEnd(text) {
+  /* The first statement of the end. What the program has started before is in front of it, what it starts now is refused.
+   * A COMMIT of SQLite that failed leaves the transaction open, which nobody else may have */
+  sendEnd(text, isCommit) {
     return this.send(text, request => {
-      if (this.connection === null) return request.fail(NOTHING_TO_END);
+      const { connection } = this;
+      if (connection === null) return request.fail(NOTHING_TO_END);
       this.shut();
       this.dropChildren(null);
       this.runNow(request);
+      if (isCommit && this.kind === TRANSACTION && this.client.pool.isInTransaction?.(connection) === true) {
+        this.sendOwn(this.statements.rollback).then(undefined, noop);
+      }
     });
   }
 
@@ -238,9 +247,11 @@ class Scope {
         this.cancelRunning();
       }
       if (this.connection === null) throw NOTHING_TO_END;
+      /* a statement of the program ended it */
+      if (!isCommit && this.client.pool.isInTransaction?.(this.connection) === false) return undefined;
       const { commit, rollback } = this.statements;
       try {
-        return await this.sendEnd(isCommit ? commit : rollback);
+        return await this.sendEnd(isCommit ? commit : rollback, isCommit);
       } catch (error) {
         /* a savepoint whose RELEASE failed is still there */
         if (isCommit && this.kind === SAVEPOINT && this.connection !== null) await this.sendOwn(rollback).catch(noop);
@@ -320,7 +331,9 @@ class Scope {
     }
     if (name) name = String(name).replace(/\W/g, '_');
     const { transaction } = this;
-    if (transaction.isDistributed) return Promise.reject(invalidState('cannot call savepoint inside a distributed transaction'));
+    if (transaction.isDistributed) {
+      return Promise.reject(invalidState(this.client.pool, 'cannot call savepoint inside a distributed transaction'));
+    }
     if (!this.isOpen) return Promise.reject(this.refusal());
     if (typeof callback !== 'function') return Promise.reject(invalidArgValue('fn', callback, 'must be a function'));
     const id = `s${transaction.savepoints++}${name ? `_${name}` : ''}`;
@@ -338,7 +351,7 @@ class Scope {
   }
 
   refuseBegin(method) {
-    throw invalidState(this.transaction.isDistributed ? `cannot call ${method} inside a distributed transaction`
+    throw invalidState(this.client.pool, this.transaction.isDistributed ? `cannot call ${method} inside a distributed transaction`
       : `cannot call ${method} inside a transaction use savepoint() instead`);
   }
 
@@ -352,7 +365,7 @@ class Scope {
       return;
     }
     transaction.shut();
-    transaction.error = connectionClosed();
+    transaction.error = connectionClosed(this.client.pool);
     try {
       await transaction.finish(false, grace);
     } catch (error) {
@@ -388,7 +401,7 @@ class Scope {
     if (grace > 0 && !this.isIdle) await this.idleWithin(grace);
     const { connection } = this;
     if (connection === null) return;
-    this.cancelRunning(connectionClosed());
+    this.cancelRunning(connectionClosed(this.client.pool));
     /* lost() gives it back */
     connection.connection.close();
   }
@@ -404,8 +417,8 @@ function withCause(error, cause) {
 /* begin() and beginDistributed(), of a client or a reservation */
 function begin(target, isDistributed, first, second) {
   const reservation = target instanceof Scope ? target : null;
-  const { pool } = target.client;
-  if (reservation !== null ? !reservation.isOpen : pool.isClosed) return Promise.reject(connectionClosed());
+  const { pool, isSQLite } = target.client;
+  if (reservation !== null ? !reservation.isOpen : pool.isClosed) return Promise.reject(connectionClosed(pool));
 
   let options = first, callback = second;
   if (isDistributed) {
@@ -417,6 +430,13 @@ function begin(target, isDistributed, first, second) {
     return Promise.reject(invalidArgValue('options', first, 'must be a string'));
   }
   if (typeof callback !== 'function') return Promise.reject(invalidArgValue('fn', callback, 'must be a function'));
+  if (isSQLite) {
+    if (isDistributed) return Promise.reject(new Error('This adapter doesn\'t support distributed transactions.'));
+    const mode = options.toUpperCase();
+    if (mode === 'READONLY' || mode === 'READ') {
+      return Promise.reject(new Error(`SQLite doesn't support '${options}' transaction mode. Use DEFERRED, IMMEDIATE, or EXCLUSIVE.`));
+    }
+  }
 
   const scope = new Scope(target.client, TRANSACTION, reservation, reservation && reservation.connection);
   scope.isDistributed = isDistributed;
@@ -470,7 +490,8 @@ const dropped = new FinalizationRegistry(scope => scope.release());
 /* reserve(), from the pool whatever it is called on */
 function reserve(client, options) {
   const { pool } = client;
-  if (pool.isClosed) return Promise.reject(connectionClosed());
+  if (pool.isClosed) return Promise.reject(connectionClosed(pool));
+  if (client.isSQLite) return Promise.reject(new Error('This adapter doesn\'t support connection reservation'));
   const signal = options?.signal;
   return new Promise((resolve, reject) => {
     let waiter, listener;

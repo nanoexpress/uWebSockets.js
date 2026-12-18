@@ -23,7 +23,7 @@ const { invalidArgValue, invalidArgType } = require('./errors.js');
 const { parseOptions } = require('./options.js');
 const { SQLHelper } = require('./text.js');
 const { Query, FLAG } = require('./query.js');
-const { Pool, connectionClosed } = require('./pool.js');
+const { Pool } = require('./pool.js');
 const { Scope, begin, reserve, checkName, setMakeHandle, RESERVATION } = require('./scope.js');
 const { array, json } = require('./parameters.js');
 
@@ -32,7 +32,8 @@ class Client {
   constructor(options) {
     this.client = this;
     this.options = options;
-    this.pool = new Pool(options);
+    this.isSQLite = options.adapter === 'sqlite';
+    this.pool = this.isSQLite ? new (require('./sqlite.js').SQLitePool)(options) : new Pool(options);
     this.flags = options.bigint ? FLAG.bigint : 0;
   }
   run(request) {
@@ -75,11 +76,14 @@ function checkChannel(channel) {
   if (Buffer.byteLength(channel) > 63) throw invalidArgValue('channel', channel, 'must be at most 63 bytes');
 }
 
-async function listen({ pool }, channel, onnotify, onlisten) {
+const notListening = () => new Error('LISTEN/NOTIFY is not supported by this adapter (PostgreSQL only)');
+
+async function listen({ pool, isSQLite }, channel, onnotify, onlisten) {
   checkChannel(channel);
   if (typeof onnotify !== 'function') throw invalidArgType('onnotify', 'of type function', onnotify);
   if (onlisten !== undefined && typeof onlisten !== 'function') throw invalidArgType('onlisten', 'of type function', onlisten);
-  if (pool.isClosed) throw connectionClosed();
+  if (isSQLite) throw notListening();
+  if (pool.isClosed) throw closed(pool);
   pool.listener ??= new (require('./listen.js').Listener)(pool);
   return pool.listener.listen(channel, onnotify, onlisten);
 }
@@ -88,16 +92,20 @@ async function listen({ pool }, channel, onnotify, onlisten) {
 function notify(target, channel, payload = '') {
   checkChannel(channel);
   if (typeof payload !== 'string') throw invalidArgType('payload', 'of type string', payload);
+  if (target.client.isSQLite) return Promise.reject(notListening());
   return unsafe(target, 'SELECT pg_notify($1, $2)', [channel, payload]).execute();
 }
 
 async function finishDistributed(target, command, name) {
+  if (target.client.isSQLite) throw new Error('SQLite doesn\'t support distributed transactions.');
   checkName(name);
   return await unsafe(target, `${command} PREPARED '${name}'`);
 }
 
+const closed = pool => pool.error('CONNECTION_CLOSED', 'Connection closed');
+
 function connect({ pool }, handle) {
-  if (pool.isClosed) return Promise.reject(connectionClosed());
+  if (pool.isClosed) return Promise.reject(closed(pool));
   if (pool.isConnected) return Promise.resolve(handle);
   return new Promise((resolve, reject) => {
     pool.wait(false, (error, connection) => {
@@ -122,17 +130,17 @@ function makeHandle(target) {
     rollbackDistributed: name => finishDistributed(target, 'ROLLBACK', name),
     reserve: options => reserve(client, options),
     listen: (channel, onnotify, onlisten) => listen(client, channel, onnotify, onlisten),
-    array,
-    json,
+    array: client.isSQLite ? sqliteArray : array,
+    json: client.isSQLite ? sqliteJson : json,
     options: client.options,
   });
   if (isClient) {
     sql.connect = () => connect(client, sql);
     sql.flush = () => client.pool.flush();
   } else {
-    sql.connect = () => target.connection === null ? Promise.reject(connectionClosed()) : Promise.resolve(sql);
+    sql.connect = () => target.connection === null ? Promise.reject(closed(client.pool)) : Promise.resolve(sql);
     sql.flush = () => {
-      if (target.connection === null) throw connectionClosed();
+      if (target.connection === null) throw closed(client.pool);
       target.connection.connection.flush();
     };
   }
@@ -152,5 +160,13 @@ function makeHandle(target) {
   return Object.setPrototypeOf(sql, SQL.prototype);
 }
 setMakeHandle(makeHandle);
+
+/* SQLite has no arrays, and keeps JSON as text */
+function sqliteArray() {
+  throw new Error('SQLite doesn\'t support arrays');
+}
+function sqliteJson(value) {
+  return JSON.stringify(value);
+}
 
 module.exports = { makeClient: (address, options) => makeHandle(new Client(parseOptions(address, options))) };

@@ -15,7 +15,7 @@
 'use strict';
 
 /* The text of a query out of a template: sql`...` with its values, fragments and helpers becomes one text with $1, $2
- * and a list of parameters. A value never becomes a part of the text. A name does, quoted (identifier()) */
+ * (? for SQLite) and a list of parameters. A value never becomes a part of the text. A name does, quoted (identifier()) */
 
 const { invalidArgValue } = require('./errors.js');
 
@@ -130,17 +130,22 @@ function helperPlace(text) {
   return '';
 }
 
-/* ($1, $2),($3, $4): kept for the next insert of as many rows */
-let tuples = { columns: 0, rows: 0, text: '' };
-function tuplesOf(columns, rows) {
-  if (tuples.columns !== columns || tuples.rows !== rows) {
+/* ($1, $2),($3, $4), or (?, ?),(?, ?): kept for the next insert of as many rows */
+let tuples = { columns: 0, rows: 0, isSQLite: false, text: '' };
+function tuplesOf(columns, rows, isSQLite) {
+  if (tuples.columns !== columns || tuples.rows !== rows || tuples.isSQLite !== isSQLite) {
     let text = '';
-    for (let row = 0, number = 0; row < rows; row++) {
-      text += row === 0 ? '($' : ',($';
-      for (let column = 0; column < columns; column++) text += column === 0 ? ++number : `, $${++number}`;
-      text += ')';
+    if (isSQLite) {
+      const row = `(?${', ?'.repeat(columns - 1)})`;
+      text = row + `,${row}`.repeat(rows - 1);
+    } else {
+      for (let row = 0, number = 0; row < rows; row++) {
+        text += row === 0 ? '($' : ',($';
+        for (let column = 0; column < columns; column++) text += column === 0 ? ++number : `, $${++number}`;
+        text += ')';
+      }
     }
-    tuples = { columns, rows, text };
+    tuples = { columns, rows, isSQLite, text };
   }
   return tuples.text;
 }
@@ -150,10 +155,11 @@ let header = { columns: [], to: undefined, text: '' };
 const isColumnOfHeader = (column, i) => column === header.columns[i];
 
 class Builder {
-  constructor(transform) {
+  constructor(transform, isSQLite) {
     this.text = '';
     this.values = [];
     this.transform = transform;
+    this.isSQLite = isSQLite;
   }
 
   template(strings, values) {
@@ -187,7 +193,8 @@ class Builder {
       if (value.arrayType !== undefined) after = `::${value.arrayType}[]${after}`;
       value = value.serializedValues;
     }
-    this.text += `$${this.values.push(value)}${after}`;
+    const number = this.values.push(value);
+    this.text += this.isSQLite ? `?${after}` : `$${number}${after}`;
   }
 
   /* "a", and "a"."b" for a.b. Doubling the quote is all there is to it: inside "" the server knows no other escape,
@@ -212,8 +219,13 @@ class Builder {
     /* its text is still the path */
     if (isFile) throw new SyntaxError('sql.file() cannot be used as a fragment of another query');
     this.text += strings;
-    if (!(values?.length > 0)) return;
-    if (this.values.length > 0) {
+    if (values == null) return;
+    const count = values.length;
+    if (count === undefined && this.isSQLite && Object.keys(values).length > 0) {
+      throw new SyntaxError('Nested sql.unsafe() cannot have named parameters: the query around it binds by position');
+    }
+    if (!(count > 0)) return;
+    if (this.values.length > 0 && !this.isSQLite) {
       throw new SyntaxError('Nested sql.unsafe() cannot have values when it follows other parameters: its $1 is the first parameter of the whole query. Use a sql`` fragment for the values');
     }
     for (let i = 0; i < values.length; i++) this.values.push(values[i]);
@@ -252,7 +264,7 @@ class Builder {
       }
     }
     if (plain && rows.length > 0) {
-      this.text += this.header(columns) + tuplesOf(width, rows.length);
+      this.text += this.header(columns) + tuplesOf(width, rows.length, this.isSQLite);
       this.values = cells;
       return;
     }
@@ -279,11 +291,11 @@ class Builder {
     return header.text;
   }
 
-  /* ($1, $2). The server has no empty list, and nothing is equal to NULL */
+  /* ($1, $2). PostgreSQL has no empty list, and nothing is equal to NULL. SQLite has one */
   list(items, columns) {
     if (columns.length > 1) throw new SyntaxError('Cannot use WHERE IN helper with multiple columns');
     if (items.length === 0) {
-      this.text += '(NULL)';
+      this.text += this.isSQLite ? '()' : '(NULL)';
       return;
     }
     for (let i = 0; i < items.length; i++) {
@@ -321,10 +333,10 @@ function misused() {
 }
 
 /* The text of a template whose values are all one parameter each does not depend on them */
-const texts = new WeakMap();
+const texts = new WeakMap(), sqliteTexts = new WeakMap();
 
 /* Returns the text. `request.parameters`, which are `values`, are replaced where a value is not one parameter */
-function buildText(strings, values, transform, request) {
+function buildText(strings, values, transform, request, isSQLite) {
   if (typeof strings === 'string') return strings;
   if (!isArray(strings)) throw misused();
   let plain = true;
@@ -334,15 +346,16 @@ function buildText(strings, values, transform, request) {
     else if (typeof value === 'object' || typeof value === 'function') plain = !expands(value);
   }
   if (plain) {
-    const text = texts.get(strings);
+    const cache = isSQLite ? sqliteTexts : texts;
+    const text = cache.get(strings);
     if (text !== undefined) return text;
-    const builder = new Builder(transform);
+    const builder = new Builder(transform, isSQLite);
     builder.template(strings, values);
     /* as a template object is, and what a program puts together need not be */
-    if (Object.isFrozen(strings)) texts.set(strings, builder.text);
+    if (Object.isFrozen(strings)) cache.set(strings, builder.text);
     return builder.text;
   }
-  const builder = new Builder(transform);
+  const builder = new Builder(transform, isSQLite);
   builder.template(strings, values);
   request.parameters = builder.values;
   return builder.text;

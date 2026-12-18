@@ -7,6 +7,7 @@ against a fresh server each, and compares the lines. All run from the root of th
 ```bash
 PGV=16 TMPDIR=/tmp tests/postgres/cmp.sh tests/postgres/types.js        # /tmp/d/types.bun, .node and .diff
 PGV=18 NODE=/path/to/node22 TZ=America/New_York DTZ=Europe/Berlin TMPDIR=/tmp tests/postgres/cmp.sh tests/postgres/tx.js
+bun tests/postgres/sqlite.js > /tmp/d/sqlite.bun; node tests/postgres/sqlite.js | diff /tmp/d/sqlite.bun -   # no server
 tests/postgres/withpg 16 node my-script.js                              # a server on port $PGTEST_PORT while it runs
 ```
 
@@ -24,6 +25,7 @@ tests/postgres/withpg 16 node my-script.js                              # a serv
 | `hostile.js` | Names and values that try to become a part of the query, under nine settings of the server |
 | `random.js` | Random queries on random clients: `SEED=1 ROUNDS=400` |
 | `surface.js`, `misuse.js` | The properties of what there is; what is refused |
+| `sqlite.js` | SQLite, with no server: addresses and options, types, results, helpers, `unsafe()` with several statements, errors, transactions, `close()`. Needs `sqlite/dist` built (`make sqlite_addon`) |
 
 What is left of differences, and why, is in
 [benchmark/optimizations/postgres.md](../../benchmark/optimizations/postgres.md).

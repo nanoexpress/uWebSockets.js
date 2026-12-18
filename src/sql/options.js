@@ -125,6 +125,7 @@ const SERVER_OPTIONS = ['hostname', 'host', 'port', 'username', 'user', 'passwor
   'socket', 'tls', 'ssl', 'connection', 'max', 'idleTimeout', 'idle_timeout', 'connectionTimeout', 'connection_timeout',
   'connectTimeout', 'connect_timeout', 'maxLifetime', 'max_lifetime', 'bigint', 'prepare', 'allowPublicKeyRetrieval',
   'foundRows', 'channelBinding', 'transform', 'onconnect', 'onclose'];
+const SQLITE_OPTIONS = ['readonly', 'create', 'safeIntegers'];
 const NAMES_A_SERVER = ['hostname', 'host', 'port', 'username', 'user', 'password', 'pass', 'database', 'db', 'path',
   'socket', 'tls', 'ssl'];
 
@@ -166,7 +167,8 @@ function resolveTarget(first, second) {
 
   if (inherits) {
     const implied = !asked && adapter !== 'sqlite' && readsEnvironment ? fromEnvironment(null, false).adapter : null;
-    if ((asked && asked !== 'sqlite') || (implied && implied !== 'sqlite')) readInherited(options, inherits, SERVER_OPTIONS);
+    if (asked === 'sqlite') readInherited(options, inherits, SQLITE_OPTIONS);
+    else if (asked || (implied && implied !== 'sqlite')) readInherited(options, inherits, SERVER_OPTIONS);
   }
   if (!adapter && filename && !NAMES_A_SERVER.some(name => options[name])) adapter = 'sqlite';
 
@@ -189,18 +191,68 @@ function resolveTarget(first, second) {
       throw new Error(`Unsupported protocol: ${SCHEME.test(scheme) ? scheme : REDACTED}. Supported adapters: ${ADAPTERS}`);
     }
   }
-  if (adapter !== 'postgres') {
-    throw new Error(adapter === 'sqlite'
-      ? 'SQL of uWebSockets.js is a client for PostgreSQL only under Node.js: it does not open SQLite databases (sqlite://, file:, :memory:) yet'
-      : 'SQL of uWebSockets.js is a client for PostgreSQL only under Node.js: it does not connect to MySQL or MariaDB');
+  if (isMySQL(adapter)) {
+    throw new Error('SQL of uWebSockets.js is a client for PostgreSQL and SQLite only under Node.js: it does not connect to MySQL or MariaDB');
   }
-  return { options, address, tls, other };
+  return { adapter, options, address, tls, other };
 }
 
 /* What an error may say of an address that is none: anything behind the scheme can be a password */
 function withoutSecrets(address) {
   const start = address.indexOf('://') + 3;
-  return SCHEME.test(address.slice(0, start - 3)) ? address.slice(0, start) + REDACTED : REDACTED;
+  if (!SCHEME.test(address.slice(0, start - 3))) return REDACTED;
+  return address.slice(0, start) + (address.startsWith(':memory:', start) ? ':memory:' : REDACTED);
+}
+
+/* The settings of SQLite: the options as they came, and the file. In the address, ?mode= says how it is opened: ro,
+ * rw or rwc, the least of them where there are several; memory is no mode of the file */
+function parseSQLiteOptions(address, options) {
+  if ('readOnly' in options) throw new TypeError('Misspelled option "readOnly" should be "readonly"');
+  let filename = (address instanceof URL ? address.href : address || '').trim();
+  const prefix = /^(?:sqlite|file):(?:\/\/)?/i.exec(filename.slice(0, 9))?.[0] ?? '';
+  let access = 0, { channelBinding } = options;
+  const queryStart = filename.indexOf('?');
+  if (queryStart !== -1) {
+    let query = filename.slice(queryStart + 1);
+    filename = filename.slice(0, queryStart);
+    const hashStart = query.indexOf('#');
+    if (hashStart !== -1) {
+      if (new URLSearchParams(query.slice(hashStart + 1)).getAll('mode').includes('ro')) access = 1;
+      query = query.slice(0, hashStart);
+    }
+    const parameters = new URLSearchParams(query);
+    channelBinding ||= parameters.get('channel_binding');
+    for (const mode of parameters.getAll('mode')) {
+      if (mode === 'memory') continue;
+      const rank = mode === 'ro' ? 1 : mode === 'rw' ? 2 : mode === 'rwc' ? 3 : 0;
+      if (rank === 0) throw invalidArgValue('mode', mode, 'must be one of: ro, rw, rwc, memory');
+      if (access === 0 || rank < access) access = rank;
+    }
+  }
+  if (channelBinding === 'require') {
+    throw invalidArgValue('channelBinding', channelBinding, 'is not supported by the sqlite adapter: channel binding is a PostgreSQL feature');
+  }
+  if (filename.toLowerCase() === 'sqlite:memory') {
+    filename = ':memory:';
+  } else if (prefix.toLowerCase() === 'file://') {
+    try {
+      filename = require('url').fileURLToPath(filename);
+    } catch {
+      filename = filename.slice(prefix.length);
+    }
+  } else {
+    filename = filename.slice(prefix.length);
+  }
+  const settings = { ...options, adapter: 'sqlite', filename: filename || ':memory:' };
+  if (access !== 0) {
+    if (options.readonly === undefined) settings.readonly = access === 1;
+    if (access !== 1 && options.create === undefined) settings.create = access === 3;
+  }
+  if (options.readwrite !== undefined && !options.readwrite) settings.readonly = true;
+  const safeIntegers = options.safeIntegers ?? options.bigint;
+  if (safeIntegers !== undefined) settings.safeIntegers = safeIntegers;
+  if (options.transform != null) settings.transform = parseTransform(options.transform);
+  return settings;
 }
 
 /* [URL, host name] */
@@ -325,7 +377,8 @@ function inspectOptions() {
 }
 
 function parseOptions(first, second) {
-  const { options, address, tls: tlsByName, other } = resolveTarget(first, second);
+  const { adapter, options, address, tls: tlsByName, other } = resolveTarget(first, second);
+  if (adapter === 'sqlite') return parseSQLiteOptions(address, options);
 
   const parameters = { __proto__: null };
   if (env('PGAPPNAME')) parameters.application_name = env('PGAPPNAME');

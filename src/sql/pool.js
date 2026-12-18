@@ -204,6 +204,11 @@ class Pool {
     this.inContext = settings.onconnect || settings.onclose ? AsyncLocalStorage.snapshot() : null;
   }
 
+  /* An error that the client itself makes, as the SQLite one makes its own */
+  error(code, message) {
+    return postgresError(code, message);
+  }
+
   get isClosed() {
     return this.closing !== null;
   }
@@ -470,7 +475,7 @@ class Pool {
 /* Runs `request` on a connection that it or its scope has */
 function runOn(pooled, request) {
   try {
-    if (pooled === null || !pooled.isOpen) throw connectionClosed();
+    if (pooled === null || !pooled.isOpen) throw request.client.pool.error('CONNECTION_CLOSED', 'Connection closed');
     request.status |= ACTIVE;
     pooled.connection.run(request);
   } catch (error) {

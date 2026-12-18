@@ -14,8 +14,9 @@
 
 'use strict';
 
-/* SQL and sql: the PostgreSQL client of Bun for Node.js, all of it in JavaScript on node:net. Of the files below only the
- * errors and text.js are loaded before the first client is made: `import` reads every export of the package, sql too.
+/* SQL and sql: the PostgreSQL and SQLite client of Bun for Node.js, all of it in JavaScript on node:net and, for SQLite,
+ * the package @nanoexpress/sqlite. Of the files below only the errors and text.js are loaded before the first client is
+ * made: `import` reads every export of the package, sql too.
  *
  *   client.js      what a client and its reservations, transactions and savepoints are to a program
  *   options.js     the address, the options and the environment -> the settings of a client
@@ -24,6 +25,7 @@
  *   pool.js        the connections, and which one a query gets
  *   scope.js       reservations, transactions, savepoints
  *   connection.js  one session with the server. encode.js, decode.js, auth.js and transport.js are its parts
+ *   sqlite.js      what pool.js and connection.js are to PostgreSQL, for an SQLite database
  *   listen.js, copy.js   loaded when they are used */
 
 const { SQLError, PostgresError, SQLiteError, MySQLError } = require('./errors.js');
