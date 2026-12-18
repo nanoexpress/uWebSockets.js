@@ -95,7 +95,8 @@ await sql.begin(async (tx) => {                                                 
 
 ## Connecting
 
-- **TLS**: `tls: true`, `'require'` and `?sslmode=require` encrypt, but **do not check who the server is**, as in libpq. Over
+- **TLS**: `tls: true`, `'require'` and `?sslmode=require` encrypt, but **do not check who the server is**, as in libpq
+  and Bun. Over
   a network that is not yours use `?sslmode=verify-full`, with `tls: { ca }` or `caFile` where the certificate is not from
   a public authority.
 - **Logins**: `trust`, password, md5, SCRAM-SHA-256 (with `channelBinding: 'require'` bound to the TLS connection), client
