@@ -579,13 +579,31 @@ for (const { compile } of implementations) {
     check('uniqueItems of many long strings that are the same but for the end', unique(JSON.stringify(many.slice(0, 2000).map((k) => 'x'.repeat(1000) + k))), true);
     check('uniqueItems of deep items ends', unique(`[${'['.repeat(20000)}${']'.repeat(20000)},${'['.repeat(20000)}${']'.repeat(20000)}]`) || unique.errors[0].keyword, 'maxDepth');
     /* a text has some errors for each of its bytes at most */
-    const all = compile({ items: { allOf: Array(9).fill({ type: 'string' }) } }, { allErrors: true }), ones = JSON.stringify(Array(100000).fill(1));
+    const all = compile({ items: { allOf: Array(9).fill({ type: 'string' }) } }, { allErrors: true, maxErrors: Infinity }), ones = JSON.stringify(Array(100000).fill(1));
     check('all errors of a long text end', [all(ones), all.errors.length < ones.length * 2, all.errors.at(-1).keyword], [false, true, 'maxSteps']);
+    const capped = compile({ items: { allOf: Array(9).fill({ type: 'string' }) } }, { allErrors: true });
+    check('allErrors of a long text keeps 1000 errors', [capped(ones), capped.errors.length, capped.errors.at(-1).keyword], [false, 1000, 'type']);
     /* each level asks the one inside it twice what it looks at: 2^40 steps */
     const $defs = { 0: { properties: { a: true } } };
     for (let k = 1; k <= 40; k++) $defs[k] = { anyOf: [{ $ref: `#/$defs/${k - 1}` }, { allOf: [{ $ref: `#/$defs/${k - 1}` }] }] };
     const asked = compile({ $defs, $ref: '#/$defs/40', unevaluatedProperties: false });
     check('unevaluatedProperties over schemas that double ends', asked('{"b":1}') || asked.errors[0].keyword, 'maxSteps');
+    /* allErrors keeps maxErrors errors (1000 by default); then the rest is validated for the verdict alone */
+    const strings = JSON.stringify(Array(5000).fill('x')), numbers = { items: { type: 'number' } };
+    const counts = [undefined, 10, Infinity].map((maxErrors) => { const v = compile(numbers, { allErrors: true, maxErrors }); v(strings); return v.errors.length; });
+    check('allErrors keeps 1000 errors, or maxErrors', counts, [1000, 10, 5000]);
+    const either = compile({ anyOf: [numbers, { items: { type: 'string' } }] }, { allErrors: true, maxErrors: 10 });
+    check('past maxErrors in a branch that need not hold, the verdict is that of Ajv', either(strings), true);
+    check('maxErrors is a whole number from 1 on', [0, 1.5, -1, '5', NaN].map((maxErrors) => thrown(() => compile(numbers, { maxErrors }))), Array(5).fill('RangeError'));
+}
+
+/* A pattern that a RegExp takes exponential time on, where a value is validated in JavaScript: under Node.js by the
+ * automaton of the addon */
+if (!isBun) {
+    const nested = internal.validatorOf({ type: 'string', pattern: '^([a-z]+)+$' });
+    const started = Date.now(), errors = nested.inValue('a'.repeat(40) + '!', 43);
+    check('a pattern that backtracks takes no time in a value', [errors && errors[0].keyword, Date.now() - started < 1000], ['pattern', true]);
+    check('and passes what it takes', [nested.inValue('abc', 5), nested.inValue('ab1', 5)[0].keyword], [null, 'pattern']);
 }
 
 /* ---------- what compile() and a validation take ---------- */

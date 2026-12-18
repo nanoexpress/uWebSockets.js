@@ -206,7 +206,10 @@ Keywords are checked in Ajv's order, as the first error depends on it: those for
 `not`, `anyOf`, `oneOf`, `allOf`, `if`), then those for the type of the value. Members are taken in the order in which
 JavaScript has them, with array indices first. With `{ allErrors: true }` the same walk goes on after a failure, and
 `errors` has the list that Ajv gives with that option, in its order. Without the option `errors` has one, the one that
-Ajv stops at: the last of its list, after the errors of the branches of an `anyOf` that led to it.
+Ajv stops at: the last of its list, after the errors of the branches of an `anyOf` that led to it. With `allErrors`
+at most `maxErrors` errors (1,000 by default, `Infinity` for no limit) are kept: past them the walk goes on as without
+the option, for the verdict alone, and the last failure after them (that of the schema the others are in, such as a
+`contains`) ends the list. A text of 100,000 bad items so costs 1,000 errors, not some 15,000 and a `maxSteps`.
 
 #### What schemas contain
 
@@ -282,7 +285,9 @@ take 4,000,000 together. Of the 117 patterns in the collected schemas the engine
 (`\p{…}`), `iban` and `duration`; the others take 27,626 units at most, and the costliest format, `uri-reference`,
 132,732. Their regular expressions run in a V8 context of the addon's own, so that no code of the
 application (a `RegExp.prototype.exec` it replaced) can run in the middle of a validation. That context is made when the
-first such pattern is compiled: 1.2 ms, and 160 kB of heap. A pattern that backtracks can take the engine a time that is
+first such pattern is compiled: 1.2 ms, and 160 kB of heap. `src/json.js`, the validator of the Bun adapter and of
+Node without the addon, asks the same of the addon's `pattern()` where it is loaded, so on Node a pattern such as
+`^([a-z]+)+$` takes one pass there too and no time can be spent backtracking; on Bun it is `RegExp.prototype.test`. A pattern that backtracks can take the engine a time that is
 exponential in the length of a string. Nothing bounds that, as nothing does in Ajv.
 
 An automaton is proven equal by volume, not by argument: the 117 collected patterns on 9,234 strings and 59,900

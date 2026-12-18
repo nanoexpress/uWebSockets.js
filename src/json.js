@@ -704,7 +704,8 @@ class Compiler {
       } catch (e) {
         this.fail(place, 'must be a regular expression: ' + e.message);
       }
-      this.patterns.set(source, (string) => expression.test(string));
+      /* Under Node.js the automaton of the addon where it has one: no pattern takes longer than the string is long */
+      this.patterns.set(source, addon?.pattern(source) ?? ((string) => expression.test(string)));
     }
     return this.patterns.get(source);
   }
@@ -901,12 +902,14 @@ class Compiler {
  * those for the type of the value. It stops at the first failure, or with all goes on: then fail() returns true, and a
  * value is valid if no failure has been added */
 class Validation {
-  constructor(length, all) {
+  constructor(length, all, maxErrors = Infinity) {
     /* a step is a value validated, a member or an item passed, or 64 looks */
     this.steps = MIN_STEPS + STEPS_PER_BYTE * length;
     this.looks = 0;
     this.depth = 0;
     this.all = all;
+    /* with all, the failures kept before the rest is validated as without it: what a wrong body can make is bounded */
+    this.maxErrors = maxErrors;
     /* only the verdict is wanted: no failure is kept */
     this.quiet = false;
     /* the key or index of the value, with that of what it is in as outer: null for the root */
@@ -945,7 +948,12 @@ class Validation {
       return false;
     }
     this.steps -= FAILURE_STEPS;
-    this.failures.push(failure);
+    if (this.failures.push(failure) >= this.maxErrors) {
+      /* the last failure after this, mostly that of the schema the others are in, is the last error */
+      this.all = false;
+      this.capped = true;
+      this.first = undefined;
+    }
     return true;
   }
 
@@ -987,6 +995,7 @@ class Validation {
     if (this.failures.length === count) return;
     this.steps += (FAILURE_STEPS - 1) * (this.failures.length - count);
     this.failures.length = count;
+    if (this.capped) this.first = undefined;
   }
 
   /* the value of the member or item of a container, by its schema */
@@ -1423,16 +1432,19 @@ function compiledOf(schema, options) {
   options ??= {};
   if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('The options of json.compile() are an object.');
   const all = Boolean(options.allErrors), formats = knownFormats(options.formats);
+  const { maxErrors = 1000 } = options;
+  if (typeof maxErrors !== 'number' || !(maxErrors >= 1) || (!Number.isInteger(maxErrors) && maxErrors !== Infinity)) throw new RangeError('The option maxErrors is a whole number from 1 on, or Infinity.');
   const text = JSON.stringify(schema);
   if (text === undefined) throw new TypeError('A schema is an object or a boolean.');
-  return { root: new Compiler(JSON.parse(text), formats).run(), all };
+  return { root: new Compiler(JSON.parse(text), formats).run(), all, maxErrors };
 }
 
 /* The errors of a value whose text has length bytes, null when the schema takes it */
-function errorsIn(value, { root, all }, length) {
-  const validation = new Validation(length, all);
+function errorsIn(value, { root, all, maxErrors }, length) {
+  const validation = new Validation(length, all, maxErrors);
   if (validation.value(value, root) && !validation.halt) return null;
   const failures = all ? validation.failures : validation.halt ? [] : [validation.first];
+  if (all && validation.capped && validation.first !== undefined) failures.push(validation.first);
   if (validation.halt) failures.push(validation.halt);
   const clones = new Map();
   return failures.map((failure) => errorOf(failure, clones));
@@ -1499,6 +1511,8 @@ const internal = {
    * in a value, of a text of length bytes, undefined where that is not known */
   validatorOf(schema, options) {
     const native = addon && addon.compile(schema, options), text = JSON.stringify([schema, options]);
+    /* which JSON would make null of where it is Infinity */
+    const maxErrors = options?.maxErrors;
     let compiled = native ? undefined : compiledOf(schema, options);
     return {
       inKept(number) {
@@ -1507,7 +1521,10 @@ const internal = {
       },
       inValue(value, length) {
         if (value === undefined) return syntaxErrors();
-        compiled ??= compiledOf(...JSON.parse(text));
+        if (compiled === undefined) {
+          const [copy, copied] = JSON.parse(text);
+          compiled = compiledOf(copy, typeof copied === 'object' && copied !== null ? { ...copied, maxErrors } : copied);
+        }
         const errors = errorsIn(value, compiled, length ?? 0);
         if (length !== undefined || errors?.at(-1).keyword !== 'maxSteps') return errors;
         return errorsIn(value, compiled, lengthOf(value));

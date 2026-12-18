@@ -1322,6 +1322,10 @@ export interface JsonCompileOptions {
      * that is refused takes longer then. A text has no more errors than bytes, and some 15,000: "maxSteps" is the last
      * where there would be more. Default false. */
     allErrors?: boolean;
+    /** With allErrors, the most errors that are kept: past them the rest of the text is validated for the verdict
+     * alone, as without allErrors, and errors ends with the last failure after them, if there was one. A whole number
+     * from 1 on, or Infinity; anything else throws a RangeError. Default 1000. */
+    maxErrors?: number;
     /** The formats that the schema may name though they are not known here, as { phone: true }: they are not checked. A
      * known one that is named here is not checked either. */
     formats?: { readonly [name: string]: true };

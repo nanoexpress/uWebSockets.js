@@ -812,8 +812,9 @@ struct Schema {
     /* by source */
     std::unordered_map<std::string, Pattern> patterns;
     Node *root = nullptr;
-    /* all the errors are wanted, not only the first */
+    /* all the errors are wanted, not only the first: up to maxErrors of them */
     bool allErrors = false;
+    uint32_t maxErrors = 1000;
     Global<Function> function;
     /* errors is set on the function only when it changes: to null again after a failure */
     bool hasErrors = false;
@@ -1910,6 +1911,11 @@ class Validation {
     static constexpr int64_t FAILURE_STEPS = 64;
 
 public:
+    /* with all, the failures kept before the rest is validated as without it: what a wrong body can make is bounded */
+    uint32_t maxErrors = UINT32_MAX;
+    /* past maxErrors, and whether a failure was written after that: the last of them, mostly that of the schema the
+     * others are in, is the last error */
+    bool capped = false, lastAfterCap = false;
     /* how many of the failures count: without all the first one is written over */
     size_t failed = 0;
     std::vector<Failure> failures;
@@ -1972,15 +1978,19 @@ private:
         failure.limit = limit;
         failure.limit2 = limit2;
         failure.dependent = dependent;
-        if (!all) return false;
+        if (!all) {
+            lastAfterCap = capped;
+            return false;
+        }
         steps -= FAILURE_STEPS;
-        failed++;
+        if (++failed >= maxErrors) all = false, capped = true;
         return true;
     }
 
     /* Leaves the first so many failures: the others were of schemas that need not hold */
     void forget(size_t count) {
         steps += (FAILURE_STEPS - 1) * (int64_t) (failed - count);
+        if (count < failed) lastAfterCap = false;
         failed = count;
     }
 
@@ -2888,7 +2898,7 @@ static void locate(Isolate *isolate, const Text &t, uint32_t i, Local<String> pa
 /* The errors of a validation that has failed */
 static Local<Array> errorsOf(Isolate *isolate, const Text &t, Validation &validation, bool all) {
     std::vector<Failure> &failures = validation.failures;
-    failures.resize(all ? validation.failed : !validation.stopped);
+    failures.resize(all ? validation.failed + validation.lastAfterCap : !validation.stopped);
     if (validation.stopped) failures.push_back(validation.halt);
     if (failures.size() == 1) {
         Local<Value> error = errorObject(isolate, t, failures[0], v8String(isolate, instancePath(t, failures[0].at)), Common(isolate, failures[0]));
@@ -3532,6 +3542,7 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
         errors = Array::New(isolate, &error, 1);
     } else {
         Validation validation(isolate, t, state, schema->allErrors);
+        validation.maxErrors = schema->maxErrors;
         const bool valid = validation.value(0, schema->root) && !validation.stopped;
         if (validation.threw) {
             scratch.release();
@@ -3549,16 +3560,25 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     else if (!failed) args.GetReturnValue().Set(value.IsEmpty() ? args[1] : value);
 }
 
-/* The options of json.compile(): { allErrors, formats: { name: true } }. False when one has thrown */
-static bool compileOptions(Isolate *isolate, Local<Value> value, bool &allErrors, std::unordered_set<std::string> &formats) {
+/* The options of json.compile(): { allErrors, maxErrors, formats: { name: true } }. False when one has thrown */
+static bool compileOptions(Isolate *isolate, Local<Value> value, bool &allErrors, uint32_t &maxErrors, std::unordered_set<std::string> &formats) {
     Local<Context> context = isolate->GetCurrentContext();
     if (value->IsNullOrUndefined()) return true;
     if (!value->IsObject()) {
         isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(isolate, "The options of json.compile() are an object.")));
         return false;
     }
-    Local<Value> all, known;
+    Local<Value> all, most, known;
     if (!value.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "allErrors")).ToLocal(&all)) return false;
+    if (!value.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "maxErrors")).ToLocal(&most)) return false;
+    if (!most->IsUndefined()) {
+        const double count = most->IsNumber() ? most.As<Number>()->Value() : 0;
+        if (!(count >= 1) || (count != std::floor(count) && count != INFINITY)) {
+            isolate->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(isolate, "The option maxErrors is a whole number from 1 on, or Infinity.")));
+            return false;
+        }
+        maxErrors = count >= UINT32_MAX ? UINT32_MAX : (uint32_t) count;
+    }
     if (!value.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "formats")).ToLocal(&known)) return false;
     allErrors = all->BooleanValue(isolate);
     if (!known->IsObject()) return true;
@@ -3589,7 +3609,7 @@ static void compile(const FunctionCallbackInfo<Value> &args) {
     std::unique_ptr<Schema> schema = std::make_unique<Schema>();
     std::unordered_set<std::string> formats;
     Local<String> json;
-    if (!compileOptions(isolate, args[1], schema->allErrors, formats) || !JSON::Stringify(context, args[0]).ToLocal(&json)) return;
+    if (!compileOptions(isolate, args[1], schema->allErrors, schema->maxErrors, formats) || !JSON::Stringify(context, args[0]).ToLocal(&json)) return;
     State &state = *threadState;
     Scratch &scratch = state.scratch;
     const uint8_t *buf;
@@ -3714,6 +3734,57 @@ static void get(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(many ? Array::New(isolate, values.data(), count).As<Value>() : values[0]);
 }
 
+/* A pattern of json.pattern(): its automata, freed with the function that tests by them */
+struct TestedPattern {
+    std::vector<PatternCompiler::Part> parts;
+    Global<Function> function;
+};
+
+static void testPattern(const FunctionCallbackInfo<Value> &args) {
+    const TestedPattern *pattern = (const TestedPattern *) args.Data().As<External>()->Value();
+    Isolate *isolate = args.GetIsolate();
+    if (!args[0]->IsString()) {
+        isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(isolate, "A pattern tests a string.")));
+        return;
+    }
+    /* a lone surrogate as U+FFFD, as the validator reads a text */
+    String::Utf8Value string(isolate, args[0]);
+    const std::string_view s(*string, (size_t) string.length());
+    bool ok = true;
+    for (const PatternCompiler::Part &part : pattern->parts) {
+        if (part.automaton.test(s) != part.matches) {
+            ok = false;
+            break;
+        }
+    }
+    args.GetReturnValue().Set(ok);
+}
+
+/* json.pattern(source): for a source that new RegExp(source, 'u') takes, a function that tests a string by it in time
+ * that grows with the string alone, as the validator does. Undefined for the patterns that are the engine's (see
+ * JsonPattern.h), and for those that take too long to compile */
+static void pattern(const FunctionCallbackInfo<Value> &args) {
+    Isolate *isolate = args.GetIsolate();
+    if (!args[0]->IsString()) return;
+    String::Utf8Value source(isolate, args[0]);
+    int64_t room = PatternCompiler::MAX_WORK;
+    std::vector<PatternCompiler::Part> parts = PatternCompiler(std::string_view(*source, (size_t) source.length())).compile(room);
+    if (parts.empty()) return;
+    TestedPattern *tested = new TestedPattern{std::move(parts), {}};
+    Local<Function> function;
+    if (!Function::New(isolate->GetCurrentContext(), testPattern, External::New(isolate, tested), 1, ConstructorBehavior::kThrow).ToLocal(&function)) {
+        delete tested;
+        return;
+    }
+    tested->function.Reset(isolate, function);
+    tested->function.SetWeak(tested, [](const WeakCallbackInfo<TestedPattern> &info) {
+        TestedPattern *tested = info.GetParameter();
+        tested->function.Reset();
+        delete tested;
+    }, WeakCallbackType::kParameter);
+    args.GetReturnValue().Set(function);
+}
+
 static void cleanup(void *) {
     for (Schema *schema : threadState->schemas) delete schema;
     delete threadState;
@@ -3737,6 +3808,7 @@ static Local<Object> init(Isolate *isolate) {
     setData(isolate, json, "compile", newFunction(isolate, compile, "compile", 1));
     setData(isolate, json, "get", newFunction(isolate, get, "get", 2));
     setData(isolate, json, "parse", newFunction(isolate, parse, "parse", 1));
+    setData(isolate, json, "pattern", newFunction(isolate, pattern, "pattern", 1));
     return json;
 }
 
