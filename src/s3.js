@@ -1704,7 +1704,7 @@ class Upload {
     }
 
     next() {
-        this.full.push({ number: 0, bytes: this.part, tries: this.retry });
+        this.full.push({ number: 0, bytes: this.part, tries: this.retry, resent: false });
         this.part = EMPTY;
         this.filled = 0;
     }
@@ -1802,8 +1802,10 @@ class Upload {
             }
             if (failure === null && response.etag === '') failure = failureOf(response, false);
             if (failure !== null) {
-                if (part.tries === 0) return this.fail(this.error(failure));
-                part.tries--;
+                /* The first connection of a part that is dropped is not counted, as in Bun */
+                if (failure.code === 'ConnectionClosed' && response === null && !part.resent) part.resent = true;
+                else if (part.tries === 0) return this.fail(this.error(failure));
+                else part.tries--;
                 return this.sendPart(part);
             }
             this.etags[part.number - 1] = response.etag;
@@ -2013,7 +2015,8 @@ class NetworkSink {
         const bytes = bytesOf(chunk);
         if (this.#upload.ended && this.#state.error === null) return 0;
         this.#upload.write(bytes);
-        return bytes.length;
+        /* Of a string, its length, as Bun returns */
+        return typeof chunk === 'string' ? chunk.length : bytes.length;
     }
 
     /* Resolves when a part has left and there is room for another one */

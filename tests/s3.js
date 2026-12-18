@@ -207,6 +207,15 @@ setTimeout(() => {
     check('a part that fails for good fails the upload', (await failure(broken.end())).slice(0, 2), ['S3Error', 'AccessDenied']);
     for (let i = 0; i < 100 && uploads.size > 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
     check('and leaves nothing on the server', [uploads.size, objects.has('broken')], [0, false]);
+    /* Twice: once a kept connection may take, once is not counted */
+    rules = [[/partNumber=2/, 2, (req) => req.socket.destroy()]];
+    const dropped = client.file('dropped').writer({ retry: 0 });
+    dropped.write(large);
+    check('a part whose connection drops is sent once more without counting that, as in Bun', [await dropped.end().catch((e) => e.code), objects.has('dropped') && large.equals(objects.get('dropped').body)], [large.length, true]);
+    rules = [];
+    const characters = client.file('characters').writer();
+    check("write() returns the length of a string, as in Bun, and the bytes of the rest", [characters.write('ü'), characters.write(Buffer.from('ü'))], [1, 2]);
+    await characters.end();
     check('a source that fails fails the upload', (await failure(client.write('source', new ReadableStream({ pull() { throw new RangeError('broke'); } })))).slice(0, 3), ['RangeError', null, 'broke'].map((value) => value ?? undefined));
     rules = [[/GET/, 1, (req, res) => req.socket.destroy()]];
     await client.exists('plain.txt');
