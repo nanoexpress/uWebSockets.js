@@ -2,13 +2,19 @@ name: Build ASAN
 on:
   push:
     branches: [ nanoexpress ]
+# A newer push cancels the run of the one before
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build-asan:
     runs-on: ${{ matrix.os }}
+    # Under twice the slowest job of a run that passes (macOS, some 35 minutes): a hang ends here
+    timeout-minutes: 60
     permissions:
       contents: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
     steps:
