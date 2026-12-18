@@ -96,7 +96,6 @@ await listener.unsubscribe('news');
   settles.
 - A bad `REDIS_URL` throws when `uWS.redis` is first used, not when it is read.
 - `tls` takes all options of `node:tls`.
-- The reply to a command may be lost, and the command be rejected, when the server resets the connection in the same instant.
 - Some texts of errors that only a broken server causes, the stacks of errors, and what `console.log(client)` prints.
 
 ## Coming from ioredis or node-redis

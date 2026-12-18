@@ -209,9 +209,10 @@ the buffer such a reply is read into, which exists until the string is made of i
 - Commands wait until the server has confirmed `SELECT`. Bun sends them behind it, so a refused `SELECT` can leave them
   run in database 0.
 - An error reply to a subscriber rejects its own command. In Bun that promise never settles.
-- A reply that arrives in the same instant as a reset of the connection is lost: libuv reports the error, and uSockets
-  closes without reading what is there. Bun reads first. The command is rejected with "Connection closed", as any command
-  in flight. A change would be in uSockets, for all sockets, and is not part of this.
+
+A reply that arrives in the same instant as a reset of the connection is read, as in Bun: libuv reports only the error
+of the reset, and uSockets now reads what the kernel has before it closes (`us_internal_dispatch_ready_poll`, for every
+socket). It lost all 200 replies before, and none now.
 
 On Bun `uWS.redis` is `Bun.redis`. `Bun.redis` throws as soon as it is read with a bad `REDIS_URL`, and `index.mjs` reads
 every export, so the package could not be imported at all. `index.js` gives a stand-in then, which throws Bun's error
