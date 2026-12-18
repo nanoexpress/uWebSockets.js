@@ -40,7 +40,7 @@ class PostgresError extends SQLError {
   }
 }
 
-/* Nothing here throws these two. They are there for code that asks `instanceof` */
+/* The errors of SQLite (sqlite.js) */
 class SQLiteError extends SQLError {
   constructor(message, { code, errno, byteOffset }) {
     super(message);
@@ -51,6 +51,7 @@ class SQLiteError extends SQLError {
   }
 }
 
+/* Nothing here throws it. It is there for code that asks `instanceof` */
 class MySQLError extends SQLError {
   constructor(message, { code, errno, sqlState }) {
     super(message);

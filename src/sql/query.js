@@ -111,10 +111,10 @@ class Request {
   start() {
     if (this.status & (STARTED | FAILED)) return;
     const { flags } = this;
-    if (flags & FLAG.name) return this.fail(notTagged());
+    if (flags & FLAG.name) return this.fail(notTagged(this.client));
     if (this.status & CANCELLED) {
       this.quiet();
-      return this.fail(cancelled());
+      return this.fail(cancelledOn(this.client));
     }
     this.status |= STARTED;
     if (flags & FLAG.file) return this.readFile();
@@ -123,8 +123,11 @@ class Request {
 
   /* Makes the text of `strings`. False where that failed the query */
   build(strings) {
+    const { client } = this;
     try {
-      this.text = buildText(strings, this.values, this.client.options.transform, this);
+      this.text = buildText(strings, this.values, client.options.transform, this, client.isSQLite);
+      /* SQLite takes named parameters, an object, and a text of several statements with parameters */
+      if (client.isSQLite) return true;
       if (!(this.flags & FLAG.ownTransaction) && this.client.options.max !== 1 && startsTransaction(this.text)) {
         throw postgresError('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1');
       }
@@ -207,11 +210,11 @@ class Request {
     if (this.waiting) {
       this.waiting = false;
       this.client.pool.giveUp(this);
-      this.fail(cancelled());
+      this.fail(cancelledOn(this.client));
     } else if (this.connection !== null) {
       this.connection.cancel(this);
     } else if (wasStarted) {
-      this.fail(cancelled());
+      this.fail(cancelledOn(this.client));
     }
   }
 }
@@ -224,11 +227,14 @@ function tellKeepers() {
   for (const request of requests) request.keeper.settled(request);
 }
 
-function notTagged() {
-  return postgresError('NOT_TAGGED_CALL', 'Query not called as a tagged template literal');
+function notTagged(client) {
+  return client.pool.error('NOT_TAGGED_CALL', 'Query not called as a tagged template literal');
 }
 function cancelled(hint) {
   return postgresError('QUERY_CANCELLED', 'Query cancelled', hint);
+}
+function cancelledOn(client) {
+  return client.pool.error('QUERY_CANCELLED', 'Query cancelled');
 }
 
 /* Comments first. Every character has one way to match, so a miss costs one pass */
@@ -338,14 +344,15 @@ class Query extends Promise {
 }
 
 function startTagged(request) {
-  if (request.flags & FLAG.name) throw notTagged();
+  if (request.flags & FLAG.name) throw notTagged(request.client);
   request.start();
 }
 
 /* The server takes no parameters in a COPY, so nothing is lost with the simple protocol */
 function copyStream(query, writable) {
   const request = requestOf(query);
-  if (request.flags & FLAG.name) throw notTagged();
+  if (request.flags & FLAG.name) throw notTagged(request.client);
+  if (request.client.isSQLite) throw new Error('readable() and writable() are not supported by this adapter (PostgreSQL only)');
   if (request.status & STARTED) {
     throw withCode(new Error('Invalid state: readable() and writable() must be called before the query starts'), 'ERR_INVALID_STATE');
   }

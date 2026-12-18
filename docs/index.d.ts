@@ -1636,30 +1636,32 @@ export var DEDICATED_DECOMPRESSOR_512B: CompressOptions;
 /** Sliding dedicated decompress window, requires 32KB of memory per socket (plus about 23KB) */
 export var DEDICATED_DECOMPRESSOR: CompressOptions;
 
-/* ---- PostgreSQL ----
+/* ---- PostgreSQL and SQLite ----
  * SQL and sql are those of Bun (https://bun.sh/docs/api/sql): under Bun its own, under Node.js a client of this package with
- * the same behaviour, for PostgreSQL only. See docs/sql.md. */
+ * the same behaviour, for PostgreSQL and SQLite. See docs/sql.md. */
 
 /**
- * A client for PostgreSQL, with a pool of connections: the API of Bun.SQL. A query is a template, and a value in it is a
- * parameter of the query, never a part of its text.
+ * A client for PostgreSQL, with a pool of connections, or for an SQLite database: the API of Bun.SQL. A query is a
+ * template, and a value in it is a parameter of the query, never a part of its text.
  *
  *     const sql = new SQL('postgres://user:password@localhost:5432/database', { max: 20 });
  *     const users = await sql`SELECT id, name FROM users WHERE age > ${18}`;
  *     await sql`INSERT INTO users ${sql({ name: 'Ada', age: 36 })}`;
  *     await sql.close();
  *
- * Nothing is dialed before the first query. The call without new does the same.
+ * Nothing is dialed before the first query; an SQLite database is opened at once. The call without new does the same.
  */
 export const SQL: {
-    new (options?: SQL.Options): SQL;
-    /** `address`: postgres://user:password@host:port/database?sslmode=verify-full. The options win over it. */
-    new (address: string | GlobalURL, options?: SQL.Options): SQL;
-    (options?: SQL.Options): SQL;
-    (address: string | GlobalURL, options?: SQL.Options): SQL;
+    new (options?: SQL.Options | SQL.SQLiteOptions): SQL;
+    /** `address`: postgres://user:password@host:port/database?sslmode=verify-full, or an SQLite database: sqlite://app.db,
+     * file:app.db, :memory:, with ?mode=ro, rw or rwc. The options win over it. */
+    new (address: string | GlobalURL, options?: SQL.Options | SQL.SQLiteOptions): SQL;
+    (options?: SQL.Options | SQL.SQLiteOptions): SQL;
+    (address: string | GlobalURL, options?: SQL.Options | SQL.SQLiteOptions): SQL;
     /** What every error of a database is an instance of. */
     SQLError: new (message: string) => SQL.SQLError;
     PostgresError: new (message: string, options: { code: string; [field: string]: string | undefined }) => SQL.PostgresError;
+    SQLiteError: new (message: string, options: { code: string; errno: number; byteOffset?: number | undefined }) => SQL.SQLiteError;
     /** For `transform`: rename between snake_case in the database and the named case in JavaScript. */
     camel: SQL.Transform;
     pascal: SQL.Transform;
@@ -1678,7 +1680,8 @@ export interface SQL extends SQL.Queries {
     flush(): void;
     /**
      * Runs the callback in a transaction, on a connection for itself: COMMIT when it resolves, ROLLBACK when it throws or
-     * rejects. Resolves with what the callback gave; an array of queries is awaited.
+     * rejects. Resolves with what the callback gave; an array of queries is awaited. SQLite has one connection: one
+     * transaction runs at a time, and a query of the client that runs meanwhile is a part of it.
      *
      *     const [user] = await sql.begin(async (tx) => {
      *         const [user] = await tx`INSERT INTO users ${tx({ name })} RETURNING *`;
@@ -1687,14 +1690,14 @@ export interface SQL extends SQL.Queries {
      *     });
      */
     begin<T>(callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
-    /** `options` follow BEGIN: 'read only', 'isolation level serializable'. */
+    /** `options` follow BEGIN: 'read only', 'isolation level serializable'; of SQLite 'deferred', 'immediate' or 'exclusive'. */
     begin<T>(options: string, callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
     transaction: SQL['begin'];
-    /** A transaction that ends with PREPARE TRANSACTION, for commitDistributed() or rollbackDistributed() later. */
+    /** A transaction that ends with PREPARE TRANSACTION, for commitDistributed() or rollbackDistributed() later. Not of SQLite. */
     beginDistributed<T>(name: string, callback: (tx: SQL.Transaction) => T | PromiseLike<T>): Promise<SQL.Settled<T>>;
     distributed: SQL['beginDistributed'];
     /** Refuses new queries and resolves when those that run or wait are done. With a `timeout`, in seconds, what is left
-     * then fails; 0 waits for nothing. */
+     * then fails; 0 waits for nothing. SQLite closes at once. */
     close(options?: { timeout?: number }): Promise<void>;
     end: SQL['close'];
 }
@@ -1744,6 +1747,30 @@ export namespace SQL {
         /** A connection was closed, or could not be opened: `error` is why. */
         onclose?: ((error: Error | null) => void) | undefined;
     }
+    /** An SQLite database. Under Node.js it needs the package @nanoexpress/sqlite. */
+    interface SQLiteOptions {
+        adapter?: 'sqlite' | undefined;
+        /** The file, or ':memory:', the default. Without `adapter` a filename alone is SQLite too. */
+        filename?: string | undefined;
+        /** An address of SQLite, in place of the first argument. */
+        url?: string | GlobalURL | undefined;
+        readonly?: boolean | undefined;
+        /** false: refuse a file that does not exist. true by default. */
+        create?: boolean | undefined;
+        /** false is readonly: true. */
+        readwrite?: boolean | undefined;
+        /** Integers, and lastInsertRowid, as bigint. `bigint` is the same. */
+        safeIntegers?: boolean | undefined;
+        bigint?: boolean | undefined;
+        /** Named parameters of sql.unsafe() without their $, : or @. */
+        strict?: boolean | undefined;
+        /** Renames columns, as SQL.camel does, and says what undefined stands for. */
+        transform?: Transform | undefined;
+        /** Called once the database is open, or could not be opened: `error` is why, and every query fails with it. */
+        onconnect?: ((error: Error | null) => void) | undefined;
+        /** Called by close(). */
+        onclose?: ((error: Error | null) => void) | undefined;
+    }
     /** Besides these, the options of tls.connect() of Node.js. */
     interface TLSOptions {
         ca?: unknown;
@@ -1776,6 +1803,9 @@ export namespace SQL {
         /** "SELECT", "INSERT", ... */
         command: string | null;
         affectedRows: number | null;
+        /** SQLite: the rowid of the last row inserted, a bigint with safeIntegers. null for PostgreSQL and for a query that
+         * only reads. */
+        lastInsertRowid: number | bigint | null;
         readonly columns: Column[] | null;
         readonly statement: { string: string; types: number[]; columns: Column[] } | null;
     }
@@ -1800,11 +1830,11 @@ export namespace SQL {
         run(): Promise<this>;
         /** Rows as arrays of values in place of objects. */
         values(): Query<Result<any[][]>>;
-        /** Rows as arrays of the bytes that the server sent. */
+        /** Rows as arrays of the bytes that the server sent. Of SQLite: those of each value as SQLite has it. */
         raw(): Query<Result<(BodyBuffer | null)[][]>>;
         /** The simple protocol: several statements, and no parameters. The result of several is an array of results. */
         simple(): this;
-        /** The data of COPY ... TO STDOUT. */
+        /** The data of COPY ... TO STDOUT. This and writable() are of PostgreSQL only. */
         readable(): GlobalReadableStream;
         /** Takes the data of COPY ... FROM STDIN: strings or bytes. The rows are in when its close() resolves. */
         writable(): GlobalWritableStream;
@@ -1836,18 +1866,19 @@ export namespace SQL {
          */
         <T extends object>(rows: T, ...columns: (string | number)[]): Helper;
         /** A query whose text is the string as it is: never put input in it. With values, $1 is the first; without, it can be
-         * several statements. */
-        unsafe<Rows = any[]>(text: string, values?: unknown[]): Query<Result<Rows>>;
+         * several statements. SQLite takes ? and $1, values for the first statement only, and an object of named ones:
+         * sql.unsafe('SELECT $id', { $id: 1 }). Its result is that of the first statement. */
+        unsafe<Rows = any[]>(text: string, values?: unknown[] | Record<string, unknown>): Query<Result<Rows>>;
         /** The same of the text of a file. */
-        file<Rows = any[]>(path: string, values?: unknown[]): Query<Result<Rows>>;
-        /** An array as one parameter, cast to type[]: sql`... = ANY(${sql.array(ids, 'int')})`. */
+        file<Rows = any[]>(path: string, values?: unknown[] | Record<string, unknown>): Query<Result<Rows>>;
+        /** An array as one parameter, cast to type[]: sql`... = ANY(${sql.array(ids, 'int')})`. SQLite throws. */
         array(values: readonly unknown[] | ArrayBufferView, type?: string | number): ArrayParameter;
-        /** A value as one parameter, its JSON text. */
+        /** A value as one parameter, its JSON text. SQLite gives that text. */
         json(value: unknown): { readonly value: unknown };
-        /** A connection that nobody else gets, until release(). Aborting the signal ends the wait for it. */
+        /** A connection that nobody else gets, until release(). Aborting the signal ends the wait for it. SQLite rejects. */
         reserve(options?: { signal?: GlobalAbortSignal | undefined }): Promise<Reserved>;
         /** LISTEN, on a connection of its own, which is opened again when it is lost. `onlisten` is called each time the server
-         * listens: what was notified before is missed. */
+         * listens: what was notified before is missed. listen() and notify() of SQLite reject. */
         listen(channel: string, onnotify: (payload: string) => void, onlisten?: () => void): Promise<Subscription>;
         /** Sent whether it is awaited or not. */
         notify(channel: string, payload?: string): Query;
@@ -1911,9 +1942,19 @@ export namespace SQL {
         line?: string;
         routine?: string;
     }
+    /** An error of SQLite, or of the client: then `code` is ERR_SQLITE_ and a name, as ERR_SQLITE_CONNECTION_CLOSED, and
+     * `errno` is 0. */
+    interface SQLiteError extends SQLError {
+        /** SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR, ... */
+        code: string;
+        /** The extended result code of SQLite: 2067 for SQLITE_CONSTRAINT_UNIQUE. */
+        errno: number;
+        /** Where in the text of the query, in bytes, the error is; -1 where SQLite does not say. */
+        byteOffset?: number;
+    }
 }
-/** The client of the environment: DATABASE_URL (or POSTGRES_URL, PGURL, ...), else PGHOST, PGPORT, PGUSER, PGPASSWORD and
- * PGDATABASE. Made when it is first used. */
+/** The client of the environment: DATABASE_URL (or POSTGRES_URL, PGURL, ..., SQLITE_URL), else PGHOST, PGPORT, PGUSER,
+ * PGPASSWORD and PGDATABASE. Made when it is first used. */
 export const sql: SQL;
 
 /**

@@ -1,8 +1,9 @@
-# PostgreSQL: `SQL` and `sql`
+# PostgreSQL and SQLite: `SQL` and `sql`
 
-The API of [Bun's SQL client](https://bun.sh/docs/api/sql) for PostgreSQL. Under Bun the two exports are Bun's own; under
-Node.js (22, 24 and 26) they are a client of this package with the same behaviour, written in JavaScript on `node:net` and
-`node:tls`. It has no dependencies, does not need the addon, and is loaded when the first client is made.
+The API of [Bun's SQL client](https://bun.sh/docs/api/sql) for PostgreSQL and SQLite. Under Bun the two exports are Bun's
+own; under Node.js (22, 24 and 26) they are a client of this package with the same behaviour, written in JavaScript on
+`node:net` and `node:tls`. It has no dependencies, does not need the addon, and is loaded when the first client is made.
+SQLite needs the package `@nanoexpress/sqlite` ([below](#sqlite)).
 
 ```js
 const { SQL } = require('@nanoexpress/uWebSockets.js');
@@ -17,7 +18,7 @@ await sql.close();
 `sql`, the other export, is the client of the environment: `DATABASE_URL` (or `POSTGRES_URL`, `PGURL`, …), else `PGHOST`,
 `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`. It is made when it is first used.
 
-Every method and option is described in the typings ([index.d.ts](index.d.ts), "PostgreSQL").
+Every method and option is described in the typings ([index.d.ts](index.d.ts), "PostgreSQL and SQLite").
 
 ## Queries
 
@@ -107,6 +108,36 @@ await sql.begin(async (tx) => {                                                 
 - **Closing**: `await sql.close()` waits for what runs; `sql.close({ timeout: 5 })` for 5 seconds. Open connections keep the
   process alive only while something waits on them.
 
+## SQLite
+
+```js
+const sql = new SQL('sqlite://app.db');                    // or 'file:app.db', ':memory:', { filename: 'app.db' }
+
+await sql`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)`;
+const { lastInsertRowid } = await sql`INSERT INTO users ${sql({ name: 'Ada' })}`;
+const [user] = await sql`SELECT * FROM users WHERE id = ${lastInsertRowid}`;
+```
+
+Under Node.js SQLite is the package `@nanoexpress/sqlite` (`npm install @nanoexpress/sqlite`), the API of `bun:sqlite`,
+which `uWS.sqlite` is too. Without it `new SQL('sqlite://…')` throws and says so. The same templates, helpers,
+transactions and savepoints; what is different:
+
+- **Opening**: `sqlite://app.db`, `sqlite:app.db`, `file:app.db`, `file:///abs/app.db`, `:memory:` (also `sqlite://:memory:`
+  and an empty name), or `{ filename }`. `?mode=ro`, `rw` or `rwc`, or `readonly: true` and `create: false`. The file is
+  opened by `new SQL()`; where that fails, every query and `connect()` fail with the error, which `onconnect` gets too.
+- **Values**: numbers, strings, `null` (and `undefined`), booleans as 1 and 0, bigints, and bytes (`Uint8Array`, `Buffer`)
+  come back as `Uint8Array`. A `Date` or an object is refused with a `TypeError`: `sql.json(value)` and
+  `date.toISOString()` give their text. Integers beyond 2^53 are bigints with `safeIntegers: true` (or `bigint: true`).
+- **Results** have `lastInsertRowid` beside `count`, `command` and `affectedRows`; `columns` and `statement` are `null`.
+- **`sql.unsafe(text, values)`** takes `?`, `$1` or an object of named parameters: `sql.unsafe('… $id', { $id: 1 })`. A text
+  of several statements runs them all, with the values for the first only, and the result is that of the first.
+- **One connection**: queries run at once, one after the other. One transaction runs at a time; the next `begin()` waits for
+  it, and a query of `sql` that runs meanwhile is a part of it. `sql.begin('immediate', fn)` (or `deferred`, `exclusive`).
+- **Errors** are `SQL.SQLiteError`: `code` is SQLite's (`SQLITE_CONSTRAINT_UNIQUE`), `errno` its number and `byteOffset`
+  where in the text, or `ERR_SQLITE_` and a name for one of the client (`ERR_SQLITE_CONNECTION_CLOSED`).
+- **Not there**: `reserve()`, `listen()`, `notify()`, `sql.array()`, distributed transactions, `readable()` and `writable()`:
+  each rejects or throws, as in Bun. `close()` closes at once.
+
 ## Errors
 
 Errors of the server are `SQL.PostgresError`: the SQLSTATE is `errno`, next to `detail`, `constraint`, `table`, `column`,
@@ -162,7 +193,8 @@ options with underscores (`idle_timeout`, `connect_timeout`, `max_lifetime`) are
 The client was compared with Bun 1.4.5 on PostgreSQL 16 and 18 in some 130,000 cases
 ([how](../tests/postgres/README.md), [results](../benchmark/optimizations/postgres.md)). What is left:
 
-- **PostgreSQL only.** An address of SQLite, MySQL or MariaDB throws under Node.js.
+- **No MySQL or MariaDB.** An address of one throws under Node.js.
+- SQLite was compared in 570 cases (`tests/postgres/sqlite.js`): the 10 that differ are of the kinds above.
 - A `bytea` or `raw()` value can share its `ArrayBuffer` with others, as every small `Buffer` of Node.js does: use
   `byteOffset` and `length`, or copy it.
 - What the engine words: errors of TLS, of files, of an abort and of `JSON.stringify()`. `code` of an

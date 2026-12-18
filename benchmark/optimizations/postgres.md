@@ -21,6 +21,7 @@ JavaScript out of one latin1 string per read of the socket was as fast as a nati
 | `encode.js`, `decode.js` | Values to bytes, rows to values |
 | `auth.js`, `transport.js` | md5 and SCRAM-SHA-256 with channel binding; socket and TLS |
 | `listen.js`, `copy.js`, `parameters.js`, `errors.js` | `LISTEN`, `COPY`, `sql.array()` and `sql.json()`, the error classes |
+| `sqlite.js` | SQLite: what `pool.js` and `connection.js` are to PostgreSQL ([below](#sqlite)) |
 
 - **Queries wait in one list per connection, and prepared ones are pipelined.** For the queries and
   transactions of the tables below the bytes sent are Bun's, byte for byte.
@@ -117,6 +118,30 @@ It is the lowest of the three clients for Node.js, or level with the lowest, but
 - **Worker threads** that are ended, throw or exit with a query, a `COPY`, a result, a transaction or a `LISTEN` under way, 320
   of them: no crash, and the main thread goes on. The server ends `pg_sleep()` in its own time, as with any client.
 
+## SQLite
+
+`sqlite://`, `file:` and `:memory:` addresses and `{ adapter: 'sqlite', filename }` are Bun's SQLite adapter, on the package
+`@nanoexpress/sqlite` (`sqlite/`, the API of `bun:sqlite`), loaded with the first such client. Without the package
+`new SQL()` throws and names it, as `uWS.sqlite` does.
+
+- **`sqlite.js` is a pool of one connection** with the interface of `pool.js`: `wait()`, `release()`, `giveUp()`, `close()`,
+  `error()`. A query runs when it starts, inside `then()`, as in Bun. A transaction has the connection to itself against
+  other transactions only: the next `begin()` waits, a plain query of the client runs at once, in the open transaction.
+- **`scope.js` and `client.js` are shared.** What is new there is what Bun's generic part does for an adapter that knows
+  whether a transaction is open: a scope whose transaction a statement of the program ended refuses queries, a `ROLLBACK`
+  of one that is over is not sent, and a `COMMIT` that left it open is followed by a `ROLLBACK`. The errors that the client
+  makes itself come from the pool: `ERR_SQLITE_` and `errno` 0 here.
+- **`text.js`** writes `?` in place of `$1`, `()` for an empty `IN` list, and lets a nested `sql.unsafe()` with values follow
+  other parameters; named parameters there are refused, as in Bun.
+- **Several statements**: Bun runs the first with the values and gets its rows, then each statement behind it with a native
+  method that the package does not have. `sqlite.js` finds where the first ends with the state machine of
+  `sqlite3_complete()` (quotes, brackets, comments, and the semicolons of `CREATE TRIGGER … BEGIN … END`), then prepares and
+  runs one statement after the other, which refuses parameters and counts the changes as Bun does; a `byteOffset` is of the
+  whole text. Only the public API of the package is used.
+- Options: `?mode=ro|rw|rwc`, `readonly`, `create`, `readwrite`, `safeIntegers` (or `bigint`), `strict`, `transform`, and
+  `onconnect`/`onclose`, called as Bun calls them. `sql.options` is the object of the arguments with `adapter` and
+  `filename`, as in Bun.
+
 ## Compared with Bun
 
 Each script prints one line per case on Bun and on Node.js, against a fresh server each, and the lines are compared: values
@@ -136,6 +161,7 @@ on PostgreSQL 16.16, Node 22 and 24 on 18.7. `login.js`: Node 26 on both, 22 and
 | `hostile.js` | 56,754 | 2,981 | Control characters in `inspect()`. The table to protect is whole under all 18 settings |
 | `random.js`, three seeds | 51,464 | 0 | |
 | `misuse.js` | 73 | 33 | `code` is enumerable |
+| `sqlite.js`, no server, Node 22, 24 and 26 | 570 | 10 | 6: `code` of an `ERR_INVALID_ARG_*` is enumerable. 2: text of an error of the engine (`trim` of a `filename` that is a number; `JSON.stringify()` of a BigInt). 1: quotes of `inspect()` in the message of a template with an enumerable `raw`. 1: `Bun.SQL cannot be subclassed` says `SQL` |
 
 With `--disallow-code-generation-from-strings` an earlier state of the code gave the same; `tests/sql.js` passes with it.
 
@@ -145,8 +171,7 @@ about session parameters went unnoticed.
 
 ## Not there
 
-- **`sqlite://`** throws. It would take: the branch at the end of `resolveTarget()` in `options.js`; a pool with the one
-  database in place of `pool.js`; `?` for `$1` in `text.js`; results from the rows of the SQLite package. `scope.js` sends
-  plain statements and would stay. Not tried.
 - MySQL and MariaDB, GSSAPI and SSPI, several hosts in an address, streaming replication.
+- Of SQLite: speed was not measured against Bun. A text of several statements is split in JavaScript (see above); where that
+  split and SQLite's parser could disagree, on text that SQLite refuses anyway, the error can differ.
 - Measured over a network, with TLS, or on another processor: none of the tables above.
