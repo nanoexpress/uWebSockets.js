@@ -2,6 +2,8 @@ name: Build ASAN
 on:
   push:
     branches: [ nanoexpress ]
+  # a run started by hand, from the Actions tab or `gh workflow run`
+  workflow_dispatch:
 # A newer push cancels the run of the one before
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
