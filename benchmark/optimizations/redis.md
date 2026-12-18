@@ -204,11 +204,13 @@ the buffer such a reply is read into, which exists until the string is made of i
 - A bad `REDIS_URL` throws when `uWS.redis` is first used, not when it is read.
 - `tls` takes all the options of `node:tls`.
 - A string longer than V8 allows (some 512 MB) rejects with a `RangeError`. By the source, not tried.
-- A server that answers `HELLO 3` with `proto` 2 as a simple string is refused. Bun takes it. Real servers send the key
-  as a bulk string, which both take.
-- Commands wait until the server has confirmed `SELECT`. Bun sends them behind it, so a refused `SELECT` can leave them
-  run in database 0.
-- An error reply to a subscriber rejects its own command. In Bun that promise never settles.
+- A `HELLO` reply whose key `proto` is a simple string and whose value is an integer other than 3 is taken. Bun closes
+  the connection then, though it takes the same key as a bulk string, which is what real servers send. Measured on a
+  mock server, Bun 1.4.5 against Node.js 26: of 13 forms of the reply both take 8 and refuse 2, and this client takes
+  the 3 others too.
+- Commands wait until the server has confirmed `SELECT`, so a refused `SELECT` cannot leave them run in database 0. Bun
+  sends them behind it. Kept so by the owner.
+- An error reply to a subscriber rejects its own command. In Bun that promise never settles. Kept so by the owner.
 
 A reply that arrives in the same instant as a reset of the connection is read, as in Bun: libuv reports only the error
 of the reset, and uSockets now reads what the kernel has before it closes (`us_internal_dispatch_ready_poll`, for every
