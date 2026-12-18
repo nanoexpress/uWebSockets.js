@@ -99,8 +99,10 @@ lived long and makes every later one in the old part of its heap, where only a f
 to 8 KiB share one, as what `Buffer.from()` returns does. The addon copies them one after the other into a buffer of 64 KiB,
 the size that Node.js 24 and 26 have for their own, and JavaScript makes the arrays, which takes it 70 ns and from outside
 100 to 180. No two blobs have a byte in common, each begins where an array of any type can, and what keeps a buffer alive is
-its blobs and nothing else. Longer ones have a buffer of their own. On Node.js 22 the bytes of a new buffer are 0, on 24
-and 26 they are whatever the memory had: see [Tried and dropped](#tried-and-dropped).
+its blobs and nothing else. Longer ones have a buffer of their own. Where no blob has been written a shared buffer has zeros, not bytes of freed
+memory: on Node.js 24 and 26 the addon clears it, which takes rows of blobs 705 ns in place of 631 on 26 (Bun: 852).
+A buffer of its own for each blob, as in Bun, was measured and left out by the owner: 4,448 ns, 5.2 times Bun's time,
+as V8 takes 1 to 2 µs to make and free each buffer of more than 64 bytes, from C++ as from JavaScript.
 
 Nobody can take such a buffer away from the other blobs. On Node.js 24 and 26 V8 refuses to detach it, as it does with the
 one of `Buffer.from()`. The V8 of Node.js 22 would end the process when somebody tries, so there the buffer is marked as
@@ -405,7 +407,6 @@ Bun is the specification. Where its documentation is silent, what `bun:sqlite` d
 | To read rows ahead in `iterate()` | What is written, or run on the same connection, between two rows would be seen otherwise than in Bun |
 | A cache of `query()` in the order of its use, by `delete()` and `set()` of a `Map` | A `Map` is copied after every few deletions: 1.22 times the time of Bun in place of 0.88. The last use is noted instead |
 | Buffers of 16 or 32 KiB for the blobs, in place of 64 | 1,058, 1,077, 1,038 and 987, 989, 934 ns per row on Node.js 22, 24 and 26, in place of 943, 916, 914 |
-| To clear these buffers first on Node.js 24 and 26 as well | 1,016 and 1,040 ns, in place of 916 and 914, about what Bun takes. Without it `blob.buffer` can show bytes of freed memory where no blob has been written yet, as that of `Buffer.from()` does. To clear them after all is to leave out `kUninitialized` in `createBuffer()` |
 | `SetDetachKey()` for these buffers on Node.js 22 as well | `buffer.transfer()` ends the process there |
 | Garbage beside each buffer, so that V8 collects its young objects in time and not its whole heap | 8 KB of it took 1.20 times the time of Bun in place of 1.08 on Node.js 24 and 1.00 in place of 0.93 on 26 (13 passes), and nothing off with a million live objects on 24. For Node.js 22 there is a better way: [What misses the bar](#what-misses-the-bar) |
 
@@ -429,10 +430,7 @@ publishes nothing, and has not run yet.
 
 The code is whole: it builds, and its tests pass on Node.js 22, 24 and 26, as do the suites of the main package. Open are:
 
-- **To decide**: the name of the package and where it lives. `@nanoexpress/sqlite` and `sqlite/` are provisional. The name is
-  in `package.json`, in the two pages here, in `src/index.js` and `docs/index.d.ts` of the main package, in `tests/sqlite.js`
-  and in the type tests of both.
-- **To decide**: whether the buffers that blobs share are cleared on Node.js 24 and 26 too, see [Tried and
-  dropped](#tried-and-dropped). On Node.js 22 they are.
+- **Decided by the owner**: the package is `@nanoexpress/sqlite`, in `sqlite/` of this repository. Blobs of up to 8 KiB
+  keep sharing a buffer, which is cleared on every version.
 - **To publish it**: nothing has run on arm64, musl, macOS or Windows, and no workflow builds for musl or publishes.
 - **Above the bar**: [What misses the bar](#what-misses-the-bar). Of that only `db.run()` on Node.js 22 is not explained.
