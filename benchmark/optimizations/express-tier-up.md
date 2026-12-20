@@ -98,8 +98,9 @@ is kept, and the next key with the same characters is replaced by it. The cache 
 is done by the handler, nothing changes, and the function is optimized like any other. The comparison costs one string
 compare per pair. If a later V8 compares in another way, the line does nothing and nothing breaks.
 
-Only a key of up to 128 characters is kept: a module should not hold on to a megabyte of a request body because it was
-a single key.
+Only a key of up to 1,024 characters is kept (some 2 kB): a module should not hold on to a megabyte of a request body
+because it was a single key. (It was 128 at first; a key of 140 characters was then put off in 99,996 of 100,000 calls,
+on Node 22, 24 and 26.)
 
 ### What was not taken: an object with a prototype that has none
 

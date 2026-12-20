@@ -421,7 +421,7 @@ if (!process.versions.bun) {
     const { spawnSync } = require('child_process');
     const file = require.resolve('../../../src/express/lib/qs');
     const CALLS = 20000;
-    for (const str of ['filter[id]=42', 'ids[]=7', 'ids[]=7&ids[]=8', 'a[b][c]=d', 'a.b=c', 'q=express']) {
+    for (const str of ['filter[id]=42', 'ids[]=7', 'ids[]=7&ids[]=8', 'a[b][c]=d', 'a.b=c', 'q=express', `${'k'.repeat(140)}[id]=42`, `${'k'.repeat(1000)}[id]=42`]) {
         const script = `const { parse } = require(${JSON.stringify(file)}); let n = 0;
             for (let i = 0; i < ${CALLS}; i++) n += Object.keys(parse(${JSON.stringify(str)}, { allowPrototypes: true, allowDots: ${str.includes('.')} })).length;`;
         const { stdout } = spawnSync(process.execPath, ['--trace-opt-verbose', '-e', script], { encoding: 'utf8', maxBuffer: 1 << 28 });

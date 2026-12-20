@@ -537,6 +537,8 @@ const DOT_ESCAPE = /%2E/gi;
  * key (filter[id]=42) would keep parseValues() out of optimized code for good; given this string, the
  * cache holds. With a second key V8 stops comparing, and there is nothing to do */
 let lastKey = '';
+/* (the longest kept: some 2 kB, not what a large body may bring) */
+const MAX_LAST_KEY = 1024;
 
 /* the pairs, decoded, duplicates combined (or the first or last kept), into a prototype-less object */
 function parseValues(str, options) {
@@ -803,7 +805,7 @@ function parseString(str, options) {
     const tempObj = parseValues(str, options);
     let obj = options.plainObjects ? { __proto__: null } : {};
     const keys = Object.keys(tempObj);
-    if (keys.length === 1 && keys[0].length <= 128) lastKey = keys[0];
+    if (keys.length === 1 && keys[0].length <= MAX_LAST_KEY) lastKey = keys[0];
     for (let i = 0; i < keys.length; ++i) {
         const key = keys[i];
         if (isFlatKey(key, options)) obj[key] = has.call(obj, key) ? merge(obj[key], tempObj[key], options) : tempObj[key];
