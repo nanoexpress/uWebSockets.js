@@ -61,6 +61,8 @@ const letGo = () => {
     isHolding = false;
     for (const resolve of holds.splice(0)) resolve();
 };
+/* The bytes that a second reader of a request got */
+let watched = 0;
 /* The most files that came in one turn of the event loop */
 let inTurn = 0;
 let mostInTurn = 0;
@@ -204,18 +206,25 @@ function express(app) {
         held: multipart({ storage: readsWith(held) }),
         'at-the-end': multipart({ storage: atTheEnd }),
     };
-    uploads.later = uploads.cut = uploads['early-handler'] = uploads.disk;
-    uploads['cut-memory'] = uploads.memory;
+    uploads.later = uploads.cut = uploads['early-handler'] = uploads.awaiting = uploads.timed = uploads.disk;
+    uploads['cut-memory'] = uploads.watched = uploads.memory;
     app.get('/ping', (req, res) => res.end('pong'));
     app.post('/:how/:id', (req, res, next) => {
         requests.push(new WeakRef(req));
         if (req.params.how === 'early-handler') res.json({ error: 'early' });
-        if (req.params.how === 'later') setTimeout(next, 20);
+        const { how } = req.params;
+        /* behind something that goes on in a promise, as a rate limiter does; then with a second reader of the request, or a
+         * timeout for it, while the form is still on its way */
+        if (how === 'awaiting' || how === 'watched' || how === 'timed') Promise.resolve().then(next);
+        else if (how === 'later') setTimeout(next, 20);
         else next();
+        if (how === 'watched') setTimeout(() => req.on('data', (piece) => (watched += piece.length)), 2);
+        if (how === 'timed') setTimeout(() => req.setTimeout(60000), 2);
     }, (req, res, next) => uploads[req.params.how].any()(req, res, next), (req, res) => {
         ended(req.params.id, null);
         if (res.headersSent) return;
-        res.json({ error: null, fields: req.body, files: req.files.map((file) => [file.fieldname, file.originalname, file.mimetype, file.size, file.hash ?? sha(file.buffer ?? (req.params.how === 'fifo' ? '' : fs.readFileSync(file.path)))]) });
+        /* (way: whether the request was made a stream, where the layer tells) */
+        res.json({ error: null, way: String(req._streaming), fields: req.body, files: req.files.map((file) => [file.fieldname, file.originalname, file.mimetype, file.size, file.hash ?? sha(file.buffer ?? (req.params.how === 'fifo' ? '' : fs.readFileSync(file.path)))]) });
     }, (error, req, res, next) => {
         ended(req.params.id, error);
         if (!res.headersSent) res.json({ error: error.code ?? error.message, field: error.field, left: stored().length, fields: req.body, files: [] });
@@ -371,6 +380,54 @@ async function cutOff(api, port) {
     check(`${api}: they leave no file`, stored().length, 0);
     check(`${api}: they leave no descriptor`, Math.max(0, openFiles() - before), 0);
     removeStored();
+}
+
+/* Forms of up to 64 kB whose body comes after the middleware was called (behind a promise, or after the head) are waited for
+ * and read whole, without a stream of the request, unless somebody else reads it or the form is longer */
+async function awaited(port) {
+    const socket = await connect(port);
+    const ways = [];
+    const wrong = [];
+    for (const [how, size] of [['awaiting', 300], ['awaiting', 30000], ['disk', 300], ['disk', 30000], ['awaiting', 100000], ['watched', 30000], ['timed', 30000]]) {
+        const { body, expected } = formOf([size]);
+        const answer = answerOf(socket);
+        socket.write(headOf(`/${how}/0`, body.length));
+        await sleep(5);
+        socket.write(body.subarray(0, 200));
+        await sleep(5);
+        socket.write(body.subarray(200));
+        const { error, way, fields, files } = await answer;
+        ways.push(way);
+        if (error !== null || fields.title !== 'café' || fields.last !== 'x' || JSON.stringify(files) !== JSON.stringify(expected)) wrong.push({ how, size, error, fields, files });
+        removeStored();
+    }
+    socket.destroy();
+    check('multipart: forms that come in pieces after the middleware was called are read', JSON.stringify(wrong), '[]');
+    /* (the layer on node:http has the stream of node:http) */
+    if (!isWithoutAddon) check('multipart: those of up to 64 kB without a stream, unless somebody else reads the request', ways.join(), 'unmade,unmade,unmade,unmade,true,true,unmade');
+    check('multipart: the second reader of a request got its form', watched > 30000, true);
+
+    const first = ids + 1;
+    ids += 40;
+    const before = openFiles();
+    const uploads = [];
+    for (let i = 0; i < 40; i++) {
+        uploads.push((async () => {
+            const { body } = formOf([below(2000), below(20000)]);
+            const cut = await connect(port);
+            cut.write(headOf(`/${i % 2 === 0 ? 'awaiting' : 'watched'}/${first + i}`, body.length));
+            await sleep(below(3));
+            cut.write(body.subarray(0, below(body.length)));
+            await sleep(below(5));
+            cut.destroy();
+        })());
+    }
+    await Promise.all(uploads);
+    const ending = () => uploads.map((_, i) => String(ends.get(String(first + i))));
+    await until(() => ending().every((end) => end !== 'undefined') && stored().length === 0 && openFiles() <= before);
+    await sleep(20);
+    check('multipart: 40 of them that are cut off end once each, as a client that left', [...new Set(ending())].join(), 'Request aborted');
+    check('multipart: they leave no file and no descriptor', `${stored().length}, ${Math.max(0, openFiles() - before)}`, '0, 0');
 }
 
 async function late(port) {
@@ -686,7 +743,8 @@ async function cutOffInMemory(port) {
         express(app);
         const server = app.listen(0, () => resolve(server.address().port));
     });
-    await whole('multipart', expressPort, ['disk', 'memory', 'later', 'late-disk', 'late-memory', 'late-engine']);
+    await whole('multipart', expressPort, ['disk', 'memory', 'later', 'late-disk', 'late-memory', 'late-engine', 'awaiting', 'watched', 'timed']);
+    await awaited(expressPort);
     await failing('multipart', expressPort, { limit: 'LIMIT_FILE_SIZE', 'null-byte': 'ERR_INVALID_ARG_VALUE' });
     await refusing(expressPort);
     await asked(expressPort);

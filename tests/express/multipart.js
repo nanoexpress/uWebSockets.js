@@ -7,9 +7,10 @@
  *   node tests/express/multipart.js [forms] [seed] [reader ...]
  *
  * Readers: "js" reads the form in JavaScript from a stream, "js-whole" a body that came whole; "native" and "native-whole"
- * are the same two in the addon (from dist/, see `make`), and "socket" is a request to a server of the uWS layer (for
- * multer, too), where the addon has what comes after the first pieces from the socket. Without any, all that this runtime
- * has. A form that differs is printed with the seed that makes it: pass that one and a count of 1.
+ * are the same two in the addon (from dist/, see `make`), and "socket" and "socket-chunked" are a request to a server of the
+ * uWS layer (for multer, too): chunked, the addon has what comes after the first pieces from the socket; with its length in
+ * the head, a form of up to 64 kB is waited for and read whole, so multer gets that one in one piece. Without any, all that
+ * this runtime has. A form that differs is printed with the seed that makes it: pass that one and a count of 1.
  * With CUTS=all in the environment a form of up to 450 bytes comes in two pieces, cut at each of its positions in turn, and
  * the longer ones are left out.
  *
@@ -247,7 +248,7 @@ let server = null;
 let client = null;
 let onRequest = null;
 
-async function sendRequest(contentType, pieces, isBurst, usesDisk, callback) {
+async function sendRequest(contentType, pieces, isBurst, usesDisk, isChunked, callback) {
     if (server === null) {
         const app = require('../../dist/index.js')();
         app.post('/upload', (req, res) => onRequest(req, res));
@@ -270,17 +271,23 @@ async function sendRequest(contentType, pieces, isBurst, usesDisk, callback) {
             resolve([req, res]);
         };
         if (isBurst) client.write(Buffer.concat([Buffer.from(`${head}Transfer-Encoding: chunked\r\n\r\n`, 'latin1'), ...chunks, Buffer.from('0\r\n\r\n')]));
+        else if (isChunked) client.write(`${head}Transfer-Encoding: chunked\r\n\r\n${pieces.length === 0 ? '0\r\n\r\n' : ''}`, 'latin1');
         else client.write(`${head}Content-Length: ${length}\r\n\r\n`, 'latin1');
     });
+    /* (each piece a chunk, the end with the last; one without bytes would be the end) */
+    const sends = !isChunked ? pieces : pieces.map((piece, i) => Buffer.concat([
+        ...(piece.length === 0 ? [] : [Buffer.from(`${piece.length.toString(16)}\r\n`), piece, Buffer.from('\r\n')]),
+        ...(i === pieces.length - 1 ? [Buffer.from('0\r\n\r\n')] : []),
+    ]));
     const connection = client;
     const { socket } = req;
     let sent = socket.bytesRead;
     const sendNext = (next) => {
-        if (next === pieces.length) return;
+        if (next === sends.length) return;
         settled(usesDisk, () => {
             if (connection.destroyed) return;
-            connection.write(pieces[next]);
-            sent += pieces[next].length;
+            connection.write(sends[next]);
+            sent += sends[next].length;
             const arrived = () => {
                 if (socket.bytesRead >= sent) sendNext(next + 1);
                 else if (!socket.destroyed) setImmediate(arrived);
@@ -328,11 +335,11 @@ function settled(usesDisk, callback) {
 const storage = new AsyncLocalStorage();
 
 /* Runs the application on the form with one implementation and returns what it saw, or null when it was never answered */
-async function run(implementation, app, contentType, pieces, isBurst, { isWhole, isSocket }) {
+async function run(implementation, app, contentType, pieces, isBurst, { isWhole, isSocket, isChunked }) {
     const usesDisk = app.storage === 'dest' || app.storage === 'disk';
     if (!isSocket) return answerOf(implementation, app, new Request(contentType, pieces, isWhole, isBurst, usesDisk), isWhole);
     let answer;
-    const req = await sendRequest(contentType, pieces, isBurst, usesDisk, (req) => {
+    const req = await sendRequest(contentType, pieces, isBurst, usesDisk, isChunked, (req) => {
         answer = answerOf(implementation, app, req, isWhole);
     });
     const result = await answer;
@@ -407,6 +414,7 @@ function answerOf(implementation, app, req, isWhole) {
 
 /* The pieces for a socket: what is larger, the kernel may hand over in several, and not each time in the same */
 const MAX_READ = 32 * 1024;
+const MAX_AWAITED = require('node:stream').getDefaultHighWaterMark(false);
 const forSocket = (pieces) => pieces.flatMap((piece) => Array.from({ length: Math.ceil(piece.length / MAX_READ) }, (_, i) => piece.subarray(i * MAX_READ, (i + 1) * MAX_READ)));
 
 /* The forms of which multer never finds the end, see multipart-parser.js: it never answers them, unless something else is
@@ -429,6 +437,7 @@ if (!process.versions.bun) {
         readers.native = { implementation: built.multipart };
         readers['native-whole'] = { implementation: built.multipart, isWhole: true };
         readers.socket = { implementation: built.multipart, isSocket: true };
+        readers['socket-chunked'] = { implementation: built.multipart, isSocket: true, isChunked: true };
     }
 }
 
@@ -458,14 +467,16 @@ async function compare(seed, names) {
     let further = false;
     for (const pieces of cutsOf(body, app)) for (const name of names) {
         const reader = readers[name];
-        const { implementation, isWhole, isSocket } = reader;
+        const { implementation, isWhole, isSocket, isChunked } = reader;
         if (isWhole && (app.streamHandler || body.length === 0)) continue;
         /* (a server does not let these through, or trims them) */
         if (isSocket && /[\x00-\x08]/.test(anyContentType)) continue;
         const contentType = isSocket ? anyContentType.trim() : anyContentType;
         const parts = isWhole ? [body] : isSocket ? forSocket(pieces) : pieces;
         const isAtOnce = isBurst && !isWhole && !(isSocket && body.length > MAX_READ);
-        const expected = await run(multer, app, contentType, parts, isAtOnce, { isSocket });
+        /* (a short form whose length the head tells is waited for, and read as one that came whole) */
+        const isAwaited = isSocket && !isChunked && !isAtOnce && !app.streamHandler && body.length !== 0 && body.length <= (app.highWaterMark ?? MAX_AWAITED);
+        const expected = isAwaited ? await run(multer, app, contentType, [body], false, {}) : await run(multer, app, contentType, parts, isAtOnce, { isSocket, isChunked });
         const actual = await run(implementation, app, contentType, parts, isAtOnce, reader);
         comparisons++;
         if (isEndless(expected, actual)) {
@@ -555,7 +566,7 @@ async function compareEarlyEnds(name) {
         const app = { storage: 'disk', destinationDelay: later, filenameDelay: later, method: (m) => m.any() };
         const run1 = (implementation, reader) => run(implementation, app, 'multipart/form-data; boundary=b', pieces.map((piece) => Buffer.from(piece)), true, reader);
         const configured = (implementation) => Object.assign((given) => implementation({ ...given, ...options }), implementation, { diskStorage: implementation.diskStorage, MulterError: implementation.MulterError });
-        const expected = await run1(configured(multer), { isSocket: readers[name].isSocket });
+        const expected = await run1(configured(multer), { isSocket: readers[name].isSocket, isChunked: readers[name].isChunked });
         assert(outcome.test(expected), expected);
         assert.strictEqual(await run1(configured(readers[name].implementation), readers[name]), expected, name);
     }

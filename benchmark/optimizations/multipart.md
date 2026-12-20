@@ -93,6 +93,13 @@ flat array of numbers and strings, such as `[FIELD, name, value, FILE_STARTS, na
 to, …]`. JavaScript goes through it with a `switch`. That is cheaper than objects made in C++ and than a call per part: reading
 or writing one property of an object from C++ costs about 100 ns. Names are internalized strings (see the next section).
 
+**A short form that is still to come.** Behind a middleware that goes on in a promise (a rate limiter, an `await`) this one
+is called before uWS has given the body, and a client may send its form after the head. A form of up to 64 KiB is waited for
+then, without a stream of the request (`_awaitBody`, as for `express.json()`): uWS collects it, and it is parsed as one that
+came whole. 64 KiB is what the stream of a request holds before it stops reading, and the option `highWaterMark` takes its
+place. A longer form takes the stream, as does one that somebody else reads meanwhile: the request becomes the stream it
+would have been, and the middleware has the pieces from that. See "Forms that come after the middleware was called".
+
 **A form that arrives in pieces.** The first piece comes through the stream of the request. After it, if nobody else listens
 to the request, the layer hands the rest of the body to the parser (`_readForm`), which then gets it straight from the
 receive buffer of uWS. JavaScript is called with what was found, as above, and not at all for a piece that is only content
@@ -181,6 +188,55 @@ Instructions per request, in thousands, and responses per second:
 - **The engine.** Here each piece has to become a Buffer and go through a Node stream, whoever parses: 15 % less than multer.
   `readForm()` with a function has no stream and takes two thirds of what busboy takes.
 - The trap shows on forms of fields only: on files the rows with and without "*" lie within each other's spread.
+
+## Forms that come after the middleware was called
+
+Added on `8c033ece`. The table above is for a middleware that is called while uWS has the request, with all of the form
+there. Two cases were not: an asynchronous middleware before it, and a form that comes after its head. Behind
+`setImmediate()`, a timer or a callback of `node:fs` the layer already kept a whole body without a stream; behind a promise
+(`express-rate-limit`, `express-slow-down`, `express-validator`, any `async` function) and for a form sent after the head it
+did not, and the form went through `req.pipe()` and a parser object of its own: twice the instructions of the form itself.
+
+Which way 50 forms of five fields took, sent in one piece and in two, 2 ms apart:
+
+| before the middleware | one piece, before | one piece, now | two pieces, before | two pieces, now |
+| --- | --- | --- | --- | --- |
+| nothing | whole | whole | stream | waited for |
+| `Promise.resolve().then(next)`, `await null` | stream | waited for | stream | waited for |
+| `setImmediate(next)`, a callback of `fs.stat` | whole | whole | stream | waited for |
+| `setTimeout(next, 2)` | whole | whole | stream (8 whole) | waited for (8 whole) |
+
+`node benchmark/multipart.js behind,behindfile`, Node 26, five rounds, twice; server CPU per request in µs and instructions
+in thousands, medians (min–max of both runs):
+
+| `express.multipart()` | 5 fields, CPU | 5 fields, instructions | 10 kB file and 2 fields, CPU | 10 kB file and 2 fields, instructions |
+| --- | ---: | ---: | ---: | ---: |
+| before | 128 (118–136) | 209–221 | 160 (155–168) | 232–242 |
+| now | 73.5 (70.3–77.3) | 101 | 98.5 (83.2–110) | 131–132 |
+
+Beside multer, behind the same middleware, in one run of five rounds on a machine that others kept busy (load about 30),
+so all of it higher than above; µs and thousands of instructions:
+
+| | 5 fields | 10 kB file and 2 fields |
+| --- | ---: | ---: |
+| Express + multer | 413 (393–444); 677 | 327 (306–384); 512 |
+| this package + multer | 298 (251–312); 538 | 276 (210–303); 380 |
+| `express.multipart()`, in JavaScript | 147 (135–156); 201 | 141 (124–161); 188 |
+| `express.multipart()` | 106 (92.4–113); 115 | 119 (110–142); 139 |
+
+A form with nothing before it costs what it did (61.9 µs and 81.5 thousand instructions, before 61.9 to 68.9 µs and 81.4 to
+83.5 thousand).
+
+What an application can tell: such a form is read as one that came in one piece. After an error in a form that the network
+cut in pieces, `req.body` has the fields behind the error and `fileFilter` was asked for the files there, as multer has it
+for the same form in one piece. With multer that depends on where the network cut it.
+
+Checked: `tests/express/multipart.js` has the reader `socket` compare a form of up to 64 KiB with multer's reading of the
+whole body, and a new reader `socket-chunked` for the way of the stream, where the addon reads the socket: 3,000 forms and
+17,616 comparisons on Node 26, 2,000 forms each on Node 22, 24 and Bun, none differs. `tests/uploads.js` has such forms in
+pieces behind a promise, with a second reader of the request and with a timeout set meanwhile, and 40 of them cut off: read
+right, no stream unless somebody else reads or the form is longer, one end each (`Request aborted`), nothing left; on Node
+22, 24, 26 and Bun, with the addon and without. The check for "no stream" fails on the code before.
 
 ## One upload of 4 GiB
 
@@ -297,7 +353,8 @@ callbacks that are late and callbacks that fail.
 | that differed | 3 | 1 | 0 | 0 |
 
 The ways are: in JavaScript, from a stream and from a body that came whole; in the addon the same two, and from the
-socket of a server, which runs multer too. For half of the forms all the pieces are there at once, apart from large ones
+socket of a server, which runs multer too (since then with the length in the head and chunked, see "Forms that come after
+the middleware was called"). For half of the forms all the pieces are there at once, apart from large ones
 to the disk. The three on Node 26 were one tick apart: that was changed, and they agree, as do 12,000 further forms on
 the code as it is (a second run of 100,800 on it was stopped before its end). The one on Node 22 is what `fileFilter`
 sees of a file that is still being stored, for which the test now only compares the names. Small forms (up to 450 bytes)
@@ -363,6 +420,8 @@ And as a consequence of how it works:
   do not pass the stream any more. One that is there before keeps the upload on the stream.
 - A `fileFilter` that calls back twice, first "no" and then "yes": what multer's disk storage then holds depends on timing.
   Here the file is stored whole.
+- A form of up to 64 KiB that comes in several pieces after the middleware was called is read as one that came in one
+  piece: after an error, the fields and the calls of `fileFilter` behind it are those of the whole form.
 
 ## Bun, and where the addon does not load
 
@@ -379,7 +438,8 @@ as if its client had left.
   this change, and concerns `readFile()` and `respondWithFile()` too. None on Node 26.
 - A body that came whole is copied out of the receive buffer before it is parsed, and a file in it once more into its own
   Buffer. Parsing it where it is would save one copy, about 30 µs for a file of 100 kB, and the page faults described above.
-- A body that came whole while an asynchronous middleware ran before this one takes the way of the stream.
+- A form of more than 64 KiB that comes after the middleware was called, or behind an asynchronous middleware, takes the
+  way of the stream.
 - Nothing for HTTP/3 (`H3App`): `readForm()` is for `App` and `SSLApp`.
 - The scenarios are not part of `benchmark/express`: its subjects would each need a multipart parser of their own
   (`hyper-express` and `ultimate-express` have none in common with Express).

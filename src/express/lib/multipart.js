@@ -8,7 +8,7 @@
 'use strict';
 
 const { AsyncResource } = require('node:async_hooks');
-const { finished, pipeline } = require('node:stream');
+const { finished, pipeline, getDefaultHighWaterMark } = require('node:stream');
 const fs = require('node:fs');
 const path = require('node:path');
 const { isNative } = require('./multipart-native');
@@ -271,6 +271,10 @@ class MemoryStorage {
 }
 
 /* ---- the upload of one request ---- */
+
+/* The longest form that is waited for whole, where it comes after the middleware was called: what the stream of a request
+ * holds before it stops reading */
+const MAX_AWAITED = getDefaultHighWaterMark(false);
 
 /* file.stream, as a storage engine gets it: made when it is first read. (One getter for all files: with one of its own each
  * would be an object that V8 is slow with) */
@@ -595,6 +599,35 @@ class Upload {
 
     /* ---- the beginning ---- */
 
+    /* Has the request wait for all of a body without being a stream (_awaitBody in ../http.js), to read it as one that came
+     * whole. False where it does not. The listeners are those of a request that is made a stream after all, for somebody
+     * else who looks at it: they get the parts and the end from that */
+    awaitWhole(length) {
+        let parts = [];
+        let received = 0;
+        const add = (part) => {
+            if (parts === null) return;
+            parts.push(part);
+            received += part.length;
+        };
+        const end = () => {
+            if (parts === null) return;
+            const body = parts.length === 1 ? parts[0] : Buffer.concat(parts, received);
+            parts = null;
+            readWhole(body, this);
+        };
+        const stop = (error) => {
+            if (parts === null) return;
+            parts = null;
+            this.isOver = true;
+            if (!this.isDone) this.form.abort(error);
+        };
+        const onEnd = (error) => (error ? stop(error) : end());
+        const onAborted = () => stop(new Error('Request aborted'));
+        const onClose = () => stop(new Error('Request closed'));
+        return this.req._awaitBody(length, this.scope, add, end, add, onEnd, onAborted, onClose);
+    }
+
     read() {
         const { req, form } = this;
         const { streamHandler, highWaterMark } = this.multer;
@@ -602,8 +635,14 @@ class Upload {
         if (this.strategy === ARRAY) req.files = [];
         else if (this.strategy === OBJECT) req.files = Object.create(null);
 
-        /* A request of the uWS layer hands over a body that came whole with its head (_takeBody in ../http.js) */
-        if (streamHandler === undefined && typeof req._takeBody === 'function' && req._takeBody(Number(req.headers['content-length']), readWhole, this)) return;
+        /* A request of the uWS layer hands over a body that came whole with its head (_takeBody in ../http.js), and waits for a
+         * short one that is still to come: behind a middleware that goes on in a promise, or from a client that sends the
+         * form after the head */
+        if (streamHandler === undefined && typeof req._takeBody === 'function') {
+            const length = Number(req.headers['content-length']);
+            if (req._takeBody(length, readWhole, this)) return;
+            if (length <= (highWaterMark ?? MAX_AWAITED) && this.awaitWhole(length)) return;
+        }
 
         const stopped = (error) => {
             if (!this.isDone) form.abort(error);

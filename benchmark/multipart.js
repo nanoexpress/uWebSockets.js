@@ -37,6 +37,9 @@ const SCENARIOS = {
   file: { what: 'a file of 100 kB and 2 text fields, to memory', connections: 16, fields: 2, size: 100000, body: () => form(text('a', '1'), text('b', '2'), file(100000)) },
   disk: { what: 'a file of 8 MB, to a file system in memory', connections: 4, fields: 0, size: 8 << 20, body: () => form(file(8 << 20)) },
   stream: { what: 'a file of 8 MB, to an engine that reads file.stream (raw: to a function)', connections: 4, fields: 0, size: 8 << 20, body: () => form(file(8 << 20)) },
+  // (these two for the subjects that are middleware)
+  behind: { what: '5 text fields, behind a middleware that awaits', connections: 32, fields: 5, size: 0, body: () => SCENARIOS.form.body() },
+  behindfile: { what: 'a file of 10 kB and 2 text fields, to memory, behind a middleware that awaits', connections: 16, fields: 2, size: 10000, body: () => form(text('a', '1'), text('b', '2'), file(10000)) },
 };
 
 // ---- the servers ----
@@ -57,6 +60,13 @@ function middleware(express, multer) {
     const named = (req, file, callback) => callback(null, 'upload');
     app.get('/ping', (req, res) => res.end('pong'));
     app.post('/form', multer().none(), answer);
+    // as a rate limiter, or what looks up who asks: next() comes in a microtask
+    const awaiting = async (req, res, next) => {
+      await null;
+      next();
+    };
+    app.post('/behind', awaiting, multer().none(), answer);
+    app.post('/behindfile', awaiting, multer({ storage: multer.memoryStorage() }).single('f'), answer);
     app.post('/file', multer({ storage: multer.memoryStorage() }).single('f'), answer);
     app.post('/disk', multer({ dest: folder }).single('f'), (req, res) => {
       fs.unlinkSync(req.file.path);
