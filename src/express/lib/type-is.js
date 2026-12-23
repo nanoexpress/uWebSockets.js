@@ -4,8 +4,10 @@
 
 const contentType = require('./content-type.js');
 const mime = require('./mime-types.js');
-const { hasNo, WITH_BODY } = require('../http.js');
+const cached = require('./cached.js');
+const { hasNo, requestField, WITH_BODY } = require('../http.js');
 
+const isBun = process.versions.bun !== undefined;
 const TYPE_ONLY = { parameters: false };
 
 /* media-typer's test of a type/subtype (RFC 6838): each name a letter or digit, then up to 126 of
@@ -35,7 +37,8 @@ const normalizeType = (value) => {
     return isName(type, 0, slash, 2) && isName(type, slash + 1, type.length, 4) ? type : null;
 };
 
-const normalize = (type) => {
+/* kept, as these come from the application: what a client sends is not, so that it can fill nothing */
+const normalize = cached((type) => {
     if (typeof type !== 'string') return false;
     switch (type) {
         case 'urlencoded': return 'application/x-www-form-urlencoded';
@@ -43,7 +46,7 @@ const normalize = (type) => {
     }
     if (type[0] === '+') return '*/*' + type;
     return type.includes('/') ? type : mime.lookup(type);
-};
+});
 
 /* whether the media type actual is of the type expected, which may hold wildcards and a +suffix */
 const match = (expected, actual) => {
@@ -78,12 +81,16 @@ function is(value, types) {
     return types && types.length ? firstMatch(val, types, 0) : val;
 }
 
-const hasBody = (req) => !hasNo(req, WITH_BODY) && (req.headers['transfer-encoding'] !== undefined || !isNaN(req.headers['content-length']));
+/* On Bun a field is asked for alone, as the object of all of them costs twenty times that. On Node it is made for the price
+ * of a few */
+const hasBody = isBun
+    ? (req) => requestField(req, 'transfer-encoding') !== undefined || !isNaN(requestField(req, 'content-length'))
+    : (req) => !hasNo(req, WITH_BODY) && (req.headers['transfer-encoding'] !== undefined || !isNaN(req.headers['content-length']));
 
 /* null for a request without a body */
 function typeofrequest(req, types) {
     if (!hasBody(req)) return null;
-    return is(req.headers['content-type'], arguments.length > 2 ? Array.prototype.slice.call(arguments, 1) : types);
+    return is(isBun ? requestField(req, 'content-type') : req.headers['content-type'], arguments.length > 2 ? Array.prototype.slice.call(arguments, 1) : types);
 }
 
 typeofrequest.is = is;

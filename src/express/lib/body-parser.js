@@ -11,9 +11,14 @@
 
 const { AsyncResource } = require('node:async_hooks');
 const { internal } = require('../../json.js');
+const { declaredBody, isNew, requestField } = require('../http');
 const contentType = require('./content-type');
 const onFinished = require('./on-finished');
 const typeis = require('./type-is');
+
+/* There a field of a request is asked for alone, see hasBody() of type-is.js */
+const isBun = process.versions.bun !== undefined;
+const fieldOf = isBun ? requestField : (req, name) => req.headers[name];
 
 /* Loaded on first use, not with the module: http-errors and bytes when the first parser is made, qs when the first
  * urlencoded parser is, node:zlib with the first compressed body */
@@ -302,8 +307,8 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     const length = declaredLength != null && !isNaN(declaredLength) ? parseInt(declaredLength, 10) : null;
     /* A request of the uWS layer hands over a body that came whole with its head without being a stream
      * (_takeBody in ../http.js): what reading it would come to, in the same order of events */
-    const takes = inflater === null && failure === null && length !== null && length <= limit && !req._decoder && typeof req._takeBody === 'function';
-    if (takes && req._takeBody(length, deliverTaken, scope, callback)) return;
+    const takes = inflater === null && failure === null && (length === null || length <= limit) && !req._decoder && typeof req._takeBody === 'function';
+    if (takes && length !== null && req._takeBody(length, deliverTaken, scope, callback, readTaken)) return;
     readStream(req, inflater, length, limit, failure, callback, scope, takes);
 }
 
@@ -426,7 +431,7 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
         complete = true;
         scope.runInAsyncScope(callback, null, null, whole());
     };
-    if (takes && req._awaitBody(length, scope, add, onWhole, onData, onEnd, onAborted, stopListening)) return;
+    if (takes && req._awaitBody(length, scope, add, onWhole, onData, onEnd, onAborted, stopListening, limit)) return;
 
     const state = stream._readableState;
     let early = failure;
@@ -459,6 +464,11 @@ function deliverTaken(body, scope, callback) {
     scope.runInAsyncScope(callback, null, null, body);
 }
 
+/* The same body from the stream, where somebody else reads the request too, whose AsyncLocalStorage is not the one of this */
+function readTaken(req, length, scope, callback) {
+    scope.runInAsyncScope(readStream, null, req, null, length, length, null, callback, scope, false);
+}
+
 /* One parser: the options all four share, checked and defaulted as body-parser does, and the reading of a request */
 class BodyParser {
     /* validCharset: null for a body without a charset (raw), else whether a charset is taken; parse(text, charset) */
@@ -486,8 +496,8 @@ class BodyParser {
 
     /* The charset parameter of the request's Content-Type in lowercase ('' when it has none, and for raw bodies),
      * or null when this parser does not take the type */
-    charsetOf(req) {
-        const header = req.headers['content-type'];
+    charsetOf(req, declared) {
+        const header = declared === null ? fieldOf(req, 'content-type') : declared[0];
         if (this.typeMatches !== null) {
             const matches = this.typeMatches;
             return matches(req) ? this.charsetParameter(header) : null;
@@ -507,16 +517,18 @@ class BodyParser {
     }
 
     read(req, res, next) {
-        if (onFinished.isFinished(req)) {
+        if (!isNew(req) && onFinished.isFinished(req)) {
             next();
             return;
         }
         if (!('body' in req)) req.body = undefined;
-        if (!typeis.hasBody(req)) {
+        /* (a function type may change the headers) */
+        const declared = this.typeMatches === null ? declaredBody(req) : null;
+        if (declared === null && !typeis.hasBody(req)) {
             next();
             return;
         }
-        const charset = this.charsetOf(req);
+        const charset = this.charsetOf(req, declared);
         if (charset === null) {
             next();
             return;
@@ -542,7 +554,7 @@ class BodyParser {
         let inflater = null;
         let length;
         try {
-            const encodingHeader = req.headers['content-encoding'];
+            const encodingHeader = declared === null ? fieldOf(req, 'content-encoding') : undefined;
             const contentEncoding = encodingHeader ? encodingHeader.toLowerCase() : 'identity';
             if (!this.inflate && contentEncoding !== 'identity') {
                 throw createError(415, 'content encoding unsupported', {
@@ -550,7 +562,7 @@ class BodyParser {
                     type: 'encoding.unsupported',
                 });
             }
-            if (contentEncoding === 'identity') length = req.headers['content-length'];
+            if (contentEncoding === 'identity') length = declared === null ? fieldOf(req, 'content-length') : declared[1];
             else inflater = createInflater(contentEncoding);
         } catch (error) {
             next(error);
@@ -598,12 +610,29 @@ const anyCharset = () => true;
 const utfCharset = (charset) => charset.slice(0, 4) === 'utf-';
 const formCharset = (charset) => charset === 'utf-8' || charset === 'iso-8859-1';
 
-/* The SyntaxError of JSON.parse with nothing but its stack and message, `message` written into both */
-function jsonSyntaxError(error, message, stack) {
+const errorText = Error.prototype.toString;
+
+/* The SyntaxError of JSON.parse with nothing but its stack and message, `message` written into both. For that body-parser
+ * reads the stack, and V8 makes the text of all its frames, which costs more than the rest of a refused body. So an accessor
+ * stands in its place until it is read or set, and gives the same: with the first line as it is now. Not where the program
+ * makes the text (Error.prepareStackTrace; Node has one there), or for a "$", which replace() takes for a pattern */
+function jsonSyntaxError(error, message) {
     for (const key of Object.getOwnPropertyNames(error)) if (key !== 'stack' && key !== 'message') delete error[key];
-    error.stack = stack.replace(error.message, message);
+    const own = Object.getOwnPropertyDescriptor(error, 'stack');
+    if (own?.get === undefined || Error.prepareStackTrace?.name !== 'ErrorPrepareStackTrace' || message.includes('$')) {
+        error.stack = error.stack.replace(error.message, message);
+        error.message = message;
+        return error;
+    }
     error.message = message;
-    return error;
+    const first = errorText.call(error);
+    const set = (stack) => Reflect.defineProperty(error, 'stack', own) && own.set.call(error, stack);
+    const get = () => {
+        const stack = own.get.call(error).replace(errorText.call(error), () => first);
+        set(stack);
+        return stack;
+    };
+    return Object.defineProperty(error, 'stack', { get, set });
 }
 
 /* The error JSON.parse gives for a text that does not start with an object or array, from `at` on: the engine's own
@@ -613,7 +642,7 @@ function strictViolation(text, at) {
         JSON.parse(at === text.length ? '' : text.slice(0, at) + '#'.repeat(text.length - at));
     } catch (error) {
         const message = error.message.replace(/#+/g, (mask) => text.substring(at, at + mask.length));
-        return jsonSyntaxError(error, message, error.stack);
+        return jsonSyntaxError(error, message);
     }
 }
 
@@ -632,7 +661,7 @@ function json(options) {
         try {
             return JSON.parse(text, reviver);
         } catch (error) {
-            throw jsonSyntaxError(error, error.message, error.stack);
+            throw jsonSyntaxError(error, error.message);
         }
     };
     const parser = new BodyParser(options, 'application/json', utfCharset, parse);

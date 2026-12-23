@@ -387,32 +387,58 @@ function formatPattern(name) {
   }
 }
 
-/* RFC 3339, full-date */
-function isDate(string) {
-  const parts = /^(\d{4})-(\d\d)-(\d\d)$/.exec(string);
-  if (!parts) return false;
-  const year = +parts[1], month = +parts[2], day = +parts[3];
-  if (month < 1 || month > 12 || day < 1) return false;
-  if (month === 2) return day <= (year % 4 || (year % 100 === 0 && year % 400) ? 28 : 29);
+/* The number of the two digits there, or -1 */
+function twoDigits(string, at) {
+  const tens = string.charCodeAt(at) - 48, ones = string.charCodeAt(at + 1) - 48;
+  return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9 ? tens * 10 + ones : -1;
+}
+
+/* RFC 3339, full-date, in the ten characters from the position on. (A RegExp makes an array and a string of each part) */
+function isDateAt(string, at) {
+  if (string.charCodeAt(at + 4) !== 0x2d || string.charCodeAt(at + 7) !== 0x2d) return false;
+  const century = twoDigits(string, at), year = twoDigits(string, at + 2), month = twoDigits(string, at + 5), day = twoDigits(string, at + 8);
+  if (century < 0 || year < 0 || month < 1 || month > 12 || day < 1) return false;
+  if (month === 2) return day <= ((year || century) % 4 ? 28 : 29);
   return day <= 30 + ((month + (month >> 3)) & 1);
 }
 
-/* RFC 3339, full-time, as ajv-formats reads it: the offset may be of hours only or have no colon, and a minute of 60
- * seconds or more is taken where it is the last of a day in UTC */
-function isTime(string) {
-  const parts = /^(\d\d):(\d\d):(\d\d(?:\.\d+)?)(?:[Zz]|([+-])(\d\d)(?::?(\d\d))?)$/.exec(string);
-  if (!parts) return false;
-  let hour = +parts[1], minute = +parts[2];
-  const second = +parts[3], sign = parts[4] === '-' ? -1 : 1, zoneHour = +(parts[5] || 0), zoneMinute = +(parts[6] || 0);
-  if (zoneHour > 23 || zoneMinute > 59) return false;
+const isDate = (string) => string.length === 10 && isDateAt(string, 0);
+
+/* RFC 3339, full-time, from the position to the end, as ajv-formats reads it: the offset may be of hours only or have no
+ * colon, and a minute of 60 seconds or more is taken where it is the last of a day in UTC */
+function isTimeAt(string, at) {
+  let hour = twoDigits(string, at), minute = twoDigits(string, at + 3), second = twoDigits(string, at + 6);
+  if (hour < 0 || minute < 0 || second < 0 || string.charCodeAt(at + 2) !== 0x3a || string.charCodeAt(at + 5) !== 0x3a) return false;
+  let end = at + 8;
+  if (string.charCodeAt(end) === 0x2e) {
+    do end++; while (string.charCodeAt(end) >= 0x30 && string.charCodeAt(end) <= 0x39);
+    if (end === at + 9) return false;
+    second = +string.slice(at + 6, end);
+  }
+  const zone = string.charCodeAt(end++), sign = zone === 0x2d ? -1 : 1;
+  let zoneHour = 0, zoneMinute = 0;
+  if (zone === 0x2b || zone === 0x2d) {
+    zoneHour = twoDigits(string, end);
+    end += 2;
+    if (end < string.length) {
+      if (string.charCodeAt(end) === 0x3a) end++;
+      zoneMinute = twoDigits(string, end);
+      end += 2;
+    }
+  } else if (zone !== 0x5a && zone !== 0x7a) {
+    return false;
+  }
+  if (end !== string.length || zoneHour < 0 || zoneHour > 23 || zoneMinute < 0 || zoneMinute > 59) return false;
   if (hour <= 23 && minute <= 59 && second < 60) return true;
   minute -= zoneMinute * sign;
   hour -= zoneHour * sign + (minute < 0 ? 1 : 0);
   return (hour === 23 || hour === -1) && (minute === 59 || minute === -1) && second < 61;
 }
 
+const isTime = (string) => isTimeAt(string, 0);
+
 /* RFC 3339, date-time: between the two ajv-formats takes a T or what is white space in JavaScript */
-const isDateTime = (string) => /^[Tt\s]$/.test(string[10]) && isDate(string.slice(0, 10)) && isTime(string.slice(11));
+const isDateTime = (string) => isDateAt(string, 0) && /^[Tt\s]$/.test(string[10]) && isTimeAt(string, 11);
 
 /* The format regex as ajv-formats has it: what new RegExp(string) takes, but for a \Z, which is of other languages */
 function isRegex(string) {
@@ -455,6 +481,16 @@ const KEYWORDS = {
   }),
 };
 
+/* Whether the keys are the properties that have a schema, all of them and in order, as in most values: then none has to be
+ * asked for by its name */
+function isComplete(keys, properties) {
+  if (keys.length !== properties.length) return false;
+  for (let k = 0; k < keys.length; k++) {
+    if (keys[k] !== properties[k].name || !properties[k].schema) return false;
+  }
+  return true;
+}
+
 /* Compiles a schema, as the addon does: the same subset, the same errors. The path of a node is its place as Ajv gives
  * it in errors, its place that in the schema, for the errors here. Ajv makes a function of the root and of a schema that
  * a $ref leads to and that has a $ref inside: that one's path is # */
@@ -493,7 +529,13 @@ class Compiler {
       this.compileWaiting();
     }
     for (const node of this.nodes) this.visit(node, 0);
-    for (const node of this.nodes.slice(0, used)) this.simplify(node);
+    for (const node of this.nodes.slice(0, used)) {
+      this.simplify(node);
+      /* no error names it any more */
+      node.place = undefined;
+      /* made again for the first value that is not complete */
+      if (node.object) node.object.propertyIndex = undefined;
+    }
     return root;
   }
 
@@ -1055,7 +1097,9 @@ class Validation {
     if (any.hasConst && !this.equal(value, any.const) && !this.fail(node, 'const')) return false;
     if (any.enum) {
       this.look(any.enum.length);
-      if (!any.enum.some((k) => this.equal(value, k)) && !this.fail(node, 'enum')) return false;
+      /* what is no array or object equals only itself */
+      const isIn = typeof value === 'object' && value !== null ? any.enum.some((k) => this.equal(value, k)) : any.enum.includes(value);
+      if (!isIn && !this.fail(node, 'enum')) return false;
     }
     if (any.not && this.passes(value, any.not) && !this.fail(node, 'not')) return false;
     if (any.anyOf.length) {
@@ -1214,15 +1258,17 @@ class Validation {
   }
 
   object(value, node) {
-    const { object } = node, { properties, propertyIndex, patternProperties, additionalProperties, propertyNames, maxProperties, minProperties } = object;
+    const { object } = node, { properties, patternProperties, additionalProperties, propertyNames, maxProperties, minProperties } = object;
     const refusesOthers = this.quiet && additionalProperties !== undefined && additionalProperties.never && patternProperties.length === 0;
     const keys = Object.keys(value), additional = [];
+    const complete = isComplete(keys, properties);
+    if (additionalProperties && !complete) object.propertyIndex ??= new Map(properties.map(({ name }, k) => [name, k]));
     this.look(object.looks);
     for (const key of keys) {
       this.steps -= 1 + (key.length >> 6);
-      if (!additionalProperties) continue;
+      if (!additionalProperties || complete) continue;
       /* a name that is only looked for is not in properties: another member all the same */
-      const k = propertyIndex.get(key);
+      const k = object.propertyIndex.get(key);
       if (k !== undefined && properties[k].schema) continue;
       if (refusesOthers) return false;
       additional.push(key);
@@ -1230,7 +1276,7 @@ class Validation {
     if (keys.length > maxProperties && !this.fail(node, 'maxProperties', '', maxProperties)) return false;
     if (keys.length < minProperties && !this.fail(node, 'minProperties', '', minProperties)) return false;
     for (const k of object.required) {
-      if (!own.call(value, properties[k].name) && !this.fail(node, 'required', properties[k].name)) return false;
+      if (!complete && !own.call(value, properties[k].name) && !this.fail(node, 'required', properties[k].name)) return false;
     }
     if (propertyNames) {
       const outer = this.key;
@@ -1250,7 +1296,7 @@ class Validation {
       }
     }
     for (const { name, schema } of properties) {
-      if (schema && own.call(value, name) && !this.inner(value, name, schema) && !this.all) return false;
+      if (schema && (complete || own.call(value, name)) && !this.inner(value, name, schema) && !this.all) return false;
     }
     return !object.hasMore || this.moreOfMembers(value, node, keys);
   }
@@ -1510,10 +1556,12 @@ const internal = {
   /* The errors that a schema finds in a body, null for none: in one that is kept, undefined when it is not any more, or
    * in a value, of a text of length bytes, undefined where that is not known */
   validatorOf(schema, options) {
-    const native = addon && addon.compile(schema, options), text = JSON.stringify([schema, options]);
+    const native = addon && addon.compile(schema, options);
+    let compiled = native ? undefined : compiledOf(schema, options);
+    /* as they are now, until they are compiled here too */
+    let text = native && JSON.stringify([schema, options]);
     /* which JSON would make null of where it is Infinity */
     const maxErrors = options?.maxErrors;
-    let compiled = native ? undefined : compiledOf(schema, options);
     return {
       inKept(number) {
         const valid = native.parse(number);
@@ -1524,6 +1572,7 @@ const internal = {
         if (compiled === undefined) {
           const [copy, copied] = JSON.parse(text);
           compiled = compiledOf(copy, typeof copied === 'object' && copied !== null ? { ...copied, maxErrors } : copied);
+          text = undefined;
         }
         const errors = errorsIn(value, compiled, length ?? 0);
         if (length !== undefined || errors?.at(-1).keyword !== 'maxSteps') return errors;

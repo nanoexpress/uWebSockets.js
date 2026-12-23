@@ -67,8 +67,6 @@ Layer.prototype.match = function match(path) {
     return false;
 };
 
-const noop = () => {};
-
 /* A promise that a handler returns goes to next() when it rejects */
 function onRejected(next) {
     return (error) => next(error || new Error('Rejected promise'));
@@ -81,7 +79,7 @@ Layer.prototype.handleRequest = function handleRequest(req, res, next) {
     if (tracing.isOn && this.route === undefined) return tracing.traceRequest(this, fn, req, res, next);
     try {
         const ret = fn(req, res, next);
-        if (ret !== undefined && isPromise(ret)) ret.then(noop, onRejected(next));
+        if (ret !== undefined && isPromise(ret)) ret.then(null, onRejected(next));
     } catch (err) {
         next(err);
     }
@@ -89,11 +87,11 @@ Layer.prototype.handleRequest = function handleRequest(req, res, next) {
 
 Layer.prototype.handleError = function handleError(error, req, res, next) {
     const fn = this.handle;
-    if (fn.length !== 4) return next(error);
+    if ((fn === this._handle ? this._length : fn.length) !== 4) return next(error);
     if (tracing.isOn) return tracing.traceError(this, fn, error, req, res, next);
     try {
         const ret = fn(error, req, res, next);
-        if (isPromise(ret)) ret.then(noop, onRejected(next));
+        if (isPromise(ret)) ret.then(null, onRejected(next));
     } catch (err) {
         next(err);
     }

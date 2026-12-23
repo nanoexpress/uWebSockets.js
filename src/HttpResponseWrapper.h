@@ -877,6 +877,18 @@ struct HttpResponseWrapper {
         args.GetReturnValue().Set(args.This());
     }
 
+    /* Takes nothing, returns this */
+    template <int SSL>
+    static void res_endShort(const FunctionCallbackInfo<Value> &args) {
+        auto *res = getHttpResponse<SSL>(args);
+        if (res) {
+            invalidateResObject(args);
+            assumeCorked();
+            res->endShort();
+            args.GetReturnValue().Set(args.This());
+        }
+    }
+
     /* Takes status and header lines, as respond() does, then path, offset, length, closeConnection and a callback.
      * Returns whether the file is sent as the body. When it cannot be, or when this throws, nothing is written */
     template <int SSL>
@@ -922,6 +934,53 @@ struct HttpResponseWrapper {
         assumeCorked();
         head->write(res, args.Length() > 2 && args[2]->BooleanValue(args.GetIsolate()));
         args.GetReturnValue().Set(args.This());
+    }
+
+    /* Takes status, header lines, closeConnection, whether the body ends with the last part, a Uint8Array or undefined, and
+     * the parts, each an argument: text or bytes, or where its bytes are in that array, as start * 2^14 + length.
+     * writeHead(), unless status and lines are undefined, a write() of each part, and end() with the last if the body ends
+     * with it, corked in one call. Returns true for success, false for backpressure */
+    template <int SSL>
+    static void res_writeParts(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+
+        bool ok = true;
+        auto write = [&]() {
+            if (!args[0]->IsUndefined() || !args[1]->IsUndefined()) {
+                head->write(res, args[2]->BooleanValue(isolate));
+            }
+            int last = args[3]->BooleanValue(isolate) ? args.Length() - 1 : args.Length();
+            std::string_view bytes;
+            if (args[4]->IsUint8Array()) {
+                Local<Uint8Array> array = args[4].As<Uint8Array>();
+                bytes = {(const char *) array->Buffer()->Data() + array->ByteOffset(), array->ByteLength()};
+            }
+            for (int i = 5; i < args.Length(); i++) {
+                if (args[i]->IsUint32()) {
+                    uint32_t place = args[i].As<Uint32>()->Value();
+                    ok = res->write(bytes.substr(std::min<size_t>(place >> 14, bytes.length()), place & 0x3fff));
+                    continue;
+                }
+                NativeString<true> part(isolate, args[i]);
+                if (part.isInvalid(args)) {
+                    return;
+                }
+                if (i < last) {
+                    ok = res->write(part.getString());
+                } else {
+                    invalidateResObject(args);
+                    res->end(part.getString());
+                }
+            }
+        };
+        /* A reference, which cork() keeps without an allocation */
+        res->cork(std::ref(write));
+        args.GetReturnValue().Set(ok);
     }
 
     /* Takes status and header lines (may be undefined). Writes an interim response (1xx) ahead of the
@@ -1278,8 +1337,10 @@ struct HttpResponseWrapper {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithETag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithETag<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "endWithTrailers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_endWithTrailers<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "endShort", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_endShort<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithFile", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithFile<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeHead", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeHead<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeParts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeParts<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "writeInterim", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_writeInterim<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "omitDate", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_omitDate<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setStall", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_setStall<SSL>, Local<Value>(), signature));

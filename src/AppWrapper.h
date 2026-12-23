@@ -818,9 +818,9 @@ static bool checkDeclarativeResponse(const FunctionCallbackInfo<Value> &args, st
 }
 
 /* This method wraps get, post and all http methods. A route may have another handler for the requests that ask for an
- * upgrade */
+ * upgrade; with describesRequest the one for all others gets what the Express layer needs of each request, see handlerOf */
 template <typename APP, typename F>
-void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgradeHandler = Local<Value>()) {
+void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgradeHandler = Local<Value>(), bool describesRequest = false) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
 
     if (routesLocked(args)) {
@@ -977,19 +977,39 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
     /* This function requires perContextData */
     PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
 
-    auto handlerOf = [perContextData](NoexceptPersistent<Function> &&cb) {
+    /* DESCRIBED: behind res, req and the connection, or undefined, the handler gets whether the method is GET, getFullUrl(),
+     * isAncient() and getExpressHeaders(), and of a body that getDeclaredBody() knows its type and length: as arguments they
+     * cost a fraction of the calls that would ask for them */
+    auto handlerOf = [perContextData]<bool DESCRIBED>(NoexceptPersistent<Function> &&cb, std::bool_constant<DESCRIBED>) {
         return [cb = std::move(cb), perContextData](auto *res, auto *req) {
             Isolate *isolate = perContextData->isolate;
             HandleScope hs(isolate);
 
             auto [resObject, reqObject, handedOver] = getResReqObjects<APP>(perContextData, isolate, res, req);
 
-            Local<Value> argv[3] = {resObject, reqObject};
+            Local<Value> argv[DESCRIBED ? 9 : 3] = {resObject, reqObject};
             int argc = 2;
             if constexpr (!std::is_same<APP, uWS::H3App>::value) {
                 HttpConnectionWrapper::Data *connectionData = HttpConnectionWrapper::getData(res);
                 if (connectionData && !connectionData->connection.IsEmpty()) {
                     argv[argc++] = connectionData->connection.Get(isolate);
+                }
+            }
+            if constexpr (DESCRIBED) {
+                if (argc == 2) {
+                    argv[argc++] = Undefined(isolate);
+                }
+                argv[argc++] = Boolean::New(isolate, req->getCaseSensitiveMethod() == "GET");
+                argv[argc++] = HttpRequestWrapper::newUtf8String(isolate, req->getFullUrl());
+                argv[argc++] = Boolean::New(isolate, req->isAncient());
+                bool declaresBody;
+                argv[argc++] = HttpRequestWrapper::joinedHeaders<true, true>(isolate, req, &declaresBody);
+                if (declaresBody) {
+                    HttpRequestWrapper::DeclaredBody body = HttpRequestWrapper::getDeclaredBody(req);
+                    if (!body.type.empty()) {
+                        argv[argc++] = String::NewFromOneByte(isolate, (const uint8_t *) body.type.data(), NewStringType::kInternalized, (int) body.type.length()).ToLocalChecked();
+                        argv[argc++] = Number::New(isolate, body.length);
+                    }
                 }
             }
             callRouteHandler(perContextData, isolate, cb.Get(isolate), argc, argv, handedOver);
@@ -1011,19 +1031,26 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
             if (checkedUpgradeCallback.isInvalid(args)) {
                 return;
             }
-            (app->*f)(std::string(pattern.getString()), [handler = handlerOf(std::move(cb)), upgradeHandler = handlerOf(checkedUpgradeCallback.getFunction())](auto *res, auto *req) {
-                if (req->isUpgrade()) [[unlikely]] {
-                    upgradeHandler(res, req);
-                } else {
-                    handler(res, req);
-                }
-            });
+            auto routeTo = [&](auto &&requestHandler) {
+                (app->*f)(std::string(pattern.getString()), [handler = std::move(requestHandler), upgradeHandler = handlerOf(checkedUpgradeCallback.getFunction(), std::false_type())](auto *res, auto *req) {
+                    if (req->isUpgrade()) [[unlikely]] {
+                        upgradeHandler(res, req);
+                    } else {
+                        handler(res, req);
+                    }
+                });
+            };
+            if (describesRequest) {
+                routeTo(handlerOf(std::move(cb), std::true_type()));
+            } else {
+                routeTo(handlerOf(std::move(cb), std::false_type()));
+            }
             args.GetReturnValue().Set(args.This());
             return;
         }
     }
 
-    (app->*f)(std::string(pattern.getString()), handlerOf(std::move(cb)));
+    (app->*f)(std::string(pattern.getString()), handlerOf(std::move(cb), std::false_type()));
 
     args.GetReturnValue().Set(args.This());
 }
@@ -1954,7 +1981,7 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
     /* Any http method */
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "any", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
-        uWS_App_get<APP>(&APP::any, args, args[2]);
+        uWS_App_get<APP>(&APP::any, args, args[2], args[3]->IsTrue());
     }, args.Data(), signature));
 
     /* Handlers that run before all of the above */

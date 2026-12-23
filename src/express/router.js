@@ -15,19 +15,19 @@ const { STATIC, PATTERN } = require('./router-path');
 const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 const parseUrl = require('./lib/parseurl');
+const { lastPlain, NOT_PLAIN } = parseUrl;
 
 /* router.stack: once others were given it, they may change it unnoticed */
 const STACK = {
     configurable: true,
     enumerable: true,
     get() {
-        this._shared = true;
+        this._known.isShared = true;
         return this._stack;
     },
     set(stack) {
         this._stack = stack;
-        this._shared = true;
-        this._index = null;
+        this._known = { index: null, isShared: true };
     },
 };
 
@@ -44,9 +44,9 @@ function Router(options) {
     router.strict = opts.strict;
     Object.defineProperty(router, 'stack', STACK);
     router._stack = [];
-    /* the Index of the stack, null when layers were added since */
-    router._index = null;
-    router._shared = false;
+    /* the Index of the stack, null when layers were added since, and whether others were given the stack. In an object, as
+     * the router may be frozen, or its properties copied to another, which then has the same stack */
+    router._known = { index: null, isShared: false };
     return router;
 }
 
@@ -120,8 +120,7 @@ class Node {
     }
 }
 
-/* What url.parse() escapes, trims or takes as a fragment, and with it what else a path is looked at for */
-const NOT_PLAIN = /[\t\n\f\r #\xa0\ufeff]/;
+/* NOT_PLAIN, and with it what else a path is looked at for */
 const SPECIAL = /[\t\n\f\r #\xa0\ufeff?%]/;
 
 /* Whether a layer is as this package makes them. Any other is always asked, with match() */
@@ -197,6 +196,16 @@ function getProtohost(url) {
     return fqdn !== -1 ? url.substring(0, url.indexOf('/', 3 + fqdn)) : '';
 }
 
+/* Not made in the constructor: V8 would read all that is set there out of a context, and the constructor would be too long
+ * to be put into dispatch(), which costs 1,000 instructions per request. And through a variable: a function assigned
+ * straight to a property is one V8 makes in the old generation, as a method set up once would be. This one is made for
+ * each request and points to all of it, so the request and what hangs on it would outlive every collection of the young
+ * generation */
+function nextOf(walk) {
+    const next = (err) => advance(walk, err);
+    return next;
+}
+
 /* Common fields are set here, in one order */
 class Walk {
     constructor(router, req, res, callback, protohost, index, candidates, app) {
@@ -209,7 +218,7 @@ class Walk {
         this.parentParams = req.params;
         this.savedBaseUrl = req.baseUrl;
         this.savedNext = req.next;
-        if (req.method === 'OPTIONS') this.options = [];
+        if (req.method === 'OPTIONS') this.options = NO_METHODS;
         this.protohost = protohost;
         /* the number of layers passed, and those that can match the path, of which the cursor is the next */
         this.index = index;
@@ -224,16 +233,13 @@ class Walk {
         this.route = null;
         this.handled = 0;
         this.sync = 0;
-        /* whether tools trace the routers, and the pattern restore() puts back then */
-        this.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
-        if (this.traced) this.parentPattern = req[tracing.PATTERN];
-        /* through a variable: a function assigned straight to a property is one V8 makes in the old generation,
-         * as a method set up once would be. This one is made for each request and points to all of it, so the
-         * request and what hangs on it would outlive every collection of the young generation */
-        const next = (err) => advance(this, err);
-        this.next = next;
+        this.next = nextOf(this);
     }
 }
+
+/* What {} is, without the room V8 keeps in that for four properties: every middleware gets one */
+function Params() {}
+Params.prototype = Object.prototype;
 
 /* Allocate mount, parameter and OPTIONS state only for walks that use it. */
 Walk.prototype.removed = null;
@@ -257,18 +263,24 @@ function handleApp(router, req, res, callback, app) {
     else Reflect.apply(handle, router, [req, res, callback || finalhandler(req, res, app)]);
 }
 
+/* advance(), nextLayer(), the constructor of Walk and getProtohost() are inlined here, for which V8 allows 920 bytes of
+ * bytecode, nearly all in use: node --print-bytecode shows how many */
 function dispatch(router, req, res, callback, app) {
     req.originalUrl = req.originalUrl || req.url;
     const protohost = getProtohost(req.url);
-    const index = (router._index ??= new Index(router._stack));
+    const known = router._known;
+    const index = (known.index ??= new Index(router._stack));
     const node = locate(index, req, protohost);
-    if (router._stack.length !== 0 && (node === null || (node.positions.length === 0 && !router._shared))) {
+    if (router._stack.length !== 0 && (node === null || (node.positions.length === 0 && !known.isShared))) {
         /* no layer can match: what a walk sets on the request would be put back at once */
         if (callback) callback(undefined);
         else finalhandler.handle(req, res, app, undefined);
         return;
     }
     const walk = new Walk(router, req, res, callback, protohost, index, node === null ? [] : node.positions, app);
+    /* whether tools trace the routers, and the pattern restore() puts back then */
+    walk.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
+    if (walk.traced) walk.parentPattern = req[tracing.PATTERN];
     req.next = walk.next;
     req.baseUrl = req.baseUrl || '';
     advance(walk, undefined);
@@ -286,17 +298,13 @@ function restore(walk, err) {
 
 function finish(walk, err) {
     const { options } = walk;
-    if (options === null || err || options.length === 0) return restore(walk, err);
+    if (options === null || err || options === NO_METHODS) return restore(walk, err);
     try {
         sendOptions(walk.res, options);
     } catch (e) {
         restore(walk, e);
     }
 }
-
-/* The last url found to need no url.parse() and to have no "%" in its path, and the length of its query: the
- * next router asks about the same, or about what is left of it in a mount */
-const lastPlain = { url: '', queryLength: 0 };
 
 /* What locate() finds beside the node */
 const located = { path: undefined, plain: false };
@@ -363,10 +371,11 @@ function take(walk, { positions }) {
 function nextLayer(walk) {
     const { router, index, candidates, cursor } = walk;
     const { layers } = index;
+    const known = router._known;
     const position = cursor === candidates.length ? layers.length : candidates[cursor];
-    if ((router._index !== index || router._shared) && !index.isCurrent(walk.idx, position)) {
+    if ((known.index !== index || known.isShared) && !index.isCurrent(walk.idx, position)) {
         walk.index = new Index(index.stack);
-        if (router._stack === index.stack) router._index = walk.index;
+        if (router._stack === index.stack) known.index = walk.index;
         take(walk, walk.index.find(walk.path));
         return nextLayer(walk);
     }
@@ -403,7 +412,7 @@ function advance(walk, err) {
         if (layer === null) return finish(walk, error);
         if (layer.slash && walk.index.allOwn) {
             if (walk.traced) req[tracing.PATTERN] = layer.rawPath;
-            req.params = withParent(walk, {});
+            req.params = withParent(walk, new Params());
             if (error) layer.handleError(error, req, walk.res, walk.next);
             else layer.handleRequest(req, walk.res, walk.next);
             break;
@@ -469,12 +478,13 @@ function visit(walk, layer, error) {
         if (hasCallbacks(walk.router)) keys = match.keys;
     }
     if (isPassed) {
-        if (!error && req.method === 'OPTIONS' && walk.options !== null) walk.options.push(...route._methods());
+        if (!error && req.method === 'OPTIONS' && walk.options !== null) walk.options = withMethodsOf(route, walk.options);
         return error;
     }
-    if (isRoute) req.route = route;
     if (walk.traced) req[tracing.PATTERN] = pattern;
     req.params = withParent(walk, params);
+    /* behind the others: in a mounted application on Node 22 V8 knows nothing of the request from here on */
+    if (isRoute) req.route = route;
     if (keys === undefined) {
         call(walk, layer, error, path, prefix);
         return DONE;
@@ -601,20 +611,21 @@ function hasCallbacks(router) {
     return false;
 }
 
-const withParent = (walk, params) => (walk.router.mergeParams ? mergeParams(params, walk.parentParams) : params);
+const withParent = (walk, params) => (walk.router.mergeParams ? mergeParams(params, walk.parentParams, walk.index.allOwn) : params);
 
 /* Object.assign(target, source). That takes three times as long for an object that is a hash table in V8, which one
- * without a prototype is, as parameters are */
-function assign(target, source) {
-    if (Object.getOwnPropertySymbols(source).length !== 0) return Object.assign(target, source);
-    for (const key in source) if (Object.hasOwn(source, key)) target[key] = source[key];
+ * without a prototype is, as parameters are. What a layer of this package found in a path has no symbols */
+function assign(target, source, hasNoSymbols) {
+    if (!hasNoSymbols && Object.getOwnPropertySymbols(source).length !== 0) return Object.assign(target, source);
+    const keys = Object.keys(source);
+    for (let i = 0; i < keys.length; i++) target[keys[i]] = source[keys[i]];
     return target;
 }
 
-function mergeParams(params, parent) {
+function mergeParams(params, parent, isOwn) {
     if (typeof parent !== 'object' || !parent) return params;
     const merged = assign({}, parent);
-    if (!(0 in params) || !(0 in parent)) return assign(merged, params);
+    if (!(0 in params) || !(0 in parent)) return assign(merged, params, isOwn);
     let i = 0;
     let o = 0;
     while (i in params) i++;
@@ -624,28 +635,48 @@ function mergeParams(params, parent) {
         params[i + o] = params[i];
         if (i < o) delete params[i];
     }
-    return assign(merged, params);
+    return assign(merged, params, isOwn);
 }
 
-/* The values of Allow that were sent, by the methods of the routes one after the other: a path has the same ones each
- * time. Bounded, as a path may be matched by many combinations of routes */
-const ALLOWED = new Map();
-const ALLOWED_MAX = 64;
+/* The methods of the routes that match an OPTIONS request, one after the other, and the value of Allow they make. Each
+ * keeps the ones that came behind it: a path has the same ones each time. Bounded, as a path may be matched by many
+ * combinations of routes */
+const ALLOWED_MAX = 256;
+let allowedKept = 0;
 
-function allowOf(allowed) {
-    const methods = allowed.join();
-    let allow = ALLOWED.get(methods);
-    if (allow === undefined) {
-        allow = [...new Set(allowed)].sort().join(', ');
-        if (ALLOWED.size < ALLOWED_MAX) ALLOWED.set(methods, allow);
+class Allowed {
+    constructor(methods) {
+        this.methods = methods;
+        this.allow = [...methods].sort().join(', ');
+        this.length = Buffer.byteLength(this.allow);
+        this.following = new Map();
     }
-    return allow;
+
+    /* name in lowercase, as a route has it */
+    with(name) {
+        let next = this.following.get(name);
+        if (next === undefined) {
+            next = new Allowed(new Set(this.methods).add(name.toUpperCase()));
+            if (allowedKept < ALLOWED_MAX) {
+                allowedKept++;
+                this.following.set(name, next);
+            }
+        }
+        return next;
+    }
 }
 
-function sendOptions(res, allowed) {
-    const allow = allowOf(allowed);
+const NO_METHODS = new Allowed(new Set());
+
+function withMethodsOf({ methods }, before) {
+    let allowed = before;
+    for (const name in methods) if (name !== '_all') allowed = allowed.with(name);
+    return methods.get && !methods.head ? allowed.with('head') : allowed;
+}
+
+function sendOptions(res, { allow, length }) {
     res.setHeader('Allow', allow);
-    res.setHeader('Content-Length', Buffer.byteLength(allow));
+    res.setHeader('Content-Length', length);
     res.setHeader('Content-Type', 'text/plain');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.end(allow);
@@ -671,7 +702,7 @@ Router.prototype.use = function use(...args) {
     for (const fn of callbacks) {
         if (typeof fn !== 'function') throw new TypeError('argument handler must be a function');
         this._stack.push(new Layer(path, { sensitive: this.caseSensitive, strict: false, end: false }, fn));
-        this._index = null;
+        this._known.index = null;
     }
     return this;
 };
@@ -683,7 +714,7 @@ Router.prototype.route = function route(path) {
     });
     layer.route = newRoute;
     this._stack.push(layer);
-    this._index = null;
+    this._known.index = null;
     return newRoute;
 };
 

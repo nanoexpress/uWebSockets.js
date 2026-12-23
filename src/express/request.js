@@ -11,6 +11,7 @@ const { IncomingMessage, keyOf, conditionsOf, requestField } = require('./http')
 /* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
 let accepts;
 let parseRange;
+let net;
 
 const negotiation = () => (accepts ??= require('./lib/accepts').of);
 
@@ -55,7 +56,7 @@ req.range = function range(size, options) {
 
 /* Parsed on every read, as in Express. Before the first read by node's own parser, and every 65,536 after it, that
  * parser is shown other keys than the one every request may bring: showOtherKeys() in utils.js says why */
-const { simpleQueryParser, showOtherKeys, parsePlainQuery } = require('./utils');
+const { simpleQueryParser, showOtherKeys, parsePlainQuery, extendedQueryParser, extendedQueryOf } = require('./utils');
 let readsUntilShown = 0;
 
 defineGetter('query', function query() {
@@ -63,12 +64,14 @@ defineGetter('query', function query() {
     if (!queryparse) return Object.create(null);
     const text = parse(this).query;
     if (queryparse === simpleQueryParser) {
-        const query = typeof text === 'string' ? parsePlainQuery(text) : undefined;
+        const query = typeof text === 'string' ? parsePlainQuery(text, this) : undefined;
         if (query !== undefined) return query;
         if (showOtherKeys !== null && --readsUntilShown < 0) {
             readsUntilShown = 65536;
             showOtherKeys();
         }
+    } else if (queryparse === extendedQueryParser && typeof text === 'string' && this._uwsReq !== undefined) {
+        return extendedQueryOf(this, text);
     }
     return queryparse(text);
 });
@@ -106,7 +109,7 @@ defineGetter('subdomains', function subdomains() {
     const hostname = this.hostname;
     if (!hostname) return [];
     const offset = this.app.get('subdomain offset');
-    const parts = !require('net').isIP(hostname) ? hostname.split('.').reverse() : [hostname];
+    const parts = !(net ??= require('net')).isIP(hostname) ? hostname.split('.').reverse() : [hostname];
     return parts.slice(offset);
 });
 
@@ -140,9 +143,10 @@ defineGetter('fresh', function () {
     const status = res.statusCode;
     if (method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') return false;
     if ((status >= 200 && status < 300) || status === 304) {
-        const validators = { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') };
         const conditions = conditionsOf(this);
-        return conditions !== null && fresh(conditions, validators);
+        /* most requests have neither: the fields of the response need not be read for them */
+        if (conditions === null || (!conditions['if-modified-since'] && !conditions['if-none-match'])) return false;
+        return fresh(conditions, { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') });
     }
     return false;
 });

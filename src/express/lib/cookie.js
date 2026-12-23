@@ -10,11 +10,15 @@ const domainValueRegExp = /^([.]?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)([.][a-z0-9]
 /* any CHAR except CTLs or ";" (and "<", as the reference) */
 const pathValueRegExp = /^[\u0020-\u003A\u003D-\u007E]*$/;
 
+/* what encodeURIComponent leaves as it is: most values are, and the call takes longer than this */
+const UNRESERVED = /^[\w\-.!~*'()]*$/;
+
 const TOKEN = new Uint8Array(128);
 for (const c of "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") TOKEN[c.charCodeAt(0)] = 1;
 
 const toString = Object.prototype.toString;
 const hasOwnProperty = Object.prototype.hasOwnProperty;
+const getTime = Date.prototype.getTime;
 
 const isToken = (str) => {
     if (str.length === 0) return false;
@@ -94,11 +98,28 @@ function parse(str, options) {
     return obj;
 }
 
+/* The text of a date has no part of a second, and cookies of one age expire in the same second as the one before */
+const toUTCString = Date.prototype.toUTCString;
+let lastSecond = NaN;
+let lastText = '';
+
+/* Of what Object.prototype.toString calls a Date: one that is, and is written as any other */
+const isPlainDate = (date) => date.toUTCString === toUTCString && date[Symbol.toStringTag] === undefined;
+
+function utcOf(date) {
+    const second = Math.floor(getTime.call(date) / 1000);
+    if (second !== lastSecond) {
+        lastText = toUTCString.call(date);
+        lastSecond = second;
+    }
+    return lastText;
+}
+
 function serialize(name, val, options) {
     const encode = (options && options.encode) || encodeURIComponent;
     if (typeof encode !== 'function') throw new TypeError('option encode is invalid');
     if (!(typeof name === 'string' ? isToken(name) : cookieNameRegExp.test(name))) throw new TypeError('argument name is invalid');
-    const value = encode(val);
+    const value = encode === encodeURIComponent && UNRESERVED.test(val) ? val : encode(val);
     /* what encodeURIComponent returns is always cookie-octets */
     if (encode !== encodeURIComponent && !cookieValueRegExp.test(value)) throw new TypeError('argument val is invalid');
     let str = name + '=' + value;
@@ -122,7 +143,7 @@ function serialize(name, val, options) {
     const expires = options.expires;
     if (expires) {
         if (toString.call(expires) !== '[object Date]' || isNaN(expires.valueOf())) throw new TypeError('option expires is invalid');
-        str += '; Expires=' + expires.toUTCString();
+        str += '; Expires=' + (isPlainDate(expires) ? utcOf(expires) : expires.toUTCString());
     }
     if (options.httpOnly) str += '; HttpOnly';
     if (options.secure) str += '; Secure';
@@ -144,5 +165,11 @@ function serialize(name, val, options) {
     return str;
 }
 
+/* Whether what serialize() has made of this name and these options, its own object, can only have characters of a header
+ * field: it has checked each text, and an object may give another one the second time */
+const isPlain = (name, options) => typeof name === 'string' && typeof options.path === 'string' && !options.encode
+    && (!options.domain || typeof options.domain === 'string') && (!options.expires || isPlainDate(options.expires));
+
 exports.parse = parse;
 exports.serialize = serialize;
+exports.isPlain = isPlain;

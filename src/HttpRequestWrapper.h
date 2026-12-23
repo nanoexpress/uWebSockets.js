@@ -268,6 +268,39 @@ struct HttpRequestWrapper {
         }
     };
 
+    /* The Content-Type and the Content-Length of a request whose headers say no more of its body: it has each of the two
+     * once, and no Transfer-Encoding, Content-Encoding or Expect. Else the type is empty */
+    struct DeclaredBody {
+        std::string_view type;
+        double length = 0;
+    };
+
+    template <typename Request>
+    static DeclaredBody getDeclaredBody(Request *req) {
+        DeclaredBody declared;
+        std::string_view length;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            auto [name, value] = *header;
+            if (name == "content-type" || name == "content-length") {
+                std::string_view &field = name == "content-type" ? declared.type : length;
+                if (field.data()) {
+                    return {};
+                }
+                field = value;
+            } else if (name == "transfer-encoding" || name == "content-encoding" || name == "expect") {
+                return {};
+            }
+        }
+        /* So many digits are exact in a double */
+        if (length.empty() || length.length() > 15) {
+            return {};
+        }
+        for (char c : length) {
+            declared.length = declared.length * 10 + (c - '0');
+        }
+        return declared;
+    }
+
     /* Takes nothing, returns all headers in one array: [key0, value0, key1, value1, ...] in the order
      * they came, with the keys forEach gives. The values are Latin-1, one character per byte, as Node.js
      * gives them in http: a copy, where forEach decodes UTF-8. With capitals, there is one more item where
@@ -316,97 +349,70 @@ struct HttpRequestWrapper {
      * two characters, the lower one first, and the capitals of each key in 8. The two highest bits of the number tell
      * whether a key begins with if-, as those of a conditional request do (0x80 of the second character), and whether one
      * is content-length or transfer-encoding, as of a request with a body (0x40) */
-    template <int QUIC, bool WITH_CAPITALS, bool COMPACT = false, bool EXPRESS = false>
-    static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
-        Isolate *isolate = args.GetIsolate();
-        auto *req = getHttpRequest<QUIC>(args);
-        if (req) {
-            /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
-             * takes up to 16 kB, UWS_HTTP_MAX_HEADERS_SIZE) one on the heap */
-            /* The Express snapshot uses two bytes per capitalization mask when all
-             * upper-case letters are in the first 16 positions. Public snapshots stay full width. */
-            uint64_t mask = 0;
-            size_t length = 0, count = 0;
-            for (auto header = req->begin(); header != req->end(); ++header) {
-                length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
-                if constexpr (COMPACT) mask |= header.capitals();
-                count++;
-            }
-            /* Express can use one byte for common keys such as Host and Accept.
-             * Reserve 0x30 for this layout. Large counts retain the full format. */
-            const size_t width = !COMPACT || count >= 4096 || mask > 0xffff ? 8 : !EXPRESS || mask > 0xff ? 2 : 1;
-            size_t prefix = WITH_CAPITALS ? 2 + width * count : 0;
-            length += prefix;
-            /* For a short ASCII GET, return [length][URL][snapshot] in one
-             * Latin-1 string. Keep URLs below V8's sliced-string threshold
-             * so saving a URL does not retain the request headers. */
-            std::string_view path;
-            if constexpr (EXPRESS) {
-                if (!req->isAncient() && req->getCaseSensitiveMethod() == "GET") {
-                    auto url = req->getFullUrl();
-                    if (url.size() <= 12) {
-                        path = url;
-                        for (unsigned char c : url) {
-                            if (c >= 128) { path = {}; break; }
-                        }
-                    }
-                }
-            }
-            const size_t offset = path.empty() ? 0 : path.size() + 1;
-            length += offset;
-            char stack[4096];
-            std::string heap;
-            char *data = stack;
-            if (length > sizeof(stack)) {
-                heap.resize(length);
-                data = heap.data();
-            }
-            if (offset) {
-                data[0] = (char) path.size();
-                memcpy(data + 1, path.data(), path.size());
-            }
-            char *joined = data + offset;
-            char *at = joined + prefix;
-            char *capitals = joined + 2;
-            bool isConditional = false, hasBody = false;
-            for (auto header = req->begin(); header != req->end(); ++header) {
-                if (at != joined + prefix) {
-                    *at++ = '\0';
-                }
-                if constexpr (WITH_CAPITALS) {
-                    uint64_t ofName = header.capitals();
-                    if (width < 8) {
-                        capitals[0] = (char) ofName;
-                        if (width == 2) capitals[1] = (char) (ofName >> 8);
-                    } else {
-                        memcpy(capitals, &ofName, 8);
-                    }
-                    capitals += width;
-                    isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
-                    hasBody |= (*header).first == "content-length" || (*header).first == "transfer-encoding";
-                }
-                memcpy(at, (*header).first.data(), (*header).first.length());
-                at += (*header).first.length();
+    template <bool WITH_CAPITALS, bool COMPACT, class REQ>
+    static Local<String> joinedHeaders(Isolate *isolate, REQ *req, bool *declaresBody = nullptr) {
+        /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
+         * takes up to 16 kB, UWS_HTTP_MAX_HEADERS_SIZE) one on the heap */
+        /* The Express snapshot uses two bytes per capitalization mask when all
+         * upper-case letters are in the first 16 positions. Public snapshots stay full width. */
+        uint64_t mask = 0;
+        size_t length = 0, count = 0;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
+            if constexpr (COMPACT) mask |= header.capitals();
+            count++;
+        }
+        /* Express can use one byte for common keys such as Host and Accept.
+         * Reserve 0x30 for this layout. Large counts retain the full format. */
+        const size_t width = !COMPACT || count >= 4096 || mask > 0xffff ? 8 : mask > 0xff ? 2 : 1;
+        size_t prefix = WITH_CAPITALS ? 2 + width * count : 0;
+        length += prefix;
+        char stack[4096];
+        std::string heap;
+        char *joined = stack;
+        if (length > sizeof(stack)) {
+            heap.resize(length);
+            joined = heap.data();
+        }
+        char *at = joined + prefix;
+        char *capitals = joined + 2;
+        bool isConditional = false, hasBody = false;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            if (at != joined + prefix) {
                 *at++ = '\0';
-                memcpy(at, (*header).second.data(), (*header).second.length());
-                at += (*header).second.length();
             }
             if constexpr (WITH_CAPITALS) {
-                joined[0] = (char) count;
-                joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : width == 2 ? 0x20 : 0) | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
-            }
-            Local<String> headers = String::NewFromOneByte(isolate, (const uint8_t *) data, NewStringType::kNormal, (int) length).ToLocalChecked();
-            if constexpr (EXPRESS) {
-                if (offset) {
-                    args.GetReturnValue().Set(headers);
-                    return;
+                uint64_t ofName = header.capitals();
+                if (width < 8) {
+                    capitals[0] = (char) ofName;
+                    if (width == 2) capitals[1] = (char) (ofName >> 8);
+                } else {
+                    memcpy(capitals, &ofName, 8);
                 }
-                Local<Value> values[] = {methodString(isolate, args, req->getCaseSensitiveMethod()),
-                    newUtf8String(isolate, req->getFullUrl()), Boolean::New(isolate, req->isAncient()), headers};
-                args.GetReturnValue().Set(Array::New(isolate, values, 4));
-            } else {
-                args.GetReturnValue().Set(headers);
+                capitals += width;
+                isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
+                hasBody |= (*header).first == "content-length" || (*header).first == "transfer-encoding";
             }
+            memcpy(at, (*header).first.data(), (*header).first.length());
+            at += (*header).first.length();
+            *at++ = '\0';
+            memcpy(at, (*header).second.data(), (*header).second.length());
+            at += (*header).second.length();
+        }
+        if constexpr (WITH_CAPITALS) {
+            joined[0] = (char) count;
+            joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : width == 2 ? 0x20 : 0) | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
+            if (declaresBody) {
+                *declaresBody = hasBody;
+            }
+        }
+        return String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked();
+    }
+
+    template <int QUIC, bool WITH_CAPITALS, bool COMPACT = false>
+    static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
+        if (auto *req = getHttpRequest<QUIC>(args)) {
+            args.GetReturnValue().Set(joinedHeaders<WITH_CAPITALS, COMPACT>(args.GetIsolate(), req));
         }
     }
 
@@ -424,9 +430,50 @@ struct HttpRequestWrapper {
             /* By their entries in names */
             uint8_t keys[MAX_KEYS];
         };
+        /* The names whose values most requests have in common, whoever sends them, and which tell nothing secret: no other value
+         * is kept behind its request */
+        static constexpr std::string_view repeating[] = {
+            "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "content-type", "cache-control",
+            "pragma", "upgrade-insecure-requests", "priority", "te", "dnt", "sec-gpc", "sec-fetch-dest", "sec-fetch-mode",
+            "sec-fetch-site", "sec-fetch-user", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "x-forwarded-proto"
+        };
+        static constexpr size_t MAX_VALUE_LENGTH = 256;
+        struct Value {
+            Global<String> string;
+            std::string bytes;
+            /* How many others came */
+            uint8_t others = 0;
+        };
         HeaderNames names;
+        /* By the entry in names: which of values, from 1, or 0 */
+        uint8_t valueOf[HeaderNames::SIZE] = {};
+        Value values[sizeof(repeating) / sizeof(repeating[0])];
         Kind kinds[SIZE];
         unsigned count = 0;
+
+        HeaderObjects(Isolate *isolate) {
+            for (size_t i = 0; i < sizeof(repeating) / sizeof(repeating[0]); i++) {
+                valueOf[names.find(isolate, repeating[i]) - names.entries] = (uint8_t) (i + 1);
+            }
+            for (std::string_view name : HeaderNames::common) {
+                names.find(isolate, name);
+            }
+        }
+
+        /* The value of a header, Latin-1. The string of a repeating one is handed out again for the same bytes. Keeping one
+         * costs more than making it, so of the values that differ only one in 16 takes its place */
+        Local<String> getValue(Isolate *isolate, uint8_t key, std::string_view bytes) {
+            Value *value = valueOf[key] ? &values[valueOf[key] - 1] : nullptr;
+            if (value && bytes.length() && bytes == value->bytes) {
+                return value->string.Get(isolate);
+            }
+            Local<String> string = String::NewFromOneByte(isolate, (const uint8_t *) bytes.data(), NewStringType::kNormal, (int) bytes.length()).ToLocalChecked();
+            if (value && bytes.length() <= MAX_VALUE_LENGTH && value->others++ % 16 == 0) {
+                value->bytes = bytes;
+                value->string.Reset(isolate, string);
+            }
+            return string;
+        }
 
         /* Whether an object has these keys each once and in this order: an index of an array goes in front of others, and
          * __proto__ is no property. Node.js makes an array of set-cookie */
@@ -469,88 +516,105 @@ struct HttpRequestWrapper {
         }
     };
 
-    /* Takes what getJoinedHeadersWithCapitals returned, returns the headers in it as an object, { key: value } in the order
-     * they came. Or undefined, where there are none, more than 64 or one that the object would not have as it came, and
-     * for one more list of keys than there is room for */
-    static void getHeadersObject(const FunctionCallbackInfo<Value> &args) {
+    /* Returns the headers that next(key, value) gives one after another, until it returns false, as an object, { key: value }
+     * in the order they came. Or undefined, where there are none, more than 64 or one that the object would not have as it
+     * came, and for one more list of keys than there is room for */
+    template <class NEXT>
+    static void returnHeadersObject(const FunctionCallbackInfo<Value> &args, NEXT &&next) {
         Isolate *isolate = args.GetIsolate();
-        if (!args[0]->IsString() || !args[0].As<String>()->IsOneByte()) {
-            return;
-        }
-        Local<String> joined = args[0].As<String>();
-        size_t length = joined->Length();
-        char stack[4096];
-        std::string heap;
-        char *bytes = stack;
-        if (length > sizeof(stack)) {
-            heap.resize(length);
-            bytes = heap.data();
-        }
-#if (V8_MAJOR_VERSION >= 13)
-        joined->WriteOneByteV2(isolate, 0, (uint32_t) length, (uint8_t *) bytes);
-#else
-        joined->WriteOneByte(isolate, (uint8_t *) bytes, 0, (int) length, String::NO_NULL_TERMINATION);
-#endif
-        const unsigned flags = length < 2 ? 0 : (uint8_t) bytes[1];
-        const size_t width = (flags & 0x30) == 0x30 ? 1 : (flags & 0x20) ? 2 : 8;
-        size_t count = length < 2 ? 0 : (uint8_t) bytes[0] | (flags & (width == 1 ? 0x0f : 0x1f)) << 8;
-        if (!count || count > HeaderObjects::MAX_KEYS) {
-            return;
-        }
         HeaderObjects *objects = (HeaderObjects *) Local<External>::Cast(args.Data())->Value();
         MaybeLocal<Value> values[HeaderObjects::MAX_KEYS];
         uint8_t keys[HeaderObjects::MAX_KEYS];
         uint64_t hash = 0;
-        size_t at = 2 + width * count;
-        for (size_t i = 0; i < count; i++) {
-            /* Each item up to the next NUL, the last one up to the end */
-            const char *keyEnd = at < length ? (const char *) memchr(bytes + at, 0, length - at) : nullptr;
-            if (!keyEnd) {
-                return;
-            }
-            HeaderNames::Entry *entry = objects->names.find(isolate, std::string_view(bytes + at, keyEnd - bytes - at));
+        size_t count = 0;
+        for (std::string_view key, value; next(key, value); count++) {
+            HeaderNames::Entry *entry = count < HeaderObjects::MAX_KEYS ? objects->names.find(isolate, key) : nullptr;
             if (!entry) {
                 return;
             }
-            keys[i] = (uint8_t) (entry - objects->names.entries);
-            hash = (hash ^ keys[i]) * 0x9E3779B97F4A7C15ull;
-            at = keyEnd - bytes + 1;
-            const char *valueEnd = (const char *) memchr(bytes + at, 0, length - at);
-            size_t end = valueEnd ? valueEnd - bytes : length;
-            values[i] = String::NewFromOneByte(isolate, (const uint8_t *) bytes + at, NewStringType::kNormal, (int) (end - at)).ToLocalChecked();
-            at = end + 1;
+            keys[count] = (uint8_t) (entry - objects->names.entries);
+            hash = (hash ^ keys[count]) * 0x9E3779B97F4A7C15ull;
+            values[count] = objects->getValue(isolate, keys[count], value);
         }
-        if (Global<DictionaryTemplate> *object = objects->find(isolate, keys, count, hash)) {
+        if (Global<DictionaryTemplate> *object = !count ? nullptr : objects->find(isolate, keys, count, hash)) {
             args.GetReturnValue().Set(object->Get(isolate)->NewInstance(isolate->GetCurrentContext(), MemorySpan<MaybeLocal<Value>>(values, count)));
         }
     }
 
-    static Local<Function> initHeadersObject(Isolate *isolate) {
-        HeaderObjects *objects = new HeaderObjects;
-        for (std::string_view name : HeaderNames::common) {
-            objects->names.find(isolate, name);
+    /* The headers of a request, one after another as next(key, value) */
+    template <class REQUEST>
+    static auto headersOf(REQUEST *req) {
+        return [req, header = req->begin()](std::string_view &key, std::string_view &value) mutable {
+            if (!(header != req->end())) {
+                return false;
+            }
+            std::tie(key, value) = *header;
+            ++header;
+            return true;
+        };
+    }
+
+    template <int QUIC>
+    static void req_getHeadersObject(const FunctionCallbackInfo<Value> &args) {
+        if (auto *req = getHttpRequest<QUIC>(args)) {
+            returnHeadersObject(args, headersOf(req));
         }
+    }
+
+    /* The same of what getJoinedHeadersWithCapitals returned, for when the request is gone. None where it is no such string */
+    struct JoinedHeaders {
+        char stack[4096];
+        std::string heap;
+        char *bytes = stack;
+        size_t length = 0, at = 0;
+
+        JoinedHeaders(Isolate *isolate, Local<Value> value) {
+            if (!value->IsString() || !value.As<String>()->IsOneByte() || value.As<String>()->Length() < 2) {
+                return;
+            }
+            Local<String> joined = value.As<String>();
+            length = joined->Length();
+            if (length > sizeof(stack)) {
+                heap.resize(length);
+                bytes = heap.data();
+            }
+#if (V8_MAJOR_VERSION >= 13)
+            joined->WriteOneByteV2(isolate, 0, (uint32_t) length, (uint8_t *) bytes);
+#else
+            joined->WriteOneByte(isolate, (uint8_t *) bytes, 0, (int) length, String::NO_NULL_TERMINATION);
+#endif
+            const unsigned flags = (uint8_t) bytes[1];
+            const size_t width = (flags & 0x30) == 0x30 ? 1 : (flags & 0x20) ? 2 : 8;
+            at = 2 + width * ((uint8_t) bytes[0] | (flags & (width == 1 ? 0x0f : 0x1f)) << 8);
+        }
+
+        bool operator()(std::string_view &key, std::string_view &value) {
+            /* Each item up to the next NUL, the last one up to the end */
+            const char *keyEnd = at < length ? (const char *) memchr(bytes + at, 0, length - at) : nullptr;
+            if (!keyEnd) {
+                return false;
+            }
+            key = std::string_view(bytes + at, keyEnd - bytes - at);
+            at = keyEnd - bytes + 1;
+            const char *valueEnd = (const char *) memchr(bytes + at, 0, length - at);
+            size_t end = valueEnd ? valueEnd - bytes : length;
+            value = std::string_view(bytes + at, end - at);
+            at = end + 1;
+            return true;
+        }
+    };
+
+    static void getHeadersObject(const FunctionCallbackInfo<Value> &args) {
+        returnHeadersObject(args, JoinedHeaders(args.GetIsolate(), args[0]));
+    }
+
+    /* The data of the functions that make those objects */
+    static Local<External> initHeaderObjects(Isolate *isolate) {
+        HeaderObjects *objects = new HeaderObjects(isolate);
         node::AddEnvironmentCleanupHook(isolate, [](void *objects) {
             delete (HeaderObjects *) objects;
         }, objects);
-        return FunctionTemplate::New(isolate, getHeadersObject, External::New(isolate, objects))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked();
-    }
-
-    /* Express reads the method, URL and HTTP version together. */
-    template <int QUIC>
-    static void req_getExpressMetadata(const FunctionCallbackInfo<Value> &args) {
-        Isolate *isolate = args.GetIsolate();
-        auto *req = getHttpRequest<QUIC>(args);
-        if (!req) return;
-        std::string_view method = req->getCaseSensitiveMethod();
-        Local<String> url = newUtf8String(isolate, req->getFullUrl());
-        /* No intermediate object for HTTP/1.1 GET. */
-        if (method == "GET" && !req->isAncient()) {
-            args.GetReturnValue().Set(url);
-        } else {
-            Local<Value> values[] = {methodString(isolate, args, method), url, Boolean::New(isolate, req->isAncient())};
-            args.GetReturnValue().Set(Array::New(isolate, values, 3));
-        }
+        return External::New(isolate, objects);
     }
 
     template <int QUIC>
@@ -571,17 +635,14 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* Copies a body into the TypedArray or DataView that is the first argument, and returns its length. Returns undefined,
-     * with nothing copied, when it does not fit */
-    static bool copyBody(const FunctionCallbackInfo<Value> &args, std::string_view body) {
-        Local<ArrayBufferView> target = Local<ArrayBufferView>::Cast(args[0]);
+    /* Copies a body into a TypedArray or DataView. Returns false, with nothing copied, when it does not fit */
+    static bool copyBody(Local<ArrayBufferView> target, std::string_view body) {
         if (body.length() > target->ByteLength()) {
             return false;
         }
         if (body.length()) {
             memcpy((char *) target->Buffer()->Data() + target->ByteOffset(), body.data(), body.length());
         }
-        args.GetReturnValue().Set((double) body.length());
         return true;
     }
 
@@ -600,8 +661,9 @@ struct HttpRequestWrapper {
                     args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8(isolate, "uWS.HttpRequest.getBody takes a TypedArray or DataView to copy the body into, or nothing.", NewStringType::kNormal).ToLocalChecked())));
                     return;
                 }
-                if (std::optional<std::string_view> body = req->getBody()) {
-                    copyBody(args, *body);
+                std::optional<std::string_view> body = req->getBody();
+                if (body && copyBody(args[0].As<ArrayBufferView>(), *body)) {
+                    args.GetReturnValue().Set((double) body->length());
                 }
                 return;
             }
@@ -644,18 +706,31 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* Calls a handler that is told that all of a body is here */
+    static void tellOfBody(PerContextData *perContextData, Local<Function> handler) {
+        perContextData->tellsOfBody = true;
+        CallJS(perContextData->isolate, handler, 0, nullptr);
+        perContextData->tellsOfBody = false;
+    }
+
+    /* For the layer of Express: whether such a handler runs, or what it left. What is answered meanwhile is sent after it */
+    static void isTellingOfBody(const FunctionCallbackInfo<Value> &args) {
+        args.GetReturnValue().Set(((PerContextData *) Local<External>::Cast(args.Data())->Value())->tellsOfBody);
+    }
+
     /* What req.onData() and req.collectBody() have uWS call: gives the parts to the handler in internal field 1 of the object
      * that these returned, or collects them, and takes the response out of its field 0 when there is no more to come, or the
      * connection is gone. 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
     template <int SSL>
     struct BodyReceiver {
         NoexceptPersistent<Object> bodyObject;
-        Isolate *isolate;
+        PerContextData *perContextData;
 
-        BodyReceiver(Isolate *isolate, Local<Object> bodyObject) : bodyObject(isolate, bodyObject), isolate(isolate) {}
+        BodyReceiver(PerContextData *perContextData, Local<Object> bodyObject) : bodyObject(perContextData->isolate, bodyObject), perContextData(perContextData) {}
         BodyReceiver(BodyReceiver &&) noexcept = default;
         ~BodyReceiver() {
             if (!bodyObject.IsEmpty()) {
+                Isolate *isolate = perContextData->isolate;
                 HandleScope hs(isolate);
                 Local<Object> body = bodyObject.Get(isolate);
                 setInternalPointer(body, nullptr);
@@ -664,13 +739,14 @@ struct HttpRequestWrapper {
         }
 
         void operator()(std::string_view data, uint64_t maxRemainingBodyLength) {
+            Isolate *isolate = perContextData->isolate;
             HandleScope hs(isolate);
 
             Local<Object> body = bodyObject.Get(isolate);
             if (CollectedBody *collected = getCollected(body)) {
                 collected->add(data, maxRemainingBodyLength);
                 if (!maxRemainingBodyLength) {
-                    CallJS(isolate, body->GetInternalField(1).As<Value>().As<Function>(), 0, nullptr);
+                    tellOfBody(perContextData, body->GetInternalField(1).As<Value>().As<Function>());
                     /* The last part is in the memory of uWS, which reads on into it */
                     dropCollected(body);
                 }
@@ -706,7 +782,7 @@ struct HttpRequestWrapper {
             if (collects) {
                 setInternalPointer(bodyObject, new CollectedBody, 2);
             }
-            res->onDataV2(BodyReceiver<SSL>(isolate, bodyObject));
+            res->onDataV2(BodyReceiver<SSL>(perContextData, bodyObject));
         }
         args.GetReturnValue().Set(bodyObject);
     }
@@ -741,6 +817,40 @@ struct HttpRequestWrapper {
         std::from_chars(contentLength.data(), contentLength.data() + contentLength.length(), length);
         if (contentLength.length() && (double) length <= maxSize) {
             receiveBody<SSL>(args, args[1], true);
+        }
+    }
+
+    /* For the layer of Express. Takes the length of the body, a TypedArray or DataView to copy it into or undefined for a new
+     * ArrayBuffer, and a function, which is called without arguments when onData would have got the last part. Returns the
+     * body, or undefined, with nothing done, when it is not all here or of another length */
+    template <int SSL>
+    static void req_takeBody(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<false>(args);
+        if (!req || notAFunction(args, 2)) {
+            return;
+        }
+        std::optional<std::string_view> body = req->getBody();
+        if (!body || !args[0]->IsNumber() || (double) body->length() != args[0].As<Number>()->Value()) {
+            return;
+        }
+        if (!args[1]->IsArrayBufferView()) {
+            args.GetReturnValue().Set(ArrayBuffer_NewCopy(isolate, (void *) body->data(), body->length()));
+        } else if (copyBody(args[1].As<ArrayBufferView>(), *body)) {
+            args.GetReturnValue().Set(args[1]);
+        } else {
+            return;
+        }
+        PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
+        auto *res = (uWS::HttpResponse<SSL> *) perContextData->resTemplatePointer[SSL];
+        if (res && !us_socket_is_closed(SSL, (us_socket_t *) res)) {
+            /* 16 bytes that move without throwing: MoveOnlyFunction stores them inline */
+            res->onDataV2([handler = NoexceptPersistent<Function>(isolate, args[2].As<Function>()), perContextData](std::string_view, uint64_t maxRemainingBodyLength) {
+                if (!maxRemainingBodyLength) {
+                    HandleScope hs(perContextData->isolate);
+                    tellOfBody(perContextData, handler.Get(perContextData->isolate));
+                }
+            });
         }
     }
 
@@ -793,9 +903,11 @@ struct HttpRequestWrapper {
         }
         std::string &parts = collected->parts;
         if (hasTarget) {
-            if (!copyBody(args, parts.empty() ? collected->last : parts)) {
+            std::string_view body = parts.empty() ? collected->last : parts;
+            if (!copyBody(args[0].As<ArrayBufferView>(), body)) {
                 return;
             }
+            args.GetReturnValue().Set((double) body.length());
             parts.clear();
         } else if (parts.empty()) {
             args.GetReturnValue().Set(ArrayBuffer_NewCopy(isolate, (void *) collected->last.data(), collected->last.length()));
@@ -877,6 +989,46 @@ struct HttpRequestWrapper {
             /* We want latin1 here */
             args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *)header.data(), NewStringType::kNormal, header.length()).ToLocalChecked());
         }
+    }
+
+    /* Returns the value of the header with the name in args[0], in lower case, of those that next(key, value) gives: as Node.js
+     * has it for most names, the values of one that came more than once joined with ", ", and undefined where there is none.
+     * Of If-Modified-Since Node.js takes the first */
+    template <class NEXT>
+    static void returnField(const FunctionCallbackInfo<Value> &args, NEXT &&next) {
+        std::string_view value;
+        std::string joined;
+        bool isKey = withKey(args, [&](std::string_view name) {
+            for (std::string_view key, each; next(key, each); ) {
+                if (key != name) {
+                    continue;
+                }
+                if (!value.data()) {
+                    value = each;
+                    if (name == "if-modified-since") {
+                        break;
+                    }
+                } else {
+                    joined = std::string(value).append(", ").append(each);
+                    value = joined;
+                }
+            }
+        });
+        if (isKey && value.data()) {
+            args.GetReturnValue().Set(String::NewFromOneByte(args.GetIsolate(), (const uint8_t *) value.data(), NewStringType::kNormal, (int) value.length()).ToLocalChecked());
+        }
+    }
+
+    template <int QUIC>
+    static void req_getField(const FunctionCallbackInfo<Value> &args) {
+        if (auto *req = getHttpRequest<QUIC>(args)) {
+            returnField(args, headersOf(req));
+        }
+    }
+
+    /* The same of what getJoinedHeadersWithCapitals returned, in args[1] */
+    static void getField(const FunctionCallbackInfo<Value> &args) {
+        returnField(args, JoinedHeaders(args.GetIsolate(), args[1]));
     }
 
     /* Takes boolean, returns this */
@@ -984,7 +1136,7 @@ struct HttpRequestWrapper {
 
     /* Returns a clonable object wrapping an HttpRequest. PROTOCOL is 0 = TCP, 1 = TLS, 2 = QUIC */
     template <int PROTOCOL>
-    static Local<Object> init(Isolate *isolate, Local<External> perContextData) {
+    static Local<Object> init(Isolate *isolate, Local<External> perContextData, Local<External> headerObjects) {
         static constexpr bool QUIC = PROTOCOL == 2;
         /* We do clone every request object, we could share them, they are illegal to use outside the function anyways */
         Local<FunctionTemplate> reqTemplateLocal = FunctionTemplate::New(isolate);
@@ -1010,8 +1162,8 @@ struct HttpRequestWrapper {
             Local<External> methodsData = External::New(isolate, methods);
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getMethod", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getMethod<QUIC>, methodsData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getCaseSensitiveMethod", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getCaseSensitiveMethod<QUIC>, methodsData, signature));
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressMetadata", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getExpressMetadata<QUIC>, methodsData, signature));
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressRequest", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true, true, true>, methodsData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeadersObject<QUIC>, headerObjects, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getField", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getField<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>, Local<Value>(), signature));
@@ -1033,6 +1185,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_onData<PROTOCOL>, perContextData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "collectBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_collectBody<PROTOCOL>, perContextData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "takeBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_takeBody<PROTOCOL>, perContextData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getConnection", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getConnection<PROTOCOL>, perContextData, signature));
         }
 

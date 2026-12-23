@@ -24,6 +24,11 @@ const COMMON_CHARSETS = new Map([
     ['audio/wav', false], ['application/octet-stream', false], ['application/x-www-form-urlencoded', false],
     ['multipart/form-data', false]
 ]);
+/* contentType() of each extension with its dot, as extname() gives it: one look for the files most applications serve */
+const COMMON_CONTENT_TYPES = new Map([...COMMON_TYPES].map(([name, type]) => {
+    const value = COMMON_CHARSETS.get(type);
+    return ['.' + name, value ? type + '; charset=' + value.toLowerCase() : type];
+}));
 
 const SPACE = /\s/;
 const TEXT = /^text\//i;
@@ -79,6 +84,9 @@ const lookup = (path) => {
     return (database === null ? COMMON_TYPES.get(extension) ?? load().types[extension] : database.types[extension]) || false;
 };
 
+/* The same of what is mostly an extension alone, as res.format() is given it. Not of the mime-types package */
+const lookupName = (name) => (database === null ? COMMON_TYPES.get(name) : undefined) ?? lookup(name);
+
 const charset = (type) => {
     if (!type || typeof type !== 'string') return false;
     const name = typeName(type);
@@ -90,6 +98,8 @@ const charset = (type) => {
 
 const contentType = (str) => {
     if (!str || typeof str !== 'string') return false;
+    const common = database === null ? COMMON_CONTENT_TYPES.get(str) : undefined;
+    if (common !== undefined) return common;
     let mime = str.includes('/') ? str : lookup(str);
     if (!mime) return false;
     if (!mime.includes('charset')) {
@@ -114,6 +124,7 @@ module.exports = {
         return load().extensions;
     },
     lookup,
+    lookupName,
     get types() {
         return load().types;
     }

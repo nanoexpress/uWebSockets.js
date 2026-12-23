@@ -501,6 +501,7 @@ private:
             }
             rows.push_back((uint16_t) (std::find(reached.begin(), reached.end(), match) == reached.end() ? 0 : width));
         }
+        rows.shrink_to_fit();
         return !unknown && rows.size() <= MAX_CELLS;
     }
 };

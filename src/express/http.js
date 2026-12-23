@@ -25,7 +25,7 @@ const { constants } = require('os');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
-const { getHeadersObject } = require('../index.js');
+const { getHeadersObject, [Symbol.for('uWS.isTellingOfBody')]: isTellingOfBody, [Symbol.for('uWS.getField')]: getField } = require('../index.js');
 
 const isBun = process.versions.bun !== undefined;
 const BEFORE_NODE_24 = Number.parseInt(process.versions.node, 10) < 24;
@@ -68,7 +68,7 @@ function validateHeaderValue(name, value) {
     if (value === undefined) {
         throw nodeError(TypeError, 'ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "${value}" for header "${name}"`);
     }
-    if (INVALID_HEADER_CHAR.test(value)) {
+    if (typeof value !== 'number' && INVALID_HEADER_CHAR.test(value)) {
         throw nodeError(TypeError, 'ERR_INVALID_CHAR', `Invalid character in header content ["${name}"]`);
     }
 }
@@ -267,13 +267,12 @@ class Socket extends SocketEvents {
         return this._response;
     }
 
-    /* On Bun the bytes of the body of the request, as it does not count those of the head. A body taken whole came with
-     * it, all of its Content-Length */
+    /* On Bun the bytes of the body of the request, as it does not count those of the head */
     get bytesRead() {
         if (!isBun) return this._connection === null ? this._bytesRead : this._connection.getBytesRead();
         const req = this._response.req;
         if (req === undefined) return 0;
-        return req._taken === NOT_TAKEN ? req._received : Number(req.headers['content-length']);
+        return req._received;
     }
 
     get bytesWritten() {
@@ -342,8 +341,10 @@ class Socket extends SocketEvents {
         this._error = err ?? null;
         if (res && !res._uwsDone) {
             res._uwsDone = true;
-            /* as in Node, nothing is sent of what the handler has written just now: the close() of the connection would */
-            res._uws.close();
+            if (isCurrent(res)) current._uwsDone = true;
+            /* as in Node, nothing is sent of what the handler has written just now: the close() of the connection would.
+             * uWS has no such response where an object made of it has ended it, see flushGathered() */
+            try { res._uws.close(); } catch {}
         } else if (uws !== null) {
             /* the response is out, but uWS may have to send some of it yet */
             if (this._ended) uws.close();
@@ -626,14 +627,21 @@ function distinctOf(raw) {
 /* [key, value, ...] in the order they came, keys in lowercase, and behind them the capitals these came with, where that is not
  * as most clients write them (Content-Type): 8 characters for each key, with a bit for each of its first 64 */
 function readHeaders(req, uwsReq) {
-    return req._lowerHeaders = isBun ? uwsReq.getHeaders() : uwsReq.getHeadersWithCapitals();
+    if (!isBun) return req._lowerHeaders = uwsReq.getHeadersWithCapitals();
+    const list = [];
+    bunHeaders(req).forEach((value, key) => list.push(key, value));
+    return req._lowerHeaders = list;
 }
 
+/* On Bun, its Headers of a request: they stay when the request has gone, and make a string of a field when it is asked
+ * for. The list and the object of all fields take several times as long */
+const bunHeaders = (req) => req._bunHeaders ??= req._uwsReq.getBunHeaders();
+
 /* Keeps the headers of a request while uWS has it, for whoever asks later: one string, which the object and the
- * list are made of when asked for; on Bun, whose getJoinedHeaders joins that list, the list */
+ * list are made of when asked for; on Bun its Headers */
 function keepHeaders(req) {
     if (req._joinedHeaders !== null || req._lowerHeaders !== null) return;
-    if (isBun) readHeaders(req, req._uwsReq);
+    if (isBun) bunHeaders(req);
     else req._joinedHeaders = req._uwsReq.getExpressHeaders?.() ?? req._uwsReq.getJoinedHeadersWithCapitals();
 }
 
@@ -669,84 +677,83 @@ function splitHeaders(req) {
 const CONDITIONAL = 0x80;
 const WITH_BODY = 0x40;
 
+const lookupGetter = Object.prototype.__lookupGetter__;
+
 /* Whether req.headers need not be made where Express reads it: nobody has, so the headers are as they came. They count as
- * read from here on, see the accessor. Not under Bun, which says close where they were read (closesConnection) */
+ * read from here on, see the accessor. On Bun nor has anybody put another accessor in its place, on the request or on a
+ * prototype: there all that reads a field asks here */
 function skipHeaders(req) {
-    if (isBun || req._headers !== null || req._rawHeaders !== null) return false;
+    if (req._headers !== null || req._rawHeaders !== null || (isBun && lookupGetter.call(req, 'headers') !== getHeaders)) return false;
     req._headersSkipped = true;
     return true;
 }
 
-/* Whether a request has none of those headers, where that is known without req.headers */
+/* What the addon gives of a request whose headers say of its body no more than its Content-Type [0] and Content-Length [1],
+ * see getDeclaredBody() in src/HttpRequestWrapper.h: req.headers need not be made for these. Null for others, and when
+ * somebody has read the headers, or put others or an accessor in their place, on the request, a prototype or a Proxy */
+function declaredBody(req) {
+    const declared = req._declared;
+    if (declared === undefined || declared === null || req._headers !== null || req._response.req !== req) return null;
+    if ((req._rawHeaders !== null && !req._headersSkipped) || lookupGetter.call(req, 'headers') !== getHeaders) return null;
+    req._headersSkipped = true;
+    return declared;
+}
+
+const CONDITIONS = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
+
+/* Whether a request has none of those headers, where that is known without req.headers. On Bun its Headers are asked, for
+ * the fields that make a request conditional alone; they count as read there too, see closesConnection() */
 function hasNo(req, headers) {
+    if (isBun) return headers === CONDITIONAL && skipHeaders(req) && !CONDITIONS.some((name) => bunHeaders(req).has(name));
     if (!skipHeaders(req)) return false;
     keepHeaders(req);
     return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;
 }
 
-/* One field, as req.headers has it, whose values are joined with ", ": from the string of keepHeaders when nobody read the
- * headers yet, as reading them takes ten times as long */
+/* One field, as req.headers has it, whose values are joined with ", ", or If-Modified-Since: while nobody read the headers
+ * yet the addon looks for it, in the request while uWS has it, else in the string of keepHeaders, as reading them all takes
+ * longer */
 function requestField(req, name) {
     if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req)) return req.headers[name];
-    keepHeaders(req);
-    return fieldIn(req._joinedHeaders, name);
+    if (isBun) return bunHeaders(req).get(name) ?? undefined;
+    return keptField(req, name);
 }
 
-/* The same of the string itself; name in lowercase, as the keys are in it */
-function fieldIn(joined, name) {
-    let value;
-    for (let start = headerStart(joined), end; start < joined.length; start = end + 1) {
-        const middle = joined.indexOf('\0', start);
-        end = joined.indexOf('\0', middle + 1);
-        if (end === -1) end = joined.length;
-        if (middle - start !== name.length || !joined.startsWith(name, start)) continue;
-        const item = joined.slice(middle + 1, end);
-        value = value === undefined ? item : value + ', ' + item;
-    }
-    return value;
-}
+const keptField = (req, name) => (req._uwsReq !== null ? req._uwsReq.getField(name) : getField(name, req._joinedHeaders));
 
 /* What req.fresh asks of a request: null when none of its fields begins with "if-", as the string of keepHeaders tells;
- * else the three fields that lib/fresh.js reads, of that string while nobody has read the headers, which are not made for
- * it, in one pass. If-Modified-Since is one that Node takes once (SINGLE_HEADERS): the first */
+ * else the three fields that lib/fresh.js reads, for which the headers are not made */
 function conditionsOf(req) {
     if (req._lowerHeaders !== null || !skipHeaders(req)) return req.headers;
-    keepHeaders(req);
-    const joined = req._joinedHeaders;
-    if ((joined.charCodeAt(1) & CONDITIONAL) === 0) return null;
-    let noneMatch, modifiedSince, cacheControl;
-    for (let start = headerStart(joined), end; start < joined.length; start = end + 1) {
-        const middle = joined.indexOf('\0', start);
-        end = joined.indexOf('\0', middle + 1);
-        if (end === -1) end = joined.length;
-        const length = middle - start;
-        if (length === 13) {
-            if (joined.startsWith('if-none-match', start)) {
-                const item = joined.slice(middle + 1, end);
-                noneMatch = noneMatch === undefined ? item : noneMatch + ', ' + item;
-            } else if (joined.startsWith('cache-control', start)) {
-                const item = joined.slice(middle + 1, end);
-                cacheControl = cacheControl === undefined ? item : cacheControl + ', ' + item;
-            }
-        } else if (length === 17 && modifiedSince === undefined && joined.startsWith('if-modified-since', start)) {
-            modifiedSince = joined.slice(middle + 1, end);
-        }
+    if (isBun) {
+        const headers = bunHeaders(req);
+        return { 'if-none-match': headers.get('if-none-match'), 'if-modified-since': headers.get('if-modified-since'), 'cache-control': headers.get('cache-control') };
     }
-    return { 'if-none-match': noneMatch, 'if-modified-since': modifiedSince, 'cache-control': cacheControl };
+    keepHeaders(req);
+    if ((req._joinedHeaders.charCodeAt(1) & CONDITIONAL) === 0) return null;
+    return {
+        'if-none-match': keptField(req, 'if-none-match'),
+        'if-modified-since': keptField(req, 'if-modified-since'),
+        'cache-control': keptField(req, 'cache-control'),
+    };
 }
 
 /* Whether a request has If-None-Match or If-Modified-Since, for who asks where Express does not read req.headers: they are
- * not made for it, nor count as read. The string of keepHeaders says whether any field begins with "if-". Not under Bun,
- * which says close where the headers were read (closesConnection) */
+ * not made for it, nor count as read. The string of keepHeaders says whether any field begins with "if-". Under Bun they do
+ * count, which says close where the headers were read (closesConnection) */
 function hasValidators(req) {
+    if (isBun && skipHeaders(req)) {
+        const headers = bunHeaders(req);
+        return headers.get('if-none-match') !== null || headers.get('if-modified-since') !== null;
+    }
     if (isBun || req._headers !== null || req._rawHeaders !== null) {
         const headers = req.headers;
         return headers['if-none-match'] !== undefined || headers['if-modified-since'] !== undefined;
     }
+    keepHeaders(req);
     if (req._lowerHeaders === null) {
-        keepHeaders(req);
-        const joined = req._joinedHeaders;
-        return (joined.charCodeAt(1) & CONDITIONAL) !== 0 && (fieldIn(joined, 'if-none-match') !== undefined || fieldIn(joined, 'if-modified-since') !== undefined);
+        return (req._joinedHeaders.charCodeAt(1) & CONDITIONAL) !== 0
+            && (keptField(req, 'if-none-match') !== undefined || keptField(req, 'if-modified-since') !== undefined);
     }
     const list = req._lowerHeaders;
     for (let i = 0; i < list.length - 1; i += 2) {
@@ -755,18 +762,31 @@ function hasValidators(req) {
     return false;
 }
 
+/* Whether a request is new, as far as can be told without its socket, which on Bun is made for each request: its handler
+ * runs, nobody has read it, and its response is open */
+const isNew = (req) => req._uwsReq != null && req._socket === undefined && !req.complete && req._response._socket === null && !req._response._uwsDone;
+
 /* The list of readHeaders: what it gave before, what it gives now, or made of what keepHeaders kept */
 function lowerHeaders(req) {
     if (req._lowerHeaders !== null) return req._lowerHeaders;
-    return req._joinedHeaders !== null || req._uwsReq === null ? splitHeaders(req) : readHeaders(req, req._uwsReq);
+    return req._joinedHeaders !== null || (!isBun && req._uwsReq === null) ? splitHeaders(req) : readHeaders(req, req._uwsReq);
 }
 
-/* The headers of a request that has no list of them yet, made by the addon of the string of keepHeaders. Undefined for the
- * few whose names need a look (one that comes twice), and on Bun */
+/* The headers of a request that has no list of them yet, made by the addon: of the request while uWS has it, else of the
+ * string of keepHeaders. Undefined for the few whose names need a look (one that comes twice). Bun's Headers have each
+ * name once, but for Set-Cookie */
 function keptHeaders(req) {
-    if (isBun || req._lowerHeaders !== null) return undefined;
+    if (req._lowerHeaders !== null) return undefined;
+    if (isBun) {
+        const headers = {};
+        bunHeaders(req).forEach((value, key) => {
+            if (key !== 'set-cookie') headers[key] = value;
+            else (headers[key] ??= []).push(value);
+        });
+        return headers;
+    }
     keepHeaders(req);
-    return getHeadersObject(req._joinedHeaders);
+    return req._uwsReq ? req._uwsReq.getHeadersObject() : getHeadersObject(req._joinedHeaders);
 }
 
 /* The same with the keys as they came */
@@ -814,7 +834,7 @@ Object.defineProperties(IncomingMessage.prototype, {
     readable: {
         configurable: true,
         get() {
-            if (this._taken !== NOT_TAKEN) return false;
+            if (this._taken !== NOT_TAKEN) return this._reader !== null;
             if (this._streaming) return readableGetter.get.call(this);
             const res = this._response;
             return !res._finished && !res._aborted;
@@ -864,7 +884,7 @@ Object.defineProperties(IncomingMessage.prototype, {
             if (this._rawHeaders === null) {
                 const list = lowerHeaders(this);
                 /* a request that an application made has none */
-                this._rawHeaders = isBun || list === undefined ? list : spelledHeaders(list);
+                this._rawHeaders = isBun || list === undefined ? list?.slice() : spelledHeaders(list);
             }
             return this._rawHeaders;
         },
@@ -945,6 +965,7 @@ Object.defineProperties(IncomingMessage.prototype, {
         },
     },
 });
+const getHeaders = lookupGetter.call(IncomingMessage.prototype, 'headers');
 
 IncomingMessage.prototype.httpVersionMajor = 1;
 IncomingMessage.prototype._trailers = null;
@@ -969,7 +990,7 @@ IncomingMessage.prototype._awaited = null;
  * asks for whatever the event, is not made for it */
 IncomingMessage.prototype.on = function on(name, listener) {
     /* (a parked body: the stream is made first, with the listeners of a Readable in their places, as it would have been) */
-    if (this._streaming === false && hasParked(this)) startReadable(this);
+    if (this._streaming === false && (hasParked(this) || this._reader !== null)) startReadable(this);
     const { on: add } = name === 'timeout' && !this._streaming ? Stream.prototype : Object.getPrototypeOf(IncomingMessage.prototype);
     return add.call(this, name, listener);
 };
@@ -983,6 +1004,8 @@ IncomingMessage.prototype._parkedParts = null;
 IncomingMessage.prototype._parkedLength = 0;
 IncomingMessage.prototype._parkedBody = null;
 IncomingMessage.prototype._parkedTaken = false;
+/* who took the body and waits for it, see _takeBody() */
+IncomingMessage.prototype._reader = null;
 /* a parked body whose response finished in this tick, see finished() */
 IncomingMessage.prototype._parkedLate = false;
 
@@ -992,6 +1015,9 @@ function startReadable(req) {
         startAwaited(req);
         return;
     }
+    /* (a body that came with its head has flowed by when the handler is over, but for its end: see endTaken()) */
+    const reader = req.aborted || (req._uwsReq === null && req._reader?.parked === null) ? null : req._reader;
+    if (reader !== null) giveBack(req, reader.parked);
     /* only its end is to come: what reads it has another, see _read(), and so has who ends the response, see finished() */
     if (req._taken !== NOT_TAKEN || req._response._ended) req._scope = new AsyncResource('uWS.HttpRequest');
     Readable.call(req);
@@ -1012,6 +1038,18 @@ function startReadable(req) {
         /* the body ended before anyone read it */
         req.push(null);
     }
+    if (reader !== null) reader.read(req, reader.length, reader.a, reader.b);
+}
+
+/* Undoes _takeBody() for somebody else who looks at the request before the body would have come: both get it from a stream */
+function giveBack(req, parked) {
+    req._reader = null;
+    req._taken = NOT_TAKEN;
+    req._bodyStarted = false;
+    req._received = 0;
+    req._parkedTaken = false;
+    req._parkedBody = parked;
+    if (parked === null) req.complete = false;
 }
 
 /* What uWS calls has the AsyncLocalStorage of no request: there what the stream of a request emits has that of who
@@ -1050,7 +1088,10 @@ function endTaken(req) {
     state.flowing = true;
     if (req._consuming) resume.call(req);
     else req.resume();
-    state.dataEmitted = true;
+    /* (a chunked one may be empty) */
+    state.dataEmitted = req._bodyStarted;
+    /* its end is still to come, see deliverTaken() */
+    if (req._reader !== null && !req.aborted) return;
     /* the body came by onData, so the stream was read once before it ended; a parked one was there before */
     if (!req._parkedTaken) state.sync = false;
     state.ended = true;
@@ -1079,38 +1120,42 @@ const takenEvents = readableEvents.join() === 'close,error,data,end,readable'
 /* Takes the whole body for a reader that reads it to its end at once, as body-parser does, while the uWS
  * handler runs: when all of it came with the head, it is `length` long, the response is open and nothing
  * has read the request or ever listened to it, returns true and calls deliver(body, a, b) with it as a
- * Buffer where "end" would have come; else returns false, and nothing changed. From then on the request
+ * Buffer where "end" would have come; else returns false, and nothing changed. When somebody else looks before the body
+ * would flow, read(req, length, a, b) is called instead, to read the stream that the request is then. From then on the request
  * counts as read: without a stream there are no events to emit, and one made later is made as that one
  * ended */
-IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) {
+IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b, read) {
     const uwsReq = this._uwsReq;
     const res = this._response;
-    if (this._parkedBody !== null) return takeParked(this, length, deliver, a, b);
-    /* (an empty one ends as a stream does, without onData) */
-    if (length === 0 || uwsReq === null || res._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
+    if (this._parkedBody !== null) return takeParked(this, length, deliver, a, b, read);
+    /* (an empty one ends as a stream does, without onData; under Bun a body never comes with its head) */
+    if (isBun || length === 0 || uwsReq === null || res._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
+    const req = this;
     let body;
+    /* called once the ticks and microtasks the handler left have run; "end" came in a tick after that */
+    const isHere = () => {
+        if (req._reader === null) {
+            onBody(req, body, true);
+            return;
+        }
+        req._reader = null;
+        process.nextTick(deliverTaken, req, body, deliver, a, b);
+    };
     if (length < Buffer.poolSize >>> 1) {
         /* from the pool, as raw-body's Buffer.concat() allocates the body: cheaper than an ArrayBuffer of
          * its own. Of one that turns out not to be all here, a piece of the pool goes unused */
-        body = Buffer.allocUnsafe(length);
-        if (uwsReq.getBody(body) !== length) return false;
+        body = uwsReq.takeBody(length, Buffer.allocUnsafe(length), isHere);
     } else {
-        const whole = uwsReq.getBody();
-        if (whole === undefined || whole.byteLength !== length) return false;
-        body = Buffer.from(whole);
+        const whole = uwsReq.takeBody(length, undefined, isHere);
+        if (whole !== undefined) body = Buffer.from(whole);
     }
+    if (body === undefined) return false;
+    this._reader = { read, length, a, b, parked: null };
     this.complete = true;
     this._taken = TAKEN;
     this._bodyStarted = true;
     this._events = takenEvents();
     if (kShapeMode !== undefined) this[kShapeMode] = true;
-    /* the body is here, onData only tells when: once the ticks and microtasks the handler left have run,
-     * and "end" came in a tick after that */
-    const req = this;
-    res._uws.onData((chunk, isLast) => {
-        givenPart = chunk;
-        if (isLast) process.nextTick(deliverTaken, req, body, deliver, a, b);
-    });
     return true;
 };
 
@@ -1118,12 +1163,15 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b) 
 function deliverTaken(req, body, deliver, a, b) {
     deliver(body, a, b);
     req._taken = TAKEN_DONE;
-    if (req._streaming) inScope(req, () => req.destroy());
+    if (!req._streaming) return;
+    if (req._readableState.ended) inScope(req, () => req.destroy());
+    else req.push(null);
 }
 
 /* The reader of a body that is still to come, as _awaitBody() got it, and the listeners of the request as it left them */
-function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose) {
+function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose, limit) {
     this.length = length;
+    this.limit = limit;
     this.scope = scope;
     this.add = add;
     this.deliver = deliver;
@@ -1142,12 +1190,13 @@ function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose)
  * good part of what all the rest of a small request does. So while nobody but this reader looks there is none: the request has
  * the listeners, add() gets the parts, and deliver() is called where "end" would have come. The first who does look gets the
  * stream as it would be by then, see startAwaited(), and from there it goes on as any other. Returns false, with nothing
- * changed, where that is not known to come to the same */
-IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, deliver, onData, onEnd, onAborted, onClose) {
+ * changed, where that is not known to come to the same. With null as the length (of a chunked body) the stream is made for the
+ * part that goes over limit */
+IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, deliver, onData, onEnd, onAborted, onClose, limit) {
     if (length === 0 || this._response._uwsDone || this._streaming || this.complete || this._events !== undefined || !isPlain(this)) return false;
-    /* (one that is whole, and of another length: the stream tells) */
-    if (this._parkedBody !== null) return false;
-    const awaited = new Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose);
+    /* (one that is whole, and of another length, or too long already: the stream tells) */
+    if (this._parkedBody !== null || (length === null && this._parkedLength > limit)) return false;
+    const awaited = new Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose, limit);
     this._awaited = awaited;
     /* what came while it was parked, see park() */
     const parts = this._parkedParts;
@@ -1184,7 +1233,9 @@ function isAlone(req) {
 /* The other methods that change the listeners look at the state, which makes the stream */
 for (const name of ['prependListener', 'removeAllListeners']) {
     IncomingMessage.prototype[name] = function (...args) {
-        if (this._streaming === UNMADE || (this._streaming === false && hasParked(this))) startReadable(this);
+        if (this._streaming === UNMADE || (this._streaming === false && (hasParked(this) || this._reader !== null))) {
+            startReadable(this);
+        }
         return Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
     };
 }
@@ -1315,7 +1366,8 @@ function readOn(req) {
 /* As Node's: a request that did not end is aborted, and the connection closed */
 IncomingMessage.prototype._destroy = _destroy;
 function _destroy(err, callback) {
-    if (!this.readableEnded || !this.complete) {
+    /* (one whose body was taken has it all, though its end is still to come) */
+    if (this._reader === null && (!this.readableEnded || !this.complete)) {
         this.aborted = true;
         this.emit('aborted');
         const socket = this.socket;
@@ -1360,7 +1412,7 @@ function receive(req, uwsReq) {
     };
     const awaited = req._awaited;
     /* uWS collects it, and runs this once for all of its parts; but for a timer, which wants to know of each */
-    if (awaited !== null && !isBun && req._response._timeout === null) {
+    if (awaited !== null && awaited.length !== null && !isBun && req._response._timeout === null) {
         const collector = uwsReq.collectBody(awaited.length, () => {
             const body = takeWhole(collector, awaited.length);
             awaited.collector = null;
@@ -1389,8 +1441,18 @@ const MAX_PARKED_BODY = Stream.getDefaultHighWaterMark?.(false) ?? 16 * 1024;
 function park(req, uwsReq, onPart) {
     if (req._streaming !== false || req._events !== undefined || req._taken !== NOT_TAKEN || !isPlain(req)) return false;
     req._parkedParts = [];
+    if (parkWhole(req, uwsReq, onPart)) return true;
     req._bodyFlow = uwsReq.onData((chunk, isLast, trailers) => parkedPart(req, onPart, chunk, isLast, trailers));
     return true;
+}
+
+/* park() of a body that came with its head, whose length the addon gave: copied once now, instead of an ArrayBuffer for the
+ * part. It counts as come only when uWS would give it. A form is left to _feed(), which wants the rest from uWS */
+function parkWhole(req, uwsReq, onPart) {
+    const declared = req._declared;
+    if (declared === null || declared[1] === 0 || declared[1] > MAX_PARKED_BODY || declared[0].startsWith('multipart/')) return false;
+    const body = uwsReq.takeBody(declared[1], Buffer.allocUnsafe(declared[1]), () => parkedPart(req, onPart, body, true, undefined));
+    return body !== undefined;
 }
 
 /* Whether the body has parts that a stream made now would have had already */
@@ -1414,7 +1476,7 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         return;
     }
     if (chunk.byteLength !== 0) {
-        parts.push(Buffer.from(new Uint8Array(chunk)));
+        parts.push(chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk);
         req._parkedLength += chunk.byteLength;
     }
     if (isLast) {
@@ -1436,6 +1498,8 @@ function unpark(req) {
         /* (as Node drops what nobody read once the response is out, see startReadable()) */
         if ((req._response._finished && !req._parkedLate) || req.aborted) return;
         outside.runInAsyncScope(pushParked, undefined, req, body, true);
+        /* the tick after the part is long over, as in pushParts() */
+        req._readableState.readingMore = false;
         return;
     }
     if (parts !== null && parts.length !== 0 && !req.aborted) outside.runInAsyncScope(pushParts, undefined, req, parts);
@@ -1490,9 +1554,10 @@ function pushParked(req, part, isLast) {
 }
 
 /* _takeBody() of a body that was parked, and came whole */
-function takeParked(req, length, deliver, a, b) {
+function takeParked(req, length, deliver, a, b, read) {
     const body = req._parkedBody;
     if (req._streaming || req._events !== undefined || req._response._uwsDone || body.length !== length || !isPlain(req)) return false;
+    req._reader = { read, length, a, b, parked: body };
     req._parkedBody = null;
     req._parkedTaken = true;
     req._received = length;
@@ -1506,6 +1571,8 @@ function takeParked(req, length, deliver, a, b) {
 
 /* "end" of a parked body taken whole: its "close" comes later, as that of a stream read to its end, see endAwaited() */
 function deliverParked(req, body, deliver, a, b) {
+    if (req._reader === null) return;
+    req._reader = null;
     deliver(body, a, b);
     if (req._streaming) {
         req._taken = TAKEN_DONE;
@@ -1535,7 +1602,10 @@ function onBody(req, chunk, isLast, trailers) {
     if (res._timeout !== null) res._timeout.refresh();
     if (req._awaited !== null) {
         const received = req._received + chunk.byteLength;
-        if (trailers === undefined && !res._heldEnd && (isLast ? received === req._awaited.length : received <= req._awaited.length) && isAlone(req)) {
+        const { length, limit } = req._awaited;
+        /* (of an empty one the end may come before the stream would flow, under Bun) */
+        const isExpected = length === null ? received <= limit && (received !== 0 || req._consuming) : isLast ? received === length : received <= length;
+        if (isExpected && trailers === undefined && !res._heldEnd && isAlone(req)) {
             if (chunk.byteLength !== 0) addPart(req, chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk);
             if (isLast) {
                 req.complete = true;
@@ -1579,7 +1649,12 @@ function onBody(req, chunk, isLast, trailers) {
 
 /* A request whose headers say it has a body */
 function hasBody(req) {
+    if (isBun) {
+        const length = bunHeaders(req).get('content-length');
+        return (length !== null && length !== '0') || bunHeaders(req).has('transfer-encoding');
+    }
     if (req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & WITH_BODY) === 0) return false;
+    if (req._declared && req._declared[1] !== 0) return true;
     const rawHeaders = lowerHeaders(req);
     for (let i = 0; i < rawHeaders.length; i += 2) {
         const key = rawHeaders[i];
@@ -1660,14 +1735,17 @@ const REMOVED = Symbol('removed');
  * nearly all responses set the same fields in the same order, each list keeps the last step from it: a response that takes
  * that step again has compared two strings where there were a check of the value and two stores, and in the end the lines
  * of the head are there already. A value that is another one than the response before had (a date, the id of a request), or
- * is no text (the cookies), is not in the list but in _ownValues of the response: so the steps behind it are the same */
+ * is no text (a list), is not in the list but in _ownValues of the response: so the steps behind it are the same */
 class Fields {
-    constructor(before = null, known = null, value, slot = 0) {
+    constructor(before = null, known = null, value, slot = 0, added = false) {
         this.before = before;
         this.known = known;
         this.value = value;
-        /* For OWN, the index in _ownValues. For a fixed value, the total length of the lines it replaced. */
+        /* For OWN, the index in _ownValues. For a fixed value, the total length of the lines it replaced or was added to. */
         this.slot = slot;
+        /* one more value of the field before it, which has the same name: a line behind its line. Who asks for the field gets
+         * a list of them all, which then takes their place, see valueOf() */
+        this.added = added;
         /* Number of places the fields up to this one take in _ownValues. */
         this.slots = 0;
         /* the list that ends with the last field that is OWN, and the lines of those behind it in a head whose body uWS
@@ -1680,6 +1758,8 @@ class Fields {
         this.step = null;
         /* once there was another, the lists that a field behind this one made, by its name */
         this.steps = null;
+        /* the list that res.send() makes of this one for a text, see typeText() */
+        this.typed = null;
         if (before === null) return;
         if (value === OWN) {
             this.slots = Math.max(before.slots, slot + 1);
@@ -1714,8 +1794,8 @@ function moveOnto(fields, at, onto) {
     for (let each = fields; each !== at; each = each.before) following.push(each);
     let list = onto;
     while (following.length !== 0) {
-        const { known, value, slot } = following.pop();
-        list = new Fields(list, known, value, slot);
+        const { known, value, slot, added } = following.pop();
+        list = new Fields(list, known, value, slot, added);
     }
     return list;
 }
@@ -1724,24 +1804,42 @@ function moveOnto(fields, at, onto) {
  * shares its fields, and has its own if it is the first, as with node:http */
 const ownerOf = (res) => res._owner ??= res;
 
-/* A field takes the place of the one of its key, else it goes behind the others */
-function setField(response, known, value) {
+/* The list before a field, of which `at` is the last value */
+function listBefore(at) {
+    while (at.added) at = at.before;
+    return at.before;
+}
+
+/* Whether a value may outlive its response, in a list or as the last valid one of its name: a cookie is for one client and
+ * hardly comes twice, and what is long takes memory */
+const SHARED_VALUE_MAX = 8192;
+function isShared(known, value) {
+    /* (0 is left out: it equals -0) */
+    if (typeof value === 'number') return value !== 0 && known.key !== 'set-cookie';
+    return typeof value === 'string' && known.key !== 'set-cookie' && value.length <= SHARED_VALUE_MAX;
+}
+
+/* A field takes the place of the one of its key, else it goes behind the others. With added, it is one more value of the
+ * last field; the name of that step is the HeaderName, as the name itself is that of the step which sets the field */
+function setField(response, known, value, added = false) {
     const res = ownerOf(response);
     const fields = res._fields;
-    if (fields.stepName !== known.name && fields.steps !== null) findStep(fields, known.name);
-    if (fields.stepName !== known.name || (fields.stepValue !== OWN && fields.stepValue !== value)) {
-        const at = fieldOf(fields, known.key);
-        if (at !== null && at.known === known && (at.value === OWN || at.value === value)) {
+    const name = added ? known : known.name;
+    if (fields.stepName !== name && fields.steps !== null) findStep(fields, name);
+    if (fields.stepName !== name || (fields.stepValue !== OWN && fields.stepValue !== value)) {
+        const at = added ? fields : fieldOf(fields, known.key);
+        if (at !== null && !added && !at.added && at.known === known && (at.value === OWN || at.value === value)) {
             if (at.value === OWN) res._ownValues[at.slot] = value;
             return;
         }
-        /* A sequence of overwrites would otherwise keep every value in the steps of the list.
-         * Once the old lines alone exceed 16 KiB, keep the next value on the response. */
-        const replaced = at === null || at.value === OWN ? 0 : at.slot + at.known.start.length + at.value.length + 2;
-        const isOwn = typeof value !== 'string' || replaced > 16384
-            || (fields.stepName === known.name && fields.stepValue !== REMOVED);
-        const field = new Fields(at === null ? fields : at.before, known, isOwn ? OWN : value, isOwn ? fields.slots : replaced);
-        keepStep(fields, known.name, field.value, at === null ? field : moveOnto(fields, at, field));
+        /* A sequence of overwrites or additions would otherwise keep every value in the steps of the list.
+         * Once the old lines alone exceed 16 KiB, keep the next value on the response, and what is added to it. */
+        const replaced = at === null || at.value === OWN ? 0 : at.slot + at.known.start.length + String(at.value).length + 2;
+        const isOwn = !isShared(known, value) || replaced > 16384 || (added && at.value === OWN)
+            || (fields.stepName === name && fields.stepValue !== REMOVED);
+        const isLast = at === null || added;
+        const field = new Fields(isLast ? fields : listBefore(at), known, isOwn ? OWN : value, isOwn ? fields.slots : replaced, added);
+        keepStep(fields, name, field.value, isLast ? field : moveOnto(fields, at, field));
     }
     if (fields.stepValue === OWN) {
         if (fields.slots === 0) res._ownValues = [value];
@@ -1751,12 +1849,33 @@ function setField(response, known, value) {
     res._fieldNames |= known.bit;
 }
 
+const ADDED_MAX = 64;
+
+/* What res.append() and res.cookie() do with a text: the first value of a name, or one more of the last field. False where that
+ * takes more: another field came between, there is a list, a name that Express or uWS treat apart, or very many values, each of
+ * which would leave a step behind. isValid: value was checked */
+function addValue(response, name, value, isValid) {
+    const fields = response._fields;
+    const added = fields.known?.name === name;
+    const known = added ? fields.known : NAMES.get(name);
+    if (known === undefined || known.bit !== 0 || fields.slots > ADDED_MAX || response._headerSent) return false;
+    if (added) {
+        const previous = valueIn(response, fields);
+        if (typeof previous !== 'string' || previous === '') return false;
+    } else if (fieldOf(fields, known.key) !== null) {
+        return false;
+    }
+    if (!isValid && (fields.stepName !== (added ? known : name) || fields.stepValue !== value)) validateHeaderValue(name, value);
+    setField(response, known, value, added);
+    return true;
+}
+
 function removeField(response, known) {
     const fields = response._fields;
     if (fields.stepName !== known.name || fields.stepValue !== REMOVED) {
         const at = fieldOf(fields, known.key);
         if (at === null) return;
-        keepStep(fields, known.name, REMOVED, moveOnto(fields, at, at.before));
+        keepStep(fields, known.name, REMOVED, moveOnto(fields, at, listBefore(at)));
     }
     const res = ownerOf(response);
     res._fields = fields.step;
@@ -1789,10 +1908,40 @@ function keepStep(fields, name, value, list) {
     fields.step = list;
 }
 
+/* Whether the header methods of a response are those of here: nobody sees then what is done without them */
+const hasPlainHeaders = (res) => res.getHeader === ServerResponse.prototype.getHeader && res.setHeader === ServerResponse.prototype.setHeader;
+
+/* What res.send() does to the Content-Type for a text, which type() does with the methods of the response: what comes of a
+ * list is the same each time, so the list keeps it. Not where the type is a value of the response, in _ownValues */
+function typeText(res, type) {
+    const fields = res._fields;
+    if (fields.typed !== null && !res._headerSent) {
+        ownerOf(res)._fields = fields.typed;
+        res._owner._fieldNames |= CONTENT_TYPE;
+        return;
+    }
+    const before = fieldOf(fields, 'content-type');
+    type(res);
+    if ((before === null || before.value !== OWN) && fieldOf(res._fields, 'content-type').value !== OWN) fields.typed = res._fields;
+}
+
+/* Puts a list in the place of the values up to `at`, which is an added one. Returns the field it is in, the last one with
+ * that name */
+function joinValues(res, at) {
+    const values = [];
+    const before = listBefore(at);
+    for (let each = at; each !== before; each = each.before) values.unshift(valueIn(res, each));
+    setField(res, at.known, values);
+    return fieldOf(res._fields, at.known.key);
+}
+
 /* The fields of a response in the order they go out, as lists that end with each */
 function listed(res) {
     const list = [];
-    for (let at = fieldsOf(res); at.before !== null; at = at.before) list.push(at);
+    for (let at = fieldsOf(res); at.before !== null; at = at.before) {
+        if (at.added) at = joinValues(res, at);
+        list.push(at);
+    }
     list.reverse();
     return res._fieldNames & INDEX ? Object.values(Object.fromEntries(list.map((field) => [field.known.key, field]))) : list;
 }
@@ -1804,7 +1953,7 @@ function fieldsOf(res) {
         const tag = owner._tag;
         owner._fieldNames &= ~TAGGED;
         /* the length of the body is in front in the tag, in hexadecimal */
-        setField(res, nameOf('Content-Length'), String(parseInt(tag.slice(tag.indexOf('"') + 1), 16)));
+        if (owner._fieldNames & CONTENT_LENGTH) setField(res, nameOf('Content-Length'), String(parseInt(tag.slice(tag.indexOf('"') + 1), 16)));
         setField(res, nameOf('ETag'), tag);
     }
     return res._fields;
@@ -1812,7 +1961,8 @@ function fieldsOf(res) {
 
 function valueOf(res, key) {
     const field = fieldOf(fieldsOf(res), key);
-    return field === null ? undefined : valueIn(res, field);
+    if (field === null) return undefined;
+    return valueIn(res, field.added ? joinValues(res, field) : field);
 }
 
 /* ---- the response ---- */
@@ -1842,6 +1992,9 @@ function statusLine(res) {
     }
     return line;
 }
+
+/* The same as uWS takes it, which writes the usual one by itself */
+const givenStatus = (res) => (res.statusCode === 200 && (res.statusMessage === undefined || res.statusMessage === 'OK') ? undefined : statusLine(res));
 
 /* The fields of the application as the header lines of uws.respond() and uws.writeHead(), which write
  * them as Latin-1, as Node does (UTF-8 where Node does, see _utf8Head). framed: uWS frames the body, with its Content-Length or in chunks, so
@@ -1902,9 +2055,9 @@ function writeHead(res, uws) {
 }
 
 function headOf(res, uws) {
-    const status = statusLine(res);
-    const lines = headerLines(res, uws, true);
-    return res._utf8Head === true ? [utf8(status), utf8(lines), closesConnection(res)] : [status, lines, closesConnection(res)];
+    return res._utf8Head === true
+        ? [utf8(statusLine(res)), utf8(headerLines(res, uws, true)), closesConnection(res)]
+        : [statusLine(res), headerLines(res, uws, true), closesConnection(res)];
 }
 
 /* Node writes a head in Latin-1, one byte per character, as uws.respond() and uws.writeHead() write a
@@ -1953,9 +2106,9 @@ function closesConnection(res) {
     const names = res._fieldNames;
     if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection'));
     if (res._keepAlive !== undefined && !res._keepAlive) return true;
-    if (isBun && res.req !== undefined && res.req._headers != null) {
-        const asked = res.req._headers.connection;
-        if (asked !== undefined && CONNECTION_CLOSE.test(asked)) return true;
+    if (isBun && res.req !== undefined && (res.req._headers != null || res.req._headersSkipped)) {
+        const asked = res.req._headers == null ? bunHeaders(res.req).get('connection') : res.req._headers.connection;
+        if (asked != null && CONNECTION_CLOSE.test(asked)) return true;
     }
     if (!(names & TRANSFER_ENCODING)) return false;
     const code = res.statusCode;
@@ -1997,6 +2150,9 @@ function bodyOf(chunk, encoding) {
     return Buffer.from(chunk, encoding);
 }
 
+/* The same of a part of a body with a length: src/bun.js would make bytes of a text itself, and it is counted before */
+const partOf = isBun ? (chunk, encoding) => (typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : chunk) : bodyOf;
+
 /* What a cork callback is to do: it takes no arguments, so they wait here */
 let corkedFn = null;
 let corkedResponse = null;
@@ -2025,7 +2181,7 @@ function writeEnd(res, chunk, encoding) {
     leaveTimeout(res);
     const uws = res._uws;
     const code = res.statusCode;
-    if (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res))) {
+    if (res._tagging === NOT_TAGGING && (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res)))) {
         respond(res, uws, undefined);
     } else if (endsChunked(res)) {
         corked(res, writeChunked, chunk, encoding);
@@ -2081,7 +2237,7 @@ function respond(res, uws, body) {
     } else if (res._utf8Head === true) {
         uws.respond(utf8(statusLine(res)), utf8(headerLines(res, uws, body !== undefined)), body, closesConnection(res));
     } else {
-        uws.respond(statusLine(res), headerLines(res, uws, body !== undefined), body, closesConnection(res));
+        uws.respond(givenStatus(res), headerLines(res, uws, body !== undefined), body, closesConnection(res));
     }
 }
 
@@ -2099,37 +2255,72 @@ function sendsTagged(res) {
     const uws = res._uws;
     const req = res.req;
     const code = res.statusCode;
-    if (uws === undefined || res._aborted || res._uwsDone) return false;
+    if (uws === undefined || res._aborted || res._uwsDone || res._headerSent) return false;
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
         || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
-    if (code < 200 || code > 999 || code === 204 || code === 205 || code === 304) return false;
+    if (code < 200 || code > 999 || code === 205) return false;
     /* (an ETag there is one of no value, '' or 0: Express's send() sets its own in the place of it) */
     if (res._fieldNames & (TRANSFER_ENCODING | TRAILER | ETAG)) return false;
-    /* no body goes to a HEAD request, whatever middleware made of its method since (see writeEnd) */
-    if (req === undefined || res._forHead || req.method === 'HEAD') return false;
-    /* req.fresh reads the request's fields for GET or QUERY (or HEAD) with 2xx only, false else */
-    if ((req.method !== 'GET' && req.method !== 'QUERY') || code > 299) return true;
+    if (req === undefined) return false;
+    const { method } = req;
+    /* to a request that came as HEAD uWS sends the tag and the length of the body without it; one that middleware made HEAD
+     * is another to uWS, and an encoder is to see no body here */
+    if (res._forHead ? res._encoder !== null : method === 'HEAD') return false;
+    /* req.fresh reads the request's fields for GET, HEAD or QUERY with 2xx only, false else */
+    if ((method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') || code > 299) return true;
+    if (isBun) return !hasValidators(req);
     if (hasNo(req, CONDITIONAL)) return true;
     /* one whose name begins with "if-": which one, req.fresh looks once (conditionsOf) */
     if (req._lowerHeaders === null && skipHeaders(req)) return false;
-    const headers = req.headers;
-    return headers['if-none-match'] === undefined && headers['if-modified-since'] === undefined;
+    return !hasValidators(req);
 }
+
+const isBodiless = (res) => res.statusCode === 204 || res.statusCode === 304;
 
 /* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
 function endTagged(res, chunk, encoding, weak, fast) {
-    if (!sendsTagged(res) || isKept(chunk)) return false;
+    /* (of no body uWS says no length to HTTP/1.0, and to HEAD Express says it) */
+    if (!sendsTagged(res) || isKept(chunk) || (res._forHead && chunk.length === 0)) return false;
+    if (isBodiless(res)) {
+        if (res._encoder !== null || res.statusMessage !== undefined || res.removeHeader !== ServerResponse.prototype.removeHeader) return false;
+        /* the tag is all they have of the body */
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Length');
+    }
     if (res._encoder !== null && res._encoder.tags(chunk, weak, fast)) {
         res.end(chunk, encoding);
         return true;
     }
     res._tagging = fast ? FAST_TAG : weak ? WEAK_TAG : STRONG_TAG;
     try {
-        res.end(chunk, encoding);
+        if (encoding === 'utf-8' && chunk !== '' && isUntouched(res)) endText(res, chunk);
+        else res.end(chunk, encoding);
     } finally {
         res._tagging = NOT_TAGGING;
     }
     return true;
+}
+
+/* Whether end() would go straight through to respondTagged(), and nothing sees it go. Under Bun it is no dearer */
+function isUntouched(res) {
+    return !isBun && !res._headerSent && !res._ended && !res.destroyed && res._encoder === null
+        && res.statusMessage === undefined && Number.isInteger(res.statusCode)
+        && res.writeHead === ownWriteHead && res._implicitHeader === implicitHeader;
+}
+
+/* What end(text, 'utf-8') comes to for such a response */
+function endText(res, text) {
+    res._utf8Head ??= false;
+    res._endChunk = text;
+    res.statusMessage = statuses.message[res.statusCode] || 'unknown';
+    res._headerSent = true;
+    res._ended = true;
+    keepClient(res);
+    readOn(res.req);
+    leaveTimeout(res);
+    respondTagged(res, res._uws, text);
+    res._uwsDone = true;
+    finished(res);
 }
 
 /* The tag is the last of the fields, as res.set() would have put it, behind the length: fieldsOf() puts them there for who asks */
@@ -2140,8 +2331,8 @@ function respondTagged(res, uws, body) {
     res._tagging = NOT_TAGGING;
     owner._tag = res._utf8Head === true
         ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast)
-        : uws.respondWithETag(statusLine(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast);
-    owner._fieldNames |= CONTENT_LENGTH | TAGGED;
+        : uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast);
+    owner._fieldNames |= isBodiless(res) ? TAGGED : CONTENT_LENGTH | TAGGED;
 }
 
 /* The length of the body as the application declared it, -1 for none. A Transfer-Encoding from the
@@ -2159,7 +2350,7 @@ function streamLength(res) {
 const FILE = Buffer.alloc(0);
 
 function newStream(length) {
-    return { length, offset: 0, head: null, gathered: null, gatheredLength: 0, pending: null, queue: [], callbacks: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined, endCallback: null };
+    return { length, offset: 0, head: null, gathered: null, gatheredLength: 0, copies: null, pending: null, queue: [], callbacks: [], waiting: false, ending: false, endChunk: undefined, endEncoding: undefined, endCallback: null };
 }
 
 /* Outside the handler of uWS, which corks what it writes, every write() would be a send() of its own, dearer than all else
@@ -2168,11 +2359,58 @@ function newStream(length) {
  * of one tick go together.) Not under Bun, which sends what a turn has written in one go, nor while uWS holds more than
  * it can send */
 const GATHERED_MAX = 16 * 1024;
+/* they are arguments of one call, which take room on the stack */
+const GATHERED_PARTS_MAX = 1024;
 const isGathered = (res, chunk) => !isBun && current !== res && chunk.length < GATHERED_MAX && (res._stream === null || !res._stream.waiting);
 
+/* Bytes that wait are copied, as they are the caller's again once the callback of write() is called: one behind the other
+ * into an array of many responses, which costs an eighth of a Buffer for each. It begins anew when none of them waits, and
+ * when it is full another takes its place */
+const COPIES_SIZE = 64 * 1024;
+let copies = { bytes: new Uint8Array(COPIES_SIZE), used: 0, waiting: 0 };
+
+/* Not by its `length`, which a class of the application may have made another: with too large a one, bytes of other
+ * responses would go out, as with Buffer.from(). And cheaper than that */
+function copyOf(chunk) {
+    const copy = Buffer.allocUnsafe(byteLengthOf.call(chunk));
+    copy.set(chunk);
+    return copy;
+}
+
+/* Copies a part of a body in chunks, and returns where it is, as res.writeParts() takes it */
+function copyPart(stream, chunk) {
+    const length = byteLengthOf.call(chunk);
+    if (stream.copies === null) {
+        if (copies.waiting === 0) copies.used = 0;
+        else if (copies.used + length > COPIES_SIZE) copies = { bytes: new Uint8Array(COPIES_SIZE), used: 0, waiting: 0 };
+        stream.copies = copies;
+        copies.waiting++;
+    }
+    const { bytes, used } = stream.copies;
+    if (length >= GATHERED_MAX || used + length > COPIES_SIZE) return copyOf(chunk);
+    bytes.set(chunk, used);
+    stream.copies.used += length;
+    return used * GATHERED_MAX + length;
+}
+
+/* The responses with parts that go out with the turn of the loop, each followed by the AsyncLocalStorage of the first of
+ * them: one setImmediate() for all, dearer than that */
+let gathering = [];
+
+function flushTurn() {
+    const list = gathering;
+    gathering = [];
+    for (let i = 0; i < list.length; i += 2) {
+        const res = list[i];
+        if (res._stream.gathered === null || res._uwsDone) continue;
+        if (res._stream.length >= 0) list[i + 1].runInAsyncScope(flushGathered, undefined, res);
+        else if (!unlessEnded(res, writeGathered)) list[i + 1].runInAsyncScope(waitWritable, undefined, res);
+    }
+}
+
 function gatherPart(res, chunk, encoding) {
-    /* a copy: the bytes are the caller's again once the callback of write() is called */
-    const part = typeof chunk === 'string' ? bodyOf(chunk, encoding) : Buffer.from(chunk);
+    /* throws on an encoding there is not, before the head is made */
+    const text = typeof chunk === 'string' ? bodyOf(chunk, encoding) : undefined;
     if (res._stream === null) {
         const head = headOf(res, res._uws);
         res._stream = newStream(streamLength(res));
@@ -2182,19 +2420,57 @@ function gatherPart(res, chunk, encoding) {
     if (stream.gathered === null) {
         stream.gathered = [];
         stream.gatheredLength = 0;
-        setImmediate(flushGathered, res);
+        if (gathering.length === 0) setImmediate(flushTurn);
+        gathering.push(res, new AsyncResource('uWS.HttpResponse'));
     }
-    stream.gathered.push(part);
-    stream.gatheredLength += part.length;
-    return stream.gatheredLength < GATHERED_MAX || corked(res, sendGathered);
+    stream.gathered.push(text ?? (stream.length < 0 ? copyPart(stream, chunk) : copyOf(chunk)));
+    stream.gatheredLength += (text ?? chunk).length;
+    return (stream.gatheredLength < GATHERED_MAX && stream.gathered.length < GATHERED_PARTS_MAX) || sendGathered(res);
 }
 
 function flushGathered(res) {
-    if (res._stream !== null && res._stream.gathered !== null && !res._uwsDone) corked(res, sendGathered);
+    if (res._stream !== null && res._stream.gathered !== null && !res._uwsDone) unlessEnded(res, sendGathered);
+}
+
+/* What send(res, false) returns, true when an object made of the response, as Object.create(res), has ended it since the
+ * parts were given: every method of uWS's response throws then */
+function unlessEnded(res, send) {
+    try {
+        return send(res, false);
+    } catch (err) {
+        try {
+            res._uws.getWriteOffset();
+        } catch {
+            res._uwsDone = true;
+            return true;
+        }
+        throw err;
+    }
+}
+
+/* Parts of a body in chunks, the last of them for its end() when isLast, in one call to uWS, which corks it. Returns false
+ * when uWS holds more than it can send */
+function writeGathered(res, isLast) {
+    const stream = res._stream;
+    const { head, gathered } = stream;
+    const bytes = stream.copies?.bytes;
+    if (bytes !== undefined) stream.copies.waiting--;
+    stream.head = stream.gathered = stream.copies = null;
+    return head === null
+        ? res._uws.writeParts(undefined, undefined, false, isLast, bytes, ...gathered)
+        : res._uws.writeParts(head[0], head[1], head[2], isLast, bytes, ...gathered);
 }
 
 /* Returns false when uWS holds more than it can send */
 function sendGathered(res) {
+    if (res._stream.length >= 0) return corked(res, sendParts);
+    const ok = writeGathered(res, false);
+    if (!ok) waitWritable(res);
+    return ok;
+}
+
+/* The same of a body with a length */
+function sendParts(res) {
     const stream = res._stream;
     const { head, gathered } = stream;
     stream.head = stream.gathered = null;
@@ -2206,6 +2482,9 @@ function sendGathered(res) {
     }
     return ok;
 }
+
+/* Also an object made of the response whose handler is running, as Object.create(res): it ends the same response of uWS */
+const isCurrent = (res) => current !== null && current._uws === res._uws;
 
 /* Returns false when uWS holds more than it can send, until 'drain' */
 function writePart(res, chunk, encoding) {
@@ -2227,25 +2506,41 @@ function writePart(res, chunk, encoding) {
         if (!ok) waitWritable(res);
         return ok;
     }
-    return sendRaw(res, typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : chunk);
+    return sendRaw(res, partOf(chunk, encoding));
 }
 
+/* A text becomes bytes only when a part of it is left over */
 function sendRaw(res, data) {
     const uws = res._uws;
     const stream = res._stream;
-    if (stream.offset + data.byteLength > stream.length) data = data.subarray(0, stream.length - stream.offset);
+    let length = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
+    if (stream.offset + length > stream.length) {
+        length = stream.length - stream.offset;
+        data = (typeof data === 'string' ? Buffer.from(data) : data).subarray(0, length);
+    }
     const start = stream.offset;
     const [ok, done] = uws.tryEnd(data, stream.length);
     if (done) {
         stream.offset = stream.length;
         res._uwsDone = true;
+        if (isCurrent(res)) current._uwsDone = true;
         return true;
     }
-    const written = Math.min(uws.getWriteOffset() - start, data.byteLength);
+    /* all of it when ok */
+    const written = ok ? length : Math.min(uws.getWriteOffset() - start, length);
     stream.offset = start + written;
-    if (written < data.byteLength) stream.pending = data.subarray(written);
+    if (written < length) stream.pending = (typeof data === 'string' ? Buffer.from(data) : data).subarray(written);
     if (!ok) waitWritable(res);
     return ok;
+}
+
+/* The end of a body in chunks of which parts wait, without trailers: all in one call */
+function endGathered(res, chunk, encoding) {
+    /* throws on an encoding there is not, and then the response is still open */
+    res._stream.gathered.push(chunk ? bodyOf(chunk, encoding) : undefined);
+    leaveTimeout(res);
+    res._uwsDone = true;
+    writeGathered(res, true);
 }
 
 /* The end of a body written in parts */
@@ -2267,13 +2562,16 @@ function endParts(res, chunk, encoding) {
         endChunks(res, res._uws, body);
         return true;
     }
-    if (chunk && !res._uwsDone && !sendRaw(res, typeof chunk === 'string' ? Buffer.from(chunk, encoding || 'utf8') : chunk)) {
+    if (chunk && !res._uwsDone && !sendRaw(res, partOf(chunk, encoding))) {
         return false;
     }
     if (!res._uwsDone) {
-        /* less than the declared length: uWS ends it as Node does, short */
+        /* less than the declared length: uWS ends it as Node does, short, and so waits for the rest, as long as Node keeps
+         * a connection. A handler may not return so without an abort handler, and attachLate() attaches none to what has ended */
         res._uwsDone = true;
-        res._uws.end();
+        if (isBun) res._uws.end();
+        /* the head is not out yet if no byte of the body was: an encoding there is not, or a text that is none in its own */
+        else if (stream.offset !== 0 || !res._uws.tryEnd('', stream.length)[1]) res._uws.endShort();
     }
     return true;
 }
@@ -2355,7 +2653,7 @@ function coldFields(proto, defaults) {
     }
 }
 coldFields(ServerResponse.prototype, { _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
-coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN });
+coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
 const responseType = perPrototype((proto) => {
@@ -2397,7 +2695,7 @@ const responseType = perPrototype((proto) => {
 /* The constructor of requests with the prototype given (an application's). All fields, in one order, but body and
  * route: middleware asks whether a body parser ('body' in req) or a route ('route' in req) has set them */
 const requestType = perPrototype((proto) => {
-    function Request(uwsReq, res, method, url, ancient, joined = null) {
+    function Request(uwsReq, res, method, url, ancient, joined = null, declared = null) {
         this._events = undefined;
         this._eventsCount = 0;
         this._maxListeners = undefined;
@@ -2416,8 +2714,9 @@ const requestType = perPrototype((proto) => {
         this._response = res;
         this._headers = null;
         this._headersSkipped = false;
-        /* Native snapshot or null until keepHeaders runs on older engines. */
+        /* from the addon with the request, else null until keepHeaders() */
         this._joinedHeaders = joined;
+        this._declared = declared;
     }
     Request.prototype = proto;
     return Request;
@@ -2440,7 +2739,7 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
         const known = validName(name);
         if (known.value !== value) {
             validateHeaderValue(name, value);
-            if (typeof value === 'string') known.value = value;
+            if (isShared(known, value)) known.value = value;
         }
         setField(this, known, value);
     }
@@ -2453,7 +2752,7 @@ ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     validateHeaderValue(name, value);
     const field = fieldOf(this._fields, key);
     if (field === null) return this.setHeader(name, value);
-    const previous = valueIn(this, field);
+    const previous = valueOf(this, key);
     setField(this, field.known, (Array.isArray(previous) ? previous : [previous]).concat(value));
     return this;
 };
@@ -2483,7 +2782,7 @@ ServerResponse.prototype.hasHeader = function hasHeader(name) {
 ServerResponse.prototype.removeHeader = function removeHeader(name) {
     validateLookup(name);
     if (this._headerSent) throw headersSentError('remove');
-    removeField(this, nameOf(name));
+    if (this._fields.before !== null) removeField(this, nameOf(name));
 };
 
 ServerResponse.prototype.getHeaders = function getHeaders() {
@@ -2625,6 +2924,7 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
 ServerResponse.prototype._implicitHeader = function _implicitHeader() {
     this.writeHead(this.statusCode);
 };
+const implicitHeader = ServerResponse.prototype._implicitHeader;
 
 ServerResponse.prototype.flushHeaders = function flushHeaders() {
     if (!this._headerSent) this._implicitHeader();
@@ -2835,6 +3135,8 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         stream.endChunk = chunk;
         stream.endEncoding = encoding;
         return endLater(this, callback);
+    } else if (stream.gathered !== null && stream.length < 0 && this._trailer === '' && !this._uwsDone) {
+        endGathered(this, chunk, encoding);
     } else if (!this._uwsDone && !corked(this, endParts, chunk, encoding)) {
         return endLater(this, callback);
     }
@@ -2851,6 +3153,7 @@ const plain = { writeHead: ServerResponse.prototype.writeHead, write: ServerResp
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
     return this._encoder == null ? plain.writeHead.call(this, statusCode, reason, headers) : this._encoder.writeHead(statusCode, reason, headers);
 };
+const ownWriteHead = ServerResponse.prototype.writeHead;
 
 ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     return this._encoder == null ? plain.write.call(this, chunk, encoding, callback) : this._encoder.write(chunk, encoding, callback);
@@ -2956,10 +3259,10 @@ let deferred = null;
 function finished(res) {
     settle(res);
     /* A listener can still be added after end(). release checks again when
-     * the handler returns, before marking this response finished. */
+     * the handler returns, before marking this response finished. While it runs, no body is parked or awaited
+     * without a stream, or the place of one. */
     const request = res.req;
-    if (current === res && res._events === undefined && request !== undefined &&
-        request._streaming === false && request._awaited === null && !hasParked(request)) {
+    if (current === res && res._events === undefined && request !== undefined && request._streaming === false) {
         deferred = res;
         return;
     }
@@ -2967,6 +3270,8 @@ function finished(res) {
 }
 
 function finishWithBodyOrEvents(res, req) {
+    /* then the response itself is out as well, see attachLate() */
+    if (current !== res && isCurrent(res)) current._uwsDone = current._settled = true;
     /* nobody is told of a client that leaves after the response: who waits for the body reads it as a stream then */
     if (req !== undefined && (req._awaited !== null || (req._streaming === false && hasParked(req)))) {
         /* a whole parked body that nobody looked at, where the response finishes now and nobody is told: the stream that
@@ -3289,7 +3594,7 @@ function givenConnection() {
 /* Calls close, which closes connections of a server. When it may be the handler of one that wants it, then as soon as
  * that is over: a connection that closes before loses the answer it was given */
 function closeWhenSent(close) {
-    const isAnswered = current !== null ? current._uwsDone : givenConnection() !== undefined || givenPart?.detached === false;
+    const isAnswered = current !== null ? current._uwsDone : givenConnection() !== undefined || givenPart?.detached === false || (!isBun && isTellingOfBody());
     if (isAnswered) setImmediate(close);
     else close();
 }
@@ -3311,6 +3616,8 @@ module.exports = {
     WITH_BODY,
     skipHeaders,
     hasNo,
+    declaredBody,
+    isPlain,
     conditionsOf,
     requestType,
     responseType,
@@ -3329,7 +3636,11 @@ module.exports = {
     noteClose,
     linkNodeHttp,
     endTagged,
+    hasPlainHeaders,
+    typeText,
+    addValue,
     requestField,
     plain,
     hasValidators,
+    isNew,
 };

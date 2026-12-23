@@ -575,9 +575,11 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     /* Refer to per context data via External */
     Local<External> externalPerContextData = External::New(isolate, perContextData);
 
-    perContextData->reqTemplate[0].Reset(isolate, HttpRequestWrapper::init<0>(isolate, externalPerContextData));
-    perContextData->reqTemplate[1].Reset(isolate, HttpRequestWrapper::init<1>(isolate, externalPerContextData));
-    perContextData->reqTemplate[2].Reset(isolate, HttpRequestWrapper::init<2>(isolate, externalPerContextData));
+    /* One for all, as the values it keeps are the same */
+    Local<External> headerObjects = HttpRequestWrapper::initHeaderObjects(isolate);
+    perContextData->reqTemplate[0].Reset(isolate, HttpRequestWrapper::init<0>(isolate, externalPerContextData, headerObjects));
+    perContextData->reqTemplate[1].Reset(isolate, HttpRequestWrapper::init<1>(isolate, externalPerContextData, headerObjects));
+    perContextData->reqTemplate[2].Reset(isolate, HttpRequestWrapper::init<2>(isolate, externalPerContextData, headerObjects));
     perContextData->bodyTemplate[0].Reset(isolate, HttpRequestWrapper::initBody<0>(isolate));
     perContextData->bodyTemplate[1].Reset(isolate, HttpRequestWrapper::initBody<1>(isolate));
     perContextData->resTemplate[0].Reset(isolate, HttpResponseWrapper::init<0>(isolate, externalPerContextData));
@@ -645,9 +647,12 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "etag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_etag)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "hmac", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_hmac)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "readFile", NewStringType::kNormal).ToLocalChecked(), FileReader::init(isolate)).ToChecked();
-    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), HttpRequestWrapper::initHeadersObject(isolate)).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, HttpRequestWrapper::getHeadersObject, headerObjects)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     /* For express.compression(), not part of the API */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
+    /* For src/express/http.js only */
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.isTellingOfBody", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::isTellingOfBody, External::New(isolate, perContextData))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.getField", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::getField)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     /* For src/express/lib/multipart-native.js only */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.forms", NewStringType::kNormal).ToLocalChecked()), FormReader::init(isolate)).ToChecked();
 

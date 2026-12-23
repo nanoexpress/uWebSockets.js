@@ -4,18 +4,23 @@
  * for Express: 404 without an error; with one, the status of the error (400 to 599) or of the
  * response, else 500, and its stack outside production. The error is logged unless env is test */
 
+const { AsyncResource } = require('async_hooks');
 const encodeUrl = require('./lib/encodeurl');
 const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');
 const parseUrl = require('./lib/parseurl');
 const statuses = require('./lib/statuses');
-const { hasNo, WITH_BODY } = require('./http');
+const { hasNo, WITH_BODY, isPlain: isPlainRequest } = require('./http');
 
-function htmlDocument(message) {
-    const body = escapeHtml(message).replaceAll('\n', '<br>').replaceAll('  ', ' &nbsp;');
-    return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n<pre>'
-        + body + '</pre>\n</body>\n</html>\n';
-}
+const BEFORE_MESSAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n<pre>';
+const AFTER_MESSAGE = '</pre>\n</body>\n</html>\n';
+
+/* ASCII on one line, without the characters escapeHtml() escapes */
+const PLAIN_MESSAGE = /^[ !#-%(-;=?-~]*$/;
+
+const isPlainMessage = (message) => typeof message === 'string' && PLAIN_MESSAGE.test(message) && message.indexOf('  ') === -1;
+
+const htmlOf = (message) => escapeHtml(message).replaceAll('\n', '<br>').replaceAll('  ', ' &nbsp;');
 
 function errorStatus(err) {
     if (typeof err.status === 'number' && err.status >= 400 && err.status < 600) return err.status;
@@ -27,14 +32,20 @@ function errorStatus(err) {
  * characters url.parse() would escape, trim, or take as a fragment */
 const NOT_PLAIN_URL = /[\t\n\f\r #\xa0\ufeff]/;
 
-function resourceName(req) {
+/* A path alone that encodeUrl() and escapeHtml() leave as it is, without a "%", and a method as Node takes them */
+const PLAIN_PATH = /^\/[!$(-;=@-_a-z|~]*$/;
+const PLAIN_METHOD = /^[A-Z-]+$/;
+
+const isPlainMiss = (method, url) => typeof url === 'string' && PLAIN_PATH.test(url) && PLAIN_METHOD.test(method);
+
+function encodedName(req) {
     try {
         const url = req.originalUrl;
         if (typeof url === 'string' && url.charCodeAt(0) === 0x2f && !NOT_PLAIN_URL.test(url)) {
             const query = url.indexOf('?');
-            return query === -1 ? url : url.slice(0, query);
+            return encodeUrl(query === -1 ? url : url.slice(0, query));
         }
-        return parseUrl.original(req).pathname;
+        return encodeUrl(parseUrl.original(req).pathname);
     } catch (e) {
         return 'resource';
     }
@@ -48,8 +59,8 @@ function hasBody(req) {
     return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
 }
 
-function write(req, res, status, headers, message) {
-    const body = htmlDocument(message);
+function write(req, res, status, headers, message, isPlain) {
+    const body = BEFORE_MESSAGE + (isPlain ? message : htmlOf(message)) + AFTER_MESSAGE;
     res.statusCode = status;
     if (req.httpVersionMajor < 2) res.statusMessage = statuses.message[status];
     res.removeHeader('Content-Encoding');
@@ -59,20 +70,22 @@ function write(req, res, status, headers, message) {
     res.setHeader('Content-Security-Policy', "default-src 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
+    res.setHeader('Content-Length', isPlain ? body.length : Buffer.byteLength(body, 'utf8'));
     if (req.method === 'HEAD') res.end();
     else res.end(body, 'utf8');
 }
 
-function send(req, res, status, headers, message) {
+function send(req, res, status, headers, message, isPlain) {
     /* a request without a body has nothing to read: it is left alone, and the response goes now */
     if (!hasBody(req) || onFinished.isFinished(req)) {
-        write(req, res, status, headers, message);
+        write(req, res, status, headers, message, isPlain);
         return;
     }
-    /* the request is read to its end first */
+    /* the request is read to its end first; a body that is here whole without a stream, as lib/body-parser.js reads it */
+    const answer = () => write(req, res, status, headers, message, isPlain);
+    if (isPlainRequest(req) && req._takeBody(Number(req.headers['content-length']), AsyncResource.bind(answer))) return;
     req.unpipe();
-    onFinished(req, () => write(req, res, status, headers, message));
+    onFinished(req, answer);
     req.resume();
 }
 
@@ -85,6 +98,7 @@ function handle(req, res, app, err) {
     let status;
     let headers;
     let message;
+    let isPlain;
     if (err) {
         status = errorStatus(err);
         if (status === undefined) {
@@ -97,16 +111,19 @@ function handle(req, res, app, err) {
             if (!message && typeof err.toString === 'function') message = err.toString();
         }
         message = message || statuses.message[status];
+        isPlain = isPlainMessage(message);
     } else {
         status = 404;
-        message = 'Cannot ' + req.method + ' ' + encodeUrl(resourceName(req));
+        const { method, originalUrl } = req;
+        isPlain = isPlainMiss(method, originalUrl);
+        message = 'Cannot ' + method + ' ' + (isPlain ? originalUrl : encodedName(req));
     }
     if (err) setImmediate(logerror, app, err);
     if (res.headersSent) {
         if (req.socket) req.socket.destroy();
         return;
     }
-    send(req, res, status, headers, message);
+    send(req, res, status, headers, message, isPlain);
 }
 
 function finalhandler(req, res, app) {

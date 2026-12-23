@@ -641,10 +641,15 @@ class Upload {
          * form after the head */
         if (streamHandler === undefined && typeof req._takeBody === 'function') {
             const length = Number(req.headers['content-length']);
-            if (req._takeBody(length, readWhole, this)) return;
+            if (req._takeBody(length, readWhole, this, undefined, readParts)) return;
             if (length <= (highWaterMark ?? MAX_AWAITED) && this.awaitWhole(length)) return;
         }
+        this.readParts();
+    }
 
+    readParts() {
+        const { req, form } = this;
+        const { streamHandler, highWaterMark } = this.multer;
         const stopped = (error) => {
             if (!this.isDone) form.abort(error);
         };
@@ -671,6 +676,8 @@ class Upload {
         req.pipe(this.input);
     }
 }
+
+const readParts = (req, length, upload) => upload.scope.runInAsyncScope(() => upload.readParts());
 
 /* The ends of the form and of the request have ticks of their own, as the "end" of a stream has: what the files are asked
  * for may answer first */

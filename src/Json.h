@@ -95,11 +95,15 @@ static inline int hex4(const uint8_t *p) {
 static inline const uint8_t *findBackslash(const uint8_t *p, const uint8_t *end) {
     if (end - p > 64) return (const uint8_t *) memchr(p, '\\', end - p);
     constexpr uint64_t ONES = 0x0101010101010101ull, HIGHS = 0x8080808080808080ull, BACKSLASHES = ONES * '\\';
-    for (; end - p >= 8; p += 8) {
-        uint64_t word;
-        memcpy(&word, p, 8);
-        word ^= BACKSLASHES;
-        if ((word - ONES) & ~word & HIGHS) break;
+    if (end - p >= 8) {
+        /* the last word overlaps the one before it */
+        for (const uint8_t *last = end - 8;; p = std::min(p + 8, last)) {
+            uint64_t word;
+            memcpy(&word, p, 8);
+            word ^= BACKSLASHES;
+            if (const uint64_t found = (word - ONES) & ~word & HIGHS) return p + std::countr_zero(found) / 8;
+            if (p == last) return nullptr;
+        }
     }
     for (; p < end; p++) {
         if (*p == '\\') return p;
@@ -119,6 +123,8 @@ struct Text {
      * (numberGrammar); at the colon after the first key of an object, the number of its shape if that is known (Shape),
      * or 0 */
     uint32_t *close = nullptr;
+    /* false when there is no backslash in the text, as in most: then no string is searched for one (scan()) */
+    bool escapes = false;
 
     uint8_t at(uint32_t i) const {
         return buf[idx[i]];
@@ -146,6 +152,11 @@ struct Text {
 
     double number(uint32_t i) const {
         return simdjson::internal::from_chars((const char *) buf + idx[i], (const char *) buf + idx[i + 1]);
+    }
+
+    /* findBackslash() in a string of the text */
+    const uint8_t *backslash(const uint8_t *p, const uint8_t *end) const {
+        return escapes ? findBackslash(p, end) : nullptr;
     }
 
     /* The content of the string at i, between its quotes, as it is in the text */
@@ -177,7 +188,7 @@ static void appendUtf8(std::string &out, uint32_t cp) {
 static std::string_view decode(const Text &t, uint32_t i, std::string &out) {
     std::string_view raw = t.raw(i);
     const char *p = raw.data(), *end = p + raw.size();
-    const char *backslash = (const char *) findBackslash((const uint8_t *) p, (const uint8_t *) end);
+    const char *backslash = (const char *) t.backslash((const uint8_t *) p, (const uint8_t *) end);
     if (!backslash) {
         return raw;
     }
@@ -227,7 +238,7 @@ static uint64_t codePoints(const Text &t, uint32_t i) {
     }
     /* each byte of an escape was counted: count it once, and a surrogate pair of two escapes once */
     const uint8_t *p = (const uint8_t *) raw.data(), *end = p + raw.size();
-    while ((p = findBackslash(p, end))) {
+    while ((p = t.backslash(p, end))) {
         if (p[1] != 'u') {
             count -= 1;
             p += 2;
@@ -341,7 +352,7 @@ static bool isString(const Text &t, uint32_t i) {
     size_t start = t.idx[i], end = t.tokenEnd(i);
     if (end < start + 2 || t.buf[end - 1] != '"') return false;
     const uint8_t *p = t.buf + start + 1, *last = t.buf + end - 1;
-    while ((p = findBackslash(p, last))) {
+    while ((p = t.backslash(p, last))) {
         if (last - p < 2) return false;
         switch (p[1]) {
         case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
@@ -426,6 +437,7 @@ struct Scratch {
             close.reset(new uint32_t[closeCapacity]);
         }
         t.close = close.get();
+        t.escapes = memchr(buf, '\\', len);
         return true;
     }
 
@@ -625,7 +637,7 @@ struct Kept {
         memcpy(idx, t.idx, (t.n + 1) * sizeof(uint32_t));
         memcpy(close, t.close, t.n * sizeof(uint32_t));
         memcpy(close + t.n, t.buf, t.len);
-        place->text = {(const uint8_t *) (close + t.n), t.len, idx, t.n, close};
+        place->text = {(const uint8_t *) (close + t.n), t.len, idx, t.n, close, t.escapes};
         return place->number = ++texts * PLACES + (uint64_t) (place - places.data());
     }
 };
@@ -650,10 +662,14 @@ struct Constant {
 };
 
 /* A pattern of a schema: an automaton, with another for each lookahead at its start, or where those do not do a RegExp
- * of the engine */
+ * of the engine. The schemas of a thread share it: Zod writes the same few into each schema, of some kB each */
 struct Pattern {
     std::vector<PatternCompiler::Part> parts;
     Global<RegExp> regexp;
+    /* its key in State::patterns; that of a format has none */
+    std::string_view source;
+    /* how many schemas have it */
+    size_t schemas = 0;
 };
 
 /* Formats that are not a pattern. WHOLE and INT32 are of numbers, the others of strings */
@@ -665,14 +681,13 @@ struct NumberKeywords {
     /* 0 for none */
     double multipleOf = 0;
     Format format = Format::NONE;
-    std::string formatName;
 };
 
 struct StringKeywords {
     uint64_t minLength = 0, maxLength = UINT64_MAX;
     const Pattern *pattern = nullptr, *formatPattern = nullptr;
     Format format = Format::NONE;
-    std::string source, formatName;
+    std::string formatName;
 };
 
 struct ArrayKeywords {
@@ -756,16 +771,23 @@ struct ObjectKeywords {
     }
 };
 
+/* The order of the strings of an enum: most are told apart by their length */
+static bool isBefore(std::string_view a, std::string_view b) {
+    return a.size() != b.size() ? a.size() < b.size() : a < b;
+}
+
 /* Those about a value of any type */
 struct AnyKeywords {
     Node *ref = nullptr;
     /* how many schemas that are only another $ref it has passed on the way to that */
     uint32_t passed = 0;
-    bool hasConst = false;
-    Constant constValue;
-    std::vector<Constant> enumValues;
+    std::unique_ptr<Constant> constValue;
     /* const and enum as they are in the schema, for errors */
     std::string constText, enumText;
+    /* the strings of enum, where they are in enumText, the shorter first, and what else is in it, with the strings that
+     * have escapes */
+    std::vector<std::string_view> enumStrings;
+    std::vector<Constant> enumValues;
     std::vector<Node *> allOf, anyOf, oneOf;
     Node *notSchema = nullptr, *ifSchema = nullptr, *thenSchema = nullptr, *elseSchema = nullptr;
 };
@@ -784,6 +806,8 @@ struct Node {
     bool never = false;
     /* no keyword but type: checked without going through the rest; or only a $ref */
     bool onlyType = true, onlyRef = false;
+    /* whether another took its place: see Compiler::simplify() */
+    bool replaced = false;
     uint8_t types = 0;
     /* the type, when there is one only and keywords for it: see Validation::wrongType() */
     uint8_t lateType = 0;
@@ -809,9 +833,10 @@ struct Node {
 /* A compiled schema, with the function that validates by it */
 struct Schema {
     std::vector<std::unique_ptr<Node>> nodes;
-    /* by source */
-    std::unordered_map<std::string, Pattern> patterns;
+    /* those it has of State::patterns */
+    std::unordered_set<Pattern *> patterns;
     Node *root = nullptr;
+    ~Schema();
     /* A compact array of flat records can be built straight into a template. Every
      * declared key must occur exactly once and in order on this path. Other inputs
      * still go through the ordinary builder (including optional and repeated keys). */
@@ -873,6 +898,8 @@ struct Engine {
     }
 };
 
+struct TestedPattern;
+
 /* What one thread keeps, made when the addon is loaded on it and freed when its environment is torn down: no
  * destructor of a thread_local runs at exit */
 struct State {
@@ -883,6 +910,10 @@ struct State {
     Kept kept;
     /* the compiled schemas whose functions are still alive */
     std::unordered_set<Schema *> schemas;
+    /* the patterns of json.pattern() whose functions are */
+    std::unordered_set<TestedPattern *> tested;
+    /* the patterns of those schemas, by source */
+    std::unordered_map<std::string, Pattern> patterns;
     /* the formats that compiled schemas have used, by name */
     std::unordered_map<std::string, Pattern> formats;
     Engine engine;
@@ -891,6 +922,12 @@ struct State {
 };
 
 static thread_local State *threadState = nullptr;
+
+Schema::~Schema() {
+    for (Pattern *pattern : patterns) {
+        if (!--pattern->schemas) threadState->patterns.erase(threadState->patterns.find(std::string(pattern->source)));
+    }
+}
 
 static void appendWtf8(Isolate *isolate, Local<String> string, std::string &out, bool replaceLoneSurrogates) {
     size_t start = out.size();
@@ -1188,6 +1225,8 @@ public:
         }
         schema.nodes.resize(used);
         for (auto &node : schema.nodes) simplify(*node);
+        std::erase_if(schema.nodes, [](const auto &node) { return node->replaced; });
+        schema.nodes.shrink_to_fit();
         return true;
     }
 
@@ -1282,7 +1321,9 @@ private:
     static void simplify(Node &node) {
         constexpr uint8_t ANY = NULL_TYPE | BOOLEAN_TYPE | OBJECT_TYPE | ARRAY_TYPE | NUMBER_TYPE | INTEGER_TYPE | STRING_TYPE;
         auto follow = [](Node *&schema) {
-            if (schema) schema = schema->end;
+            if (!schema || schema->end == schema) return;
+            schema->replaced = true;
+            schema = schema->end;
         };
         auto drop = [&](Node *&schema, uint8_t types) {
             follow(schema);
@@ -1303,6 +1344,7 @@ private:
         }
         if (node.object) {
             ObjectKeywords &o = *node.object;
+            o.properties.shrink_to_fit();
             for (Property &property : o.properties) follow(property.schema);
             for (PatternProperty &property : o.patternProperties) follow(property.schema);
             drop(o.additionalProperties, ANY);
@@ -1564,29 +1606,37 @@ private:
         return true;
     }
 
-    /* The pattern of the schema with that source, or null */
+    /* The pattern whose source is at i, or null */
     const Pattern *pattern(uint32_t i) {
         const std::string source = key(i);
-        auto found = schema.patterns.find(source);
-        if (found != schema.patterns.end()) return &found->second;
-        /* the engine says whether it is one */
+        auto it = state.patterns.try_emplace(source).first;
+        Pattern &pattern = it->second;
+        if (!schema.patterns.insert(&pattern).second) return &pattern;
+        /* counted before the engine is asked for anything: it may collect the last other schema that has the pattern */
+        const bool added = !pattern.schemas++;
+        pattern.source = it->first;
         Local<String> string = v8String(isolate, source);
-        TryCatch tryCatch(isolate);
-        if (RegExp::New(isolate->GetCurrentContext(), string, RegExp::kUnicode).IsEmpty()) {
-            Local<Value> message;
-            const bool has = tryCatch.Exception()->IsObject() &&
-                tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
-            String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
-            fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
-            return nullptr;
+        if (added) {
+            /* the engine says whether it is one */
+            TryCatch tryCatch(isolate);
+            if (RegExp::New(isolate->GetCurrentContext(), string, RegExp::kUnicode).IsEmpty()) {
+                Local<Value> message;
+                const bool has = tryCatch.Exception()->IsObject() &&
+                    tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
+                String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
+                fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
+                return nullptr;
+            }
         }
-        Pattern &added = schema.patterns[source];
-        added.parts = PatternCompiler(source).compile(patternWork);
-        if (added.parts.empty()) {
+        /* another schema may have had no work left for it */
+        if (pattern.parts.empty()) pattern.parts = PatternCompiler(source).compile(patternWork);
+        if (pattern.parts.size()) {
+            pattern.regexp.Reset();
+        } else if (pattern.regexp.IsEmpty()) {
             Local<Context> context = state.engine.enter(isolate);
-            added.regexp.Reset(isolate, RegExp::New(context, string, RegExp::kUnicode).ToLocalChecked());
+            pattern.regexp.Reset(isolate, RegExp::New(context, string, RegExp::kUnicode).ToLocalChecked());
         }
-        return &added;
+        return &pattern;
     }
 
     /* Whether the schema has a pattern, in itself or in its allOf */
@@ -1607,7 +1657,7 @@ private:
         const std::string name = key(v);
         NumberKeywords &number = keywords(node->number);
         StringKeywords &string = keywords(node->string);
-        number.formatName = string.formatName = name;
+        string.formatName = name;
         if (knownFormats.count(name) || name == "float" || name == "double" || name == "password" || name == "binary") return true;
         if (name == "date-time") string.format = Format::DATE_TIME;
         else if (name == "date") string.format = Format::DATE;
@@ -1734,9 +1784,7 @@ private:
                     fail(v, "must be a string");
                     return false;
                 }
-                StringKeywords &string = keywords(node->string);
-                if (!(string.pattern = pattern(v))) return false;
-                string.source = key(v);
+                if (!(keywords(node->string).pattern = pattern(v))) return false;
             } else if (keyword == "format") {
                 if (!format(node, i, v)) return false;
             } else if (keyword == "minItems" || keyword == "maxItems" || keyword == "minContains" || keyword == "maxContains") {
@@ -1810,18 +1858,24 @@ private:
                     return false;
                 }
                 AnyKeywords &any = keywords(node->any);
+                any.enumText = text(v);
                 for (uint32_t k = v + 1; t.at(k) != ']'; k = t.next(k)) {
+                    if (const std::string_view raw = t.at(k) == '"' ? t.raw(k) : "\\"; raw.find('\\') == raw.npos) {
+                        any.enumStrings.emplace_back(any.enumText.data() + (t.idx[k] + 1 - t.idx[v]), raw.size());
+                        continue;
+                    }
                     any.enumValues.emplace_back();
                     if (!constant(k, any.enumValues.back())) {
                         fail(v, "is nested too deep");
                         return false;
                     }
                 }
-                any.enumText = text(v);
+                std::sort(any.enumStrings.begin(), any.enumStrings.end(), isBefore);
+                any.enumStrings.shrink_to_fit();
             } else if (keyword == "const") {
                 AnyKeywords &any = keywords(node->any);
-                any.hasConst = true;
-                if (!constant(v, any.constValue)) {
+                any.constValue = std::make_unique<Constant>();
+                if (!constant(v, *any.constValue)) {
                     fail(v, "is nested too deep");
                     return false;
                 }
@@ -2113,9 +2167,10 @@ private:
             key = outer;
             if (!ok && !all) return false;
         }
-        if (any.hasConst && !equals(i, any.constValue) && !fail(i, node, "const")) return false;
-        look(any.enumValues.size());
-        if (any.enumValues.size() && std::none_of(any.enumValues.begin(), any.enumValues.end(), [&](const Constant &k) { return equals(i, k); }) && !fail(i, node, "enum")) return false;
+        if (any.constValue && !equals(i, *any.constValue) && !fail(i, node, "const")) return false;
+        look(any.enumStrings.size() + any.enumValues.size());
+        if (any.enumText.size() && !isOneOf(i, any.enumStrings) &&
+            std::none_of(any.enumValues.begin(), any.enumValues.end(), [&](const Constant &k) { return equals(i, k); }) && !fail(i, node, "enum")) return false;
         if (any.notSchema && passes(i, any.notSchema) && !fail(i, node, "not")) return false;
         if (any.anyOf.size()) {
             const size_t branches = failed;
@@ -2711,6 +2766,13 @@ private:
         return scratch.others.size() - others;
     }
 
+    /* Whether the value at i is one of the strings, which are in order */
+    bool isOneOf(uint32_t i, const std::vector<std::string_view> &strings) {
+        /* an escape takes up to six times what it stands for: a string that is too long is not decoded */
+        if (t.at(i) != '"' || strings.empty() || t.raw(i).size() / 6 > strings.back().size()) return false;
+        return std::binary_search(strings.begin(), strings.end(), decode(t, i, decoded), isBefore);
+    }
+
     /* Equality of JSON.parse values, as Ajv's: numbers by value, objects whatever the order of their keys */
     bool equals(uint32_t i, const Constant &k) {
         switch (t.at(i)) {
@@ -2759,7 +2821,7 @@ private:
 
 /* Sets a property without calling a setter */
 static void setData(Isolate *isolate, Local<Object> object, const char *name, Local<Value> value) {
-    (void) object->CreateDataProperty(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, name).ToLocalChecked(), value).IsJust();
+    (void) object->CreateDataProperty(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, name, NewStringType::kInternalized).ToLocalChecked(), value).IsJust();
 }
 
 /* As JavaScript writes the number */
@@ -2805,7 +2867,7 @@ static std::string messageOf(Isolate *isolate, const Failure &f) {
     }
     if (keyword == "contains") return "must contain at least " + jsNumber(isolate, f.limit) + (f.limit2 < 0 ? "" : " and no more than " + jsNumber(isolate, f.limit2)) + " valid item(s)";
     if (keyword == "uniqueItems") return "must NOT have duplicate items (items ## " + jsNumber(isolate, f.limit2) + " and " + jsNumber(isolate, f.limit) + " are identical)";
-    if (keyword == "pattern") return "must match pattern \"" + f.node->string->source + "\"";
+    if (keyword == "pattern") return "must match pattern \"" + std::string(f.node->string->pattern->source) + "\"";
     if (keyword == "format") return "must match format \"" + f.node->string->formatName + "\"";
     if (keyword == "enum") return "must be equal to one of the allowed values";
     if (keyword == "const") return "must be equal to constant";
@@ -2836,13 +2898,14 @@ struct Common {
         keyword = v8String(isolate, name);
         if (name != "required" && name != "uniqueItems" && name != "if") message = v8String(isolate, messageOf(isolate, f));
         if (name == "type") {
-            value = parsed(f.node->typeText);
+            const std::string_view type = f.node->typeText;
+            value = type[0] == '"' ? v8String(isolate, type.substr(1, type.size() - 2)).As<Value>() : parsed(f.node->typeText);
         } else if (name == "enum") {
             value = parsed(f.node->any->enumText);
         } else if (name == "const") {
             value = parsed(f.node->any->constText);
         } else if (name == "pattern") {
-            value = v8String(isolate, f.node->string->source);
+            value = v8String(isolate, f.node->string->pattern->source);
         } else if (name == "format") {
             value = v8String(isolate, f.node->string->formatName);
         } else if (name == "dependentRequired") {
@@ -3613,6 +3676,8 @@ template <bool PARSE>
 static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     Schema *schema = (Schema *) args.Data().As<External>()->Value();
+    /* held while it runs: V8 may collect a function during its call, and the schema with it */
+    const Local<Function> self = schema->function.Get(isolate);
     State &state = *threadState;
     Scratch &scratch = state.scratch;
     const uint8_t *buf;
@@ -3660,7 +3725,7 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     scratch.release();
     const bool failed = !errors.IsEmpty();
     if (failed || schema->hasErrors) {
-        setData(isolate, schema->function.Get(isolate), "errors", failed ? errors.As<Value>() : Null(isolate).As<Value>());
+        setData(isolate, self, "errors", failed ? errors.As<Value>() : Null(isolate).As<Value>());
         schema->hasErrors = failed;
     }
     if (!PARSE || kept) args.GetReturnValue().Set(!failed);
@@ -3744,7 +3809,7 @@ static void compile(const FunctionCallbackInfo<Value> &args) {
     setData(isolate, function, "errors", Null(isolate));
     setData(isolate, function, "parse", parse);
     /* the schema goes with the function: parse keeps it */
-    if (parse->SetPrivate(context, Private::New(isolate), function).IsNothing()) return;
+    if (parse->SetPrivate(context, Private::ForApi(isolate, String::NewFromUtf8Literal(isolate, "uWS.json.compile")), function).IsNothing()) return;
     schema->function.Reset(isolate, function);
     schema->function.SetWeak(schema.get(), [](const WeakCallbackInfo<Schema> &info) {
         Schema *schema = info.GetParameter();
@@ -3851,6 +3916,8 @@ struct TestedPattern {
 static void testPattern(const FunctionCallbackInfo<Value> &args) {
     const TestedPattern *pattern = (const TestedPattern *) args.Data().As<External>()->Value();
     Isolate *isolate = args.GetIsolate();
+    /* held while it runs, as in validateBySchema() */
+    const Local<Function> self = pattern->function.Get(isolate);
     if (!args[0]->IsString()) {
         isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(isolate, "A pattern tests a string.")));
         return;
@@ -3887,14 +3954,16 @@ static void pattern(const FunctionCallbackInfo<Value> &args) {
     tested->function.Reset(isolate, function);
     tested->function.SetWeak(tested, [](const WeakCallbackInfo<TestedPattern> &info) {
         TestedPattern *tested = info.GetParameter();
-        tested->function.Reset();
+        if (threadState) threadState->tested.erase(tested);
         delete tested;
     }, WeakCallbackType::kParameter);
+    threadState->tested.insert(tested);
     args.GetReturnValue().Set(function);
 }
 
 static void cleanup(void *) {
     for (Schema *schema : threadState->schemas) delete schema;
+    for (TestedPattern *tested : threadState->tested) delete tested;
     delete threadState;
     threadState = nullptr;
 }

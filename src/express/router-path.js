@@ -198,6 +198,12 @@ function sameLetters(a, b) {
     return true;
 }
 
+/* Object.create(null), which V8 makes as a hash table of 184 bytes for every request; made this way it is a plain object of
+ * 56 without a prototype. The names in it are those of the paths, so there are not many kinds of it. On Bun this way takes
+ * five times as long */
+const NOTHING = {};
+const newParams = process.versions.bun ? () => Object.create(null) : () => ({ ...NOTHING, __proto__: null });
+
 /* A compiled path. match(path) is { params, path } or false, and throws when a parameter does not
  * decode. A path that is a string answers the parts of it as well:
  *   test(path)    whether it matches
@@ -243,7 +249,7 @@ class StaticPath {
     }
 
     params() {
-        return Object.create(null);
+        return newParams();
     }
 }
 
@@ -285,7 +291,7 @@ class PatternPath {
     params(path) {
         const { keys, gaps } = this;
         if (gaps === null) return this.paramsOf(this.regexp.exec(path));
-        const params = Object.create(null);
+        const params = newParams();
         let end = 0;
         for (let i = 0; i < keys.length; i++) {
             const start = end + gaps[i];
@@ -296,7 +302,7 @@ class PatternPath {
     }
 
     paramsOf(m) {
-        const params = Object.create(null);
+        const params = newParams();
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
             const key = this.keys[i - 1];

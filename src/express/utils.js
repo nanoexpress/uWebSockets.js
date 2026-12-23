@@ -45,7 +45,7 @@ function acceptParams(str) {
 
 exports.normalizeType = (type) => (type.indexOf('/') !== -1
     ? acceptParams(type)
-    : { value: mime.lookup(type) || 'application/octet-stream', params: {} });
+    : { value: mime.lookupName(type) || 'application/octet-stream', params: {} });
 
 exports.normalizeTypes = (types) => types.map(exports.normalizeType);
 
@@ -91,9 +91,16 @@ exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1
  * module loaded or after: node's parser calls that for each part. The requests of a server bring the same few names, so the
  * one that stood at a place in the query before is looked for there first: it is a property name to V8 already, where one
  * cut out of the query is copied, hashed and looked up.
- * querystring.parse stops at 1000 pairs. Reuse the same 16 slots even for longer queries. */
+ * querystring.parse stops at 1000 pairs. Reuse the same 16 slots even for longer queries.
+ *
+ * A handler that reads req.query.a and then req.query.b gets two objects. The second is made of what the first parse found,
+ * unless a value had to be decoded: the names are in namesSeen, valueEnds has where their values end. The request has the
+ * number of that parse and the text: kept here the text would outlive the request, and it can hold a token */
 const NAMES_MAX = 16;
 const namesSeen = new Array(NAMES_MAX).fill('');
+const valueEnds = new Array(NAMES_MAX).fill(0);
+/* 0 is a request that has none */
+let parses = 1;
 const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
 const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
 const decode = decodeURIComponent;
@@ -109,9 +116,24 @@ function decodeValue(value) {
     }
 }
 
-exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined : function parsePlainQuery(text) {
-    if (querystring.unescape !== nodeUnescape) return undefined;
+function queryOfFound(text) {
     const query = Object.create(null);
+    for (let n = 0, at = 0; at <= text.length; n++) {
+        const name = namesSeen[n];
+        query[name] = text.slice(at + name.length + 1, valueEnds[n]);
+        at = valueEnds[n] + 1;
+    }
+    return query;
+}
+
+/* req: the request that the query is of, for the next time it is asked for */
+exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined : function parsePlainQuery(text, req = null) {
+    if (querystring.unescape !== nodeUnescape) return undefined;
+    if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
+    parses++;
+    const query = Object.create(null);
+    /* on a request of node:http nothing is kept */
+    let isFound = req !== null && req._uwsReq !== undefined;
     const { length } = text;
     let at = 0;
     for (let n = 0; n < 1000; n++) {
@@ -139,17 +161,51 @@ exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined :
         if (isEncoded) {
             value = decodeValue(value);
             if (value === undefined) return undefined;
+            isFound = false;
         }
         const previous = query[name];
-        if (previous === undefined) query[name] = value;
-        else if (typeof previous === 'string') query[name] = [previous, value];
-        else previous.push(value);
+        if (previous === undefined) {
+            query[name] = value;
+        } else {
+            isFound = false;
+            if (typeof previous === 'string') query[name] = [previous, value];
+            else previous.push(value);
+        }
         /* A name may be a slice of the entire URL until it becomes a property key. */
         if (name.length <= 64) namesSeen[slot] = name;
-        if (end === length) return query;
+        else isFound = false;
+        valueEnds[slot] = end;
+        if (end === length) {
+            if (isFound && n < NAMES_MAX) {
+                req._queryText = text;
+                req._queryFound = parses;
+            }
+            return query;
+        }
         at = end + 1;
     }
     return query;
+};
+
+/* The extended parser. qs is loaded when a setting asks for it */
+let qs;
+const parseExtendedQueryString = (str) => qs.parse(str, { allowPrototypes: true });
+exports.extendedQueryParser = parseExtendedQueryString;
+
+/* What qs.parse() returns: strings, and objects and arrays of the same */
+function copyOf(value) {
+    if (typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(copyOf);
+    const copy = { ...value };
+    for (const key in copy) if (typeof copy[key] === 'object' && Object.hasOwn(copy, key)) copy[key] = copyOf(copy[key]);
+    return copy;
+}
+
+/* The query as the extended parser reads it, an object of its own each time: a copy, which takes a small part of the
+ * time of the parser, of one that stays with the request and that the application never has */
+exports.extendedQueryOf = function extendedQueryOf(req, text) {
+    if (req._extendedQuery?.text !== text) req._extendedQuery = { text, query: parseExtendedQueryString(text) };
+    return copyOf(req._extendedQuery.query);
 };
 
 exports.compileQueryParser = function compileQueryParser(val) {
@@ -160,13 +216,9 @@ exports.compileQueryParser = function compileQueryParser(val) {
             return querystring.parse;
         case false:
             return undefined;
-        case 'extended': {
-            /* qs is loaded when a setting asks for it */
-            const qs = require('./lib/qs');
-            return function parseExtendedQueryString(str) {
-                return qs.parse(str, { allowPrototypes: true });
-            };
-        }
+        case 'extended':
+            qs ??= require('./lib/qs');
+            return parseExtendedQueryString;
         default:
             throw new TypeError('unknown value for query parser function: ' + val);
     }

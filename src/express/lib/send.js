@@ -18,13 +18,15 @@ const { EXTENSION_OF, precompressedOption, rankedEncodings } = require('./precom
 const parseRange = require('./range-parser');
 const statuses = require('./statuses');
 const vary = require('./vary');
-const { hasValidators } = require('../http');
+const { CONDITIONAL, hasNo, hasValidators, requestField, ServerResponse } = require('../http');
 
 /* a ".." segment, between either separator */
 const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
-/* Any path but one like /a/b.c, which only has to be put behind the root: normalize() and join() change nothing in it,
- * and there is nothing to decode or to refuse */
-const UNUSUAL_PATH = sep === '/' ? /^[^/]|[%\\\0]|\/[/.]/ : /^/;
+/* Any path but one like /a/b.c or a/b.c, which only has to be put behind the root: normalize() and join() change nothing
+ * in it, and there is nothing to decode or to refuse. Without a root it is one that resolve() changes: one like a/b.c is
+ * in the working directory, and /a/ loses its last slash */
+const UNUSUAL_PATH = sep === '/' ? /^(?:\.|$)|[%\\\0]|\/[/.]/ : /^/;
+const UNUSUAL_ABSOLUTE = sep === '/' ? /^[^/]|\/$/ : /^/;
 const BYTES_RANGE = /^ *bytes=/;
 
 /* uWS.readFile of the addon (of src/bun.js under Bun): the stat of a file and, up to a size, its bytes, in one trip
@@ -41,6 +43,11 @@ const readFile = (() => {
 /* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is sent from the
  * file by uWS, or streamed */
 const WHOLE_MAX = 64 * 1024;
+
+/* Under Bun a body of up to this many bytes is held until all of it is there, and then goes out in one piece
+ * (WHOLE_BODY_LIMIT of src/bun.js): so it is read in one piece too, unless it is compressed on its way, or somebody
+ * else has a write() that sees the parts */
+const HELD_MAX = process.versions.bun === undefined ? 0 : 1024 * 1024;
 
 /* The suffixes of the files of these encodings, for uWS.readFile, once for each list of encodings */
 const formsByEncodings = new Map();
@@ -150,7 +157,8 @@ const mtimeOf = (() => {
 })();
 
 /* Last-Modified, and the time in the ETag, of each time value seen: what toUTCString() and toString(16) make of it,
- * which cost more than the rest of the headers of a file. TIMES_MAX of them at most, forgotten all at once */
+ * which cost more than the rest of the headers of a file; and the tag of the last file of that time. TIMES_MAX of them at
+ * most, forgotten all at once */
 const TIMES_MAX = 256;
 const timeTexts = new Map();
 
@@ -158,10 +166,20 @@ function timeText(time) {
     let text = timeTexts.get(time);
     if (text === undefined) {
         if (timeTexts.size >= TIMES_MAX) timeTexts.clear();
-        text = { utc: new Date(time).toUTCString(), hex: time.toString(16) };
+        text = { utc: new Date(time).toUTCString(), hex: time.toString(16), size: -1, tag: '' };
         timeTexts.set(time, text);
     }
     return text;
+}
+
+/* The weak tag etag() gives fs.Stats of this size and time */
+function tagOf(size, time) {
+    const text = timeText(time);
+    if (text.size !== size) {
+        text.size = size;
+        text.tag = 'W/"' + size.toString(16) + '-' + text.hex + '"';
+    }
+    return text.tag;
 }
 
 /* Options a read stream takes from send's options, which change what it reads or sends, or that it may throw on:
@@ -294,7 +312,8 @@ class SendStream extends Stream {
     pipe(res) {
         const root = this.settings.root;
         this.res = res;
-        const path = root === null || root === '/' || UNUSUAL_PATH.test(this.path) ? this.unusualPath(root) : root + this.path;
+        const path = this.isUnusual(root) ? this.unusualPath(root)
+            : root === null ? this.path : root + (this.path[0] === '/' ? this.path : '/' + this.path);
         if (path === null) return res;
         if (this.settings.precompressed !== null) this.encodings = this.acceptedEncodings();
         if (this.settings.index.length !== 0 && this.hasTrailingSlash()) {
@@ -303,6 +322,10 @@ class SendStream extends Stream {
             this.sendFile(path);
         }
         return res;
+    }
+
+    isUnusual(root) {
+        return root === '/' || UNUSUAL_PATH.test(this.path) || (root === null && UNUSUAL_ABSOLUTE.test(this.path));
     }
 
     /* The path in the file system, or null once an error is told */
@@ -387,8 +410,8 @@ class SendStream extends Stream {
         this.setHeader(path, stat);
 
         /* Content-Type is set after the conditions: a 304 would remove it again */
-        const headers = req.headers;
-        if (headers['if-match'] || headers['if-unmodified-since'] || headers['if-none-match'] || headers['if-modified-since']) {
+        const headers = hasNo(req, CONDITIONAL) ? null : req.headers;
+        if (headers !== null && (headers['if-match'] || headers['if-unmodified-since'] || headers['if-none-match'] || headers['if-modified-since'])) {
             if (this.isPreconditionFailure()) {
                 this.type(path);
                 this.error(412);
@@ -408,7 +431,7 @@ class SendStream extends Stream {
             if (len > bytes) len = bytes;
         }
 
-        let range = headers.range;
+        let range = requestField(req, 'range');
         if (this.settings.acceptRanges && BYTES_RANGE.test(range)) {
             range = parseRange(len, range, { combine: true });
             if (!this.isRangeFresh()) range = -2;
@@ -453,7 +476,9 @@ class SendStream extends Stream {
                 }
             }
         }
-        this.stream(file, this.readOptions(offset, len));
+        const readOptions = this.readOptions(offset, len);
+        if (len > WHOLE_MAX && len <= HELD_MAX && res._encoder === null && res.write === ServerResponse.prototype.write) readOptions.highWaterMark ??= len;
+        this.stream(file, readOptions);
     }
 
     /* The read stream gets the options too, own and inherited, as the reference passes them on */
@@ -671,8 +696,7 @@ class SendStream extends Stream {
             res.setHeader('Last-Modified', time === undefined ? stat.mtime.toUTCString() : timeText(time).utc);
         }
         if (settings.etag && !res.getHeader('ETag')) {
-            /* the weak tag etag() gives fs.Stats */
-            res.setHeader('ETag', time === undefined ? etag(stat) : 'W/"' + stat.size.toString(16) + '-' + timeText(time).hex + '"');
+            res.setHeader('ETag', time === undefined ? etag(stat) : tagOf(stat.size, time));
         }
     }
 

@@ -171,6 +171,9 @@ struct PerContextData {
     NoexceptPersistent<Object> global;
     int *insideCork = nullptr;
 
+    /* Set while a handler runs that is told that all of a body is here, and gets no part of it */
+    bool tellsOfBody = false;
+
     /* What a handler that yielded leaves for the next handler of the same request: its res and req
      * objects, so that what it put on them is still there. The three pointers only tell the request
      * apart, they are never dereferenced. Nothing is handed over while res is null.

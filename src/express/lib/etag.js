@@ -47,8 +47,8 @@ function etag(entity, options) {
     const stats = isStats(entity);
     const weak = options && typeof options.weak === 'boolean' ? options.weak : stats;
     if (!stats && typeof entity !== 'string' && !Buffer.isBuffer(entity)) throw new TypeError('argument entity must be string, Buffer, or fs.Stats');
-    /* the bindings hash the UTF-8 of a string as uWS sends it, which is Node's for a well-formed one */
-    if (!stats && nativeTag !== undefined && (typeof entity !== 'string' || entity.isWellFormed())) return nativeTag(entity, weak);
+    /* the bindings hash the UTF-8 of a string as uWS sends it, which is Node's */
+    if (!stats && nativeTag !== undefined) return nativeTag(entity, weak);
     const tag = stats ? statTag(entity) : entityTag(entity);
     return weak ? 'W/' + tag : tag;
 }

@@ -25,14 +25,17 @@ const parse = (header) => {
 const append = (header, field) => {
     if (typeof header !== 'string') throw new TypeError('header argument is required');
     if (!field) throw new TypeError('field argument is required');
+    /* nearly every call: one name, of which the header has nothing */
+    if (typeof field === 'string' && field !== '*' && FIELD_NAME.test(field)) {
+        if (header === '') return field;
+        const lower = header.toLowerCase();
+        if (!lower.includes('*') && !lower.includes(field.toLowerCase())) return header + ', ' + field;
+    }
     const fields = Array.isArray(field) ? field : parse(String(field));
     for (let i = 0; i < fields.length; i++) {
         if (!FIELD_NAME.test(fields[i])) throw new TypeError('field argument contains an invalid header name');
     }
     if (header === '*') return header;
-
-    /* the common case: a first name for an empty header */
-    if (header === '' && fields.length === 1 && typeof fields[0] === 'string') return fields[0];
 
     const names = parse(header.toLowerCase());
     if (fields.includes('*') || names.includes('*')) return '*';

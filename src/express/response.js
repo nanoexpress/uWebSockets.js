@@ -14,7 +14,8 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged } = require('./http');
+const { ServerResponse, endTagged, hasPlainHeaders, typeText, addValue } = require('./http');
+const request = require('./request');
 const { fastETag } = require('../index.js');
 
 /* What few responses use is loaded on first use: send for files, the cookie modules, content-disposition and the
@@ -27,13 +28,15 @@ let deprecate;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
 const plainEnd = ServerResponse.prototype.end;
-const plainSetHeader = ServerResponse.prototype.setHeader;
-const plainGetHeader = ServerResponse.prototype.getHeader;
+/* the getter that a property of a request comes from, wherever it was defined */
+const getterOf = Object.prototype.__lookupGetter__;
+const plainFresh = getterOf.call(request, 'fresh');
 /* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 once for the ETag and
  * the body. There is no limit under Bun, and on x64 from Node 24 on, where the addon writes any string in one pass of
  * its own: no Buffer is as cheap. Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a
  * longer string is made a Buffer once, as Express does */
-const STRING_BODY_MAX = process.versions.bun !== undefined || (process.arch === 'x64' && parseInt(process.versions.v8) >= 13)
+const isBun = process.versions.bun !== undefined;
+const STRING_BODY_MAX = isBun || (process.arch === 'x64' && parseInt(process.versions.v8) >= 13)
     ? Infinity : 16384;
 const WEAK = { weak: true };
 const STRONG = { weak: false };
@@ -106,13 +109,11 @@ res.send = function send(body) {
     const app = this.app;
 
     switch (typeof chunk) {
-        case 'string': {
+        case 'string':
             encoding = 'utf8';
-            const type = this.get('Content-Type');
-            if (typeof type === 'string') this.set('Content-Type', utf8Type(type));
-            else this.type('html');
+            if (this.get === plainGet && this.set === plainSet && this.type === plainType && hasPlainHeaders(this)) typeText(this, setTextType);
+            else setTextType(this);
             break;
-        }
         case 'boolean':
         case 'number':
         case 'object':
@@ -129,8 +130,20 @@ res.send = function send(body) {
     return sendBody(this, req, app, chunk, encoding);
 };
 
+/* Whether send() asks no getter and no method of the program for the answer to a HEAD request, which one call then can
+ * send as well. (150 ns: too much for the answer to any GET) */
+const asksNobody = (req, res) => res.get === plainGet && hasPlainHeaders(res) && getterOf.call(req, 'fresh') === plainFresh;
+
+/* The Content-Type of a text: the one it has in UTF-8, or HTML */
+function setTextType(res) {
+    const type = res.get('Content-Type');
+    if (typeof type === 'string') res.set('Content-Type', utf8Type(type));
+    else res.type('html');
+}
+
 function sendBody(res, req, app, chunk, encoding) {
-    const etagFn = app.get('etag fn');
+    /* as in res.json() */
+    const etagFn = app.get === getSetting && app.set === setSetting ? app.settings['etag fn'] : app.get('etag fn');
     const generateETag = !res.get('ETag') && typeof etagFn === 'function';
     /* the ETag functions of the package take a string as it is: no Buffer of it is made for them */
     const fast = etagFn === fastETag;
@@ -139,10 +152,10 @@ function sendBody(res, req, app, chunk, encoding) {
     if (chunk !== undefined) {
         if ((typeof chunk === 'string' || !Buffer.isBuffer(chunk)) && (generateETag || !(chunk.length < 1000))) {
             if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
-                && res.end === plainEnd && chunk.isWellFormed()) {
+                && res.end === plainEnd) {
                 /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
-                 * the same bytes; 'utf-8' has its head written as Node writes the head of a Buffer, in Latin-1 (see
-                 * _utf8Head in http.js) */
+                 * the same bytes, also for a lone surrogate; 'utf-8' has its head written as Node writes the head of a
+                 * Buffer, in Latin-1 (see _utf8Head in http.js) */
                 encoding = 'utf-8';
             } else {
                 chunk = Buffer.from(chunk, encoding);
@@ -151,7 +164,7 @@ function sendBody(res, req, app, chunk, encoding) {
         }
         /* or uWS makes the tag, and counts the body, as it sends it, where nothing can tell (see endTagged) */
         /* not behind a res.set() that a program put in its place, which is called with the two fields */
-        if (builtInETag && res.set === plainSet && endTagged(res, chunk, encoding, etagFn === weakETag, fast)) return res;
+        if (builtInETag && res.set === plainSet && (req.method !== 'HEAD' || asksNobody(req, res)) && endTagged(res, chunk, encoding, etagFn === weakETag, fast)) return res;
 
         len = Buffer.byteLength(chunk, encoding);
         /* Content-Length and Transfer-Encoding do not go together */
@@ -187,7 +200,8 @@ const plainSend = res.send;
 
 function stringify(value, replacer, spaces, escape) {
     const json = replacer || spaces ? JSON.stringify(value, replacer, spaces) : JSON.stringify(value);
-    if (escape && typeof json === 'string') {
+    /* most have none of the three, which these searches tell many times faster than the regex */
+    if (escape && typeof json === 'string' && (json.includes('<') || json.includes('>') || json.includes('&'))) {
         return json.replace(/[<>&]/g, (c) => (c === '<' ? '\\u003c' : c === '>' ? '\\u003e' : '\\u0026'));
     }
     return json;
@@ -206,7 +220,7 @@ res.json = function json(obj) {
          * send() calls when middleware can observe either header operation. */
         const send = this.send;
         if (send === plainSend && typeof body === 'string' && this.get === plainGet && this.set === plainSet
-            && this.getHeader === plainGetHeader && this.setHeader === plainSetHeader) {
+            && hasPlainHeaders(this)) {
             return sendBody(this, this.req, this.app, body, 'utf8');
         }
         return Reflect.apply(send, this, [body]);
@@ -338,8 +352,14 @@ res.download = function download(filePath, filename, options, callback) {
             if (key.toLowerCase() !== 'content-disposition') headers[key] = opts.headers[key];
         }
     }
-    opts = Object.create(opts);
-    opts.headers = headers;
+    /* The options of a plain object are copied: as the prototype of another, a new one for each request has a layout of
+     * its own in V8, and each look for an option behind it is a slow one. */
+    if (!opts || Object.getPrototypeOf(opts) === Object.prototype) {
+        opts = { ...opts, headers };
+    } else {
+        opts = Object.create(opts);
+        opts.headers = headers;
+    }
     const fullPath = !opts.root ? path.resolve(filePath) : filePath;
     return this.sendFile(fullPath, opts, done);
 };
@@ -347,15 +367,22 @@ res.download = function download(filePath, filename, options, callback) {
 res.contentType = res.type = function contentType(type) {
     return this.set('Content-Type', namedType(type));
 };
+const plainType = res.type;
+
+/* The one of the types that the request accepts, as the type of the response, or false */
+function negotiate(res, types) {
+    const type = types.length > 0 ? res.req.accepts(types) : false;
+    res.vary('Accept');
+    if (type) res.set('Content-Type', normalizeType(type).value);
+    return type;
+}
 
 res.format = function (obj) {
     const req = this.req;
     const next = req.next;
     const keys = Object.keys(obj).filter((v) => v !== 'default');
-    const key = keys.length > 0 ? req.accepts(keys) : false;
-    this.vary('Accept');
+    const key = negotiate(this, keys);
     if (key) {
-        this.set('Content-Type', normalizeType(key).value);
         obj[key](req, this, next);
     } else if (obj.default) {
         obj.default(req, this, next);
@@ -365,6 +392,8 @@ res.format = function (obj) {
     return this;
 };
 
+const plainFormat = res.format;
+
 res.attachment = function attachment(filename) {
     const name = filename !== undefined ? path.basename(filename) : undefined;
     if (name) this.type(path.extname(name));
@@ -372,7 +401,11 @@ res.attachment = function attachment(filename) {
     return this;
 };
 
+/* Whether nothing sees a field go by that is set without these calls */
+const hasPlainFields = (res) => res.get === plainGet && res.set === plainSet && hasPlainHeaders(res);
+
 res.append = function append(field, val) {
+    if (typeof val === 'string' && hasPlainFields(this) && addValue(this, field, val, false)) return this;
     const prev = this.get(field);
     let value = val;
     if (prev) {
@@ -380,6 +413,8 @@ res.append = function append(field, val) {
     }
     return this.set(field, value);
 };
+
+const plainAppend = res.append;
 
 res.set = res.header = function header(field, val) {
     if (arguments.length === 2) {
@@ -425,13 +460,22 @@ res.cookie = function (name, value, options) {
         }
     }
     if (opts.path == null) opts.path = '/';
-    this.append('Set-Cookie', (cookie ??= require('./lib/cookie')).serialize(name, String(val), opts));
+    const { serialize, isPlain } = cookie ??= require('./lib/cookie');
+    const text = serialize(name, String(val), opts);
+    if (!hasPlainFields(this) || this.append !== plainAppend || !addValue(this, 'Set-Cookie', text, isPlain(name, opts))) this.append('Set-Cookie', text);
     return this;
 };
 
 res.location = function location(url) {
     return this.set('Location', encodeUrl(url));
 };
+
+function redirectBody(type, status, address) {
+    if (!type) return '';
+    const message = statuses.message[status];
+    if (type === 'text') return message + '. Redirecting to ' + address;
+    return '<!DOCTYPE html><head><title>' + message + '</title></head><body><p>' + message + '. Redirecting to ' + escapeHtml(address) + '</p></body>';
+}
 
 res.redirect = function redirect(url) {
     let address = url;
@@ -446,19 +490,15 @@ res.redirect = function redirect(url) {
     if (typeof address !== 'string') deprecate('Url must be a string');
     if (typeof status !== 'number') deprecate('Status must be a number');
     address = this.location(address).get('Location');
-    this.format({
-        text() {
-            body = statuses.message[status] + '. Redirecting to ' + address;
-        },
-        html() {
-            const u = escapeHtml(address);
-            body = '<!DOCTYPE html><head><title>' + statuses.message[status] + '</title></head>'
-                + '<body><p>' + statuses.message[status] + '. Redirecting to ' + u + '</p></body>';
-        },
-        default() {
-            body = '';
-        },
-    });
+    if (this.format === plainFormat) {
+        body = redirectBody(negotiate(this, ['text', 'html']), status, address);
+    } else {
+        this.format({
+            text() { body = redirectBody('text', status, address); },
+            html() { body = redirectBody('html', status, address); },
+            default() { body = redirectBody(false, status, address); },
+        });
+    }
     this.status(status);
     this.set('Content-Length', Buffer.byteLength(body));
     if (this.req.method === 'HEAD') this.end();

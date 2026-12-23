@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, declaredBody } = require('./http');
 const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
@@ -45,15 +45,18 @@ let https = null;
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
 
 /* Whether the request expects what node:http does not know. Asked of a request that can have a body, which
- * reads its headers anyway: not of GET and HEAD. One that has none as a rule may not: there it is the one field */
+ * reads its headers anyway, unless the addon has looked for this field: not of GET and HEAD. One that has none
+ * as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth of them all */
 function unexpected(req) {
-    const expect = req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
+    if (declaredBody(req) !== null) return false;
+    const expect = isBun || req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
     return expect !== undefined && !CONTINUE.test(expect);
 }
 
 class Server extends Listener {
-    /* front: a server of node:http whose connections it serves, see take-over.js */
-    constructor(app, front) {
+    /* front: a server of node:http whose connections it serves, see take-over.js. handleOwn(app, req, res): what calls the
+     * application of listen() */
+    constructor(app, front, handleOwn) {
         super();
         /* the server that the program has: its events and settings count */
         this._front = front ?? this;
@@ -61,6 +64,7 @@ class Server extends Listener {
         /* the application is a listener of 'request', as of node:http's server, and nearly always the only one: then
          * it is called without the cost of emit(), see _serve(). Null while the server closes */
         this._direct = app;
+        this._handleOwn = handleOwn;
         if (front === undefined) this.on('request', app);
         /* the last app the application was added to as the catch-all route */
         this._routed = null;
@@ -82,9 +86,9 @@ class Server extends Listener {
         this._responseProto = null;
         this._Request = null;
         this._Response = null;
-        this._onRequest = (uwsRes, uwsReq, connection) => {
+        this._onRequest = (uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength) => {
             tracing.look();
-            this._serve(uwsRes, uwsReq, connection);
+            this._serve(uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength);
         };
         this._onUpgrade = (uwsRes, uwsReq, connection) => {
             tracing.look();
@@ -125,7 +129,7 @@ class Server extends Listener {
      * no filter, and nothing for upgrades and tunnels: there they are requests as any other) */
     _serveOn(app) {
         if (this._routed === app) return;
-        app.any('/*', this._onRequest, this._onUpgrade);
+        app.any('/*', this._onRequest, this._onUpgrade, true);
         if (typeof app.filter === 'function') {
             app.connect('/*', this._onConnect);
             app.filter(this._onConnection);
@@ -210,12 +214,10 @@ class Server extends Listener {
         if (this._requests === 0 && this._closing) this._closeConnections();
     }
 
-    /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for */
-    _serve(uwsRes, uwsReq, connection) {
-        /* Older addons and Bun retain separate metadata and header accessors. */
-        const meta = uwsReq.getExpressRequest?.();
-        const packed = typeof meta === 'string';
-        const method = packed ? 'GET' : meta === undefined ? uwsReq.getCaseSensitiveMethod() : meta[0];
+    /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for. Behind it what
+     * the addon tells of a request, see _serveOn(): undefined on Bun, and for one that asked for an upgrade */
+    _serve(uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength) {
+        const method = isGet ? 'GET' : uwsReq.getCaseSensitiveMethod();
         /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
         /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
@@ -237,15 +239,8 @@ class Server extends Listener {
             this._Response = responseType(response);
         }
         const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
-        let req;
-        if (packed) {
-            const start = 1 + meta.charCodeAt(0);
-            req = new this._Request(uwsReq, res, method, meta.slice(1, start), false, meta.slice(start));
-        } else if (meta !== undefined) {
-            req = new this._Request(uwsReq, res, method, meta[1], meta[2], meta[3]);
-        } else {
-            req = new this._Request(uwsReq, res, method, uwsReq.getFullUrl());
-        }
+        const declared = bodyType === undefined ? null : [bodyType, bodyLength];
+        const req = new this._Request(uwsReq, res, method, url ?? uwsReq.getFullUrl(), ancient, headers, declared);
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
@@ -254,7 +249,8 @@ class Server extends Listener {
         setCurrent(res, uwsReq);
         try {
             if (this._connects && !this._connect(req, res)) return;
-            if (created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) publish(front, req, res);
+            const isSeen = created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers;
+            if (isSeen) publish(front, req, res);
             /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
              * response, which is not emitted when no one listens to it */
             const traced = front.emit !== emit;
@@ -262,7 +258,8 @@ class Server extends Listener {
             if (!get && method !== 'HEAD' && unexpected(req)) {
                 this._expectation(req, res);
             } else if (!traced && front._events.request === this._direct) {
-                app(req, res);
+                if (isSeen || this._connects || this._handleOwn === undefined) app(req, res);
+                else this._handleOwn(app, req, res);
             } else {
                 this._emitRequest(req, res);
             }

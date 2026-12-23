@@ -4,17 +4,20 @@
 
 const { parse, Url } = require('url');
 
+/* What url.parse() would escape, trim or take as a fragment */
+const NOT_PLAIN = /[\t\n\f\r #\xa0\ufeff]/;
+
+/* The last url that the router found to start with "/", to have nothing of that and no "%" in its path, and the length
+ * of its query with the "?": the next router asks about the same, or about what is left of it in a mount, and then
+ * the application does */
+const lastPlain = { url: '', queryLength: 0 };
+
 const parsePath = (str) => {
     if (typeof str !== 'string' || str.charCodeAt(0) !== 0x2f) return parse(str);
-    let query = -1;
-    for (let index = 1, length = str.length; index < length; index++) {
-        switch (str.charCodeAt(index)) {
-            case 0x3f: if (query === -1) query = index; break;
-            /* what url.parse() would escape, trim or take as a fragment */
-            case 0x09: case 0x0a: case 0x0c: case 0x0d: case 0x20: case 0x23: case 0xa0: case 0xfeff:
-                return parse(str);
-        }
-    }
+    let query;
+    if (str === lastPlain.url) query = lastPlain.queryLength === 0 ? -1 : str.length - lastPlain.queryLength;
+    else if (NOT_PLAIN.test(str)) return parse(str);
+    else query = str.indexOf('?');
     const url = new Url();
     url.path = str;
     url.href = str;
@@ -51,3 +54,5 @@ parseurl.original = (req) => {
 };
 
 module.exports = parseurl;
+module.exports.lastPlain = lastPlain;
+module.exports.NOT_PLAIN = NOT_PLAIN;

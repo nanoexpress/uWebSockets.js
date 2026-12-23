@@ -140,13 +140,13 @@ const BEHIND = Symbol('server');
 
 function makeApp() {
     const uws = uWS.App();
-    uws.any('/*', (res, req, connection) => {
+    uws.any('/*', (res, req, connection, ...described) => {
         const behind = uws[BEHIND];
-        if (behind._look(res, req)) behind._onRequest(res, req, connection);
+        if (behind._look(res, req)) behind._onRequest(res, req, connection, ...described);
     }, (res, req, connection) => {
         const behind = uws[BEHIND];
         if (behind._look(res, req)) behind._onUpgrade(res, req, connection);
-    });
+    }, true);
     uws.connect('/*', (res, req) => {
         const behind = uws[BEHIND];
         if (behind._look(res, req)) behind._onConnect(res, req);

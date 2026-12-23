@@ -15,6 +15,8 @@ const decoder = new TextDecoder();
 const UPGRADED = {};
 /* bodies with a content-length up to this are read in one piece if they come so, and sent in one */
 const WHOLE_BODY_LIMIT = 1024 * 1024;
+/* Bun sends the head of a longer body field by field, a send() for each piece, when the handler has returned before */
+const LATE_BODY_WHOLE = 15 * 1024;
 /* a body up to this fits into a packet: unless its client sends it in pieces, it comes whole or not at all */
 const PACKET = 1460;
 /* how long the first parts of a body to send wait for the last one */
@@ -132,8 +134,8 @@ const appendRefused = (headers, key, value) => {
     }
 };
 
-const appendAll = (target, headers) => {
-    for (let i = 0; i < headers.length; i++) {
+const appendAll = (target, headers, from = 0) => {
+    for (let i = from; i < headers.length; i++) {
         try {
             target.append(headers[i][0], headers[i][1]);
         } catch {
@@ -155,6 +157,7 @@ const isMarkup = (body) => {
     }
 };
 /* the length first: a toLowerCase() of every name costs more than the markup check saves */
+const isCookie = ([key]) => key.length === 10 && key.toLowerCase() === 'set-cookie';
 const isType = ([key]) => key.length === 12 && key.toLowerCase() === 'content-type';
 const isConnection = ([key]) => key.toLowerCase() === 'connection';
 const isFraming = ([key]) => {
@@ -205,6 +208,18 @@ const INTERIM_STATUS = /^1(?!01)[0-9]{2}(?: |$)/;
 const statusOf = (status, message) => {
     if (!STATUS.test(status)) throw new RangeError(message);
     return status;
+};
+
+/* The code of a status, which answers have the same few of */
+const CODES_MAX = 64;
+const codes = new Map();
+const codeOf = (status, message) => {
+    let code = codes.get(status);
+    if (code === undefined) {
+        code = parseInt(statusOf(status, message), 10);
+        if (codes.size < CODES_MAX) codes.set(status, code);
+    }
+    return code;
 };
 
 /* A whole number from 0 to 2^53 - 1, as the addon reads a length: what does not convert throws its TypeError */
@@ -290,6 +305,35 @@ const headerLines = (value) => {
         pairs.push(colon < 0 ? [line, ''] : [line.slice(0, colon), line.slice(line.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1)]);
     }
     return pairs;
+};
+
+/* Fields that tell of the application, not of one client: only their values may stay in the process */
+const HARMLESS = /^(?:access-control-.*|accept-ranges|age|allow|cache-control|connection|content-(?:encoding|language|length|range|security-policy|type)|cross-origin-.*|date|etag|expires|keep-alive|last-modified|origin-agent-cluster|permissions-policy|referrer-policy|server|strict-transport-security|vary|x-(?:content-type-options|dns-prefetch-control|download-options|frame-options|permitted-cross-domain-policies|powered-by|xss-protection))$/i;
+const LINES = new Map();
+const LINES_MAX = 256;
+const LINES_LENGTH_MAX = 1024;
+
+/* The pairs of header lines. An application sends the same few again and again: those that come a second time are kept (null
+ * after the first), with a Response by status that has them, of which another gets all at once. Nobody writes to the pairs */
+const linesOf = (value) => {
+    const kept = LINES.get(value);
+    if (kept) return kept;
+    const lines = { pairs: headerLines(value), templates: kept === null ? new Map() : null };
+    if (typeof value === 'string' && value.length <= LINES_LENGTH_MAX && lines.pairs.every(([key]) => HARMLESS.test(key))) {
+        if (LINES.size === LINES_MAX) LINES.clear();
+        LINES.set(value, kept === null ? lines : null);
+    }
+    return lines;
+};
+
+const templateWith = ({ pairs, templates }, status) => {
+    let template = templates.get(status);
+    if (template === undefined) {
+        template = new Response(null, templateOf(status));
+        appendAll(template.headers, pairs);
+        templates.set(status, template);
+    }
+    return template;
 };
 
 const arrayBuffer = (chunk) => (chunk.byteLength === chunk.buffer.byteLength
@@ -763,6 +807,11 @@ class HttpRequest {
         return headers;
     }
 
+    /* for the Express layer: Bun's Headers, which stay when the request has gone */
+    getBunHeaders() {
+        return this._live().headers;
+    }
+
     getJoinedHeaders() {
         return this.getHeaders().join('\0');
     }
@@ -882,8 +931,11 @@ class HttpResponse {
      * and gives the same headers */
     _make(body) {
         const status = this._status;
-        const response = status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
-        if (this._headers !== undefined) appendAll(response.headers, this._headers);
+        const lines = this._lines;
+        const response = lines !== null ? new Response(body, templateWith(lines, status))
+            : status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
+        const begun = lines === null ? 0 : lines.pairs.length;
+        if (this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
         return this._head && !this._dateless ? dated(response) : response;
     }
 
@@ -1019,10 +1071,13 @@ class HttpResponse {
 
     writeStatus(status) {
         this._open();
-        const code = parseInt(statusOf(text(status), WRITE_STATUS_INVALID), 10);
-        /* the first one stays, as with the addon, which has sent it: a header before it has sent 200 */
-        if (this._status === 0 && this._headers === undefined) this._status = code;
+        this._setCode(codeOf(text(status), WRITE_STATUS_INVALID));
         return this;
+    }
+
+    /* the first one stays, as with the addon, which has sent it: a header before it has sent 200 */
+    _setCode(code) {
+        if (this._status === 0 && this._headers === undefined) this._status = code;
     }
 
     /* the head is out, for the addon, once a body is under way: nothing more goes into it */
@@ -1092,7 +1147,7 @@ class HttpResponse {
         }
         /* not where a head or the client has said so, as the addon: a client's Connection value of 5 characters */
         if (closeConnection && !this._closes && this._request.headers.get('connection')?.length !== 5) this.writeHeader('connection', 'close');
-        if (body !== undefined && !this._head && !BODILESS.has(this._status) && (this._outlasts(body) || ((inParts || isMarkup(body)) && !this._headers?.some(isType)))) {
+        if (body !== undefined && !this._head && !BODILESS.has(this._status) && (this._outlasts(body) || this._isLate(body) || ((inParts || isMarkup(body)) && !this._headers?.some(isType)))) {
             /* a copy of bytes that are the caller's: they are sent once the handler has returned */
             body = untyped(inParts || typeof body === 'string' ? body : new Uint8Array(body), (rest) => this._outlast(rest));
         }
@@ -1108,6 +1163,13 @@ class HttpResponse {
         return body.length > WHOLE_BODY_LIMIT && (this._stall ?? this._app._stallSeconds) !== this._app._idleSeconds;
     }
 
+    /* a body that is sent faster as a stream, which goes in one piece with the head. Not one without a type, which Bun
+     * gives a body that is no stream, in other letters and another place than a field of the app. A character has up to 3 bytes */
+    _isLate(body) {
+        return this._resolve !== null && body.length > LATE_BODY_WHOLE / 3 && Buffer.byteLength(body) > LATE_BODY_WHOLE
+            && this._headers !== undefined && this._headers.some(isType);
+    }
+
     /* Bun.serve sends no trailers: they are checked as the addon checks them, and left out */
     endWithTrailers(body, lines, closeConnection) {
         this._open();
@@ -1118,9 +1180,9 @@ class HttpResponse {
     /* Status and header lines in one call, both read before any is taken */
     writeHead(status, lines, closeConnection) {
         this._open();
-        const code = status === undefined ? undefined : headText(status);
-        const pairs = headerLines(lines);
-        this._writeHead(code === undefined ? undefined : statusOf(code, STATUS_INVALID), pairs, closeConnection);
+        const line = status === undefined ? undefined : headText(status);
+        const read = linesOf(lines);
+        this._writeHead(line === undefined ? undefined : codeOf(line, STATUS_INVALID), read, closeConnection);
         return this;
     }
 
@@ -1128,15 +1190,18 @@ class HttpResponse {
      * to close (told so now or by a head before) the lines say so, unless they have a Connection field.
      * The status is written then, 200 if there is none. The addon says so also to a client that asked to
      * close, which Bun closes too: reading that header would make Bun build the request's Headers for
-     * every answer */
-    _writeHead(code, pairs, closeConnection) {
-        if (code !== undefined) this.writeStatus(code);
+     * every answer. tag is that of respondWithETag(), the last of the lines */
+    _writeHead(code, lines, closeConnection, tag) {
+        if (code !== undefined) this._setCode(code);
         else if (this._status === 0) this._status = 200;
+        const more = tag === undefined ? [] : [['ETag', tag]];
         if (closeConnection || this._closes) {
-            if (!pairs.some(isConnection)) pairs.push(['connection', 'close']);
+            if (!lines.pairs.some(isConnection)) more.push(['connection', 'close']);
             this._closes = true;
         }
-        if (pairs.length !== 0 && !this._headOut()) (this._headers ??= []).push(...pairs);
+        if (this._headOut()) return;
+        if (this._headers === undefined && lines.templates !== null) this._lines = lines;
+        if (lines.pairs.length + more.length !== 0) (this._headers ??= []).push(...lines.pairs, ...more);
     }
 
     /* Bun.serve sends no interim response: the arguments are checked as the addon checks them, and
@@ -1153,11 +1218,11 @@ class HttpResponse {
     /* Status, header lines and body in one call, which the addon corks: all are read before any is taken */
     respond(status, lines, body, closeConnection) {
         this._open();
-        const code = status === undefined ? undefined : headText(status);
-        const pairs = headerLines(lines);
-        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        const line = status === undefined ? undefined : headText(status);
+        const read = linesOf(lines);
+        const code = line === undefined ? undefined : codeOf(line, STATUS_INVALID);
         if (typeof body !== 'string' && body !== undefined) body = bytes(body);
-        this._writeHead(code, pairs, closeConnection);
+        this._writeHead(code, read, closeConnection);
         return body === undefined ? this.endWithoutBody(undefined, closeConnection) : this.end(body, closeConnection);
     }
 
@@ -1172,18 +1237,19 @@ class HttpResponse {
         length = lengthOf(length, LENGTH_INVALID);
         callback(cb);
         this._open();
-        const code = status === undefined ? undefined : headText(status);
-        const pairs = headerLines(lines);
-        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        const line = status === undefined ? undefined : headText(status);
+        const read = linesOf(lines);
+        const { pairs } = read;
+        const code = line === undefined ? undefined : codeOf(line, STATUS_INVALID);
         if (this._headOut() || this._headers?.some(isCoding)) return false;
         /* the status that is sent: the first one written, or 200 once a header was */
-        const sent = this._status || (this._headers === undefined && code !== undefined ? parseInt(code, 10) : 200);
+        const sent = this._status || (this._headers === undefined && code !== undefined ? code : 200);
         const head = this._headers === undefined ? pairs : [...this._headers, ...pairs];
         const type = head.find(isType)?.[1];
         if (!this._head && !BODILESS.has(sent) && (type === undefined || !(INLINE.test(type) || head.some(isDisposition))
             || (sent !== 206 && this._request.headers.has('range')))) return false;
         checkFile(path, offset + length);
-        this._writeHead(code, pairs, closeConnection);
+        this._writeHead(code, read, closeConnection);
         if (this._head) {
             this.endWithoutBody(length, closeConnection);
         } else if (BODILESS.has(this._status)) {
@@ -1204,14 +1270,13 @@ class HttpResponse {
      * is read first, then the body, as the addon reads them: undefined is no body to tag */
     respondWithETag(status, lines, body, weak, closeConnection, fast) {
         this._open();
-        const code = status === undefined ? undefined : headText(status);
-        const pairs = headerLines(lines);
-        if (code !== undefined) statusOf(code, STATUS_INVALID);
+        const line = status === undefined ? undefined : headText(status);
+        const read = linesOf(lines);
+        const code = line === undefined ? undefined : codeOf(line, STATUS_INVALID);
         const tag = etag(body ?? null, weak, fast);
         if (typeof body !== 'string') body = bytes(body);
-        pairs.push(['ETag', tag]);
-        this._writeHead(code, pairs, closeConnection);
-        this.end(body, closeConnection);
+        this._writeHead(code, read, closeConnection, tag);
+        this.end(BODILESS.has(this._status) ? undefined : body, closeConnection);
         return tag;
     }
 
@@ -1536,6 +1601,8 @@ class HttpResponse {
  * connection or goes without a date: most responses have none of these, so they are defaults the constructor
  * does not set */
 HttpResponse.prototype._closes = false;
+/* the lines that _headers begins with, where they are kept: see linesOf() */
+HttpResponse.prototype._lines = null;
 HttpResponse.prototype._dateless = false;
 HttpResponse.prototype._controller = null;
 HttpResponse.prototype._waiting = null;
@@ -2370,12 +2437,20 @@ const getParts = (body, contentType) => {
     return parts;
 };
 
+/* 16 hex digits of a 64-bit hash: toString(16) of a BigInt, and the zeros before it, take twice as long */
+const hashBytes = new Uint8Array(8);
+const hashView = new DataView(hashBytes.buffer);
+const hashText = (hash) => {
+    hashView.setBigUint64(0, hash);
+    return hashBytes.toHex();
+};
+
 /* The entity tag Express gives a body, or with fast the one of XXH64, as the addon makes them */
 const etag = (entity, weak, fast) => {
     const length = typeof entity === 'string' ? Buffer.byteLength(entity)
         : ArrayBuffer.isView(entity) || entity instanceof ArrayBuffer || entity instanceof SharedArrayBuffer ? entity.byteLength : -1;
     if (length < 0) throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
-    const hash = fast ? Bun.hash.xxHash64(entity).toString(16).padStart(16, '0') : Bun.SHA1.hash(entity, 'base64').slice(0, 27);
+    const hash = fast ? hashText(Bun.hash.xxHash64(entity)) : Bun.SHA1.hash(entity, 'base64').slice(0, 27);
     return `${weak ? 'W/' : ''}"${length.toString(16)}-${hash}"`;
 };
 
@@ -2386,15 +2461,18 @@ const hmac = (data, key) => {
 };
 
 /* uWS.readFile of the addon, on the fs of Bun: the stat of a file and, when it is a regular file of at most maxSize
- * bytes, its bytes, told with the stat of what was opened. The same steps (stat; then open, fstat, read, close), each
- * a trip to Bun's thread pool, with Bun's errors. The stat is the same 18 numbers; Bun gives the times in
- * milliseconds only (a double, to about a microsecond), and the nanoseconds within the second are taken from them */
+ * bytes, its bytes, told with the stat of what was opened. The same steps (stat; then open, fstat, read, close),
+ * with Bun's errors. The stat is the same 18 numbers; Bun gives the times in milliseconds only (a double, to about a
+ * microsecond), and the nanoseconds within the second are taken from them */
+const nanoseconds = (ms) => Math.min(999999999, Math.round((ms - Math.floor(ms / 1000) * 1000) * 1e6));
 const statValues = (stat) => {
-    const times = [stat.atimeMs, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs];
-    const nanoseconds = times.map((ms) => Math.min(999999999, Math.round((ms - Math.floor(ms / 1000) * 1000) * 1e6)));
+    const { atimeMs, mtimeMs, ctimeMs, birthtimeMs } = stat;
     return [stat.dev, stat.mode, stat.nlink, stat.uid, stat.gid, stat.rdev, stat.blksize, stat.ino, stat.size, stat.blocks,
-        ...times, ...nanoseconds].map(Number);
+        atimeMs, mtimeMs, ctimeMs, birthtimeMs, nanoseconds(atimeMs), nanoseconds(mtimeMs), nanoseconds(ctimeMs), nanoseconds(birthtimeMs)];
 };
+
+/* the module, from the first call on: a tenth of what a small file costs was require() */
+let fs;
 
 /* forms, as with the addon: the suffixes of files that may take the place of a regular file at the path, best first; the
  * first that is a regular file does, and the callback gets two more arguments, its index (-1 for none) and the stat of
@@ -2411,7 +2489,7 @@ const readFile = (path, maxSize, callback, missing, forms) => {
     if (forms !== undefined && forms.some((form) => form === '' || form.includes('\0') || form.includes('/'))) {
         throw new TypeError('readFile: a form must be a suffix without null bytes or slashes');
     }
-    const fs = require('fs');
+    fs ??= require('fs');
     let form = -1;
     let pathValues;
     /* this is the callback, as with the addon, whose async resource it is */
@@ -2438,23 +2516,27 @@ const readFile = (path, maxSize, callback, missing, forms) => {
         const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
         fs.open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY, (err, fd) => {
             if (err) return tell(err, undefined, statValues(stat));
-            /* the descriptor is closed before the callback, whatever happened */
+            /* the descriptor is closed before the callback, whatever happened: in the pool, as close() may wait for a file
+             * system on a network. Its stat needs no thread: open() has just asked for it */
             const finish = (err, data, values) => fs.close(fd, () => tell(err, data, values));
-            fs.fstat(fd, (err, opened) => {
-                if (err) return finish(null, undefined, statValues(stat));
-                if (!opened.isFile() || opened.size > maxSize) return finish(null, undefined, statValues(opened));
-                const data = new Uint8Array(opened.size);
-                const readFrom = (length) => {
-                    if (length === data.length) return finish(null, data.buffer, statValues(opened));
-                    fs.read(fd, data, length, data.length - length, length, (err, n) => {
-                        if (err) return finish(err, undefined, statValues(opened));
-                        /* cut short meanwhile: what there is */
-                        if (n === 0) return finish(null, data.buffer.slice(0, length), statValues(opened));
-                        readFrom(length + n);
-                    });
-                };
-                readFrom(0);
-            });
+            let opened;
+            try {
+                opened = fs.fstatSync(fd);
+            } catch {
+                return finish(null, undefined, statValues(stat));
+            }
+            if (!opened.isFile() || opened.size > maxSize) return finish(null, undefined, statValues(opened));
+            const data = new Uint8Array(opened.size);
+            const readFrom = (length) => {
+                if (length === data.length) return finish(null, data.buffer, statValues(opened));
+                fs.read(fd, data, length, data.length - length, length, (err, n) => {
+                    if (err) return finish(err, undefined, statValues(opened));
+                    /* cut short meanwhile: what there is */
+                    if (n === 0) return finish(null, data.buffer.slice(0, length), statValues(opened));
+                    readFrom(length + n);
+                });
+            };
+            readFrom(0);
         });
     };
 };

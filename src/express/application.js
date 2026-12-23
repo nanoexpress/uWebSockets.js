@@ -18,7 +18,8 @@ app.init = function init() {
     let router = null;
     this.cache = Object.create(null);
     this.engines = Object.create(null);
-    this.settings = Object.create(null);
+    /* not Object.create(null), which V8 makes as a hash table: every request reads settings */
+    this.settings = Object.setPrototypeOf({}, null);
     this.defaultConfiguration();
     /* the base router is made when first used */
     Object.defineProperty(this, 'router', {
@@ -56,7 +57,8 @@ app.defaultConfiguration = function defaultConfiguration() {
         Object.setPrototypeOf(this.settings, parent.settings);
     });
 
-    this.locals = Object.create(null);
+    /* as the settings: render() copies it for each response */
+    this.locals = Object.setPrototypeOf({}, null);
     this.mountpath = '/';
     this.locals.settings = this.settings;
     this.set('view', View);
@@ -79,16 +81,27 @@ function receive(req, res, app) {
 }
 
 app.handle = function handle(req, res, callback) {
-    if (this.enabled('x-powered-by')) res.setHeader('X-Powered-By', 'Express');
+    if (isPowered(this)) res.setHeader('X-Powered-By', 'Express');
     if (res._uws === undefined || res.app === undefined) receive(req, res, this);
+    /* each check right behind a store to its object: there V8 knows the prototype, else it calls a function of C++ */
+    const { request, response } = this;
     req.res = res;
+    if (Object.getPrototypeOf(req) !== request) Object.setPrototypeOf(req, request);
     res.req = req;
-    if (Object.getPrototypeOf(req) !== this.request) Object.setPrototypeOf(req, this.request);
-    if (Object.getPrototypeOf(res) !== this.response) Object.setPrototypeOf(res, this.response);
+    if (Object.getPrototypeOf(res) !== response) Object.setPrototypeOf(res, response);
     /* the layer's responses make res.locals when it is first read (see http.js); others, those of node:http, get it now */
     if (res._uws === undefined && res.locals === undefined) res.locals = Object.create(null);
     handleApp(this.router, req, res, callback, this);
 };
+
+const { handle } = app;
+
+/* app.handle() for a request that the server of listen() has made for this application and nobody else has seen: the two
+ * objects have the prototypes and each other. The usual way where a tool has put another handle() in its place */
+function handleOwn(app, req, res) {
+    if (app.handle !== handle || app.enabled('x-powered-by')) app(req, res);
+    else handleApp(app.router, req, res, undefined, app);
+}
 
 app.use = function use(...args) {
     const { path, callbacks } = Router.useArguments(args);
@@ -160,6 +173,14 @@ app.enabled = function enabled(setting) {
     return Boolean(this.set(setting));
 };
 
+const { set: setSetting, enabled: settingEnabled } = app;
+
+/* app.enabled('x-powered-by') for each request, read directly unless a program has wrapped one of the accessors. In a
+ * function of its own for the size of handle(), see receive() */
+function isPowered(app) {
+    return app.set === setSetting && app.enabled === settingEnabled ? app.settings['x-powered-by'] : app.enabled('x-powered-by');
+}
+
 app.disabled = function disabled(setting) {
     return !this.set(setting);
 };
@@ -228,7 +249,7 @@ app.render = function render(name, options, callback) {
 app.listen = function listen(...args) {
     const nodeHttpServer = require('../index.js')[Symbol.for('uWS.nodeHttpServer')];
     /* the server of the layer is loaded by the first listen() */
-    const server = nodeHttpServer === undefined ? new (require('./server'))(this) : nodeHttpServer(this, args);
+    const server = nodeHttpServer === undefined ? new (require('./server'))(this, undefined, handleOwn) : nodeHttpServer(this, args);
     const last = args.length - 1;
     if (typeof args[last] === 'function') {
         const callback = args[last];
