@@ -391,6 +391,8 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
             small = chunk.length < 1024 ? small + 1 : 0;
             if (small === 128) {
                 chunks.push(Buffer.concat(chunks.splice(-128)));
+                /* The original first chunk may now be all that keeps its Buffer pool alive. */
+                first = chunks[0];
                 small = 0;
             }
         }

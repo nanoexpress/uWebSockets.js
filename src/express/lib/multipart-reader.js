@@ -6,7 +6,7 @@
 
 const { Readable, Writable } = require('node:stream');
 const fs = require('node:fs');
-const { MultipartParser, boundaryOf, MALFORMED_HEADER } = require('./multipart-parser');
+const { MultipartParser, boundaryOf, addPiece, MALFORMED_HEADER } = require('./multipart-parser');
 const { NativeParser, NativeWriter, NativeCollector, isNative } = require('./multipart-native');
 
 /* How much of a file is kept in memory before the body is held back: while nobody takes it, and for the disk */
@@ -174,7 +174,7 @@ class FileCollector {
     }
 
     write(piece) {
-        this.pieces.push(piece);
+        addPiece(this.pieces, piece);
     }
 
     end() {
@@ -228,7 +228,7 @@ class Content {
 
     write(piece, isCut) {
         if (this.taker !== null) return this.taker.write(piece, isCut);
-        this.pieces.push(piece);
+        addPiece(this.pieces, piece);
         this.size += piece.length;
         if (this.size >= this.form.maxHeld && !isCut) this.hold();
     }

@@ -132,19 +132,25 @@ function helperPlace(text) {
 
 /* ($1, $2),($3, $4), or (?, ?),(?, ?): kept for the next insert of as many rows */
 let tuples = { columns: 0, rows: 0, isSQLite: false, text: '' };
+/* Every valid list of parameters is below this: more would be refused before it is sent */
+const MAX_CACHED_TUPLES = 1024 * 1024;
 function tuplesOf(columns, rows, isSQLite) {
   if (tuples.columns !== columns || tuples.rows !== rows || tuples.isSQLite !== isSQLite) {
-    let text = '';
+    let text;
     if (isSQLite) {
       const row = `(?${', ?'.repeat(columns - 1)})`;
       text = row + `,${row}`.repeat(rows - 1);
     } else {
-      for (let row = 0, number = 0; row < rows; row++) {
-        text += row === 0 ? '($' : ',($';
-        for (let column = 0; column < columns; column++) text += column === 0 ? ++number : `, $${++number}`;
-        text += ')';
+      const parts = new Array(rows);
+      let number = 0;
+      for (let row = 0; row < rows; row++) {
+        let item = '(';
+        for (let column = 0; column < columns; column++) item += (column === 0 ? '$' : ', $') + ++number;
+        parts[row] = item + ')';
       }
+      text = parts.join(',');
     }
+    if (text.length > MAX_CACHED_TUPLES) return text;
     tuples = { columns, rows, isSQLite, text };
   }
   return tuples.text;

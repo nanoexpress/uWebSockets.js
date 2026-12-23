@@ -455,7 +455,8 @@ class Upload {
                 if (this.strategy === VALUE) {
                     req.file = result;
                 } else {
-                    delete placeholder.fieldname;
+                    /* (V8 keeps an object that a property was deleted of as a table: three times the size, and slower) */
+                    if (Object.keys(result)[0] !== 'fieldname') delete placeholder.fieldname;
                     Object.assign(placeholder, result);
                 }
                 this.stored.push(result);
