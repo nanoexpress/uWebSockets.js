@@ -42,6 +42,20 @@ const MAX_HEADER_PAIRS = 2000;
  * It is all of one whose boundary has the 70 characters that RFC 2046 allows */
 const MAX_WANTED = 74;
 
+/* Adds a piece to those kept of a field or a file. The Buffer of a piece of one byte takes hundreds: of a body that comes
+ * in small pieces, the last ones are put together */
+const JOINED_PIECES = 128;
+const MAX_JOINED = 128 * 1024;
+
+function addPiece(pieces, piece) {
+    pieces.push(piece);
+    if (pieces.length % JOINED_PIECES !== 0) return;
+    const last = pieces.slice(-JOINED_PIECES);
+    let size = 0;
+    for (const { length } of last) size += length;
+    if (size < MAX_JOINED) pieces.splice(-JOINED_PIECES, JOINED_PIECES, Buffer.concat(last, size));
+}
+
 /* ---- header values ---- */
 
 const token = "[!#$%&'*+\\-.^_`|~0-9A-Za-z]";
@@ -57,6 +71,8 @@ const ESCAPED = /\\(["\\])/g;
 const EXTENDED = /([!#$%&+\-^_`{}~0-9A-Za-z]*)'[^']*'(?=[^])((?:[!#$&+\-.^_`|~0-9A-Za-z]|%[0-9A-Fa-f]{2})*)/y;
 const PERCENT = /%(..)/g;
 const END = /[ \t]*$/y;
+/* The whole header of a part as browsers write it, of which all characters are known to be allowed */
+const PART = new RegExp(`^content-disposition: form-data; name="([^"\\\\]*)"(?:; filename="([^"\\\\]*)"\\r\\ncontent-type: (${token}+/${token}+))?\\r\\n\\r\\n$`, 'i');
 
 const matchAt = (pattern, text, at) => {
     pattern.lastIndex = at;
@@ -292,6 +308,9 @@ class MultipartParser {
         this.ended = true;
         this.rest = null;
         this.headerState = HEADER_NONE;
+        this.headerText = '';
+        this.name = undefined;
+        this.field = null;
         const file = this.file;
         this.file = null;
         if (file !== null) file.fail(error);
@@ -345,7 +364,7 @@ class MultipartParser {
         } else if (this.field !== null) {
             end = Math.min(end, start + this.limits.fieldSize - this.fieldSize);
             this.fieldSize += end - start;
-            this.field.push(data.subarray(start, end));
+            addPiece(this.field, data.subarray(start, end));
             if (this.fieldSize === this.limits.fieldSize) this.skipping = this.truncated = true;
         }
     }
@@ -439,6 +458,18 @@ class MultipartParser {
 
     /* A part begins: its header is complete */
     part(header) {
+        this.skipping = true;
+        this.name = undefined;
+        this.truncated = false;
+        this.partEncoding = this.encoding;
+
+        const usual = PART.exec(header);
+        if (usual !== null && this.parameterEncoding !== undefined) {
+            const [, name, filename, mediaType = 'text/plain'] = usual;
+            this.name = decodeParameter(name, this.parameterEncoding) || undefined;
+            this.begin(this.filenameOf(filename && decodeParameter(filename, this.parameterEncoding)), '7bit', mediaType.toLowerCase());
+            return;
+        }
         let disposition;
         let type;
         let encoding;
@@ -469,10 +500,6 @@ class MultipartParser {
             }
         }
 
-        this.skipping = true;
-        this.name = undefined;
-        this.truncated = false;
-        this.partEncoding = this.encoding;
         if (disposition === undefined) return;
         const filename = this.disposition(disposition);
         if (filename === null) return;
@@ -483,8 +510,11 @@ class MultipartParser {
             mediaType = parsed.type;
             if (parsed.parameter !== undefined) this.partEncoding = encodingOf(parsed.parameter);
         }
-        const transferEncoding = encoding === undefined ? '7bit' : encoding.toLowerCase();
+        this.begin(filename, encoding === undefined ? '7bit' : encoding.toLowerCase(), mediaType);
+    }
 
+    /* The content of a part begins whose name and charset are known: a file, or a field */
+    begin(filename, transferEncoding, mediaType) {
         if (filename !== undefined || mediaType === 'application/octet-stream') {
             if (this.files === this.limits.files) {
                 if (!this.filesTold) {
@@ -531,9 +561,13 @@ class MultipartParser {
         });
         if (!valid) return null;
         this.name = name || undefined;
-        const chosen = extended || filename || undefined;
-        return chosen === undefined || this.preservePath ? chosen : basename(chosen);
+        return this.filenameOf(extended || filename);
+    }
+
+    filenameOf(text) {
+        if (!text) return undefined;
+        return this.preservePath ? text : basename(text);
     }
 }
 
-module.exports = { MultipartParser, boundaryOf, encodingOf, MALFORMED_HEADER };
+module.exports = { MultipartParser, boundaryOf, encodingOf, addPiece, MALFORMED_HEADER };

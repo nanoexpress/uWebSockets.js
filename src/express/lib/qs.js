@@ -333,6 +333,22 @@ function compact(value) {
     return value;
 }
 
+/* compact() of what the default decoder's strings were put in: nothing is in two places there, so nothing has to be
+ * remembered, and each array can go before what is in it */
+function compactTree(root) {
+    const containers = [root];
+    for (const container of containers) {
+        for (const key of Object.keys(container)) {
+            let value = container[key];
+            if (typeof value !== 'object' || value === null) continue;
+            /* (a hole reads as undefined) */
+            if (isArray(value) && value.includes(undefined)) container[key] = value = arrayIndices(value).map((index) => value[index]);
+            containers.push(value);
+        }
+    }
+    return root;
+}
+
 const PLUS = /\+/g;
 const LATIN1_ESCAPE = /%[0-9a-f]{2}/gi;
 
@@ -526,7 +542,6 @@ const topLevelDotsToBrackets = (key) => {
 
 const BRACKET_OPEN = /%5B/gi;
 const BRACKET_CLOSE = /%5D/gi;
-const QUERY_PREFIX = /^\?/;
 const DOT_ESCAPE_LOWER = /%2e/g;
 const DOT_ESCAPE = /%2E/gi;
 
@@ -541,13 +556,9 @@ let lastKey = '';
 const MAX_LAST_KEY = 1024;
 
 /* the pairs, decoded, duplicates combined (or the first or last kept), into a prototype-less object */
-function parseValues(str, options) {
+function parseValues(cleanStr, rawStr, options) {
     const obj = { __proto__: null };
     let made;
-    let cleanStr = options.ignoreQueryPrefix ? str.replace(QUERY_PREFIX, '') : str;
-    const rawStr = cleanStr;
-    if (cleanStr.indexOf('%') !== -1) cleanStr = cleanStr.replace(BRACKET_OPEN, '[').replace(BRACKET_CLOSE, ']');
-
     const limit = options.parameterLimit === Infinity ? undefined : options.parameterLimit;
     const splitLimit = options.throwOnLimitExceeded && typeof limit !== 'undefined' ? limit + 1 : limit;
     const parts = cleanStr.split(options.delimiter, splitLimit);
@@ -774,15 +785,25 @@ const isFlatKey = (key, options) => key !== ''
 const isMergeable = (value) => !!value && typeof value === 'object' && !isArray(value) && toStr.call(value) === '[object Object]'
     && !overflows.has(value) && !conflicts.has(value);
 
-/* The key's value merged into the result, as merge(obj, parseObject(segments, val)) does: while the segments
- * are names and the result has plain objects there, walk down; the first name the result lacks gets the
- * rest of the chain, anything else is merged there. */
+/* Where a segment leads in a container of the result, or null when merge() has to put the rest of the chain there: a
+ * name of a plain object, or an index of an array that has nothing there, or something to go on into */
+const stepInto = (container, segment, last, options) => {
+    if (isMergeable(container)) return segmentName(segment, options);
+    if (!isArray(container) || !options.parseArrays || container.length > options.arrayLimit) return null;
+    const index = indexOfSegment(segment, stripWrappingBrackets(segment));
+    if (index === -1 || !(index + 1 <= options.arrayLimit)) return null;
+    return !has.call(container, index) || (!last && !isPrimitive(container[index])) ? index : null;
+};
+
+/* The key's value merged into the result, as merge(obj, parseObject(segments, val)) does: walk down as far as
+ * the segments lead; the first name or index the result lacks gets the rest of the chain, anything else is
+ * merged there. */
 function mergeKey(obj, key, val, options) {
     if (!key) return obj;
     const chain = splitKeyIntoSegments(key, options);
     if (!chain) return obj;
-    let name = segmentName(chain[0], options);
-    if (name === null || !isMergeable(obj)) return merge(obj, buildChain(chain, 0, val, options), options, null);
+    let name = stepInto(obj, chain[0], chain.length === 1, options);
+    if (name === null) return merge(obj, buildChain(chain, 0, val, options), options, null);
     let container = obj;
     for (let i = 0; ; i++) {
         const last = i === chain.length - 1;
@@ -791,8 +812,8 @@ function mergeKey(obj, key, val, options) {
             return obj;
         }
         const next = container[name];
-        const nextName = last ? null : segmentName(chain[i + 1], options);
-        if (nextName === null || !isMergeable(next)) {
+        const nextName = last ? null : stepInto(next, chain[i + 1], i + 2 === chain.length, options);
+        if (nextName === null) {
             container[name] = merge(next, last ? val : buildChain(chain, i + 1, val, options), options, null);
             return obj;
         }
@@ -801,8 +822,8 @@ function mergeKey(obj, key, val, options) {
     }
 }
 
-function parseString(str, options) {
-    const tempObj = parseValues(str, options);
+function parseString(cleanStr, rawStr, options) {
+    const tempObj = parseValues(cleanStr, rawStr, options);
     let obj = options.plainObjects ? { __proto__: null } : {};
     const keys = Object.keys(tempObj);
     if (keys.length === 1 && keys[0].length <= MAX_LAST_KEY) lastKey = keys[0];
@@ -811,38 +832,40 @@ function parseString(str, options) {
         if (isFlatKey(key, options)) obj[key] = has.call(obj, key) ? merge(obj[key], tempObj[key], options) : tempObj[key];
         else obj = mergeKey(obj, key, tempObj[key], options);
     }
-    return options.allowSparse === true ? obj : compact(obj);
+    if (options.allowSparse === true) return obj;
+    return options.decoder === decode ? compactTree(obj) : compact(obj);
 }
 
-/* A string whose keys have no brackets, in one pass: as parseString() but without the intermediate object
- * (the keys keep their order: integer keys first, then the others as they come) and without compact()
- * (the arrays made here have neither holes nor undefined). undefined when a part needs the full way: a
- * bracket in a key, ']=' after the first '=', a key dropped (with throwOnLimitExceeded) or with a dot
+/* A string whose keys have no brackets, in one pass over it: as parseString() but without the string of each
+ * part, the intermediate object (the keys keep their order: integer keys first, then the others as they come)
+ * and compactTree() (the arrays made here have neither holes nor undefined). undefined when a part needs the
+ * full way: a bracket in a key, a ']=' anywhere, a key dropped (with throwOnLimitExceeded) or with a dot
  * (with allowDots). */
-function parseFlat(str, options) {
-    let clean = options.ignoreQueryPrefix && str.charCodeAt(0) === 0x3F ? str.slice(1) : str;
-    if (clean.indexOf('%') !== -1) clean = clean.replace(BRACKET_OPEN, '[').replace(BRACKET_CLOSE, ']');
-
+function parseFlat(clean, options) {
+    const { delimiter, charset, duplicates, allowDots } = options;
+    const limit = options.parameterLimit;
     const throwOnLimit = options.throwOnLimitExceeded;
-    const limit = options.parameterLimit === Infinity ? undefined : options.parameterLimit;
-    const parts = clean.split(options.delimiter, throwOnLimit && typeof limit !== 'undefined' ? limit + 1 : limit);
-    if (throwOnLimit && typeof limit !== 'undefined' && parts.length > limit) {
-        throw new RangeError('Parameter limit exceeded. Only ' + limit + ' parameter' + (limit === 1 ? '' : 's') + ' allowed.');
-    }
+    /* (too many parameters are for parseValues() to refuse) */
+    if (throwOnLimit && limit !== Infinity && clean.split(delimiter, limit + 1).length > limit) return undefined;
+    if (clean.indexOf(']=') !== -1) return undefined;
 
     const obj = options.plainObjects ? { __proto__: null } : {};
-    const { charset, duplicates, allowDots } = options;
     const guarded = !options.plainObjects && !options.allowPrototypes;
     const empty = options.strictNullHandling ? null : '';
+    const isEncoded = clean.indexOf('%') !== -1 || clean.indexOf('+') !== -1;
+    const { length } = clean;
+    /* as split() takes its limit */
+    const maxParts = limit === Infinity ? length : limit >>> 0;
     let made;
-    for (let i = 0; i < parts.length; ++i) {
-        const part = parts[i];
-        const equalsPos = part.indexOf('=');
-        const bracketEqualsPos = part.indexOf(']=');
-        if (bracketEqualsPos !== -1 && bracketEqualsPos + 1 !== equalsPos) return undefined;
-        const rawKey = equalsPos === -1 ? part : part.slice(0, equalsPos);
-        if (rawKey.indexOf('[') !== -1) return undefined;
-        const key = decode(rawKey, decode, charset);
+    let equals = clean.indexOf('=');
+    for (let start = 0, end, parts = 0; start < length && parts < maxParts; start = end + delimiter.length, ++parts) {
+        end = clean.indexOf(delimiter, start);
+        if (end === -1) end = length;
+        if (equals !== -1 && equals < start) equals = clean.indexOf('=', start);
+        const hasValue = equals !== -1 && equals < end;
+        let key = clean.slice(start, hasValue ? equals : end);
+        if (key.indexOf('[') !== -1) return undefined;
+        if (isEncoded) key = decode(key, decode, charset);
         if (key === '' || key === '__proto__' || (guarded && has.call(Object.prototype, key))) {
             /* dropped, as parse drops it, unless its value could still throw */
             if (throwOnLimit) return undefined;
@@ -850,7 +873,11 @@ function parseFlat(str, options) {
         }
         if (allowDots && key.indexOf('.') !== -1) return undefined;
 
-        const val = equalsPos === -1 ? empty : decode(part.slice(equalsPos + 1), decode, charset);
+        let val = empty;
+        if (hasValue) {
+            val = clean.slice(equals + 1, end);
+            if (isEncoded) val = decode(val, decode, charset);
+        }
 
         if (!has.call(obj, key)) {
             obj[key] = val;
@@ -926,12 +953,14 @@ function parse(str, opts) {
     const options = normalizeParseOptions(opts);
     if (str === '' || str === null || typeof str === 'undefined') return options.plainObjects ? { __proto__: null } : {};
     if (typeof str !== 'string') return parseInput(str, options);
+    const raw = options.ignoreQueryPrefix && str.charCodeAt(0) === 0x3F ? str.slice(1) : str;
+    const clean = raw.indexOf('%5') === -1 ? raw : raw.replace(BRACKET_OPEN, '[').replace(BRACKET_CLOSE, ']');
     if (options.decoder === decode && !options.comma && !options.charsetSentinel && !options.decodeDotInKeys
         && !(options.interpretNumericEntities && options.charset === 'iso-8859-1') && isPlainDelimiter(options.delimiter)) {
-        const flat = parseFlat(str, options);
+        const flat = parseFlat(clean, options);
         if (flat !== undefined) return flat;
     }
-    return parseString(str, options);
+    return parseString(clean, raw, options);
 }
 
 /* ---- stringify ---- */

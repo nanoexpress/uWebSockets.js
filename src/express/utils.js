@@ -79,16 +79,19 @@ const OTHER_KEYS = ['aa=1', 'bb=1', 'cc=1', 'dd=1'];
 const AS_IT_IS = { decodeURIComponent: (text) => text };
 const nodeParse = querystring.parse;
 
-exports.simpleQueryParser = nodeParse;
+/* A program may have replaced parse before this module loaded. Only bypass the built-in parser. */
+exports.simpleQueryParser = typeof nodeParse === 'function' && Function.prototype.toString.call(nodeParse).includes('defSepCodes')
+    ? nodeParse : null;
 exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1)) ? function showOtherKeys() {
     for (let i = 0; i < 32; i++) for (const text of OTHER_KEYS) nodeParse(text, '&', '=', AS_IT_IS);
 } : null;
 
-/* querystring.parse() of a query as most are: up to 16 names as they are, not encoded, each with a "=". Undefined for any
+/* querystring.parse() of a query as most are: names as they are, not encoded, each with a "=". Undefined for any
  * other, which is for node's parser, and where a program has put a querystring.unescape() of its own in place, before this
  * module loaded or after: node's parser calls that for each part. The requests of a server bring the same few names, so the
  * one that stood at a place in the query before is looked for there first: it is a property name to V8 already, where one
- * cut out of the query is copied, hashed and looked up */
+ * cut out of the query is copied, hashed and looked up.
+ * querystring.parse stops at 1000 pairs. Reuse the same 16 slots even for longer queries. */
 const NAMES_MAX = 16;
 const namesSeen = new Array(NAMES_MAX).fill('');
 const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
@@ -102,17 +105,18 @@ function decodeValue(value) {
     try {
         return decode(spaced);
     } catch {
-        return nodeParse(`=${value}`)[''];
+        return undefined;
     }
 }
 
 exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined : function parsePlainQuery(text) {
     if (querystring.unescape !== nodeUnescape) return undefined;
-    const query = { __proto__: null };
+    const query = Object.create(null);
     const { length } = text;
     let at = 0;
-    for (let n = 0; n < NAMES_MAX; n++) {
-        let name = namesSeen[n];
+    for (let n = 0; n < 1000; n++) {
+        const slot = n % NAMES_MAX;
+        let name = namesSeen[slot];
         let end = at + name.length;
         if (name === '' || text.charCodeAt(end) !== 0x3d || !text.startsWith(name, at)) {
             for (end = at; end < length; end++) {
@@ -121,24 +125,31 @@ exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined :
                 if (code === 0x26 || code === 0x25 || code === 0x2b) return undefined;
             }
             if (end === at || end === length) return undefined;
-            name = namesSeen[n] = text.slice(at, end);
+            name = text.slice(at, end);
         }
         const start = end + 1;
         let isEncoded = false;
         for (end = start; end < length; end++) {
             const code = text.charCodeAt(end);
+            if (code > 0x2b) continue;
             if (code === 0x26) break;
             if (code === 0x25 || code === 0x2b) isEncoded = true;
         }
-        const value = isEncoded ? decodeValue(text.slice(start, end)) : text.slice(start, end);
+        let value = text.slice(start, end);
+        if (isEncoded) {
+            value = decodeValue(value);
+            if (value === undefined) return undefined;
+        }
         const previous = query[name];
         if (previous === undefined) query[name] = value;
         else if (typeof previous === 'string') query[name] = [previous, value];
         else previous.push(value);
+        /* A name may be a slice of the entire URL until it becomes a property key. */
+        if (name.length <= 64) namesSeen[slot] = name;
         if (end === length) return query;
         at = end + 1;
     }
-    return undefined;
+    return query;
 };
 
 exports.compileQueryParser = function compileQueryParser(val) {
