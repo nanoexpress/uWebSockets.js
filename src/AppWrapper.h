@@ -250,7 +250,7 @@ void uWS_App_use(const FunctionCallbackInfo<Value> &args) {
     std::string key;
     for (size_t i = 0; i < pattern.getString().length(); i++) {
         key += pattern.getString()[i];
-        if (pattern.getString()[i] == ':') {
+        if (i && pattern.getString()[i] == ':' && pattern.getString()[i - 1] == '/') {
             while (i + 1 < pattern.getString().length() && pattern.getString()[i + 1] != '/') {
                 i++;
             }
