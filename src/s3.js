@@ -1073,7 +1073,10 @@ class Connection {
     /* The whole response is there. `alone` is whether nothing came behind it. */
     complete(body, alone) {
         const { exchange, response, socket } = this;
-        if (body === null) body = this.chunks === null ? EMPTY : Buffer.concat(this.chunks, this.filled);
+        if (body === null) {
+            if (this.chunks === null) body = EMPTY;
+            else body = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.filled);
+        }
         this.exchange = null;
         this.response = null;
         this.chunks = null;
@@ -1315,6 +1318,7 @@ const characters = (text) => {
     if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
     if (!text.includes('&')) return text;
     /* The quotes of an ETag */
+    if (text.startsWith('&quot;') && text.indexOf('&', 6) === text.length - 6 && text.endsWith('&quot;')) return `"${text.slice(6, -6)}"`;
     text = text.replaceAll('&quot;', '"').replaceAll('&#34;', '"');
     if (!text.includes('&')) return text;
     let valid = true;
@@ -1351,7 +1355,9 @@ const parseXml = (body) => {
     if (!isUtf8(body)) return null;
     const text = body.utf8Slice();
     if (NOT_XML.test(text)) return null;
-    const plain = !text.includes('&') && !text.includes('\r');
+    const returns = text.includes('\r');
+    /* Where the next reference is, or one that was passed */
+    let reference = text.indexOf('&');
     const cut = text.includes(']]>');
     const open = [];
     let root = null;
@@ -1390,9 +1396,13 @@ const parseXml = (body) => {
             const after = from + 2 + name.length;
             if (from !== -1 && text.charCodeAt(from + 1) === 47 && text.charCodeAt(after) === 62 && text.startsWith(name, from + 2)) {
                 const run = text.slice(end + 1, from);
-                const value = plain ? run : characters(run);
-                if (value === null || cut && run.includes(']]>')) return null;
-                element.text = value;
+                element.text = run;
+                if (returns || reference !== -1 && reference < from) {
+                    element.text = characters(run);
+                    if (element.text === null) return null;
+                    reference = text.indexOf('&', from);
+                }
+                if (cut && run.includes(']]>')) return null;
                 at = after + 1;
             } else {
                 element.children = [];
@@ -1724,6 +1734,7 @@ class Upload {
     end() {
         if (this.ended) return;
         this.ended = true;
+        this.spare = [];
         if (this.state === WAITING && this.full.length === 0) {
             this.state = SINGLE;
             this.sendWhole(this.retry);
@@ -1749,6 +1760,7 @@ class Upload {
             if (failure === null) {
                 this.flushed(this.filled);
                 this.state = FINISHED;
+                this.part = EMPTY;
                 this.settle(null);
             } else if (tries > 0) this.sendWhole(tries - 1);
             else this.fail(this.error(failure));
@@ -1853,6 +1865,7 @@ class Upload {
         for (const part of this.sending) {
             if (part.exchange !== undefined) part.exchange.abort();
         }
+        this.sending.clear();
         this.settle(error);
         if (state === PARTS) this.rollBack(this.retry);
     }

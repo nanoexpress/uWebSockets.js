@@ -141,7 +141,7 @@ function pair(p) {
   return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9 ? tens * 10 + ones : NaN;
 }
 /* What dateTime() makes of the bytes, for nearly all that a server sends: a year of four digits, and a zone, if any, of
- * hours. Undefined for the rest */
+ * hours, minutes and seconds. Undefined for the rest */
 function commonDateTime(p, e) {
   let year = pair(p) * 100 + pair(p + 2), month = pair(p + 5);
   const day = pair(p + 8);
@@ -158,8 +158,17 @@ function commonDateTime(p, e) {
       if (at === start || at - start > 6) return undefined;
     }
     if (at < e) {
-      if (e - at !== 3 || (bytes[at] !== 43 && bytes[at] !== 45)) return undefined;
-      time += pair(at + 1) * (bytes[at] === 45 ? 3600000 : -3600000);
+      const direction = bytes[at] === 45 ? 1 : bytes[at] === 43 ? -1 : 0;
+      const hours = pair(at + 1);
+      if (direction === 0 || !(hours >= 0)) return undefined;
+      let offset = hours * 3600000;
+      if (e - at === 6 || e - at === 9) {
+        const minutes = pair(at + 4), seconds = e - at === 9 ? pair(at + 7) : 0;
+        if (bytes[at + 3] !== 58 || !(minutes >= 0 && minutes <= 59) || !(seconds >= 0 && seconds <= 59)
+          || (e - at === 9 && bytes[at + 6] !== 58)) return undefined;
+        offset += minutes * 60000 + seconds * 1000;
+      } else if (e - at !== 3) return undefined;
+      time += direction * offset;
     }
   }
   /* the days since 1970, of years that begin in March: then the day that comes every four years is the last one */
@@ -467,6 +476,7 @@ function compile(columns, isObjects) {
     let value = `r${i}(p, e)`;
     if (binary && type === TYPE.int4) value = `n === 4 ? view.getInt32(p) : ${value}`;
     else if (binary && type === TYPE.float8) value = `n === 8 ? view.getFloat64(p) : ${value}`;
+    else if (binary && type === TYPE.float4) value = `n === 4 ? view.getFloat32(p) : ${value}`;
     body += `
     if (next - p < 4) return pos;
     n = view.getInt32(p); p += 4;
@@ -506,7 +516,7 @@ return (bytes, view, pos, end, rows) => {
     if (next > end || next < pos + 7 || view.getUint16(pos + 5) !== ${columns.length}) return pos;
     let p = pos + 7, n = 0, e = 0;${body}
     if (p !== next) return pos;
-    rows.push(${row});
+    rows[rows.length] = ${row};
     pos = next;
   }
   return pos;

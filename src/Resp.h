@@ -150,6 +150,15 @@ struct Reader {
     }
 
     Error integer(int64_t &value) {
+        /* Nearly all are lengths of a few digits */
+        size_t at = pos;
+        for (value = 0; at < data.length() && at - pos < 18 && (unsigned) data[at] - '0' <= 9; at++) {
+            value = value * 10 + (data[at] - '0');
+        }
+        if (at > pos && data.length() - at >= 2 && data[at] == '\r' && data[at + 1] == '\n') {
+            pos = at + 2;
+            return NONE;
+        }
         std::string_view text;
         Error error = line(text);
         return error ? error : parseInteger(text, value) ? NONE : INVALID_INTEGER;
@@ -215,7 +224,9 @@ struct Reader {
             isString = type == '$';
             text = data.substr(pos, (size_t) length);
             pos += (size_t) length;
-            {
+            if (data.length() - pos >= 2 && data[pos] == '\r' && data[pos + 1] == '\n') {
+                pos += 2;
+            } else {
                 std::string_view rest;
                 error = line(rest);
                 if (!error && rest.length()) {
@@ -478,12 +489,13 @@ struct Builder {
         case '=':
             return text(reader.text(type));
         case '$': {
-            Reader ahead = reader;
-            if (ahead.number() < 0) {
-                reader = ahead;
+            int64_t length = reader.number();
+            if (length < 0) {
                 return Null(isolate);
             }
-            return text(reader.text(type));
+            std::string_view value = reader.data.substr(reader.pos, (size_t) length);
+            reader.pos += (size_t) length + 2;
+            return text(value);
         }
         case '-':
         case '!':

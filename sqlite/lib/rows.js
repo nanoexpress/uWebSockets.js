@@ -93,7 +93,13 @@ function compileShape(shape) {
       class Row extends function () { return new Base(); } {
         ${names.map((name, i) => `[${JSON.stringify(name)}] = rowValues[rowStart + ${i}];`).join(' ')}
       }
-      const makeRow = (values, start) => (rowValues = values, rowStart = start, new Row());
+      const makeRow = (values, start) => {
+        rowValues = values;
+        rowStart = start;
+        const row = new Row();
+        rowValues = undefined; /* A cached shape would keep the last batch alive */
+        return row;
+      };
       const readRow = (native, returned) => makeRow([${columns}], 0);`;
   }
   const make = compile('prototype', 'readColumn', `'use strict'; ${declarations}

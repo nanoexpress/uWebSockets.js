@@ -92,6 +92,16 @@ class Description {
   }
 }
 
+/* The columns of a result, with what follows the values in Bind, without and with raw(), and what reads the rows, for each
+ * mode in text and in the binary form. Null until one is needed */
+const columnsOf = fields => ({ fields, tails: [null, null], decoders: new Array(6).fill(null) });
+const NOTHING = columnsOf([]);
+
+/* By their description, for the statements of all connections. Without prepared statements each query has them described
+ * again */
+const MAX_DESCRIBED = 500;
+const described = new Map();
+
 /* A text with the types declared for its parameters. `name` is empty for a statement that one query uses only */
 const NEW = 0, PARSING = 1, READY = 2, REFUSED = 3;
 const NO_TYPES = [];
@@ -103,21 +113,15 @@ class Statement {
     this.status = NEW;
     /* as the server has them, once it has said */
     this.types = NO_TYPES;
-    this.fields = [];
+    this.columns = NOTHING;
     this.error = null;
     this.made = null;
     /* how many requests have it, when the last one took it, and which of that Statements.evict() has seen */
     this.users = 0;
     this.usedAt = this.seenAt = 0;
-    /* what follows the values in Bind, without and with raw(), and what reads the rows, for each mode in text and in the
-     * binary form. Null until one is needed, and again when the columns are others */
-    this.tails = [null, null];
-    this.decoders = new Array(6).fill(null);
   }
-  setFields(fields) {
-    this.fields = fields;
-    this.tails = [null, null];
-    this.decoders = new Array(6).fill(null);
+  setColumns(columns) {
+    this.columns = columns;
     this.made = null;
   }
 
@@ -137,15 +141,15 @@ class Statement {
   }
 
   tail(raw, bigint) {
-    return this.tails[raw ? 1 : 0] ??= this.makeTail(raw, bigint);
+    return this.columns.tails[raw ? 1 : 0] ??= this.makeTail(raw, bigint);
   }
   makeTail(raw, bigint) {
-    const formats = this.fields.map(({ type }) => isBinary(type, raw, bigint));
+    const formats = this.columns.fields.map(({ type }) => isBinary(type, raw, bigint));
     return formats.includes(true) ? tailOf(formats) : NO_COLUMNS;
   }
 
   description() {
-    return this.made ??= describe(this.text, this.types, this.fields);
+    return this.made ??= describe(this.text, this.types, this.columns.fields);
   }
 }
 
@@ -316,6 +320,7 @@ class Connection {
     this.isHeld = false;
     this.copied = null;
     this.copiedLength = 0;
+    this.end = 0;
     this.isPaused = false;
 
     const { connectionTimeout = 30000, idleTimeout = 0, maxLifetime = 0 } = settings;
@@ -584,7 +589,7 @@ class Connection {
       case READY: {
         if (isOnWay && (this.isAlone || this.isUnnamed || this.isPreparing)) return false;
         if (!this.stage(request)) return true;
-        request.binary = !this.isUnnamed && statement.fields.length > 0;
+        request.binary = !this.isUnnamed && statement.columns.fields.length > 0;
         const isWritten = this.isUnnamed ? this.write(request, writer => {
           writer.parse('', statement.text, statement.declared);
           this.bind(writer, request);
@@ -725,6 +730,9 @@ class Connection {
         if (pos < length && this.state !== CLOSED) this.keepPartial(bytes, view, pos, length);
       }
     } catch (error) {
+      /* A throw in read() skips the release of the message there */
+      this.bytes = this.view = null;
+      readFrom(null, null, 0);
       this.fail(error);
     }
     this.isReading = false;
@@ -776,6 +784,7 @@ class Connection {
     readFrom(bytes, view, end);
     this.bytes = bytes;
     this.view = view;
+    this.end = end;
     while (end - pos >= 5) {
       const length = view.getInt32(pos + 1);
       if (length < 4) throw readError('INVALID_MESSAGE_LENGTH');
@@ -814,7 +823,7 @@ class Connection {
     if (request.discard) return next;
     const rows = request.rows ??= new SQLResultArray();
     const { statement, mode, binary } = request;
-    const decoder = statement.decoders[binary ? mode + 3 : mode] ??= decoderOf(statement.fields, mode, binary, (request.flags & 4) !== 0);
+    const decoder = statement.columns.decoders[binary ? mode + 3 : mode] ??= decoderOf(statement.columns.fields, mode, binary, (request.flags & 4) !== 0);
     const before = rows.length;
     try {
       const at = decoder.read(pos, end, rows);
@@ -931,10 +940,10 @@ class Connection {
     if (statement.name !== '') {
       SQLResultArray.describe(result, statement);
     } else {
-      SQLResultArray.describe(result, new Description(statement.text, statement.types, statement.fields));
+      SQLResultArray.describe(result, new Description(statement.text, statement.types, statement.columns.fields));
       /* of several statements, the next can have no columns and does not say so */
       statement.types = NO_TYPES;
-      statement.setFields([]);
+      statement.setColumns(NOTHING);
     }
     request.addResult(result);
   }
@@ -992,6 +1001,10 @@ class Connection {
   }
 
   onRowDescription(pos, next) {
+    const rename = this.settings.transform?.column.from;
+    const key = rename === undefined ? `${!!this.settings.bigint}${this.bytes.latin1Slice(pos, next)}` : undefined;
+    const known = described.get(key);
+    if (known !== undefined && this.head !== null && this.head.statement.status !== REFUSED) return this.head.statement.setColumns(known);
     if (next - pos < 2) throw readError('INVALID_MESSAGE');
     const { bytes, view } = this;
     const count = view.getUint16(pos);
@@ -1013,7 +1026,6 @@ class Connection {
     if (request === null) throw readError('EXPECTED_REQUEST');
     const { statement } = request;
     if (statement.status === REFUSED) return;
-    const rename = this.settings.transform?.column.from;
     if (rename !== undefined) {
       try {
         for (const field of fields) field.name = String(rename(field.name));
@@ -1025,7 +1037,12 @@ class Connection {
       }
       if (this.state !== CONNECTED) return;
     }
-    statement.setFields(fields);
+    const columns = columnsOf(fields);
+    if (rename === undefined) {
+      if (described.size === MAX_DESCRIBED) described.delete(described.keys().next().value);
+      described.set(key, columns);
+    }
+    statement.setColumns(columns);
   }
 
   errorFields(pos, next) {
@@ -1069,6 +1086,8 @@ class Connection {
         request.statement = renewed;
         request.retried = true;
         request.staged = null;
+        /* the first Bind of a statement asks for text */
+        request.binary = false;
         request.phase = DESCRIBING;
         this.pipelined = 0;
         this.unwritten = request;
@@ -1212,7 +1231,7 @@ class Connection {
     if (this.copied === null) this.copiedLength = 0;
     if (this.copied === null || this.copied.length - this.copiedLength < next - pos) {
       /* the end of a message that came in parts is in memory of its own, and the rest of the read in another */
-      const grown = new Uint8Array(this.copiedLength + bytes.length - pos);
+      const grown = new Uint8Array(this.copiedLength + this.end - pos);
       if (this.copied !== null) grown.set(this.copied.subarray(0, this.copiedLength));
       this.copied = grown;
     }

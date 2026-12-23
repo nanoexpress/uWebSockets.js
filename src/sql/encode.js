@@ -100,7 +100,7 @@ function needsTypes(values) {
 
 /* {"1","a \"b\"",NULL}. NULL is the only element without quotes: the input function of the type reads the rest. In them
  * the server knows one escape, the backslash, which standard_conforming_strings does not change */
-const quoted = text => `"${text.replace(/[\\"]/g, '\\$&')}"`;
+const quoted = text => `"${text.includes('"') || text.includes('\\') ? text.replace(/[\\"]/g, '\\$&') : text}"`;
 function jsonElement(value) {
   const text = typeof value === 'bigint' ? String(value) : JSON.stringify(value);
   return text === undefined ? 'NULL' : quoted(text);
@@ -111,6 +111,7 @@ function arrayLiteral(values, isJSON, delimiter) {
     if (i > 0) literal += delimiter;
     const value = values[i];
     if (value === undefined || (value === null && !isJSON)) literal += 'NULL';
+    else if (typeof value === 'number' && !isJSON) literal += `"${value}"`;
     else if (isArray(value)) literal += arrayLiteral(value, isJSON, delimiter);
     else if (isJSON) literal += jsonElement(value);
     else if (typeof value !== 'object') literal += quoted(String(value));

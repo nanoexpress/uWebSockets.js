@@ -239,8 +239,11 @@ function cancelledOn(client) {
 
 /* Comments first. Every character has one way to match, so a miss costs one pass */
 const transactionStart = /^\s*(?:(?:--[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)\s*)*(?:begin|start\s+transaction)\b/i;
+/* A last text kept for the next query is not worth holding when it is large */
+const MAX_CACHED_TEXT = 64 * 1024;
 let lastChecked = '', lastStarts = false;
 function startsTransaction(text) {
+  if (text.length > MAX_CACHED_TEXT) return transactionStart.test(text);
   if (text !== lastChecked) {
     lastChecked = text;
     lastStarts = transactionStart.test(text);

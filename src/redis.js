@@ -355,6 +355,7 @@ class Connection {
   }
 
   closed() {
+    if (reading === this) reading = undefined;
     clearTimeout(this.timer);
     const { configuration } = this;
     let message = 'Connection closed';
@@ -949,8 +950,13 @@ function makeMethod(name, [first, second, third]) {
     return { [name](...args) {
       const connection = find(this, name);
       if (first === 'key...' && isMissing(args[0])) throw missingArgument('The "key" argument must be specified');
-      if (first !== '...') args = args.filter((arg) => !isMissing(arg));
-      return sendAll(connection, command, args.map((arg) => argument(arg, 'additional arguments', name)), flags);
+      let count = 0;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (first === '...' || !isMissing(arg)) args[count++] = argument(arg, 'additional arguments', name);
+      }
+      if (count !== args.length) args.length = count;
+      return sendAll(connection, command, args, flags);
     } };
   }
   return { [name](a, b, c) {

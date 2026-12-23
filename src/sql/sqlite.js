@@ -26,6 +26,10 @@ const { invoke } = require('./connection.js');
 
 const PACKAGE = '@nanoexpress/sqlite';
 
+/* The statements that stay compiled: so many, with a text of no more than the package looks for among those there are.
+ * On Bun it is bun:sqlite, which does not look for any */
+const MAX_KEPT = 16, MAX_KEPT_TEXT = process.versions.bun ? 0 : 4096;
+
 function loadDatabase() {
   try {
     return require(PACKAGE).Database;
@@ -162,6 +166,8 @@ class SQLitePool {
     const Database = loadDatabase();
     this.options = options;
     this.db = null;
+    /* the last statements by their text: db.prepare() takes over what SQLite compiled for one with the same */
+    this.kept = new Map();
     /* why it did not open, then why it is closed: what every query fails with */
     this.storedError = null;
     this.isClosed = false;
@@ -228,6 +234,8 @@ class SQLitePool {
     this.isClosed = true;
     this.storedError = new Error('Connection closed');
     if (this.db !== null) {
+      for (const statement of this.kept.values()) statement.finalize();
+      this.kept.clear();
       try {
         this.db.close();
       } catch { /* it is closed either way */ }
@@ -251,8 +259,9 @@ class SQLitePool {
       let rows, changes, tailChanges, isReadonly = false;
       if (command !== '') {
         const statement = db.prepare(text);
+        let isReusable = false;
         try {
-          const returnsRows = statement.columnNames.length > 0;
+          const returnsRows = statement.reader;
           /* values for a statement without parameters are refused by run() below, as they are in Bun */
           if (returnsRows || statement.paramsCount > 0 || !(Array.isArray(values) && values.length > 0)) {
             if (returnsRows) {
@@ -262,10 +271,13 @@ class SQLitePool {
             } else {
               changes = statement.run(values);
             }
-            tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
+            if (text.includes(';')) tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
+            /* SQLite takes an EXPLAIN for one that still runs until it is reset */
+            isReusable = command !== 'EXPLAIN';
           }
         } finally {
-          statement.finalize();
+          if (isReusable && this.db !== null && text.length <= MAX_KEPT_TEXT) this.keep(text, statement);
+          else statement.finalize();
         }
       }
       result = new SQLResultArray();
@@ -291,16 +303,34 @@ class SQLitePool {
     request.succeed();
   }
 
+  keep(text, statement) {
+    const { kept } = this;
+    /* the values are not to stay in memory */
+    statement.native.bind([], false);
+    /* the one before with this text, else the one whose text came first */
+    let old = kept.get(text);
+    if (old === undefined && kept.size === MAX_KEPT) {
+      const [first] = kept;
+      old = first[1];
+      kept.delete(first[0]);
+    }
+    kept.set(text, statement);
+    old?.finalize();
+  }
+
   /* The rows as objects, their columns renamed by `transform` */
   objects(statement, values) {
     const from = this.options.transform?.column.from;
     if (from === undefined) return statement.all(values);
     const names = statement.columnNames.map(name => from(name));
     const rows = statement.values(values);
+    /* Assignment is enough unless a key can run user code or meet a property on the prototype */
+    const assign = names.every(name => typeof name === 'string' && !(name in Object.prototype));
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r], object = {};
       for (let c = 0; c < names.length; c++) {
-        Object.defineProperty(object, names[c], { value: row[c], writable: true, enumerable: true, configurable: true });
+        if (assign) object[names[c]] = row[c];
+        else Object.defineProperty(object, names[c], { value: row[c], writable: true, enumerable: true, configurable: true });
       }
       rows[r] = object;
     }
