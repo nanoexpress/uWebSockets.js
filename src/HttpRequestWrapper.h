@@ -349,23 +349,16 @@ struct HttpRequestWrapper {
      * two characters, the lower one first, and the capitals of each key in 8. The two highest bits of the number tell
      * whether a key begins with if-, as those of a conditional request do (0x80 of the second character), and whether one
      * is content-length or transfer-encoding, as of a request with a body (0x40) */
-    template <bool WITH_CAPITALS, bool COMPACT, class REQ>
-    static Local<String> joinedHeaders(Isolate *isolate, REQ *req, bool *declaresBody = nullptr) {
+    template <bool WITH_CAPITALS, class REQ>
+    static Local<String> joinedHeaders(Isolate *isolate, REQ *req) {
         /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
          * takes up to 16 kB, UWS_HTTP_MAX_HEADERS_SIZE) one on the heap */
-        /* The Express snapshot uses two bytes per capitalization mask when all
-         * upper-case letters are in the first 16 positions. Public snapshots stay full width. */
-        uint64_t mask = 0;
         size_t length = 0, count = 0;
         for (auto header = req->begin(); header != req->end(); ++header) {
             length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
-            if constexpr (COMPACT) mask |= header.capitals();
             count++;
         }
-        /* Express can use one byte for common keys such as Host and Accept.
-         * Reserve 0x30 for this layout. Large counts retain the full format. */
-        const size_t width = !COMPACT || count >= 4096 || mask > 0xffff ? 8 : mask > 0xff ? 2 : 1;
-        size_t prefix = WITH_CAPITALS ? 2 + width * count : 0;
+        size_t prefix = WITH_CAPITALS ? 2 + 8 * count : 0;
         length += prefix;
         char stack[4096];
         std::string heap;
@@ -376,22 +369,16 @@ struct HttpRequestWrapper {
         }
         char *at = joined + prefix;
         char *capitals = joined + 2;
-        bool isConditional = false, hasBody = false;
+        BodyAndConditions has;
         for (auto header = req->begin(); header != req->end(); ++header) {
             if (at != joined + prefix) {
                 *at++ = '\0';
             }
             if constexpr (WITH_CAPITALS) {
                 uint64_t ofName = header.capitals();
-                if (width < 8) {
-                    capitals[0] = (char) ofName;
-                    if (width == 2) capitals[1] = (char) (ofName >> 8);
-                } else {
-                    memcpy(capitals, &ofName, 8);
-                }
-                capitals += width;
-                isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
-                hasBody |= (*header).first == "content-length" || (*header).first == "transfer-encoding";
+                memcpy(capitals, &ofName, 8);
+                capitals += 8;
+                has.look((*header).first);
             }
             memcpy(at, (*header).first.data(), (*header).first.length());
             at += (*header).first.length();
@@ -401,18 +388,88 @@ struct HttpRequestWrapper {
         }
         if constexpr (WITH_CAPITALS) {
             joined[0] = (char) count;
-            joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : width == 2 ? 0x20 : 0) | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
-            if (declaresBody) {
-                *declaresBody = hasBody;
-            }
+            joined[1] = (char) (count >> 8 | has.flags());
         }
         return String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked();
     }
 
-    template <int QUIC, bool WITH_CAPITALS, bool COMPACT = false>
+    /* What the number of the keys tells of them, see joinedHeaders() */
+    struct BodyAndConditions {
+        bool isConditional = false, hasBody = false;
+
+        void look(std::string_view name) {
+            isConditional |= name.length() > 3 && !memcmp(name.data(), "if-", 3);
+            hasBody |= name == "content-length" || name == "transfer-encoding";
+        }
+
+        unsigned flags() const {
+            return (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0);
+        }
+    };
+
+    /* The same for the layer of Express, which gets it with every request and reads it for few: behind the number of the keys
+     * and their capitals are the lines of the headers in one piece, as they lie in the buffer they came in, the names in
+     * lower case. 0x20 of the second character tells these from the items, and 0x10 that the capitals of a key take 1
+     * character, not 2, as those of Host and Accept. One with capitals behind its 16th letter has the items */
+    template <class REQ>
+    static Local<String> expressHeaders(Isolate *isolate, REQ *req, bool *declaresBody = nullptr) {
+        uint64_t mask = 0;
+        size_t count = 0;
+        const char *lines = nullptr, *end = nullptr;
+        BodyAndConditions has;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            auto [name, value] = *header;
+            if (!count++) {
+                lines = name.data();
+            }
+            end = value.data() + value.length();
+            mask |= header.capitals();
+            has.look(name);
+        }
+        if (declaresBody) {
+            *declaresBody = has.hasBody;
+        }
+        if (count >= 4096 || mask > 0xffff) [[unlikely]] {
+            return joinedHeaders<true>(isolate, req);
+        }
+        const size_t width = mask > 0xff ? 2 : 1, prefix = 2 + width * count, length = prefix + (end - lines);
+        char stack[4096];
+        std::string heap;
+        char *joined = stack;
+        if (length > sizeof(stack)) {
+            heap.resize(length);
+            joined = heap.data();
+        }
+        joined[0] = (char) count;
+        joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : 0x20) | has.flags());
+        char *capitals = joined + 2;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            capitals[0] = (char) header.capitals();
+            if (width == 2) capitals[1] = (char) (header.capitals() >> 8);
+            capitals += width;
+        }
+        if (count) {
+            memcpy(joined + prefix, lines, end - lines);
+        }
+        return String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked();
+    }
+
+    template <int QUIC, bool WITH_CAPITALS>
     static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
         if (auto *req = getHttpRequest<QUIC>(args)) {
-            args.GetReturnValue().Set(joinedHeaders<WITH_CAPITALS, COMPACT>(args.GetIsolate(), req));
+            args.GetReturnValue().Set(joinedHeaders<WITH_CAPITALS>(args.GetIsolate(), req));
+        }
+    }
+
+    /* (the headers of HTTP/3 do not come as lines) */
+    template <int QUIC>
+    static void req_getExpressHeaders(const FunctionCallbackInfo<Value> &args) {
+        if (auto *req = getHttpRequest<QUIC>(args)) {
+            if constexpr (QUIC == 2) {
+                args.GetReturnValue().Set(joinedHeaders<true>(args.GetIsolate(), req));
+            } else {
+                args.GetReturnValue().Set(expressHeaders(args.GetIsolate(), req));
+            }
         }
     }
 
@@ -561,12 +618,14 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* The same of what getJoinedHeadersWithCapitals returned, for when the request is gone. None where it is no such string */
+    /* The same of what getJoinedHeadersWithCapitals or getExpressHeaders returned, for when the request is gone. None where it
+     * is no such string */
     struct JoinedHeaders {
         char stack[4096];
         std::string heap;
         char *bytes = stack;
         size_t length = 0, at = 0;
+        bool isLines = false;
 
         JoinedHeaders(Isolate *isolate, Local<Value> value) {
             if (!value->IsString() || !value.As<String>()->IsOneByte() || value.As<String>()->Length() < 2) {
@@ -584,11 +643,15 @@ struct HttpRequestWrapper {
             joined->WriteOneByte(isolate, (uint8_t *) bytes, 0, (int) length, String::NO_NULL_TERMINATION);
 #endif
             const unsigned flags = (uint8_t) bytes[1];
-            const size_t width = (flags & 0x30) == 0x30 ? 1 : (flags & 0x20) ? 2 : 8;
+            isLines = flags & 0x20;
+            const size_t width = !isLines ? 8 : flags & 0x10 ? 1 : 2;
             at = 2 + width * ((uint8_t) bytes[0] | (flags & (width == 1 ? 0x0f : 0x1f)) << 8);
         }
 
         bool operator()(std::string_view &key, std::string_view &value) {
+            if (isLines) {
+                return nextLine(key, value);
+            }
             /* Each item up to the next NUL, the last one up to the end */
             const char *keyEnd = at < length ? (const char *) memchr(bytes + at, 0, length - at) : nullptr;
             if (!keyEnd) {
@@ -600,6 +663,27 @@ struct HttpRequestWrapper {
             size_t end = valueEnd ? valueEnd - bytes : length;
             value = std::string_view(bytes + at, end - at);
             at = end + 1;
+            return true;
+        }
+
+        /* A name up to the ":", and the value without the blanks around it, as uWS gives them */
+        bool nextLine(std::string_view &key, std::string_view &value) {
+            const char *colon = at < length ? (const char *) memchr(bytes + at, ':', length - at) : nullptr;
+            if (!colon) {
+                return false;
+            }
+            const char *from = colon + 1, *end = bytes + length;
+            const char *lineEnd = (const char *) memchr(from, '\r', end - from);
+            const char *to = lineEnd ? lineEnd : end;
+            key = std::string_view(bytes + at, colon - bytes - at);
+            at = std::min<size_t>(to - bytes + 2, length);
+            while (from < to && (unsigned char) *from < 33) {
+                from++;
+            }
+            while (from < to && (unsigned char) to[-1] < 33) {
+                to--;
+            }
+            value = std::string_view(from, to - from);
             return true;
         }
     };
@@ -1179,7 +1263,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, true>, namesData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, false>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true>, Local<Value>(), signature));
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true, true>, Local<Value>(), signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getExpressHeaders<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));

@@ -51,6 +51,8 @@ static inline void dropYielded(PerContextData *perContextData, Isolate *isolate)
     holder->SetInternalField(0, Undefined(isolate));
     holder->SetInternalField(1, Undefined(isolate));
     holder->SetInternalField(2, Undefined(isolate));
+    holder->SetInternalField(3, Undefined(isolate));
+    perContextData->keptHeaders.req = nullptr;
     yielded.res = nullptr;
     yielded.holds = false;
 }
@@ -95,6 +97,40 @@ static inline std::tuple<Local<Object>, Local<Object>, bool> getResReqObjects(Pe
     return {resObject, reqObject, false};
 }
 
+/* What getExpressHeaders() gives, the string of the request in front in the same read where the headers are the same */
+static inline Local<String> getRepeatedHeaders(PerContextData *perContextData, Isolate *isolate, uWS::HttpRequest *req, bool *declaresBody) {
+    PerContextData::KeptHeaders &kept = perContextData->keptHeaders;
+    if (kept.req == req && req->hasKeptHeaders()) {
+        const uint64_t *capitals = kept.capitals;
+        auto header = req->begin();
+        while (header != req->end() && header.capitals() == *capitals) {
+            ++header;
+            ++capitals;
+        }
+        if (!(header != req->end())) {
+            *declaresBody = kept.declaresBody;
+            return perContextData->yielded.holder.Get(isolate)->GetInternalField(3).As<Value>().As<String>();
+        }
+    }
+    Local<String> headers = HttpRequestWrapper::expressHeaders(isolate, req, declaresBody);
+    if (req->isFollowed()) {
+        req->keepHeaders();
+        size_t count = 0;
+        for (auto header = req->begin(); header != req->end(); ++header) {
+            if (count == PerContextData::KeptHeaders::MAX_COUNT) {
+                kept.req = nullptr;
+                return headers;
+            }
+            kept.capitals[count++] = header.capitals();
+        }
+        kept.req = req;
+        kept.declaresBody = *declaresBody;
+        perContextData->yielded.holder.Get(isolate)->SetInternalField(3, headers);
+        perContextData->yielded.holds = true;
+    }
+    return headers;
+}
+
 /* Keeps the objects of a handler that yielded for the next handler of the request.
  * They are matched by res, req and where the url of the request lies in the receive buffer:
  * two requests parsed out of one chunk share res and req, but not that. A request whose last
@@ -137,6 +173,33 @@ static inline void callRouteHandler(PerContextData *perContextData, Isolate *iso
 #endif
     }
     --*insideCork;
+}
+
+/* Calls the handler of a request that has others behind it in the same read, or their beginning. As in Node.js, whose
+ * parser goes on without a stop, what it queued with process.nextTick and promises runs behind the handler of the last one,
+ * or by the loop post handler. It runs at once when the response waits for it, as those behind wait for that, and when
+ * the connection closes */
+template <typename RES>
+static inline void callFollowedHandler(PerContextData *perContextData, Isolate *isolate, RES *res, Local<Object> resObject, Local<Function> f, int argc, Local<Value> *argv) {
+#if NODE_MAJOR_VERSION < 24
+    /* There AsyncLocalStorage needs the callback scope of each */
+    callRouteHandler(perContextData, isolate, f, argc, argv, false);
+#else
+    ++*perContextData->insideCork;
+    f->Call(isolate->GetCurrentContext(), perContextData->global.Get(isolate), argc, argv).IsEmpty();
+    /* The store that AsyncLocalStorage.enterWith() left is not that of the next request */
+#if (V8_MAJOR_VERSION >= 14)
+    isolate->SetContinuationPreservedEmbedderDataV2(Undefined(isolate));
+#else
+    isolate->SetContinuationPreservedEmbedderData(Undefined(isolate));
+#endif
+    if (getInternalPointer(resObject) || us_socket_is_closed(std::is_same<RES, uWS::HttpResponse<true>>::value, (us_socket_t *) res) || res->closesConnection()) {
+        RunPendingTicks(isolate);
+    } else {
+        perContextData->ticksPending = true;
+    }
+    --*perContextData->insideCork;
+#endif
 }
 
 /* Called when the handler of a route returned */
@@ -1003,7 +1066,7 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
                 argv[argc++] = HttpRequestWrapper::newUtf8String(isolate, req->getFullUrl());
                 argv[argc++] = Boolean::New(isolate, req->isAncient());
                 bool declaresBody;
-                argv[argc++] = HttpRequestWrapper::joinedHeaders<true, true>(isolate, req, &declaresBody);
+                argv[argc++] = getRepeatedHeaders(perContextData, isolate, req, &declaresBody);
                 if (declaresBody) {
                     HttpRequestWrapper::DeclaredBody body = HttpRequestWrapper::getDeclaredBody(req);
                     if (!body.type.empty()) {
@@ -1011,8 +1074,14 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
                         argv[argc++] = Number::New(isolate, body.length);
                     }
                 }
+                if (!declaresBody && !handedOver && req->isFollowed()) {
+                    callFollowedHandler(perContextData, isolate, res, resObject, cb.Get(isolate), argc, argv);
+                } else {
+                    callRouteHandler(perContextData, isolate, cb.Get(isolate), argc, argv, handedOver);
+                }
+            } else {
+                callRouteHandler(perContextData, isolate, cb.Get(isolate), argc, argv, handedOver);
             }
-            callRouteHandler(perContextData, isolate, cb.Get(isolate), argc, argv, handedOver);
 
             /* Properly invalidate req */
             //reqObject->SetAlignedPointerInInternalField(0, nullptr);
@@ -1122,6 +1191,10 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
     };
 
     us_socket_context_t *context = app->getHttpContext();
+    /* before isIdle() is asked: what waits to be sent keeps a connection from being idle */
+    if constexpr (CLOSING != CLOSE_NONE) {
+        uWS::AsyncSocket<SSL>::sendCorkedAgain(context);
+    }
     int left = 0;
     if constexpr (CLOSING == CLOSE_ALL) {
         /* What closing one calls may close or upgrade any other: uSockets moves context->iterator on when the socket it
@@ -1303,6 +1376,10 @@ void uWS_App_listen(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* filter(handler, wants): the layer of src/express gives a second function, asked with the count alone, and handler is only
+ * called when it returns true. That costs a fraction of a call of handler. wants is called without MakeCallback, which runs
+ * what is queued with process.nextTick and promises: it must queue nothing. That handler does not keep res, so nothing is
+ * kept of it for the connection */
 template <typename APP>
 void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
     APP *app = (APP *) getInternalPointer(args.This());//->GetAlignedPointerFromInternalField(0);
@@ -1314,12 +1391,28 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
     }
     NoexceptPersistent<Function> cb = checkedCallback.getFunction();
 
+    NoexceptPersistent<Function> wants;
+    if (!args[1]->IsUndefined()) {
+        Callback checkedWants(args.GetIsolate(), args[1]);
+        if (checkedWants.isInvalid(args)) {
+            return;
+        }
+        wants = checkedWants.getFunction();
+    }
+
     /* This function requires perContextData */
     PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
 
-    app->filter([cb = std::move(cb), perContextData](auto *res, int count) {
+    app->filter([cb = std::move(cb), wants = std::move(wants), perContextData](auto *res, int count) {
         Isolate *isolate = perContextData->isolate;
         HandleScope hs(isolate);
+
+        if (!wants.IsEmpty()) {
+            Local<Value> countValue = Integer::New(isolate, count), wanted;
+            if (!wants.Get(isolate)->Call(isolate->GetCurrentContext(), Undefined(isolate), 1, &countValue).ToLocal(&wanted) || !wanted->IsTrue()) {
+                return;
+            }
+        }
 
         /* A connection that opens may be closed already, by the filter before this one */
         auto isOpen = [res]() {
@@ -1333,7 +1426,7 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
         CallJS(isolate, cb.Get(isolate), 2, argv);
 
         /* From here on requests may come, and their responses have an object of their own */
-        bool stays = getInternalPointer(resObject) && isOpen();
+        bool stays = wants.IsEmpty() && getInternalPointer(resObject) && isOpen();
         setInternalPointer(resObject, nullptr);
         setInternalPointer(resObject, stays ? res : nullptr, HttpConnectionWrapper::RES_CONNECTION);
         if (stays) {

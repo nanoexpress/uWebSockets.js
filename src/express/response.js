@@ -215,15 +215,13 @@ res.json = function json(obj) {
         ? stringify(obj, app.settings['json replacer'], app.settings['json spaces'], app.settings['json escape'])
         : stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
     if (!this.get('Content-Type')) {
-        this.set('Content-Type', 'application/json');
-        /* The built-in setter has already supplied the UTF-8 charset. Keep the normal
-         * send() calls when middleware can observe either header operation. */
-        const send = this.send;
-        if (send === plainSend && typeof body === 'string' && this.get === plainGet && this.set === plainSet
-            && hasPlainHeaders(this)) {
+        /* What set() and send() come to when middleware can observe neither header operation. */
+        if (typeof body === 'string' && this.get === plainGet && this.set === plainSet && hasPlainHeaders(this)
+            && this.send === plainSend) {
+            this.setHeader('Content-Type', 'application/json; charset=utf-8');
             return sendBody(this, this.req, this.app, body, 'utf8');
         }
-        return Reflect.apply(send, this, [body]);
+        this.set('Content-Type', 'application/json');
     }
     return this.send(body);
 };

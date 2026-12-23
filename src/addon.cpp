@@ -598,7 +598,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 
     /* The object whose internal fields hold the res and req a handler hands over when it yields */
     Local<ObjectTemplate> holderTemplate = ObjectTemplate::New(isolate);
-    holderTemplate->SetInternalFieldCount(3);
+    holderTemplate->SetInternalFieldCount(4);
     perContextData->yielded.holder.Reset(isolate, holderTemplate->NewInstance(isolate->GetCurrentContext()).ToLocalChecked());
 
     /* Once per loop iteration, for what the handlers that yielded in it left to do: nothing of a

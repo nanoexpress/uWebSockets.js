@@ -25,7 +25,7 @@ const { constants } = require('os');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
-const { getHeadersObject, [Symbol.for('uWS.isTellingOfBody')]: isTellingOfBody, [Symbol.for('uWS.getField')]: getField } = require('../index.js');
+const { etag, getHeadersObject, [Symbol.for('uWS.isTellingOfBody')]: isTellingOfBody, [Symbol.for('uWS.getField')]: getField } = require('../index.js');
 
 const isBun = process.versions.bun !== undefined;
 const BEFORE_NODE_24 = Number.parseInt(process.versions.node, 10) < 24;
@@ -95,11 +95,14 @@ function describe(value) {
 /* "0000:0000:0000:0000:0000:ffff:7f00:0001", as uWS writes an IPv6 address, the way Node does: "::ffff:127.0.0.1" */
 function formatAddress(text) {
     if (text.indexOf(':') === -1) return text;
+    /* an IPv4 client of a server that listens on IPv6 as well, as listen(port) does: without the parse of all eight */
+    if (text.startsWith('0000:0000:0000:0000:0000:ffff:')) {
+        const high = parseInt(text.slice(30, 34), 16);
+        const low = parseInt(text.slice(35), 16);
+        return `::ffff:${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+    }
     const groups = text.split(':').map((group) => parseInt(group, 16));
     if (groups.length !== 8) return text;
-    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
-        return `::ffff:${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
-    }
     /* the longest run of two or more zero groups becomes "::" */
     let bestStart = -1;
     let bestLength = 1;
@@ -342,9 +345,11 @@ class Socket extends SocketEvents {
         if (res && !res._uwsDone) {
             res._uwsDone = true;
             if (isCurrent(res)) current._uwsDone = true;
-            /* as in Node, nothing is sent of what the handler has written just now: the close() of the connection would.
+            /* The close() of the connection sends what waits, which are the answers to the requests before in the same read.
+             * As in Node, nothing is sent of what the handler has written just now: the close() of the response sends nothing.
              * uWS has no such response where an object made of it has ended it, see flushGathered() */
-            try { res._uws.close(); } catch {}
+            const wroteNow = isCurrent(res) && res._stream !== null;
+            try { (wroteNow || uws === null ? res._uws : uws).close(); } catch {}
         } else if (uws !== null) {
             /* the response is out, but uWS may have to send some of it yet */
             if (this._ended) uws.close();
@@ -645,8 +650,9 @@ function keepHeaders(req) {
     else req._joinedHeaders = req._uwsReq.getExpressHeaders?.() ?? req._uwsReq.getJoinedHeadersWithCapitals();
 }
 
-/* Bit 5 denotes compact masks. Bit 4 then selects one byte instead of two. Expand only for late
- * rawHeaders readers. Normal header lookups can skip the masks altogether. */
+/* Bit 5 denotes compact masks, with the headers as lines behind them, see expressHeaders() in src/HttpRequestWrapper.h. Bit 4
+ * then selects one byte instead of two. Expand only for late rawHeaders readers. Normal header lookups can skip the masks
+ * altogether. */
 const COMPACT_MASKS = 0x20;
 function maskWidth(flags) {
     return flags & COMPACT_MASKS ? (flags & 0x10 ? 1 : 2) : 8;
@@ -658,11 +664,31 @@ function headerStart(joined) {
     return 2 + width * (joined.charCodeAt(0) | (flags & (width === 1 ? 0x0f : 0x1f)) << 8);
 }
 
+/* The names and values of the lines of a head, without the blanks around a value. No regex, which would take the square of
+ * their number for a value with many blanks */
+function splitLines(lines) {
+    const list = [];
+    const isBlank = (at) => lines.charCodeAt(at) <= 0x20;
+    for (let at = 0; at < lines.length;) {
+        const colon = lines.indexOf(':', at);
+        const next = lines.indexOf('\r\n', colon);
+        let from = colon + 1;
+        let to = next === -1 ? lines.length : next;
+        while (from < to && isBlank(from)) from++;
+        while (from < to && isBlank(to - 1)) to--;
+        list.push(lines.slice(at, colon), lines.slice(from, to));
+        if (next === -1) break;
+        at = next + 2;
+    }
+    return list;
+}
+
 function splitHeaders(req) {
     const joined = req._joinedHeaders;
     const items = headerStart(joined);
-    const list = items === 2 ? [] : joined.slice(items).split('\0');
-    if (joined.charCodeAt(1) & COMPACT_MASKS) {
+    const isLines = (joined.charCodeAt(1) & COMPACT_MASKS) !== 0;
+    const list = items === 2 ? [] : isLines ? splitLines(joined.slice(items)) : joined.slice(items).split('\0');
+    if (isLines) {
         const width = maskWidth(joined.charCodeAt(1));
         const padding = width === 1 ? '\0\0\0\0\0\0\0' : '\0\0\0\0\0\0';
         let masks = '';
@@ -1950,7 +1976,7 @@ function listed(res) {
 function fieldsOf(res) {
     if (res._fieldNames & TAGGED) {
         const owner = ownerOf(res);
-        const tag = owner._tag;
+        const tag = typeof owner._tag === 'number' ? etag(owner._endChunk, owner._tag !== STRONG_TAG, owner._tag === FAST_TAG) : owner._tag;
         owner._fieldNames &= ~TAGGED;
         /* the length of the body is in front in the tag, in hexadecimal */
         if (owner._fieldNames & CONTENT_LENGTH) setField(res, nameOf('Content-Length'), String(parseInt(tag.slice(tag.indexOf('"') + 1), 16)));
@@ -2108,7 +2134,7 @@ function closesConnection(res) {
     if (res._keepAlive !== undefined && !res._keepAlive) return true;
     if (isBun && res.req !== undefined && (res.req._headers != null || res.req._headersSkipped)) {
         const asked = res.req._headers == null ? bunHeaders(res.req).get('connection') : res.req._headers.connection;
-        if (asked != null && CONNECTION_CLOSE.test(asked)) return true;
+        if (asked != null && asked !== 'keep-alive' && CONNECTION_CLOSE.test(asked)) return true;
     }
     if (!(names & TRANSFER_ENCODING)) return false;
     const code = res.statusCode;
@@ -2325,13 +2351,17 @@ function endText(res, text) {
 
 /* The tag is the last of the fields, as res.set() would have put it, behind the length: fieldsOf() puts them there for who asks */
 function respondTagged(res, uws, body) {
-    const weak = res._tagging !== STRONG_TAG;
-    const fast = res._tagging === FAST_TAG;
+    const kind = res._tagging;
+    const weak = kind !== STRONG_TAG;
+    const fast = kind === FAST_TAG;
     const owner = ownerOf(res);
+    /* the response keeps a text: fieldsOf() makes the tag of it again. Bun's is there already */
+    const isLate = !isBun && owner === res && typeof body === 'string' && body === res._endChunk;
     res._tagging = NOT_TAGGING;
-    owner._tag = res._utf8Head === true
-        ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast)
-        : uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast);
+    const tag = res._utf8Head === true
+        ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast, isLate)
+        : uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast, isLate);
+    owner._tag = isLate ? kind : tag;
     owner._fieldNames |= isBodiless(res) ? TAGGED : CONTENT_LENGTH | TAGGED;
 }
 
@@ -2673,7 +2703,7 @@ const responseType = perPrototype((proto) => {
         this._owner = null;
         this._fields = noFields;
         this._fieldNames = 0;
-        /* the ETag that uWS made of the body, until it is one of them */
+        /* the ETag that uWS made of the body, or which kind it made of a text, until it is one of them */
         this._tag = null;
         /* An implicit-header hook may end another response before this one's respond(). */
         this._tagging = NOT_TAGGING;
@@ -3599,6 +3629,12 @@ function closeWhenSent(close) {
     else close();
 }
 
+/* Destroys the connection whose handler is running, if it is one of the server: the answers to the requests before in the
+ * same read are sent with that */
+function destroyCurrent(server) {
+    if (current !== null && current._server === server) socketOf(current).destroy();
+}
+
 function noteClose() {
     /* This may be the last connection to close. Do not keep its request alive. */
     closedDuring = current === null ? null : new WeakRef(current);
@@ -3626,6 +3662,7 @@ module.exports = {
     readOn,
     setCurrent,
     closeWhenSent,
+    destroyCurrent,
     setIdleTimeout,
     seconds,
     keepAlive,

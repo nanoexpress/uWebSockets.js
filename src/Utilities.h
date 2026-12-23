@@ -179,7 +179,8 @@ struct PerContextData {
      * apart, they are never dereferenced. Nothing is handed over while res is null.
      * The objects sit in internal fields 0 and 1 of holder: writing a field in place costs a
      * fraction of the two global handles it would otherwise take to make and drop per handler.
-     * Field 2 is for use(): the abort handler res had before the use() handler being called */
+     * Field 2 is for use(): the abort handler res had before the use() handler being called,
+     * field 3 the string of keptHeaders */
     struct Yielded {
         void *res = nullptr;
         void *req = nullptr;
@@ -189,8 +190,18 @@ struct PerContextData {
         bool holds = false;
     } yielded;
 
-    /* A use() handler is called without MakeCallback, which leaves what it queued with
-     * process.nextTick waiting. The loop post handler runs that, once for all the requests of the
+    /* The string that expressHeaders() made of the headers of a request, for those behind it in the same read: whoever
+     * sends several at once gives them the same headers. The string sits in field 3 of holder above and goes with it, so
+     * nothing is kept past the loop iteration. req only tells the read apart, as a handler can start another one */
+    struct KeptHeaders {
+        static constexpr size_t MAX_COUNT = 32;
+        void *req = nullptr;
+        uint64_t capitals[MAX_COUNT];
+        bool declaresBody;
+    } keptHeaders;
+
+    /* A use() handler, and one of a request that others follow in the same read, is called without MakeCallback, which
+     * leaves what it queued with process.nextTick waiting. The loop post handler runs that, once for all the requests of the
      * loop iteration */
     bool ticksPending = false;
 

@@ -30,11 +30,33 @@ const SERVED = new Set([...TIMEOUTS, 'shouldUpgradeCallback', 'keepAlive', 'keep
 
 /* All others: the options of createServer(), also those of later versions, and what a program may set on the server. Each
  * with its value where nothing is asked for */
-const OTHERS = [];
 const plain = new http.Server();
+/* Those of them that Node 22 to 26 have, which asMade() reads one by one: a loop over the names costs twenty times as much.
+ * OTHERS has the ones of versions to come */
+const [INCOMING, RESPONSE, OPTIMIZE, SHAPE, UNIQUE] = ['IncomingMessage', 'ServerResponse', 'OptimizeEmptyRequestsOption', 'shapeMode', 'kUniqueHeaders']
+    .map((name) => Object.getOwnPropertySymbols(plain).find(({ description }) => description === name) ?? Symbol(name));
+const READ = new Set(['maxHeaderSize', 'insecureHTTPParser', 'httpValidation', 'connectionsCheckingInterval', 'requireHostHeader',
+    'joinDuplicateHeaders', 'rejectNonStandardBodyWrites', 'allowHalfOpen', 'pauseOnConnect', 'noDelay', 'highWaterMark',
+    'httpAllowHalfOpen', 'maxHeadersCount', 'maxRequestsPerSocket', INCOMING, RESPONSE, OPTIMIZE, SHAPE, UNIQUE]);
+const OTHERS = [];
 for (const key of Reflect.ownKeys(plain)) {
     const name = typeof key === 'symbol' ? key.description : key;
-    if (name[0] !== '_' && !SERVED.has(name)) OTHERS.push([key, plain[key]]);
+    if (name[0] !== '_' && !SERVED.has(name) && !READ.has(key)) OTHERS.push([key, plain[key]]);
+}
+/* Node 22 has no httpValidation: what a program writes there is nothing to it */
+const HAS_VALIDATION = 'httpValidation' in plain;
+
+/* Whether what the server was made with, and what may be set on it since, is as of a server that asks for nothing */
+function asMade(server) {
+    return server.maxHeaderSize === plain.maxHeaderSize && server.insecureHTTPParser === plain.insecureHTTPParser &&
+        (server.httpValidation === plain.httpValidation || !HAS_VALIDATION) &&
+        server.connectionsCheckingInterval === plain.connectionsCheckingInterval && server.requireHostHeader === plain.requireHostHeader &&
+        server.joinDuplicateHeaders === plain.joinDuplicateHeaders && server.rejectNonStandardBodyWrites === plain.rejectNonStandardBodyWrites &&
+        server.allowHalfOpen === plain.allowHalfOpen && server.pauseOnConnect === plain.pauseOnConnect && server.noDelay === plain.noDelay &&
+        server.highWaterMark === plain.highWaterMark && server.httpAllowHalfOpen === plain.httpAllowHalfOpen &&
+        server.maxHeadersCount === plain.maxHeadersCount && server.maxRequestsPerSocket === plain.maxRequestsPerSocket &&
+        server[INCOMING] === plain[INCOMING] && server[RESPONSE] === plain[RESPONSE] && server[OPTIMIZE] === plain[OPTIMIZE] &&
+        server[SHAPE] === plain[SHAPE] && server[UNIQUE] === plain[UNIQUE];
 }
 
 /* In place of the listener of 'connection' by which node:http reads a socket: those of uWS are read. As the listeners
@@ -83,6 +105,7 @@ for (let node = net.Socket.prototype; node !== EventEmitter.prototype; node = Ob
 function fits(server) {
     const { connection } = server._events;
     if (connection !== readByNode && !(Array.isArray(connection) && connection.includes(readByNode))) return false;
+    if (!asMade(server)) return false;
     for (const [key, value] of OTHERS) {
         if (server[key] !== value) return false;
     }
@@ -151,7 +174,7 @@ function makeApp() {
         const behind = uws[BEHIND];
         if (behind._look(res, req)) behind._onConnect(res, req);
     });
-    uws.filter((res, count) => uws[BEHIND]._onConnection(res, count));
+    uws.filter((res, count) => uws[BEHIND]._onConnection(res, count), (count) => uws[BEHIND]._onCount(count));
     return uws;
 }
 
@@ -239,13 +262,24 @@ class Behind extends Server {
         return true;
     }
 
-    /* Counts a connection as node:net counts its own, and tells the listeners of it */
-    _connection(uwsRes, count) {
+    /* Counts a connection as node:net counts its own, see Server._count() */
+    _count(count) {
         const server = this._front;
         this._counted += count;
         server._connections += count;
         if (count < 0) {
             noteClose();
+            /* only a server that has stopped listening waits for the last */
+            return this._accepting === null;
+        }
+        /* (an emit of its own may be a getter, which is not to run here) */
+        return UNUSED_IS_IDLE || server._events.connection !== readByNode || Object.hasOwn(server, 'emit') || server.emit !== EventEmitter.prototype.emit || connected.hasSubscribers;
+    }
+
+    /* The listeners of a connection are told of it, or the server that has closed of its end */
+    _connection(uwsRes, count) {
+        const server = this._front;
+        if (count < 0) {
             server._emitCloseIfDrained();
             this._restWhenDone();
             return;

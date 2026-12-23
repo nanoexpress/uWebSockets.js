@@ -159,6 +159,7 @@ const isMarkup = (body) => {
 /* the length first: a toLowerCase() of every name costs more than the markup check saves */
 const isCookie = ([key]) => key.length === 10 && key.toLowerCase() === 'set-cookie';
 const isType = ([key]) => key.length === 12 && key.toLowerCase() === 'content-type';
+const isTag = ([key]) => key.length === 4 && key.toLowerCase() === 'etag';
 const isConnection = ([key]) => key.toLowerCase() === 'connection';
 const isFraming = ([key]) => {
     const name = key.toLowerCase();
@@ -299,10 +300,14 @@ const headerLines = (value) => {
     const lines = headText(value);
     if (lines.length !== 0 && !lines.endsWith('\r\n')) throw new Error(LINES_INVALID);
     const pairs = [];
-    for (const line of lines.split('\r\n')) {
-        if (line.length === 0) continue;
-        const colon = line.indexOf(':');
-        pairs.push(colon < 0 ? [line, ''] : [line.slice(0, colon), line.slice(line.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1)]);
+    /* no split(), which makes a string of each line on the way. colon: the next one from at on, so that lines without one
+     * are not searched again and again */
+    for (let at = 0, colon = -1, end; at < lines.length; at = end + 2) {
+        end = lines.indexOf('\r\n', at);
+        if (end === at) continue;
+        if (colon < at) colon = (lines.indexOf(':', at) + 1 || lines.length + 1) - 1;
+        pairs.push(colon > end ? [lines.slice(at, end), '']
+            : [lines.slice(at, colon), lines.slice(lines.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1, end)]);
     }
     return pairs;
 };
@@ -318,7 +323,7 @@ const LINES_LENGTH_MAX = 1024;
 const linesOf = (value) => {
     const kept = LINES.get(value);
     if (kept) return kept;
-    const lines = { pairs: headerLines(value), templates: kept === null ? new Map() : null };
+    const lines = { pairs: headerLines(value), templates: kept === null ? new Map() : null, tagged: null };
     if (typeof value === 'string' && value.length <= LINES_LENGTH_MAX && lines.pairs.every(([key]) => HARMLESS.test(key))) {
         if (LINES.size === LINES_MAX) LINES.clear();
         LINES.set(value, kept === null ? lines : null);
@@ -334,6 +339,20 @@ const templateWith = ({ pairs, templates }, status) => {
         templates.set(status, template);
     }
     return template;
+};
+
+/* The same with a tag behind the lines. It is written to the Response the others are taken from, right before each: written to
+ * the new one it would make Bun build an object for its Headers */
+const taggedWith = (lines, status, tag) => {
+    const tagged = lines.tagged ??= new Map();
+    let template = tagged.get(status);
+    if (template === undefined) {
+        const response = new Response(null, templateWith(lines, status));
+        template = { response, headers: response.headers };
+        tagged.set(status, template);
+    }
+    template.headers.set('ETag', tag);
+    return template.response;
 };
 
 const arrayBuffer = (chunk) => (chunk.byteLength === chunk.buffer.byteLength
@@ -698,6 +717,10 @@ function collectHandlers(node, segments, at, handlers, guards) {
     return true;
 }
 
+/* Where the path begins in request.url: past "http://" or "https://" and the host. With a Host header that is none
+ * (empty, "?", "a/b"), Bun gives the path alone */
+const pathStart = (url) => (url.charCodeAt(0) === 47 ? 0 : url.indexOf('/', 8));
+
 class HttpRequest {
     /* A static route has its URL and segments ahead of time. For parameters, null means
      * Bun matched the route, undefined means runHandlers kept the bounds. */
@@ -715,9 +738,7 @@ class HttpRequest {
     /* request.url is the costly part of a request: read when it is asked for */
     _parse() {
         const url = this._request.url;
-        /* past "http://" or "https://" and the host. With a Host header that is none (empty, "?", "a/b"),
-         * Bun gives the path alone */
-        const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf('/', 8);
+        const start = pathStart(url);
         const query = url.indexOf('?', start);
         this._query = query === -1 ? undefined : url.slice(query + 1);
         return query === -1 ? url.slice(start) : url.slice(start, query);
@@ -817,6 +838,11 @@ class HttpRequest {
     }
 
     getFullUrl() {
+        /* unread, the path and the query are cut out in one piece: the Express layer asks for no more of every request */
+        if (this._url === null) {
+            const whole = this._live().url;
+            return whole.slice(pathStart(whole));
+        }
         const url = this.getUrl();
         if (this._query === null) this._parse();
         return this._query === undefined ? url : url + '?' + this._query;
@@ -932,10 +958,13 @@ class HttpResponse {
     _make(body) {
         const status = this._status;
         const lines = this._lines;
-        const response = lines !== null ? new Response(body, templateWith(lines, status))
-            : status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
         const begun = lines === null ? 0 : lines.pairs.length;
-        if (this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
+        /* the lines and the tag, and nothing else */
+        const isTagged = this._tag !== null && this._headers.length === begun + 1;
+        const response = isTagged ? new Response(body, taggedWith(lines, status, this._tag))
+            : lines !== null ? new Response(body, templateWith(lines, status))
+            : status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
+        if (!isTagged && this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
         return this._head && !this._dateless ? dated(response) : response;
     }
 
@@ -1194,14 +1223,22 @@ class HttpResponse {
     _writeHead(code, lines, closeConnection, tag) {
         if (code !== undefined) this._setCode(code);
         else if (this._status === 0) this._status = 200;
-        const more = tag === undefined ? [] : [['ETag', tag]];
-        if (closeConnection || this._closes) {
-            if (!lines.pairs.some(isConnection)) more.push(['connection', 'close']);
-            this._closes = true;
-        }
+        const pairs = lines.pairs;
+        const closes = closeConnection || this._closes;
+        if (closes) this._closes = true;
         if (this._headOut()) return;
-        if (this._headers === undefined && lines.templates !== null) this._lines = lines;
-        if (lines.pairs.length + more.length !== 0) (this._headers ??= []).push(...lines.pairs, ...more);
+        if (this._headers === undefined) {
+            if (lines.templates !== null) {
+                this._lines = lines;
+                if (tag !== undefined && !pairs.some(isTag)) this._tag = tag;
+            }
+            /* a copy: the lines are kept for other answers */
+            if (pairs.length !== 0) this._headers = pairs.slice();
+        } else {
+            this._headers.push(...pairs);
+        }
+        if (tag !== undefined) (this._headers ??= []).push(['ETag', tag]);
+        if (closes && !pairs.some(isConnection)) (this._headers ??= []).push(['connection', 'close']);
     }
 
     /* Bun.serve sends no interim response: the arguments are checked as the addon checks them, and
@@ -1603,6 +1640,8 @@ class HttpResponse {
 HttpResponse.prototype._closes = false;
 /* the lines that _headers begins with, where they are kept: see linesOf() */
 HttpResponse.prototype._lines = null;
+/* the tag behind them, for _make(): _headers has it too */
+HttpResponse.prototype._tag = null;
 HttpResponse.prototype._dateless = false;
 HttpResponse.prototype._controller = null;
 HttpResponse.prototype._waiting = null;

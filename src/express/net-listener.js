@@ -9,7 +9,7 @@
 const net = require('net');
 const http = require('http');
 const uWS = require('../index.js');
-const { linkNodeHttp, closeWhenSent } = require('./http');
+const { linkNodeHttp, closeWhenSent, destroyCurrent } = require('./http');
 const { isUwsApp, isSslApp, onClose } = require('./uws-app');
 
 /* Has uWS accept the connections of a handle of Node, where net.Server has libuv do it: its listen() gives the
@@ -184,7 +184,10 @@ class Listener extends net.Server {
     }
 
     closeAllConnections() {
-        closeWhenSent(() => this._uws?.closeAllConnections(this._uwsPort()));
+        closeWhenSent(() => {
+            destroyCurrent(this);
+            this._uws?.closeAllConnections(this._uwsPort());
+        });
     }
 
     closeIdleConnections() {

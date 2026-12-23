@@ -21,6 +21,9 @@ app.init = function init() {
     /* not Object.create(null), which V8 makes as a hash table: every request reads settings */
     this.settings = Object.setPrototypeOf({}, null);
     this.defaultConfiguration();
+    /* V8 makes a hash table of an application that gets an accessor of its own, as all do, where another got one under the
+     * same name from the same hidden class. A symbol that no other has gives each a hidden class of its own first */
+    Object.defineProperty(this, Symbol('router'), { configurable: true, value: null });
     /* the base router is made when first used */
     Object.defineProperty(this, 'router', {
         configurable: true,
@@ -99,7 +102,7 @@ const { handle } = app;
 /* app.handle() for a request that the server of listen() has made for this application and nobody else has seen: the two
  * objects have the prototypes and each other. The usual way where a tool has put another handle() in its place */
 function handleOwn(app, req, res) {
-    if (app.handle !== handle || app.enabled('x-powered-by')) app(req, res);
+    if (app.handle !== handle || isPowered(app)) app(req, res);
     else handleApp(app.router, req, res, undefined, app);
 }
 

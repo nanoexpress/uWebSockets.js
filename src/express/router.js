@@ -263,8 +263,8 @@ function handleApp(router, req, res, callback, app) {
     else Reflect.apply(handle, router, [req, res, callback || finalhandler(req, res, app)]);
 }
 
-/* advance(), nextLayer(), the constructor of Walk and getProtohost() are inlined here, for which V8 allows 920 bytes of
- * bytecode, nearly all in use: node --print-bytecode shows how many */
+/* The constructor of Walk and getProtohost() are inlined here, for which V8 allows 920 bytes of bytecode:
+ * node --print-bytecode shows how many */
 function dispatch(router, req, res, callback, app) {
     req.originalUrl = req.originalUrl || req.url;
     const protohost = getProtohost(req.url);
@@ -367,35 +367,30 @@ function take(walk, { positions }) {
     walk.cursor = cursor;
 }
 
-/* The next layer that can match, or null */
-function nextLayer(walk) {
-    const { router, index, candidates, cursor } = walk;
-    const { layers } = index;
-    const known = router._known;
-    const position = cursor === candidates.length ? layers.length : candidates[cursor];
-    if ((known.index !== index || known.isShared) && !index.isCurrent(walk.idx, position)) {
-        walk.index = new Index(index.stack);
-        if (router._stack === index.stack) known.index = walk.index;
-        take(walk, walk.index.find(walk.path));
-        return nextLayer(walk);
-    }
-    if (position === layers.length) {
-        walk.idx = position;
-        return null;
-    }
-    walk.idx = position + 1;
-    walk.cursor = cursor + 1;
-    return layers[position];
-}
-
 const DONE = Symbol('done');
 
-/* What next(err) does: on to the next layer that matches */
+/* What next(err) does: back out of the route or the mounted layer that called it, then on to the next layer that
+ * matches. All in one function on purpose: V8 does not inline it, so the middlewares that call next() share its code
+ * instead of each being compiled with a copy, which crowds the instruction cache */
 function advance(walk, err) {
     let error = err;
     if (err !== undefined || walk.route !== null || walk.removed !== null) {
-        error = comeBack(walk, err);
-        if (error === DONE) return;
+        const { route } = walk;
+        error = err === 'route' ? null : err;
+        if (walk.traced) tracing.noteError(walk.req, err);
+        if (route !== null) {
+            walk.route = null;
+            if (walk.handled < route.stack.length) {
+                route._runFrom(walk.handled, walk.req, walk.res, walk.next, err);
+                return;
+            }
+            if (err === 'route') error = undefined;
+        }
+        if (walk.removed !== null) leaveMount(walk);
+        if (error === 'router') {
+            setImmediate(finish, walk, null);
+            return;
+        }
     }
     if (walk.idx >= walk.index.stack.length) {
         setImmediate(finish, walk, error);
@@ -408,8 +403,24 @@ function advance(walk, err) {
     const { req } = walk;
     if (req.url !== walk.url && !relocate(walk)) return finish(walk, error);
     for (;;) {
-        const layer = nextLayer(walk);
-        if (layer === null) return finish(walk, error);
+        const { router, index, candidates, cursor } = walk;
+        const { layers } = index;
+        const known = router._known;
+        const position = cursor === candidates.length ? layers.length : candidates[cursor];
+        if ((known.index !== index || known.isShared) && !index.isCurrent(walk.idx, position)) {
+            /* the stack has changed: on with an index of it as it is now */
+            walk.index = new Index(index.stack);
+            if (router._stack === index.stack) known.index = walk.index;
+            take(walk, walk.index.find(walk.path));
+            continue;
+        }
+        if (position === layers.length) {
+            walk.idx = position;
+            return finish(walk, error);
+        }
+        walk.idx = position + 1;
+        walk.cursor = cursor + 1;
+        const layer = layers[position];
         if (layer.slash && walk.index.allOwn) {
             if (walk.traced) req[tracing.PATTERN] = layer.rawPath;
             req.params = withParent(walk, new Params());
@@ -421,25 +432,6 @@ function advance(walk, err) {
         if (error === DONE) break;
     }
     walk.sync = 0;
-}
-
-/* next(err) was called in a route or a mounted layer, or with something. Returns the error to go on with */
-function comeBack(walk, err) {
-    const { route } = walk;
-    let error = err === 'route' ? null : err;
-    if (walk.traced) tracing.noteError(walk.req, err);
-    if (route !== null) {
-        walk.route = null;
-        if (walk.handled < route.stack.length) {
-            route._runFrom(walk.handled, walk.req, walk.res, walk.next, err);
-            return DONE;
-        }
-        if (err === 'route') error = undefined;
-    }
-    if (walk.removed !== null) leaveMount(walk);
-    if (error !== 'router') return error;
-    setImmediate(finish, walk, null);
-    return DONE;
 }
 
 /* Calls a layer if it matches. If not, returns the error to go on with: matching can fail */

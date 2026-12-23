@@ -384,7 +384,7 @@ function upgrade(server, uwsRes, uwsReq, method) {
     if (connection === undefined) return true;
     const socket = socketOn(connection, server);
     if (socket.destroyed) {
-        uwsRes.close();
+        connection.close();
         return true;
     }
     const Type = server._ssl

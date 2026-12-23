@@ -58,6 +58,8 @@ class Server extends Listener {
      * application of listen() */
     constructor(app, front, handleOwn) {
         super();
+        /* as Node makes it, but no hash table in V8: _serve() reads it for each request */
+        this._events = Object.setPrototypeOf({}, null);
         /* the server that the program has: its events and settings count */
         this._front = front ?? this;
         this._app = app;
@@ -97,13 +99,14 @@ class Server extends Listener {
         this._onConnect = (uwsRes, uwsReq) => {
             tracing.look();
             if (this._front.listenerCount('connect') > 0) require('./upgrade').upgrade(this, uwsRes, uwsReq, 'CONNECT');
-            else uwsRes.close();
+            else uwsReq.getConnection().close();
         };
         /* node:http's: whether a request that asks for an upgrade goes to the 'upgrade' listeners */
         this.shouldUpgradeCallback = function () {
             return this.listenerCount('upgrade') > 0;
         };
         this._onConnection = (uwsRes, count) => this._connection(uwsRes, count);
+        this._onCount = (count) => this._count(count);
         /* node:http's, with its defaults, see _setTimeouts() */
         this._timeout = 0;
         this._keepAliveTimeout = 5000;
@@ -132,7 +135,7 @@ class Server extends Listener {
         app.any('/*', this._onRequest, this._onUpgrade, true);
         if (typeof app.filter === 'function') {
             app.connect('/*', this._onConnect);
-            app.filter(this._onConnection);
+            app.filter(this._onConnection, this._onCount);
         }
         this._routed = app;
         this._setTimeouts();
@@ -158,12 +161,22 @@ class Server extends Listener {
         });
     }
 
-    /* A connection opened (count 1) or closed (-1). One over maxConnections is closed at once */
-    _connection(uwsRes, count) {
+    /* A connection opened (count 1) or closed (-1): counted, and true when _connection() has something to do for it. All
+     * connections come here, most of them no further: see filter() of uWS, which lets this queue nothing */
+    _count(count) {
         this._counted += count;
         if (count < 0) {
             noteClose();
-            if (this._closing) this._emitCloseIfDrained();
+            return this._closing;
+        }
+        /* with no code of the application, which could queue: not listenerCount(), and maxConnections may be a getter */
+        return this._events.connection !== undefined || 'maxConnections' in this || connected.hasSubscribers;
+    }
+
+    /* The rest of what a connection that opened or closed needs. One over maxConnections is closed at once */
+    _connection(uwsRes, count) {
+        if (count < 0) {
+            this._emitCloseIfDrained();
         } else if (this.maxConnections != null && this._connections > this.maxConnections) {
             uwsRes.close();
         } else if (this.listenerCount('connection') !== 0 || connected.hasSubscribers) {
@@ -181,7 +194,7 @@ class Server extends Listener {
     /* An upgraded connection closed. It left HTTP, and uWS tells filter() of those in HTTP only */
     _upgradeClosed() {
         this._upgrades--;
-        this._connection(null, -1);
+        if (this._count(-1)) this._connection(null, -1);
     }
 
     /* What net.Server and node:cluster compare with maxConnections. uWS does not tell when a connection becomes a

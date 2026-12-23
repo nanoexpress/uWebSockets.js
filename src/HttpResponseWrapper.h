@@ -835,7 +835,8 @@ struct HttpResponseWrapper {
 
     /* Takes status, header lines, body, weak, closeConnection and fast: respond() with the ETag of the body, as
      * uWS.etag(body, weak, fast) makes it, as the last of the header lines. The body is read once, for the tag
-     * and for the response. Returns the tag */
+     * and for the response. Returns the tag, unless a seventh argument is true: that is the layer of Express, which
+     * keeps a text and makes the tag of it again for the few who ask */
     template <int SSL>
     static void res_respondWithETag(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -859,6 +860,9 @@ struct HttpResponseWrapper {
             return;
         }
 
+        if (args[6]->IsTrue()) {
+            return;
+        }
         args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
     }
 
