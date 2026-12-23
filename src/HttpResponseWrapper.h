@@ -247,6 +247,7 @@ struct HttpResponseWrapper {
             if constexpr (SSL != 2) {
                 /* onData() would wrap the handler in another, which is too large to be kept inline */
                 res->onDataV2(std::move(handler));
+                res->gatherChunks();
             } else {
                 res->onData([handler = std::move(handler)](std::string_view data, bool last) mutable {
                     handler(data, last ? 0 : UINT64_MAX);
@@ -350,6 +351,9 @@ struct HttpResponseWrapper {
                     }
                 }
             });
+            if constexpr (SSL != 2) {
+                res->gatherChunks();
+            }
 
             args.GetReturnValue().Set(args.This());
         }
@@ -379,6 +383,9 @@ struct HttpResponseWrapper {
 
                 dataArrayBuffer->Detach();
             });
+            if constexpr (SSL != 2) {
+                res->gatherChunks();
+            }
 
             args.GetReturnValue().Set(args.This());
         }
