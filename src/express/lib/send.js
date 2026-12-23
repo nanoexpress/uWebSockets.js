@@ -46,7 +46,7 @@ const WHOLE_MAX = 64 * 1024;
 
 /* Under Bun a body of up to this many bytes is held until all of it is there, and then goes out in one piece
  * (WHOLE_BODY_LIMIT of src/bun.js): so it is read in one piece too, unless it is compressed on its way, or somebody
- * else has a write() that sees the parts */
+ * else has a write(), or a 'stream' listener, that sees the parts */
 const HELD_MAX = process.versions.bun === undefined ? 0 : 1024 * 1024;
 
 /* The suffixes of the files of these encodings, for uWS.readFile, once for each list of encodings */
@@ -477,7 +477,8 @@ class SendStream extends Stream {
             }
         }
         const readOptions = this.readOptions(offset, len);
-        if (len > WHOLE_MAX && len <= HELD_MAX && res._encoder === null && res.write === ServerResponse.prototype.write) readOptions.highWaterMark ??= len;
+        if (len > WHOLE_MAX && len <= HELD_MAX && res._encoder === null && res.write === ServerResponse.prototype.write
+            && this.listenerCount('stream') === 0) readOptions.highWaterMark ??= len;
         this.stream(file, readOptions);
     }
 
