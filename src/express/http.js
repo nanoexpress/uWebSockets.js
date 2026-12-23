@@ -139,7 +139,8 @@ function addressOf(text, port) {
  * (benchmark/optimizations/express-young-generation.md). On Bun a socket is made for each request */
 function SocketEvents() {
     if (!isBun) {
-        this._events = { __proto__: null, close: undefined, error: undefined, prefinish: undefined, finish: undefined, drain: undefined, data: undefined, end: undefined, readable: undefined };
+        /* (a literal with __proto__: null is a hash table in V8, of five times the size) */
+        this._events = Object.setPrototypeOf({ close: undefined, error: undefined, prefinish: undefined, finish: undefined, drain: undefined, data: undefined, end: undefined, readable: undefined }, null);
     }
     EventEmitter.call(this);
 }
@@ -1634,7 +1635,8 @@ function nameOf(name) {
     let known = NAMES.get(name);
     if (known === undefined) {
         known = new HeaderName(name);
-        if (NAMES.size < NAMES_MAX && TOKEN.test(name)) NAMES.set(name, known);
+        /* Using a slice as a property key on V8 releases its backing string. */
+        if (NAMES.size < NAMES_MAX && TOKEN.test(name)) NAMES.set(isBun ? name : asKey(name), known);
     }
     return known;
 }
@@ -1664,8 +1666,9 @@ class Fields {
         this.before = before;
         this.known = known;
         this.value = value;
-        /* where in _ownValues the value is when it is OWN, and how many places the fields up to this one take there */
+        /* For OWN, the index in _ownValues. For a fixed value, the total length of the lines it replaced. */
         this.slot = slot;
+        /* Number of places the fields up to this one take in _ownValues. */
         this.slots = 0;
         /* the list that ends with the last field that is OWN, and the lines of those behind it in a head whose body uWS
          * frames: without Content-Length and Transfer-Encoding */
@@ -1675,6 +1678,8 @@ class Fields {
         this.stepName = undefined;
         this.stepValue = REMOVED;
         this.step = null;
+        /* once there was another, the lists that a field behind this one made, by its name */
+        this.steps = null;
         if (before === null) return;
         if (value === OWN) {
             this.slots = Math.max(before.slots, slot + 1);
@@ -1723,14 +1728,19 @@ const ownerOf = (res) => res._owner ??= res;
 function setField(response, known, value) {
     const res = ownerOf(response);
     const fields = res._fields;
+    if (fields.stepName !== known.name && fields.steps !== null) findStep(fields, known.name);
     if (fields.stepName !== known.name || (fields.stepValue !== OWN && fields.stepValue !== value)) {
         const at = fieldOf(fields, known.key);
         if (at !== null && at.known === known && (at.value === OWN || at.value === value)) {
             if (at.value === OWN) res._ownValues[at.slot] = value;
             return;
         }
-        const isOwn = typeof value !== 'string' || (fields.stepName === known.name && fields.stepValue !== REMOVED);
-        const field = new Fields(at === null ? fields : at.before, known, isOwn ? OWN : value, fields.slots);
+        /* A sequence of overwrites would otherwise keep every value in the steps of the list.
+         * Once the old lines alone exceed 16 KiB, keep the next value on the response. */
+        const replaced = at === null || at.value === OWN ? 0 : at.slot + at.known.start.length + at.value.length + 2;
+        const isOwn = typeof value !== 'string' || replaced > 16384
+            || (fields.stepName === known.name && fields.stepValue !== REMOVED);
+        const field = new Fields(at === null ? fields : at.before, known, isOwn ? OWN : value, isOwn ? fields.slots : replaced);
         keepStep(fields, known.name, field.value, at === null ? field : moveOnto(fields, at, field));
     }
     if (fields.stepValue === OWN) {
@@ -1754,7 +1764,26 @@ function removeField(response, known) {
     res._fieldNames &= ~known.bit | INDEX;
 }
 
+/* Routes that set different fields take turns, so a list keeps the last step for each name. An application that sets them in
+ * ever new orders would keep lists that nobody comes back to: after so many steps each list has its last alone again */
+const MORE_STEPS_MAX = 512;
+let moreSteps = 0;
+
+function findStep(fields, name) {
+    if (moreSteps === MORE_STEPS_MAX) fields.steps = null;
+    const list = fields.steps?.get(name);
+    if (list === undefined) return;
+    fields.stepName = name;
+    fields.stepValue = list.value;
+    fields.step = list;
+}
+
 function keepStep(fields, name, value, list) {
+    const isAnother = fields.step !== null && fields.stepName !== name;
+    if ((isAnother || fields.steps !== null) && list.before === fields && moreSteps < MORE_STEPS_MAX) {
+        if (isAnother) moreSteps++;
+        (fields.steps ??= new Map()).set(name, list);
+    }
     fields.stepName = name;
     fields.stepValue = value;
     fields.step = list;
@@ -2356,7 +2385,7 @@ const responseType = perPrototype((proto) => {
         this._closed = false;
         this._settled = false;
         this._uwsDone = false;
-        /* the body of an end() that sent the head, or its length: _header has its Content-Length */
+        /* The byte length for _header, or the UTF-8 string whose length is counted only on demand */
         this._endChunk = undefined;
         /* the head in UTF-8, as Node writes it then; undefined until Node would have decided */
         this._utf8Head = undefined;
@@ -2745,6 +2774,9 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     return ok;
 };
 
+/* Snapshot the size before a buffer can be detached, without invoking a user-defined length getter. */
+const byteLengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+
 ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (typeof chunk === 'function') {
         callback = chunk;
@@ -2774,7 +2806,11 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     }
     /* as Node, which makes the head for an end() without a body even when the connection is gone */
     if (!this._headerSent && (!chunk || !this.destroyed)) {
-        this._endChunk = typeof chunk === 'string' && encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk || 0;
+        if (typeof chunk === 'string') {
+            this._endChunk = encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk;
+        } else {
+            this._endChunk = chunk ? byteLengthOf.call(chunk) : 0;
+        }
         this._implicitHeader();
     }
     if (typeof callback === 'function') this.once('finish', callback);
@@ -3094,7 +3130,7 @@ function renderHead(res) {
     if (!ancient && !(names & (CONTENT_LENGTH | TRANSFER_ENCODING)) && res._hasBody()) {
         const chunk = res._endChunk;
         if (chunk === undefined || names & TRAILER) head += 'Transfer-Encoding: chunked\r\n';
-        else head += `Content-Length: ${typeof chunk === 'number' ? chunk : typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length}\r\n`;
+        else head += `Content-Length: ${typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk}\r\n`;
     }
     return head + '\r\n';
 }
@@ -3169,7 +3205,7 @@ function attachLate(req, res, uwsReq) {
     req._uwsReq = null;
     if (res._uwsDone) return;
     const uws = res._uws;
-    if (closedDuring === res && uws.getConnection() === undefined) {
+    if (closedDuring?.deref() === res && uws.getConnection() === undefined) {
         res._uwsDone = true;
         process.nextTick(aborted, res);
         return;
@@ -3259,7 +3295,8 @@ function closeWhenSent(close) {
 }
 
 function noteClose() {
-    closedDuring = current;
+    /* This may be the last connection to close. Do not keep its request alive. */
+    closedDuring = current === null ? null : new WeakRef(current);
 }
 
 module.exports = {

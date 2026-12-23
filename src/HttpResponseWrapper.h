@@ -109,6 +109,35 @@ struct HttpResponseWrapper {
         return token;
     }
 
+    /* Gives a string argument to write() as a view of its bytes when they are one-byte ASCII: those bytes
+     * are its UTF-8 already, where V8 holds them. Another string is encoded by NativeString. The view
+     * forbids V8 heap allocation while it lives, so write only copies it into uWS buffers, and viewAllowed
+     * is false where a response can close and call JS. False after throwing on another value */
+    template <class F>
+    static inline bool withAsciiString(const FunctionCallbackInfo<Value> &args, Local<Value> value, F &&write, bool viewAllowed) {
+#if (V8_MAJOR_VERSION >= 13)
+        if (viewAllowed && value->IsString()) {
+            String::ValueView view(args.GetIsolate(), Local<String>::Cast(value));
+            if (view.is_one_byte()) {
+                unsigned char bits = 0;
+                for (size_t i = 0; i < view.length(); i++) {
+                    bits |= view.data8()[i];
+                }
+                if (bits < 128) {
+                    write(std::string_view((const char *) view.data8(), view.length()));
+                    return true;
+                }
+            }
+        }
+#endif
+        NativeString<true> data(args.GetIsolate(), value);
+        if (data.isInvalid(args)) {
+            return false;
+        }
+        write(data.getString());
+        return true;
+    }
+
     /* Whether CR, LF or NUL is in text written in a head: there they would end the line and begin another
      * (response splitting), or end the text. A word at a time, the last one overlapping, finds that none is
      * below 14; else it is looked for byte by byte */
@@ -197,7 +226,8 @@ struct HttpResponseWrapper {
             /* Noexcept move keeps the 16 byte capture in MoveOnlyFunction's inline storage */
             NoexceptPersistent<Function> p(isolate, Local<Function>::Cast(args[0]));
 
-            res->onData([p = std::move(p), res](std::string_view data, bool last) {
+            auto handler = [p = std::move(p), res](std::string_view data, uint64_t maxRemainingBodyLength) {
+                bool last = maxRemainingBodyLength == 0;
                 Isolate *isolate = Isolate::GetCurrent();
                 HandleScope hs(isolate);
 
@@ -213,7 +243,15 @@ struct HttpResponseWrapper {
                 CallJS(isolate, Local<Function>::New(isolate, p.p), argc, argv);
 
                 dataArrayBuffer->Detach();
-            });
+            };
+            if constexpr (SSL != 2) {
+                /* onData() would wrap the handler in another, which is too large to be kept inline */
+                res->onDataV2(std::move(handler));
+            } else {
+                res->onData([handler = std::move(handler)](std::string_view data, bool last) mutable {
+                    handler(data, last ? 0 : UINT64_MAX);
+                });
+            }
 
             args.GetReturnValue().Set(args.This());
         }
@@ -571,21 +609,21 @@ struct HttpResponseWrapper {
     /* Takes string or arraybuffer, returns this */
     template <int PROTOCOL>
     static void res_end(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
         auto *res = getHttpResponse<PROTOCOL>(args);
         if (res) {
-            NativeString<true> data(args.GetIsolate(), args[0]);
-            if (data.isInvalid(args)) {
+            bool closeConnection = args.Length() >= 2 && args[1]->BooleanValue(isolate);
+            bool viewAllowed = false;
+            if constexpr (PROTOCOL < 2) {
+                viewAllowed = !closeConnection && !res->closesConnection();
+            }
+            if (!withAsciiString(args, args[0], [&](std::string_view data) {
+                invalidateResObject(args);
+                assumeCorked();
+                res->end(data, closeConnection);
+            }, viewAllowed)) {
                 return;
             }
-
-            bool closeConnection = false;
-            if (args.Length() >= 2) {
-                closeConnection = args[1]->BooleanValue(args.GetIsolate());
-            }
-
-            invalidateResObject(args);
-            assumeCorked();
-            res->end(data.getString(), closeConnection);
 
             args.GetReturnValue().Set(args.This());
         }
@@ -757,14 +795,13 @@ struct HttpResponseWrapper {
         }
 
         bool hasBody = !args[2]->IsUndefined();
-        NativeString<true> body(isolate, args[2]);
-        if (body.isInvalid(args)) {
+        bool closeConnection = args.Length() > 3 && args[3]->BooleanValue(isolate);
+        if (!withAsciiString(args, args[2], [&](std::string_view body) {
+            invalidateResObject(args);
+            writeResponse<SSL>(res, head, hasBody, body, closeConnection);
+        }, !closeConnection && !res->closesConnection())) {
             return;
         }
-        bool closeConnection = args.Length() > 3 && args[3]->BooleanValue(isolate);
-
-        invalidateResObject(args);
-        writeResponse<SSL>(res, head, hasBody, body.getString(), closeConnection);
 
         args.GetReturnValue().Set(args.This());
     }
@@ -802,17 +839,18 @@ struct HttpResponseWrapper {
         }
 
         /* NativeString takes undefined for nothing, which is no body to tag */
-        NativeString<true> body(isolate, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2]);
-        if (body.isInvalid(args)) {
+        char tag[ENTITY_TAG_MAX];
+        size_t tagLength = 0;
+        bool weak = args[3]->BooleanValue(isolate), fast = args[5]->BooleanValue(isolate);
+        bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
+        if (!withAsciiString(args, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2], [&](std::string_view body) {
+            tagLength = entityTag(body, weak, fast, tag);
+            head->appendLine("ETag", {tag, tagLength});
+            invalidateResObject(args);
+            writeResponse<SSL>(res, head, true, body, closeConnection);
+        }, !closeConnection && !res->closesConnection())) {
             return;
         }
-        char tag[ENTITY_TAG_MAX];
-        size_t tagLength = entityTag(body.getString(), args[3]->BooleanValue(isolate), args[5]->BooleanValue(isolate), tag);
-        head->appendLine("ETag", {tag, tagLength});
-        bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
-
-        invalidateResObject(args);
-        writeResponse<SSL>(res, head, true, body.getString(), closeConnection);
 
         args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
     }

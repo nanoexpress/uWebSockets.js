@@ -8,6 +8,7 @@
 const ID_START = /^[$_\p{ID_Start}]$/u;
 const ID_CONTINUE = /^[$\u200c\u200d\p{ID_Continue}]$/u;
 const RESERVED = '}()[]+?!';
+const PATH_SYNTAX = /[\\:*{}()[\]+?!]/;
 const MAX_COMBINATIONS = 256;
 /* the capturing groups of a RegExp source, named or numbered */
 const CAPTURING_GROUP = /\((?:\?<(.*?)>)?(?!\?)/g;
@@ -349,6 +350,7 @@ function gapsOf(tokens) {
 /* options: sensitive, end (the whole path, or a prefix ending at "/"), trailing (a "/" may follow) */
 function compile(path, options) {
     if (path instanceof RegExp) return new RegExpPath(path);
+    if (typeof path === 'string' && !PATH_SYNTAX.test(path)) return new StaticPath(path, options);
     const tokens = parse(path);
     const sequences = combinations(tokens);
     if (sequences.length === 1 && sequences[0].every((token) => token.text !== undefined)) {

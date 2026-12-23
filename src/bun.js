@@ -409,10 +409,29 @@ const queryValue = (query, key) => {
     const length = query.length;
     const keyLength = key.length;
     const encoded = query.includes('%') || query.includes('+');
-    /* a name that is the key as it is decodes to it only when neither has any of "%+" */
-    const plainKey = !encoded || !(key.includes('%') || key.includes('+'));
     /* one leading "?" is dropped */
     let start = query.charCodeAt(0) === 63 ? 1 : 0;
+    /* A plain key must occur literally, followed by a separator or the end.
+     * Check that boundary before comparing names with the same prefix. */
+    if (!encoded && length > 16 && keyLength) {
+        const at = query.indexOf(key, start);
+        if (at === -1 || key.includes('&') || key.includes('=')) return undefined;
+        start = at === start || query.charCodeAt(at - 1) === 38 ? at : query.indexOf('&', at) + 1;
+        if (!start && at !== 0) return undefined;
+        while (start + keyLength <= length) {
+            const after = start + keyLength;
+            const next = query.charCodeAt(after);
+            if ((next === 61 || next === 38 || after === length) && query.startsWith(key, start)) {
+                if (next !== 61) return '';
+                const end = query.indexOf('&', after + 1);
+                return end === -1 ? query.slice(after + 1) : query.slice(after + 1, end);
+            }
+            start = query.indexOf('&', start) + 1;
+            if (!start) break;
+        }
+        return undefined;
+    }
+    const plainKey = !encoded || !(key.includes('%') || key.includes('+'));
     let equals = -1;
     while (start < length) {
         let end = query.indexOf('&', start);
@@ -636,13 +655,12 @@ function collectHandlers(node, segments, at, handlers, guards) {
 }
 
 class HttpRequest {
-    /* url and segments are known ahead for a static route that Bun matched, see _routes(). Walked
-     * when runHandlers matches it, which keeps the bounds of its parameters */
-    constructor(request, url, segments, walked) {
+    /* A static route has its URL and segments ahead of time. For parameters, null means
+     * Bun matched the route, undefined means runHandlers kept the bounds. */
+    constructor(request, url, segments) {
         this._request = request;
         this._url = url;
         this._segments = segments;
-        this._walked = walked;
         /* null until the url is read, undefined when it has none */
         this._query = null;
         /* parametersOf() the pattern of the handler that is running */
@@ -689,9 +707,9 @@ class HttpRequest {
         else index >>>= 0;
         const at = pattern.at[index];
         if (at === undefined) return '';
-        if (this._segments !== null) return this._segments[at];
+        if (this._segments) return this._segments[at];
         const url = this.getUrl();
-        if (this._walked) return url.slice(bounds[2 * index], bounds[2 * index + 1]);
+        if (this._segments === undefined) return url.slice(bounds[2 * index], bounds[2 * index + 1]);
         /* a route that Bun matched: cut out the one segment rather than split the url */
         let start = 0;
         for (let i = 0; i < at; i++) {
@@ -1849,7 +1867,7 @@ class TemplatedApp {
         /* no handler for the method anywhere: not found, whatever the url, which is not read */
         if (tree === undefined && this._any === null && !early) return this._notFound(request, method === 'HEAD');
         const res = new HttpResponse(request, server, this, method === 'HEAD');
-        const req = new HttpRequest(request, null, null, true);
+        const req = new HttpRequest(request, null);
         bounds.length = 0;
         let handled;
         try {
@@ -1908,7 +1926,7 @@ class TemplatedApp {
             }
             const run = (request, server) => {
                 const res = new HttpResponse(request, server, this, method === 'HEAD');
-                const req = fixed ? new HttpRequest(request, pattern, segments, false) : new HttpRequest(request, null, null, false);
+                const req = fixed ? new HttpRequest(request, pattern, segments) : new HttpRequest(request, null, null);
                 let handled = false;
                 try {
                     for (let i = 0; i < handlers.length && !handled; i++) handled = handlers[i](res, req);

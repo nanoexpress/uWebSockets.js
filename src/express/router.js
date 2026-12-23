@@ -99,7 +99,7 @@ function partingPoint(entries, from) {
 class Node {
     constructor(entries, from) {
         this.at = partingPoint(entries, from);
-        this.entries = entries;
+        this.entries = this.at === -1 ? null : entries;
         this.children = this.at === -1 ? null : new Array(bits(-1) + 1).fill(null);
         this.unwanted = null;
         /* positions in the stack */
@@ -264,7 +264,8 @@ function dispatch(router, req, res, callback, app) {
     const node = locate(index, req, protohost);
     if (router._stack.length !== 0 && (node === null || (node.positions.length === 0 && !router._shared))) {
         /* no layer can match: what a walk sets on the request would be put back at once */
-        (callback || finalhandler(req, res, app))(undefined);
+        if (callback) callback(undefined);
+        else finalhandler.handle(req, res, app, undefined);
         return;
     }
     const walk = new Walk(router, req, res, callback, protohost, index, node === null ? [] : node.positions, app);
@@ -279,7 +280,8 @@ function restore(walk, err) {
     req.next = walk.savedNext;
     req.params = walk.parentParams;
     if (walk.traced) req[tracing.PATTERN] = walk.parentPattern;
-    (callback || finalhandler(req, walk.res, walk.app))(err);
+    if (callback) callback(err);
+    else finalhandler.handle(req, walk.res, walk.app, err);
 }
 
 function finish(walk, err) {

@@ -5,17 +5,23 @@
 const Layer = require('./router-layer');
 const { methods } = require('./utils');
 
+/* What Object.create(null) makes is a hash table in V8, slower to read */
+const withoutPrototype = (object) => Object.setPrototypeOf(object, null);
+
+/* The names of the methods as requests have them. V8 finds one of these in the methods of a route by its address, where a
+ * string that toLowerCase() makes for a request is hashed, looked up among all names and compared by its characters */
+const NAMES = withoutPrototype(Object.fromEntries(methods.map((name) => [name.toUpperCase(), name])));
+
 function Route(path) {
     this.path = path;
     this.stack = [];
-    /* what Object.create(null) makes is a hash table in V8, slower to read */
-    this.methods = Object.setPrototypeOf({}, null);
+    this.methods = withoutPrototype({});
 }
 
 /* The name of a method in this.methods. HEAD is for the handlers of GET unless it has its own */
 Route.prototype._nameOf = function _nameOf(method) {
     if (method === 'GET') return 'get';
-    const name = typeof method === 'string' ? method.toLowerCase() : method;
+    const name = typeof method === 'string' ? NAMES[method] ?? method.toLowerCase() : method;
     return name === 'head' && !this.methods.head ? 'get' : name;
 };
 

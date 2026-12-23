@@ -21,6 +21,9 @@ function isPromise(value) {
     return true;
 }
 
+/* "/" as every handler of a route has it */
+const ROOT_PATHS = [compile('/', { sensitive: false, end: true, trailing: true })];
+
 function Layer(path, options, fn) {
     if (!(this instanceof Layer)) return new Layer(path, options, fn);
     const opts = options || {};
@@ -34,10 +37,10 @@ function Layer(path, options, fn) {
     this.name = fn.name || '<anonymous>';
     this.rawPath = Array.isArray(path) ? path.flat(Infinity) : path;
     this.slash = path === '/' && opts.end === false;
-    this.paths = Array.isArray(path) ? this.rawPath.map(compileOne) : [compileOne(path)];
-    this.matchers = this.paths.map((compiled) => (p) => compiled.match(p));
+    if (Array.isArray(path)) this.paths = this.rawPath.map(compileOne);
+    else this.paths = path === '/' && matchOptions.end === true && !opts.strict && !opts.sensitive ? ROOT_PATHS : [compileOne(path)];
     /* 0 for "/" of use(), which every path matches, else that of its paths, of several the greatest */
-    this.kind = this.slash ? 0 : Math.max(...this.paths.map((compiled) => compiled.kind));
+    this.kind = this.slash ? 0 : this.paths.length === 1 ? this.paths[0].kind : Math.max(...this.paths.map((compiled) => compiled.kind));
     /* the handler and its number of parameters as registered: reading that of a function is a call in V8 */
     this._handle = fn;
     this._length = fn.length;
@@ -45,13 +48,18 @@ function Layer(path, options, fn) {
     this.method = undefined;
 }
 
+/* As router 2 has them, which this layer does not use */
+Object.defineProperty(Layer.prototype, 'matchers', {
+    get() { return this.paths.map((compiled) => (p) => compiled.match(p)); },
+});
+
 /* { params, path, keys, pattern } or false. Throws when a parameter does not decode */
 Layer.prototype.match = function match(path) {
     if (path == null) return false;
-    const { matchers, rawPath } = this;
+    const { paths, rawPath } = this;
     if (this.slash) return { params: {}, path: '', keys: [], pattern: rawPath };
-    for (let i = 0; i < matchers.length; i++) {
-        const found = matchers[i](path);
+    for (let i = 0; i < paths.length; i++) {
+        const found = paths[i].match(path);
         if (found === false) continue;
         const pattern = Array.isArray(rawPath) ? rawPath[i] : rawPath;
         return { params: found.params, path: found.path, keys: Object.keys(found.params), pattern };

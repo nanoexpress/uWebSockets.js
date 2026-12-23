@@ -23,8 +23,17 @@ function errorStatus(err) {
     return undefined;
 }
 
+/* What parseurl's parsePath returns without url.parse(): a url that starts with "/" and has none of the
+ * characters url.parse() would escape, trim, or take as a fragment */
+const NOT_PLAIN_URL = /[\t\n\f\r #\xa0\ufeff]/;
+
 function resourceName(req) {
     try {
+        const url = req.originalUrl;
+        if (typeof url === 'string' && url.charCodeAt(0) === 0x2f && !NOT_PLAIN_URL.test(url)) {
+            const query = url.indexOf('?');
+            return query === -1 ? url : url.slice(0, query);
+        }
         return parseUrl.original(req).pathname;
     } catch (e) {
         return 'resource';
@@ -39,30 +48,31 @@ function hasBody(req) {
     return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
 }
 
+function write(req, res, status, headers, message) {
+    const body = htmlDocument(message);
+    res.statusCode = status;
+    if (req.httpVersionMajor < 2) res.statusMessage = statuses.message[status];
+    res.removeHeader('Content-Encoding');
+    res.removeHeader('Content-Language');
+    res.removeHeader('Content-Range');
+    if (headers !== undefined) for (const key of Object.keys(headers)) res.setHeader(key, headers[key]);
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
+    if (req.method === 'HEAD') res.end();
+    else res.end(body, 'utf8');
+}
+
 function send(req, res, status, headers, message) {
-    const write = () => {
-        const body = htmlDocument(message);
-        res.statusCode = status;
-        if (req.httpVersionMajor < 2) res.statusMessage = statuses.message[status];
-        res.removeHeader('Content-Encoding');
-        res.removeHeader('Content-Language');
-        res.removeHeader('Content-Range');
-        if (headers !== undefined) for (const key of Object.keys(headers)) res.setHeader(key, headers[key]);
-        res.setHeader('Content-Security-Policy', "default-src 'none'");
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
-        if (req.method === 'HEAD') res.end();
-        else res.end(body, 'utf8');
-    };
     /* a request without a body has nothing to read: it is left alone, and the response goes now */
     if (!hasBody(req) || onFinished.isFinished(req)) {
-        write();
+        write(req, res, status, headers, message);
         return;
     }
     /* the request is read to its end first */
     req.unpipe();
-    onFinished(req, write);
+    onFinished(req, () => write(req, res, status, headers, message));
     req.resume();
 }
 
@@ -70,36 +80,39 @@ function logerror(app, err) {
     if (app.get('env') !== 'test') console.error(err);
 }
 
+function handle(req, res, app, err) {
+    if (!err && res.headersSent) return;
+    let status;
+    let headers;
+    let message;
+    if (err) {
+        status = errorStatus(err);
+        if (status === undefined) {
+            status = typeof res.statusCode === 'number' && res.statusCode >= 400 && res.statusCode <= 599 ? res.statusCode : 500;
+        } else if (err.headers && typeof err.headers === 'object') {
+            headers = { ...err.headers };
+        }
+        if ((app.get('env') || process.env.NODE_ENV || 'development') !== 'production') {
+            message = err.stack;
+            if (!message && typeof err.toString === 'function') message = err.toString();
+        }
+        message = message || statuses.message[status];
+    } else {
+        status = 404;
+        message = 'Cannot ' + req.method + ' ' + encodeUrl(resourceName(req));
+    }
+    if (err) setImmediate(logerror, app, err);
+    if (res.headersSent) {
+        if (req.socket) req.socket.destroy();
+        return;
+    }
+    send(req, res, status, headers, message);
+}
+
 function finalhandler(req, res, app) {
     /* the setting is read when an error is answered, not for every request: most end before this is called */
-    return function (err) {
-        if (!err && res.headersSent) return;
-        let status;
-        let headers;
-        let message;
-        if (err) {
-            status = errorStatus(err);
-            if (status === undefined) {
-                status = typeof res.statusCode === 'number' && res.statusCode >= 400 && res.statusCode <= 599 ? res.statusCode : 500;
-            } else if (err.headers && typeof err.headers === 'object') {
-                headers = { ...err.headers };
-            }
-            if ((app.get('env') || process.env.NODE_ENV || 'development') !== 'production') {
-                message = err.stack;
-                if (!message && typeof err.toString === 'function') message = err.toString();
-            }
-            message = message || statuses.message[status];
-        } else {
-            status = 404;
-            message = 'Cannot ' + req.method + ' ' + encodeUrl(resourceName(req));
-        }
-        if (err) setImmediate(logerror, app, err);
-        if (res.headersSent) {
-            if (req.socket) req.socket.destroy();
-            return;
-        }
-        send(req, res, status, headers, message);
-    };
+    return (err) => handle(req, res, app, err);
 }
 
 module.exports = finalhandler;
+module.exports.handle = handle;
