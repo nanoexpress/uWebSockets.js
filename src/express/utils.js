@@ -127,13 +127,14 @@ function queryOfFound(text) {
 }
 
 /* req: the request that the query is of, for the next time it is asked for */
-exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined : function parsePlainQuery(text, req = null) {
-    if (querystring.unescape !== nodeUnescape) return undefined;
+exports.parsePlainQuery = function parsePlainQuery(text, req = null) {
+    /* Bun's parser calls the decodeURIComponent() of the moment: one that a program has put in place since is left to it */
+    if (querystring.unescape !== nodeUnescape || decodeURIComponent !== decode) return undefined;
     if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
     parses++;
     const query = Object.create(null);
-    /* on a request of node:http nothing is kept */
-    let isFound = req !== null && req._uwsReq !== undefined;
+    /* on a request of node:http nothing is kept, nor on Bun, where the two fields would be new among the request's keys */
+    let isFound = req !== null && req._uwsReq !== undefined && process.versions.bun === undefined;
     const { length } = text;
     let at = 0;
     for (let n = 0; n < 1000; n++) {

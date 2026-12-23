@@ -11,12 +11,6 @@ const querystring = require('querystring');
 
 const UTILS = require.resolve('../../../src/express/utils.js');
 
-if (process.versions.bun !== undefined) {
-    assert.strictEqual(require(UTILS).parsePlainQuery('a=1'), undefined);
-    console.log('plain-query: PASS, Bun has its own parser of queries');
-    process.exit();
-}
-
 const { parsePlainQuery } = require(UTILS);
 const SEED = Number(process.env.SEED ?? crypto.randomInt(1 << 30));
 const VOLUME = Number(process.env.VOLUME ?? 400000);
@@ -78,4 +72,4 @@ const early = spawnSync(process.execPath, ['-e', `
 `], { encoding: 'utf8' });
 assert.strictEqual(early.stdout, 'undefined', `with unescape() replaced before the package loaded: ${early.stdout}${early.stderr}`);
 
-console.log(`plain-query: PASS, ${queries} queries, ${answered} answered by the shortcut, 0 different, SEED=${SEED}, node ${process.version}`);
+console.log(`plain-query: PASS, ${queries} queries, ${answered} answered by the shortcut, 0 different, SEED=${SEED}, ${process.versions.bun === undefined ? `node ${process.version}` : `bun ${process.versions.bun}`}`);
