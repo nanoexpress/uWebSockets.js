@@ -212,7 +212,10 @@ class Server extends Listener {
 
     /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for */
     _serve(uwsRes, uwsReq, connection) {
-        const method = uwsReq.getCaseSensitiveMethod();
+        /* Older addons and Bun retain separate metadata and header accessors. */
+        const meta = uwsReq.getExpressRequest?.();
+        const packed = typeof meta === 'string';
+        const method = packed ? 'GET' : meta === undefined ? uwsReq.getCaseSensitiveMethod() : meta[0];
         /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
         /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
@@ -223,16 +226,26 @@ class Server extends Listener {
             return;
         }
         const app = this._app;
-        if (app.request !== this._requestProto) {
-            this._requestProto = app.request;
-            this._Request = requestType(app.request);
+        const request = app.request;
+        if (request !== this._requestProto) {
+            this._requestProto = request;
+            this._Request = requestType(request);
         }
-        if (app.response !== this._responseProto) {
-            this._responseProto = app.response;
-            this._Response = responseType(app.response);
+        const response = app.response;
+        if (response !== this._responseProto) {
+            this._responseProto = response;
+            this._Response = responseType(response);
         }
         const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
-        const req = new this._Request(uwsReq, res, method, uwsReq.getFullUrl());
+        let req;
+        if (packed) {
+            const start = 1 + meta.charCodeAt(0);
+            req = new this._Request(uwsReq, res, method, meta.slice(1, start), false, meta.slice(start));
+        } else if (meta !== undefined) {
+            req = new this._Request(uwsReq, res, method, meta[1], meta[2], meta[3]);
+        } else {
+            req = new this._Request(uwsReq, res, method, uwsReq.getFullUrl());
+        }
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);

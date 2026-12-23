@@ -130,6 +130,8 @@ const scenarios = {
   },
 
   conditional(app) {
+    // The shared request carries Express's weak SHA-1 tag and must hit 304 on every subject.
+    app.set('etag', 'weak');
     app.get('/conditional', (req, res) => {
       res.json(data.user);
     });
@@ -170,6 +172,10 @@ const scenarios = {
 
 module.exports = function createApp(scenario) {
   const app = express();
+  if (process.env.BENCH_CLASSIC && express.fastETag) {
+    app.enable('x-powered-by');
+    app.set('etag', 'weak');
+  }
   // BENCH_NO_ETAG=1: as an application that turns the ETag of res.send() off, which Express puts on every answer
   if (process.env.BENCH_NO_ETAG) app.disable('etag');
   // BENCH_FAST_ETAG=1: as one that chooses the faster ETag of this package, which the other packages do not have

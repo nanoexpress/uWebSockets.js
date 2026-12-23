@@ -1441,19 +1441,11 @@ export function etag(entity: RecognizedString, weak?: boolean, fast?: boolean) :
  * crypto.createHmac() for data as short as a cookie. */
 export function hmac(data: RecognizedString, key: RecognizedString) : string;
 
-/** An ETag function for Express that costs a small part of its default: with
- *
- *     app.set('etag', express.fastETag);
- *
- * res.send(), res.json() and res.jsonp() tag a body W/"<length in hex>-<XXH64 in 16 hex digits>", where the default has
- * the SHA-1 of the body. 100 kB are hashed in 9 µs instead of 127 µs, on a processor without instructions for SHA-1.
- * Conditional requests (If-None-Match, 304), an ETag the application sets itself and the tags of files stay as they are.
- * The same body has the same tag in every process, on Node.js and on Bun. Called as a function, it returns that tag,
- * also in Express itself; a string is read in encoding, UTF-8 by default.
- *
- * XXH64 is not a cryptographic hash: somebody who chooses what a body consists of can make two bodies with one tag.
- * That is no matter where a tag tells whether the server's own content has changed since. For anything else keep the
- * default. Where the addon does not load, this returns the tag of the default: no hash there is faster. */
+/** Default dynamic ETag function of this package. On Node with the addon and on Bun,
+ * returns W/"<length in hex>-<XXH64 in 16 hex digits>". Without the addon it uses weak SHA-1.
+ * XXH64 is non-cryptographic. Use it only for cache validation of server-generated content.
+ * Use app.set('etag', 'weak') for the upstream Express validator. Use app.enable('x-powered-by')
+ * to restore the upstream identification header, which this package omits by default. */
 export function fastETag(body: RecognizedString, encoding?: string) : string;
 
 /** Returns the headers in a string that req.getJoinedHeadersWithCapitals() gave as an object, { key0: value0, key1: value1,

@@ -58,13 +58,18 @@ cluster mode ([express-server-lifecycle.md](../benchmark/optimizations/express-s
   not told of it, and `headersTimeout` does nothing: a connection has 8 to 12 s there for its first request.
 - **`req.socket` and `'connection'`** are of the connection: one socket for all of its requests, the event once when it
   opens ([express-connection.md](../benchmark/optimizations/express-connection.md)).
-- **ETag**: on by default, as in Express, and switched as in Express: `app.disable('etag')`,
-  `app.set('etag', 'strong')` or a function, `express.static(dir, { etag: false })`. `res.sendFile()` and
-  `res.download()` take the setting of the app whatever their options say, as in Express. The tag of a body has its
-  SHA-1, as in Express. With
-  `app.set('etag', express.fastETag)` it has a hash that costs a fourteenth of that and is not cryptographic (XXH64):
-  enough to tell whether what the server makes has changed
-  ([express-large-responses.md](../benchmark/optimizations/express-large-responses.md)).
+- **Response defaults** — This package omits `X-Powered-By` and uses `express.fastETag` for dynamic
+  responses. It produces weak XXH64 validators on Node with the addon and on Bun. The fallback
+  without the addon uses SHA-1. Existing clients with an older tag may receive a fresh 200 response
+  before revalidation returns 304 again. XXH64 is non-cryptographic. Use it for cache validation
+  of server-generated content only. Explicit tags and file validators retain their existing behavior.
+  Use `app.disable('etag')` to turn dynamic tags off, or set `'strong'` or a custom function.
+  To restore the upstream Express defaults, configure each app before registering routes.
+
+  ```js
+  app.enable('x-powered-by');
+  app.set('etag', 'weak');
+  ```
 - **Files**: `express.static()`, `res.sendFile()` and `res.download()` let the kernel send a file above 64 kB
   (`sendfile(2)`), and read a smaller one without a thread where the kernel has it in memory
   ([express-sendfile.md](../benchmark/optimizations/express-sendfile.md),
@@ -213,7 +218,7 @@ Responses per second on Node 26, the same application on each, 100 connections, 
 
 ¹ By its own API, which is not Express's.
 
-Against Express that is 2.3 to 3.8 times the responses, 8.6 to 9.3 times for the files the kernel sends, and 1.2
+These historical measurements used the previous defaults. Against Express that is 2.3 to 3.8 times the responses, 8.6 to 9.3 times for the files the kernel sends, and 1.2
 times for 100 kB of JSON: a third of that response is the SHA-1 of the `ETag` that Express sends by default. With
 `app.disable('etag')` it is answered 4,140 times a second (Express 3,019, ultimate-express 4,096, hyper-express
 4,137), and nearly as often with a tag of `express.fastETag`.

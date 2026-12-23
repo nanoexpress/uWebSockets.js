@@ -812,6 +812,38 @@ struct Schema {
     /* by source */
     std::unordered_map<std::string, Pattern> patterns;
     Node *root = nullptr;
+    /* A compact array of flat records can be built straight into a template. Every
+     * declared key must occur exactly once and in order on this path. Other inputs
+     * still go through the ordinary builder (including optional and repeated keys). */
+    Global<DictionaryTemplate> records;
+    std::vector<std::string> keys;
+    static constexpr size_t MAX_FIELDS = 16;
+
+    void prepareRecords(Isolate *isolate) {
+        if (root->never || root->any || root->types != ARRAY_TYPE || !root->array) return;
+        const auto &a = *root->array;
+        const Node *item = a.items;
+        if (!a.prefixItems.empty() || a.contains || a.uniqueItems || a.unevaluatedItems ||
+            !item || item->never || item->any || item->types != OBJECT_TYPE || !item->object) return;
+        const auto &o = *item->object;
+        const size_t n = o.properties.size();
+        if (!n || n > MAX_FIELDS || n < o.minProperties || n > o.maxProperties || o.propertyNames || o.hasMore) return;
+        std::array<std::string_view, MAX_FIELDS> names;
+        for (size_t j = 0; j < n; j++) {
+            const auto &p = o.properties[j];
+            const Node *v = p.schema;
+            if (!v || v->never || v->any || p.name.empty() || isDigit(p.name[0])) return;
+            for (unsigned char c : p.name) if (c < 32 || c >= 127 || c == '"' || c == 92) return;
+            if (v->types == STRING_TYPE) {
+                if (v->string && (v->string->pattern || v->string->formatPattern || v->string->format != Format::NONE)) return;
+            } else if (v->types == INTEGER_TYPE || v->types == (NUMBER_TYPE | INTEGER_TYPE)) {
+                if (v->number && (v->number->multipleOf || v->number->format != Format::NONE)) return;
+            } else if (v->types != BOOLEAN_TYPE) return;
+            names[j] = p.name;
+        }
+        for (const auto &p : o.properties) keys.push_back("\"" + p.name + "\":");
+        records.Reset(isolate, DictionaryTemplate::New(isolate, MemorySpan<const std::string_view>(names.data(), n)));
+    }
     /* all the errors are wanted, not only the first: up to maxErrors of them */
     bool allErrors = false;
     uint32_t maxErrors = 1000;
@@ -1911,6 +1943,9 @@ class Validation {
     static constexpr int64_t FAILURE_STEPS = 64;
 
 public:
+    /* Only for a root array of independent flat records. If construction stopped
+     * on a bound, all earlier rows already passed this exact item schema. */
+    uint32_t checkedRows = 0;
     /* with all, the failures kept before the rest is validated as without it: what a wrong body can make is bounded */
     uint32_t maxErrors = UINT32_MAX;
     /* past maxErrors, and whether a failure was written after that: the last of them, mostly that of the schema the
@@ -2218,6 +2253,7 @@ private:
         if (all && !countItems(i, node)) return false;
         for (uint32_t j = i + 1; t.at(j) != ']'; j = t.next(j)) {
             if (++count > k.maxItems && !all) return fail(i, node, "maxItems", "", (double) k.maxItems);
+            if (i == 0 && count <= checkedRows) continue;
             const Node *schema = count <= prefix ? k.prefixItems[count - 1] : k.items;
             if (!schema) {
                 steps--;
@@ -2999,6 +3035,63 @@ public:
         return !input->IsString() || input.As<String>()->IsOneByte();
     }
 
+    /* Stage 1 has checked UTF-8, escapes and token offsets are handled by the
+     * generic builder unless all strings are plain ASCII. Check each scalar as
+     * it is made. On a violated bound stop allocating objects and let grammar
+     * and Validation report the original syntax/schema errors in their usual order. */
+    Local<Value> records(const Schema &schema, uint32_t &failedRow) {
+        const auto &a = *schema.root->array;
+        const auto &fields = a.items->object->properties;
+        const size_t width = 4 * fields.size() + 2;
+        if (special != t.len || t.len > (size_t) String::kMaxLength || t.n < width + 1 || (t.n - 1) % width || t.at(0) != '[') return {};
+        const size_t count = (t.n - 1) / width;
+        if (count < a.minItems || count > a.maxItems) return {};
+        const auto factory = schema.records.Get(isolate);
+        uint32_t k = 1;
+        for (size_t r = 0; r < count; r++) {
+            EscapableHandleScope scope(isolate);
+            if (t.at(k++) != '{') return {};
+            MaybeLocal<Value> members[Schema::MAX_FIELDS];
+            for (size_t j = 0; j < fields.size(); j++) {
+                const auto &key = schema.keys[j];
+                if (t.idx[k + 1] - t.idx[k] + 1 != key.size() ||
+                    !equalBytes(key.data(), (const char *) t.buf + t.idx[k], key.size())) return {};
+                k += 2;
+                const Node &v = *fields[j].schema;
+                bool invalid = false;
+                if (v.types == STRING_TYPE) {
+                    if (t.at(k) != '"') return {};
+                    Local<Value> member = string(k);
+                    if (member.IsEmpty()) return {};
+                    const size_t length = t.close[k] - t.idx[k] - 2;
+                    invalid = v.string && (length < v.string->minLength || length > v.string->maxLength);
+                    members[j] = member;
+                } else if (v.types == BOOLEAN_TYPE) {
+                    if (is(k, "true")) members[j] = True(isolate);
+                    else if (is(k, "false")) members[j] = False(isolate);
+                    else return {};
+                } else {
+                    double d;
+                    if (!isNumber(k) || !number(k, d)) return {};
+                    const auto &b = v.number;
+                    invalid = !std::isfinite(d) || (v.types == INTEGER_TYPE && d != std::floor(d)) ||
+                        (b && (d < b->minimum || d > b->maximum || d <= b->exclusiveMinimum || d >= b->exclusiveMaximum));
+                    members[j] = Number::New(isolate, d);
+                }
+                if (invalid) {
+                    failedRow = (uint32_t) r;
+                    return {};
+                }
+                k++;
+                if (t.at(k++) != (j + 1 == fields.size() ? '}' : ',')) return {};
+            }
+            if (t.at(k++) != (r + 1 == count ? ']' : ',')) return {};
+            Local<Object> row = factory->NewInstance(context, MemorySpan<MaybeLocal<Value>>(members, fields.size()));
+            values.push_back(scope.Escape(row));
+        }
+        return Array::New(isolate, (Local<Value> *) values.data(), values.size());
+    }
+
     Local<Value> text() {
         /* the text may be no string: JSON.parse(buf.toString()) has an error for that */
         if (t.len > (size_t) String::kMaxLength) return {};
@@ -3527,6 +3620,8 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     Text t;
     Local<Array> errors;
     Local<Value> value;
+    bool validated = false, scanned = false;
+    uint32_t failedRow = UINT32_MAX;
     const bool kept = PARSE && args.Length() == 1;
     if (kept) {
         const Kept::Place *place = state.kept.find((uint64_t) args[0].As<Number>()->Value());
@@ -3535,13 +3630,25 @@ static void validateBySchema(const FunctionCallbackInfo<Value> &args) {
     } else if (!bytesOf(isolate, args[0], scratch.copy, buf, len)) {
         return;
     } else if (PARSE && Builder::takes(args[0]) && scratch.scan(buf, len, t)) {
-        value = Builder(args, t, state).text();
+        scanned = true;
+        Builder builder(args, t, state);
+        if (!schema->records.IsEmpty()) {
+            value = builder.records(*schema, failedRow);
+            validated = !value.IsEmpty();
+            if (!validated) scratch.values.clear();
+        }
+        if (!validated && failedRow == UINT32_MAX) value = builder.text();
     }
-    if (!kept && value.IsEmpty() && !scratch.structure(buf, len, t)) {
+    /* An unsuccessful builder still has the original token offsets. Grammar
+     * rewrites the close/type entries and checks the whole document, so syntax
+     * errors still take precedence over a failed bound early in a record. */
+    uint32_t end = 0;
+    if (!kept && value.IsEmpty() && !(scanned ? scratch.grammar(t, end) && end == t.n : scratch.structure(buf, len, t))) {
         Local<Value> error = syntaxErrorObject(isolate);
         errors = Array::New(isolate, &error, 1);
-    } else {
+    } else if (!validated) {
         Validation validation(isolate, t, state, schema->allErrors);
+        if (failedRow != UINT32_MAX) validation.checkedRows = failedRow;
         validation.maxErrors = schema->maxErrors;
         const bool valid = validation.value(0, schema->root) && !validation.stopped;
         if (validation.threw) {
@@ -3628,6 +3735,7 @@ static void compile(const FunctionCallbackInfo<Value> &args) {
         isolate->ThrowException(Exception::Error(v8String(isolate, compiler.error)));
         return;
     }
+    schema->prepareRecords(isolate);
     Local<Function> function, parse;
     Local<External> data = External::New(isolate, schema.get());
     if (!Function::New(context, validateBySchema<false>, data, 1, ConstructorBehavior::kThrow).ToLocal(&function)) return;

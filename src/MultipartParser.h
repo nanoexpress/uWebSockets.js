@@ -430,6 +430,19 @@ private:
         /* Where both its first and its last byte are, 32 places at a time */
         const __m256i firstByte = _mm256_set1_epi8('\r');
         const __m256i lastByte = _mm256_set1_epi8(delimiter.back());
+        /* Skip entire runs of file data with one mask extraction. On a
+         * candidate, retain the original ordered comparison and suffix logic. */
+        while (from + 127 <= last) {
+            auto candidates = [&](size_t offset) {
+                return _mm256_and_si256(
+                    _mm256_cmpeq_epi8(firstByte, _mm256_loadu_si256((const __m256i *) (data + offset))),
+                    _mm256_cmpeq_epi8(lastByte, _mm256_loadu_si256((const __m256i *) (data + offset + width - 1))));
+            };
+            const auto low = _mm256_or_si256(candidates(from), candidates(from + 32));
+            const auto high = _mm256_or_si256(candidates(from + 64), candidates(from + 96));
+            if (_mm256_movemask_epi8(_mm256_or_si256(low, high))) break;
+            from += 128;
+        }
         for (; from + 31 <= last; from += 32) {
             __m256i firsts = _mm256_cmpeq_epi8(firstByte, _mm256_loadu_si256((const __m256i *) (data + from)));
             __m256i lasts = _mm256_cmpeq_epi8(lastByte, _mm256_loadu_si256((const __m256i *) (data + from + width - 1)));

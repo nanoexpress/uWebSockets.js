@@ -84,6 +84,63 @@ exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1
     for (let i = 0; i < 32; i++) for (const text of OTHER_KEYS) nodeParse(text, '&', '=', AS_IT_IS);
 } : null;
 
+/* querystring.parse() of a query as most are: up to 16 names as they are, not encoded, each with a "=". Undefined for any
+ * other, which is for node's parser, and where a program has put a querystring.unescape() of its own in place, before this
+ * module loaded or after: node's parser calls that for each part. The requests of a server bring the same few names, so the
+ * one that stood at a place in the query before is looked for there first: it is a property name to V8 already, where one
+ * cut out of the query is copied, hashed and looked up */
+const NAMES_MAX = 16;
+const namesSeen = new Array(NAMES_MAX).fill('');
+const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
+const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
+const decode = decodeURIComponent;
+
+/* A value with a "+" or a "%" in it. What decodeURIComponent() refuses, node's parser has its own ways with */
+function decodeValue(value) {
+    const spaced = value.indexOf('+') === -1 ? value : value.replaceAll('+', ' ');
+    if (value.indexOf('%') === -1) return spaced;
+    try {
+        return decode(spaced);
+    } catch {
+        return nodeParse(`=${value}`)[''];
+    }
+}
+
+exports.parsePlainQuery = process.versions.bun !== undefined ? () => undefined : function parsePlainQuery(text) {
+    if (querystring.unescape !== nodeUnescape) return undefined;
+    const query = { __proto__: null };
+    const { length } = text;
+    let at = 0;
+    for (let n = 0; n < NAMES_MAX; n++) {
+        let name = namesSeen[n];
+        let end = at + name.length;
+        if (name === '' || text.charCodeAt(end) !== 0x3d || !text.startsWith(name, at)) {
+            for (end = at; end < length; end++) {
+                const code = text.charCodeAt(end);
+                if (code === 0x3d) break;
+                if (code === 0x26 || code === 0x25 || code === 0x2b) return undefined;
+            }
+            if (end === at || end === length) return undefined;
+            name = namesSeen[n] = text.slice(at, end);
+        }
+        const start = end + 1;
+        let isEncoded = false;
+        for (end = start; end < length; end++) {
+            const code = text.charCodeAt(end);
+            if (code === 0x26) break;
+            if (code === 0x25 || code === 0x2b) isEncoded = true;
+        }
+        const value = isEncoded ? decodeValue(text.slice(start, end)) : text.slice(start, end);
+        const previous = query[name];
+        if (previous === undefined) query[name] = value;
+        else if (typeof previous === 'string') query[name] = [previous, value];
+        else previous.push(value);
+        if (end === length) return query;
+        at = end + 1;
+    }
+    return undefined;
+};
+
 exports.compileQueryParser = function compileQueryParser(val) {
     if (typeof val === 'function') return val;
     switch (val) {

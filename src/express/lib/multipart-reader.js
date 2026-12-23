@@ -180,7 +180,8 @@ class FileCollector {
     end() {
         this.content.countRead();
         /* (a copy, as the pieces are parts of larger ones) */
-        process.nextTick(this.callback, Buffer.concat(this.pieces));
+        const pieces = this.pieces;
+        process.nextTick(this.callback, pieces.length === 1 ? Buffer.from(pieces[0]) : Buffer.concat(pieces));
     }
 
     fail() {

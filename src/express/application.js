@@ -4,8 +4,8 @@
  * application on uWS, see server.js */
 
 const { resolve } = require('path');
-const finalhandler = require('./finalhandler');
 const Router = require('./router');
+const { handleApp } = Router;
 const View = require('./view');
 const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
 
@@ -36,8 +36,8 @@ app.init = function init() {
 
 app.defaultConfiguration = function defaultConfiguration() {
     const env = process.env.NODE_ENV || 'development';
-    this.enable('x-powered-by');
-    this.set('etag', 'weak');
+    this.disable('x-powered-by');
+    this.set('etag', require('../index.js').fastETag);
     this.set('env', env);
     this.set('query parser', 'simple');
     this.set('subdomain offset', 2);
@@ -79,7 +79,6 @@ function receive(req, res, app) {
 }
 
 app.handle = function handle(req, res, callback) {
-    const done = callback || finalhandler(req, res, this);
     if (this.enabled('x-powered-by')) res.setHeader('X-Powered-By', 'Express');
     if (res._uws === undefined || res.app === undefined) receive(req, res, this);
     req.res = res;
@@ -88,7 +87,7 @@ app.handle = function handle(req, res, callback) {
     if (Object.getPrototypeOf(res) !== this.response) Object.setPrototypeOf(res, this.response);
     /* the layer's responses make res.locals when it is first read (see http.js); others, those of node:http, get it now */
     if (res._uws === undefined && res.locals === undefined) res.locals = Object.create(null);
-    this.router.handle(req, res, done);
+    handleApp(this.router, req, res, callback, this);
 };
 
 app.use = function use(...args) {

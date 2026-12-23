@@ -13,6 +13,7 @@ const statuses = require('./lib/statuses');
 const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
+const { get: getSetting, set: setSetting } = require('./application');
 const { ServerResponse, endTagged } = require('./http');
 const { fastETag } = require('../index.js');
 
@@ -26,6 +27,8 @@ let deprecate;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
 const plainEnd = ServerResponse.prototype.end;
+const plainSetHeader = ServerResponse.prototype.setHeader;
+const plainGetHeader = ServerResponse.prototype.getHeader;
 /* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 once for the ETag and
  * the body. There is no limit under Bun, and on x64 from Node 24 on, where the addon writes any string in one pass of
  * its own: no Buffer is as cheap. Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a
@@ -44,6 +47,8 @@ const UTF8_TYPES = new Map();
 const NAMED_TYPES = new Map();
 
 function contentTypeOf(value) {
+    /* res.json always starts with this type. Keep middleware's set() call. */
+    if (value === 'application/json') return 'application/json; charset=utf-8';
     let type = CONTENT_TYPES.get(value);
     if (type === undefined) {
         type = mime.contentType(value);
@@ -121,16 +126,20 @@ res.send = function send(body) {
             break;
     }
 
+    return sendBody(this, req, app, chunk, encoding);
+};
+
+function sendBody(res, req, app, chunk, encoding) {
     const etagFn = app.get('etag fn');
-    const generateETag = !this.get('ETag') && typeof etagFn === 'function';
+    const generateETag = !res.get('ETag') && typeof etagFn === 'function';
     /* the ETag functions of the package take a string as it is: no Buffer of it is made for them */
     const fast = etagFn === fastETag;
     const builtInETag = generateETag && (etagFn === weakETag || etagFn === strongETag || fast);
     let len;
     if (chunk !== undefined) {
-        if (!Buffer.isBuffer(chunk) && (generateETag || !(chunk.length < 1000))) {
+        if ((typeof chunk === 'string' || !Buffer.isBuffer(chunk)) && (generateETag || !(chunk.length < 1000))) {
             if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
-                && this.end === plainEnd && chunk.isWellFormed()) {
+                && res.end === plainEnd && chunk.isWellFormed()) {
                 /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
                  * the same bytes; 'utf-8' has its head written as Node writes the head of a Buffer, in Latin-1 (see
                  * _utf8Head in http.js) */
@@ -142,37 +151,39 @@ res.send = function send(body) {
         }
         /* or uWS makes the tag, and counts the body, as it sends it, where nothing can tell (see endTagged) */
         /* not behind a res.set() that a program put in its place, which is called with the two fields */
-        if (builtInETag && this.set === plainSet && endTagged(this, chunk, encoding, etagFn === weakETag, fast)) return this;
+        if (builtInETag && res.set === plainSet && endTagged(res, chunk, encoding, etagFn === weakETag, fast)) return res;
 
         len = Buffer.byteLength(chunk, encoding);
         /* Content-Length and Transfer-Encoding do not go together */
-        if (!this.get('Transfer-Encoding')) this.set('Content-Length', len);
+        if (!res.get('Transfer-Encoding')) res.set('Content-Length', len);
     }
 
     if (generateETag && len !== undefined) {
         const tag = builtInETag && !fast ? etag(chunk, etagFn === weakETag ? WEAK : STRONG) : etagFn(chunk, encoding);
-        if (tag) this.set('ETag', tag);
+        if (tag) res.set('ETag', tag);
     }
 
-    if (req.fresh) this.status(304);
+    if (req.fresh) res.status(304);
 
-    if (this.statusCode === 204 || this.statusCode === 304) {
-        this.removeHeader('Content-Type');
-        this.removeHeader('Content-Length');
-        this.removeHeader('Transfer-Encoding');
+    if (res.statusCode === 204 || res.statusCode === 304) {
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Length');
+        res.removeHeader('Transfer-Encoding');
         chunk = '';
     }
 
-    if (this.statusCode === 205) {
-        this.set('Content-Length', '0');
-        this.removeHeader('Transfer-Encoding');
+    if (res.statusCode === 205) {
+        res.set('Content-Length', '0');
+        res.removeHeader('Transfer-Encoding');
         chunk = '';
     }
 
-    if (req.method === 'HEAD') this.end();
-    else this.end(chunk, encoding);
-    return this;
-};
+    if (req.method === 'HEAD') res.end();
+    else res.end(chunk, encoding);
+    return res;
+}
+
+const plainSend = res.send;
 
 function stringify(value, replacer, spaces, escape) {
     const json = replacer || spaces ? JSON.stringify(value, replacer, spaces) : JSON.stringify(value);
@@ -184,8 +195,22 @@ function stringify(value, replacer, spaces, escape) {
 
 res.json = function json(obj) {
     const app = this.app;
-    const body = stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
-    if (!this.get('Content-Type')) this.set('Content-Type', 'application/json');
+    /* Read settings afresh, including inherited values on mounted apps.
+     * Preserve calls through either accessor when middleware wraps it. */
+    const body = app.get === getSetting && app.set === setSetting
+        ? stringify(obj, app.settings['json replacer'], app.settings['json spaces'], app.settings['json escape'])
+        : stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
+    if (!this.get('Content-Type')) {
+        this.set('Content-Type', 'application/json');
+        /* The built-in setter has already supplied the UTF-8 charset. Keep the normal
+         * send() calls when middleware can observe either header operation. */
+        const send = this.send;
+        if (send === plainSend && typeof body === 'string' && this.get === plainGet && this.set === plainSet
+            && this.getHeader === plainGetHeader && this.setHeader === plainSetHeader) {
+            return sendBody(this, this.req, this.app, body, 'utf8');
+        }
+        return Reflect.apply(send, this, [body]);
+    }
     return this.send(body);
 };
 
@@ -358,7 +383,7 @@ res.append = function append(field, val) {
 
 res.set = res.header = function header(field, val) {
     if (arguments.length === 2) {
-        let value = Array.isArray(val) ? val.map(String) : String(val);
+        let value = typeof val === 'string' ? val : Array.isArray(val) ? val.map(String) : String(val);
         /* the name res.type() and res.send() give is not lower-cased again */
         if (field.length === 12 && (field === 'Content-Type' || field.toLowerCase() === 'content-type')) {
             if (Array.isArray(value)) throw new TypeError('Content-Type cannot be set to an Array');
@@ -376,6 +401,7 @@ const plainSet = res.set;
 res.get = function (field) {
     return this.getHeader(field);
 };
+const plainGet = res.get;
 
 res.clearCookie = function clearCookie(name, options) {
     /* expires in the past, and no maxAge to override it */

@@ -1,5 +1,13 @@
 # Express benchmark
 
+See the [external benchmark comparisons](../upstream/README.md) for web-frameworks, SaltyAom and HyperExpress results.
+
+See the [five-optimization results](results-etag-comparison/pass5/README.md) for before and after measurements, compatibility settings and layer costs.
+See the [HTTP construction investigation](results-etag-comparison/construction/README.md) for isolated constructor and adapter costs.
+See the [HTTP adapter benchmarks](results-etag-comparison/adapter/README.md) for the implemented changes, allocation counters and compatibility results.
+
+See the [small JSON investigation](results-etag-comparison/small-json/README.md) for same-build controls and independent server launches.
+
 What the Express layer of this package costs on top of uWS, and where that time goes. Five subjects serve the same
 scenarios with the same answers (status, the headers that matter, the body):
 
@@ -35,13 +43,15 @@ missing or older than the source.
 ```bash
 node run.js --check                        # each scenario's request to every subject: the same answer as Express?
 node run.js                                # measure every scenario on every subject, then print the tables
+node run.js --restart-each-round --rounds 10 --subjects uws,uws-express --scenarios json
 node run.js --engine bun                   # uws and uws-express on Bun, where uWS is src/bun.js
 node run.js --engine /path/to/node22 --rounds 3
 node run.js --tables                       # the tables of what results/ holds
 node run.js --generator-check --subjects uws --scenarios text,middleware
 node run.js --profile uws,uws-express text,json
 BENCH_NO_ETAG=1 node run.js --scenarios text,json,buffer,json-100k   # with app.disable('etag') in app.js
-BENCH_FAST_ETAG=1 node run.js --subjects uws-express --scenarios text,json,buffer,json-100k   # with fastETag
+BENCH_FAST_ETAG=1 node run.js --subjects uws-express --scenarios text,json,buffer,json-100k   # explicit fastETag
+BENCH_CLASSIC=1 node run.js --subjects uws,uws-express --scenarios json,json-100k --out results-classic
 BENCH_CACHE=immutable node run.js --subjects uws-express --scenarios static,static-304,sendfile   # with the option cache
 ```
 
@@ -71,6 +81,12 @@ on each (without them, the first two cpus `run.js` may use). Servers run with `N
   segments sent both ways (`/proc/net/snmp`: in a network namespace of its own, as in a sandbox, only the
   benchmark's) and its own CPU time.
 
+### Comparing small changes
+
+The default runner keeps the same server process across rounds. Use `--restart-each-round` to measure variation across independent launches. Each round starts and warms all servers before rotating the measurement order. The three seconds of initial load and the configured warm-up are excluded from the measured window. Budget three extra seconds per subject for each additional round. This mode writes to `<out>/<engine>/restart-each-round/`. Pass the same flag to `--tables` to read those results. `--fresh` still controls whether to overwrite existing scores.
+
+When two versions are close, compare several launches on the same cores and report both requests per second and instructions per response. A persistent difference between processes running the same code can exceed the effect being measured.
+
 ## Scenarios
 
 `scenarios.js` holds the requests (a browser's headers, plus what a scenario needs) and the headers `--check`
@@ -98,7 +114,7 @@ too.
 | static-range | GET /static/file-32m.bin, with a Range of 1 MB | `express.static()`, answered 206 | `stat`, `respondWithFile` |
 | sendfile | GET /sendfile | `res.sendFile()` of the 1 kB file | as static |
 | buffer | GET /buffer | `res.send()` of an 8 kB Buffer | `end(buffer)` |
-| conditional | GET /conditional, with a matching If-None-Match | `res.json()`, answered 304 | `JSON.stringify`, the weak ETag, 304 |
+| conditional | GET /conditional, with a matching If-None-Match | `res.json()`, answered 304 | `JSON.stringify`, explicit weak SHA-1 ETag for the shared request, 304 |
 | not-found | GET /missing/page | four routes, none matches: 404 of the final handler | `any('/*')`, the final handler's page |
 | write | GET /write | four `res.write()` and `res.end()`: chunked | four `write`, `end` |
 | json-100k | GET /catalog | `res.json()` of 100 kB | `JSON.stringify` |
@@ -109,6 +125,8 @@ alone, `JSON.stringify` of V8 took its slow path in some subjects and not in oth
 each started ([express-comparison.md](../optimizations/express-comparison.md)).
 
 ## Reading the tables
+
+The overhead table compares each framework with raw uWS in the same scenario and run. Extra CPU is the difference in median server CPU time per response. CPU overhead and throughput change each use `100 × (framework median / raw median − 1)` for their respective metric. Positive CPU means more work. Negative throughput means fewer responses per second. See the [paired ETag results](results-etag-comparison/README.md#overhead-relative-to-raw-uws). The [before and after measurements](results-etag-comparison/optimized.md) include three fresh launches per workload, allocation and compatibility checks. The [JSON overhead breakdown](results-etag-comparison/trace/README.md) includes an [interactive flame graph and heatmap](results-etag-comparison/trace/flame.html).
 
 One table per scenario. A cell with a range is the median of the rounds and their minimum–maximum.
 

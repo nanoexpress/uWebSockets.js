@@ -8,6 +8,7 @@
  * which its handlers are given. It visits the layers that can match its path, in order; an Index of
  * the stack tells them apart, and is made again when the stack has changed */
 
+const finalhandler = require('./finalhandler');
 const Layer = require('./router-layer');
 const Route = require('./router-route');
 const { STATIC, PATTERN } = require('./router-path');
@@ -196,18 +197,19 @@ function getProtohost(url) {
     return fqdn !== -1 ? url.substring(0, url.indexOf('/', 3 + fqdn)) : '';
 }
 
-/* All fields are set here, in one order */
+/* Common fields are set here, in one order */
 class Walk {
-    constructor(router, req, res, callback, protohost, index, candidates) {
+    constructor(router, req, res, callback, protohost, index, candidates, app) {
         this.router = router;
         this.req = req;
         this.res = res;
         this.callback = callback;
+        this.app = app;
         /* what restore() puts back */
         this.parentParams = req.params;
         this.savedBaseUrl = req.baseUrl;
         this.savedNext = req.next;
-        this.options = req.method === 'OPTIONS' ? [] : null;
+        if (req.method === 'OPTIONS') this.options = [];
         this.protohost = protohost;
         /* the number of layers passed, and those that can match the path, of which the cursor is the next */
         this.index = index;
@@ -221,15 +223,10 @@ class Walk {
         /* the route whose only handler was called with next, and the handlers of it that are done */
         this.route = null;
         this.handled = 0;
-        /* the mount path cut off req.url, whether a "/" was put in front of what is left, and that url */
-        this.removed = null;
-        this.slashAdded = false;
-        this.inner = '';
         this.sync = 0;
-        this.paramCalled = null;
         /* whether tools trace the routers, and the pattern restore() puts back then */
         this.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
-        this.parentPattern = this.traced ? req[tracing.PATTERN] : undefined;
+        if (this.traced) this.parentPattern = req[tracing.PATTERN];
         /* through a variable: a function assigned straight to a property is one V8 makes in the old generation,
          * as a method set up once would be. This one is made for each request and points to all of it, so the
          * request and what hangs on it would outlive every collection of the young generation */
@@ -238,22 +235,43 @@ class Walk {
     }
 }
 
+/* Allocate mount, parameter and OPTIONS state only for walks that use it. */
+Walk.prototype.removed = null;
+Walk.prototype.slashAdded = false;
+Walk.prototype.inner = '';
+Walk.prototype.paramCalled = null;
+Walk.prototype.options = null;
+
 Router.prototype.handle = function handle(req, res, callback) {
     if (!callback) throw new TypeError('argument callback is required');
+    dispatch(this, req, res, callback);
+};
+
+const plainHandle = Router.prototype.handle;
+
+/* A wrapped router must receive a real callback. For the built-in router defer
+ * creating it until the application actually falls through or reports an error. */
+function handleApp(router, req, res, callback, app) {
+    const handle = router.handle;
+    if (!callback && handle === plainHandle) dispatch(router, req, res, null, app);
+    else Reflect.apply(handle, router, [req, res, callback || finalhandler(req, res, app)]);
+}
+
+function dispatch(router, req, res, callback, app) {
     req.originalUrl = req.originalUrl || req.url;
     const protohost = getProtohost(req.url);
-    const index = (this._index ??= new Index(this._stack));
+    const index = (router._index ??= new Index(router._stack));
     const node = locate(index, req, protohost);
-    if (this._stack.length !== 0 && (node === null || (node.positions.length === 0 && !this._shared))) {
+    if (router._stack.length !== 0 && (node === null || (node.positions.length === 0 && !router._shared))) {
         /* no layer can match: what a walk sets on the request would be put back at once */
-        callback(undefined);
+        (callback || finalhandler(req, res, app))(undefined);
         return;
     }
-    const walk = new Walk(this, req, res, callback, protohost, index, node === null ? [] : node.positions);
+    const walk = new Walk(router, req, res, callback, protohost, index, node === null ? [] : node.positions, app);
     req.next = walk.next;
     req.baseUrl = req.baseUrl || '';
     advance(walk, undefined);
-};
+}
 
 function restore(walk, err) {
     const { req, callback } = walk;
@@ -261,7 +279,7 @@ function restore(walk, err) {
     req.next = walk.savedNext;
     req.params = walk.parentParams;
     if (walk.traced) req[tracing.PATTERN] = walk.parentPattern;
-    callback(err);
+    (callback || finalhandler(req, walk.res, walk.app))(err);
 }
 
 function finish(walk, err) {
@@ -691,3 +709,5 @@ for (const method of methods.concat('all')) {
 module.exports = Router;
 module.exports.Route = Route;
 module.exports.useArguments = useArguments;
+/* for application.js: express.Router, which is this function, does not show it */
+Object.defineProperty(Router, 'handleApp', { value: handleApp });

@@ -304,9 +304,16 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
      * (_takeBody in ../http.js): what reading it would come to, in the same order of events */
     const takes = inflater === null && failure === null && length !== null && length <= limit && !req._decoder && typeof req._takeBody === 'function';
     if (takes && req._takeBody(length, deliverTaken, scope, callback)) return;
+    readStream(req, inflater, length, limit, failure, callback, scope, takes);
+}
+
+/* Keep the stream listener closures and chunk state out of the context of a
+ * request whose complete body was available with its headers. */
+function readStream(req, inflater, length, limit, failure, callback, scope, takes) {
     const stream = inflater === null ? req : inflater;
     if (inflater !== null) req.pipe(inflater);
-    let chunks = [];
+    let first = null;
+    let chunks = null;
     let small = 0;
     let received = 0;
     let complete = false;
@@ -340,7 +347,7 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
     };
     const stopListening = () => {
         look();
-        chunks = null;
+        first = chunks = null;
         stream.removeListener('aborted', onAborted);
         stream.removeListener('data', onData);
         stream.removeListener('end', onEnd);
@@ -373,6 +380,12 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
             complete = true;
             finish(createError(413, 'request entity too large', { limit, received, type: 'entity.too.large' }));
         } else {
+            if (first === null) {
+                first = chunk;
+                small = chunk.length < 1024 ? 1 : 0;
+                return;
+            }
+            if (chunks === null) chunks = [first];
             chunks.push(chunk);
             /* a Buffer weighs a hundred times a chunk of one byte: small ones in a row become one */
             small = chunk.length < 1024 ? small + 1 : 0;
@@ -382,7 +395,8 @@ function readBody(req, inflater, declaredLength, limit, failure, callback) {
             }
         }
     };
-    const whole = () => (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received));
+    const whole = () => chunks === null ? (first ?? Buffer.alloc(0)) :
+        (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received));
     const onData = (chunk) => {
         if (complete) return;
         look();
@@ -526,7 +540,8 @@ class BodyParser {
         let inflater = null;
         let length;
         try {
-            const contentEncoding = (req.headers['content-encoding'] || 'identity').toLowerCase();
+            const encodingHeader = req.headers['content-encoding'];
+            const contentEncoding = encodingHeader ? encodingHeader.toLowerCase() : 'identity';
             if (!this.inflate && contentEncoding !== 'identity') {
                 throw createError(415, 'content encoding unsupported', {
                     encoding: contentEncoding,

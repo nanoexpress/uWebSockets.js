@@ -45,6 +45,7 @@ options:
   --warmup <s> --window <s>   load before and during each measured window (default 1 and 3)
   --connections <n>           keep-alive connections, one request in flight on each (default 100)
   --out <dir>                 where results go (default results/ here)
+  --restart-each-round        restart and warm all servers each round (separate results directory)
   --fresh                     measure again what --out already holds`;
 
 function options(argv) {
@@ -86,6 +87,7 @@ function options(argv) {
     else if (arg === '--window') o.window = Number(next());
     else if (arg === '--connections') o.connections = Number(next());
     else if (arg === '--out') o.out = path.resolve(next());
+    else if (arg === '--restart-each-round') o.restart = true;
     else if (arg === '--fresh') o.fresh = true;
     else fail(`unknown argument ${arg}\n\n${USAGE}`);
   }
@@ -96,7 +98,9 @@ function options(argv) {
   o.subjects ??= o.isBun ? BUN_SUBJECTS : SUBJECTS;
   for (const subject of o.subjects) if (!SUBJECTS.includes(subject)) fail(`no subject ${subject}`);
   o.scenarios = o.scenarios ? o.scenarios.map((name) => scenarios.find((s) => s.name === name) ?? fail(`no scenario ${name}`)) : scenarios;
+  if (o.restart && (o.mode === 'profile' || o.mode === 'check')) fail('--restart-each-round requires a timing run or --tables');
   o.dir = path.join(o.out, o.engineName);
+  if (o.restart) o.dir = path.join(o.dir, 'restart-each-round');
   return o;
 }
 
@@ -387,7 +391,7 @@ async function check(o) {
 
 // how long a piece takes: the servers start, the warm-up of each, the rounds
 function pieceSeconds(o, arms) {
-  return 10 + arms.length * (3 + o.rounds * (o.warmup + o.window + 0.5));
+  return 10 + arms.length * (3 * (o.restart ? o.rounds : 1) + o.rounds * (o.warmup + o.window + 0.5));
 }
 
 // one scenario, inside one call of $BENCHSLOT: every arm of it interleaved within each round, the order turning by one
@@ -399,11 +403,17 @@ async function piece(o, scenario, arms, file) {
   const request = requestFile(o, scenario);
   const servers = {};
   try {
-    for (const subject of new Set(arms.map((arm) => arm.subject))) servers[subject] = await startServer(o, subject, scenario, { cpu: layout.server });
     const client = (arm) => layout.client.slice(0, arm.threads);
-    for (const arm of arms) await load(o, servers[arm.subject], scenario, { file: request, client: client(arm), warmup: 2, window: 1 });
+    const subjects = new Set(arms.map((arm) => arm.subject));
     const runs = [];
     for (let round = 0; round < o.rounds; round++) {
+      if (round === 0 || o.restart) {
+        for (const subject of subjects) {
+          if (servers[subject]) await servers[subject].stop();
+          servers[subject] = await startServer(o, subject, scenario, { cpu: layout.server });
+        }
+        for (const arm of arms) await load(o, servers[arm.subject], scenario, { file: request, client: client(arm), warmup: 2, window: 1 });
+      }
       for (let i = 0; i < arms.length; i++) {
         const arm = arms[(round + i) % arms.length];
         const result = await load(o, servers[arm.subject], scenario, { file: request, client: client(arm) });
@@ -422,6 +432,7 @@ async function piece(o, scenario, arms, file) {
       warmup: o.warmup,
       window: o.window,
       rounds: o.rounds,
+      restartEachRound: !!o.restart,
       cpus: layout,
       arms,
       runs,
@@ -453,6 +464,7 @@ function runPieces(o, pieces) {
 
 function forwarded(o) {
   const args = ['--engine', o.engine, '--target', o.target, '--subjects', o.subjects.join(','), '--rounds', o.rounds, '--warmup', o.warmup, '--window', o.window, '--connections', o.connections, '--out', o.out];
+  if (o.restart) args.push('--restart-each-round');
   return args.map(String);
 }
 
@@ -526,6 +538,7 @@ function printTables(o, prefix = '') {
     return;
   }
   const first = results[0];
+  if (first.restartEachRound) console.log('Servers restarted and warmed before each round.');
   console.log(`\n${o.engineName}, ${first.connections} connections, ${first.rounds} rounds of ${first.warmup} s warm-up and ${first.window} s measured, ` +
     `server on cpu ${first.cpus.server}, generator on ${first.cpus.client.join(' and ')}, target ${first.target} (${first.targetHash})`);
   const summaries = {};
@@ -551,22 +564,50 @@ function printTables(o, prefix = '') {
     ));
   }
   if (prefix) return;
+  const overhead = [];
+  for (const { scenario } of results) {
+    const rows = summaries[scenario];
+    const raw = rows.find((row) => row.subject === 'uws');
+    if (!raw) continue;
+    const cpu = median(raw.cpuPerRequest);
+    const rate = median(raw.rate);
+    const percent = (value, base) => base > 0 ? `${((value / base - 1) * 100).toFixed(2)}%` : 'n/a';
+    for (const row of rows) {
+      if (row === raw) continue;
+      const cost = median(row.cpuPerRequest);
+      overhead.push([scenario, row.subject, (cost - cpu).toFixed(2), percent(cost, cpu), percent(median(row.rate), rate)]);
+    }
+  }
+  if (overhead.length) {
+    console.log('\n### Overhead relative to raw uWS\n');
+    console.log(markdown(['Scenario', 'Framework', 'Extra CPU µs/req', 'CPU overhead', 'Throughput change'], overhead));
+  }
+  // Subject subsets can omit raw uWS, and saved scenarios may have different subjects.
+  const comparable = results.filter(({ scenario }) => summaries[scenario].some((row) => row.subject === 'uws'));
+  if (!comparable.length) return;
   const others = o.subjects.filter((subject) => subject !== 'uws');
   console.log(`\n### Summary: CPU per request relative to uws (median of the rounds), and what uws-express adds\n`);
   console.log(markdown(
     ['scenario', 'uws µs/req', ...others, ...(others.includes('uws-express') ? ['uws-express adds µs/req (user + system)', 'instructions ×uws'] : [])],
-    results.map((result) => {
+    comparable.map((result) => {
       const rows = summaries[result.scenario];
       const of = (subject, key) => median(rows.find((row) => row.subject === subject)?.[key] ?? [NaN]);
       const floor = of('uws', 'cpuPerRequest');
+      const instructions = of('uws-express', 'instructions') / of('uws', 'instructions');
       const added = (key) => (of('uws-express', key) - of('uws', key)).toFixed(2);
+      const extra = [];
+      if (others.includes('uws-express')) {
+        if (Number.isNaN(of('uws-express', 'cpuPerRequest'))) extra.push('', '');
+        else extra.push(
+          `${added('cpuPerRequest')} (${added('userPerRequest')} + ${added('systemPerRequest')})`,
+          Number.isFinite(instructions) ? `${instructions.toFixed(2)}×` : 'n/a',
+        );
+      }
       return [
         result.scenario,
         floor.toFixed(2),
         ...others.map((subject) => (Number.isNaN(of(subject, 'cpuPerRequest')) ? '' : `${(of(subject, 'cpuPerRequest') / floor).toFixed(2)}×`)),
-        ...(others.includes('uws-express')
-          ? [`${added('cpuPerRequest')} (${added('userPerRequest')} + ${added('systemPerRequest')})`, `${(of('uws-express', 'instructions') / of('uws', 'instructions')).toFixed(2)}×`]
-          : []),
+        ...extra,
       ];
     }),
   ));

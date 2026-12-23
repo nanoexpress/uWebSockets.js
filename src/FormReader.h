@@ -35,6 +35,7 @@
  * of it. Without a path a Sink keeps the bytes, and end() returns them. */
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -135,7 +136,12 @@ struct Bytes {
             return true;
         }
         if (count > capacity - length) {
-            size_t wanted = std::max(length + count, capacity * 2);
+            /* The first socket piece is short by the multipart headers. Doubling
+             * that size repeatedly would reallocate just before a power-of-two
+             * file ends. Round on the first growth, never from a declared size. */
+            const size_t needed = length + count;
+            size_t wanted = std::max(needed, capacity * 2);
+            if (capacity && needed <= 16 * 1024 * 1024) wanted = std::bit_ceil(needed);
             char *grown = (char *) realloc(data, wanted);
             if (!grown) {
                 return false;
@@ -864,8 +870,8 @@ static void sink_end(const FunctionCallbackInfo<Value> &args) {
         }
         return;
     }
-    if (char *fitting = (char *) realloc(bytes.data, bytes.length)) {
-        bytes.data = fitting;
+    if (bytes.capacity != bytes.length) {
+        if (char *fitting = (char *) realloc(bytes.data, bytes.length)) bytes.data = fitting;
     }
     if (node::Buffer::New(isolate, bytes.data, bytes.length, [](char *data, void *) { free(data); }, nullptr).ToLocal(&buffer)) {
         args.GetReturnValue().Set(buffer);

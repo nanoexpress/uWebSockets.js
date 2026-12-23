@@ -316,27 +316,56 @@ struct HttpRequestWrapper {
      * two characters, the lower one first, and the capitals of each key in 8. The two highest bits of the number tell
      * whether a key begins with if-, as those of a conditional request do (0x80 of the second character), and whether one
      * is content-length or transfer-encoding, as of a request with a body (0x40) */
-    template <int QUIC, bool WITH_CAPITALS>
+    template <int QUIC, bool WITH_CAPITALS, bool COMPACT = false, bool EXPRESS = false>
     static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
             /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
              * takes up to 16 kB, UWS_HTTP_MAX_HEADERS_SIZE) one on the heap */
+            /* The Express snapshot uses two bytes per capitalization mask when all
+             * upper-case letters are in the first 16 positions. Public snapshots stay full width. */
+            uint64_t mask = 0;
             size_t length = 0, count = 0;
             for (auto header = req->begin(); header != req->end(); ++header) {
                 length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
+                if constexpr (COMPACT) mask |= header.capitals();
                 count++;
             }
-            size_t prefix = WITH_CAPITALS ? 2 + 8 * count : 0;
+            /* Express can use one byte for common keys such as Host and Accept.
+             * Reserve 0x30 for this layout. Large counts retain the full format. */
+            const size_t width = !COMPACT || count >= 4096 || mask > 0xffff ? 8 : !EXPRESS || mask > 0xff ? 2 : 1;
+            size_t prefix = WITH_CAPITALS ? 2 + width * count : 0;
             length += prefix;
+            /* For a short ASCII GET, return [length][URL][snapshot] in one
+             * Latin-1 string. Keep URLs below V8's sliced-string threshold
+             * so saving a URL does not retain the request headers. */
+            std::string_view path;
+            if constexpr (EXPRESS) {
+                if (!req->isAncient() && req->getCaseSensitiveMethod() == "GET") {
+                    auto url = req->getFullUrl();
+                    if (url.size() <= 12) {
+                        path = url;
+                        for (unsigned char c : url) {
+                            if (c >= 128) { path = {}; break; }
+                        }
+                    }
+                }
+            }
+            const size_t offset = path.empty() ? 0 : path.size() + 1;
+            length += offset;
             char stack[4096];
             std::string heap;
-            char *joined = stack;
+            char *data = stack;
             if (length > sizeof(stack)) {
                 heap.resize(length);
-                joined = heap.data();
+                data = heap.data();
             }
+            if (offset) {
+                data[0] = (char) path.size();
+                memcpy(data + 1, path.data(), path.size());
+            }
+            char *joined = data + offset;
             char *at = joined + prefix;
             char *capitals = joined + 2;
             bool isConditional = false, hasBody = false;
@@ -346,8 +375,13 @@ struct HttpRequestWrapper {
                 }
                 if constexpr (WITH_CAPITALS) {
                     uint64_t ofName = header.capitals();
-                    memcpy(capitals, &ofName, 8);
-                    capitals += 8;
+                    if (width < 8) {
+                        capitals[0] = (char) ofName;
+                        if (width == 2) capitals[1] = (char) (ofName >> 8);
+                    } else {
+                        memcpy(capitals, &ofName, 8);
+                    }
+                    capitals += width;
                     isConditional |= (*header).first.length() > 3 && !memcmp((*header).first.data(), "if-", 3);
                     hasBody |= (*header).first == "content-length" || (*header).first == "transfer-encoding";
                 }
@@ -359,9 +393,20 @@ struct HttpRequestWrapper {
             }
             if constexpr (WITH_CAPITALS) {
                 joined[0] = (char) count;
-                joined[1] = (char) (count >> 8 | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
+                joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : width == 2 ? 0x20 : 0) | (isConditional ? 0x80 : 0) | (hasBody ? 0x40 : 0));
             }
-            args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked());
+            Local<String> headers = String::NewFromOneByte(isolate, (const uint8_t *) data, NewStringType::kNormal, (int) length).ToLocalChecked();
+            if constexpr (EXPRESS) {
+                if (offset) {
+                    args.GetReturnValue().Set(headers);
+                    return;
+                }
+                Local<Value> values[] = {methodString(isolate, args, req->getCaseSensitiveMethod()),
+                    newUtf8String(isolate, req->getFullUrl()), Boolean::New(isolate, req->isAncient()), headers};
+                args.GetReturnValue().Set(Array::New(isolate, values, 4));
+            } else {
+                args.GetReturnValue().Set(headers);
+            }
         }
     }
 
@@ -446,7 +491,9 @@ struct HttpRequestWrapper {
 #else
         joined->WriteOneByte(isolate, (uint8_t *) bytes, 0, (int) length, String::NO_NULL_TERMINATION);
 #endif
-        size_t count = length < 2 ? 0 : (uint8_t) bytes[0] | ((uint8_t) bytes[1] & 0x3f) << 8;
+        const unsigned flags = length < 2 ? 0 : (uint8_t) bytes[1];
+        const size_t width = (flags & 0x30) == 0x30 ? 1 : (flags & 0x20) ? 2 : 8;
+        size_t count = length < 2 ? 0 : (uint8_t) bytes[0] | (flags & (width == 1 ? 0x0f : 0x1f)) << 8;
         if (!count || count > HeaderObjects::MAX_KEYS) {
             return;
         }
@@ -454,7 +501,7 @@ struct HttpRequestWrapper {
         MaybeLocal<Value> values[HeaderObjects::MAX_KEYS];
         uint8_t keys[HeaderObjects::MAX_KEYS];
         uint64_t hash = 0;
-        size_t at = 2 + 8 * count;
+        size_t at = 2 + width * count;
         for (size_t i = 0; i < count; i++) {
             /* Each item up to the next NUL, the last one up to the end */
             const char *keyEnd = at < length ? (const char *) memchr(bytes + at, 0, length - at) : nullptr;
@@ -489,7 +536,23 @@ struct HttpRequestWrapper {
         return FunctionTemplate::New(isolate, getHeadersObject, External::New(isolate, objects))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked();
     }
 
-    /* Takes nothing, returns the URL with its query as it came, getUrl() + '?' + getQuery() in one */
+    /* Express reads the method, URL and HTTP version together. */
+    template <int QUIC>
+    static void req_getExpressMetadata(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (!req) return;
+        std::string_view method = req->getCaseSensitiveMethod();
+        Local<String> url = newUtf8String(isolate, req->getFullUrl());
+        /* No intermediate object for HTTP/1.1 GET. */
+        if (method == "GET" && !req->isAncient()) {
+            args.GetReturnValue().Set(url);
+        } else {
+            Local<Value> values[] = {methodString(isolate, args, method), url, Boolean::New(isolate, req->isAncient())};
+            args.GetReturnValue().Set(Array::New(isolate, values, 3));
+        }
+    }
+
     template <int QUIC>
     static void req_getFullUrl(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -946,6 +1009,8 @@ struct HttpRequestWrapper {
             Local<External> methodsData = External::New(isolate, methods);
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getMethod", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getMethod<QUIC>, methodsData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getCaseSensitiveMethod", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getCaseSensitiveMethod<QUIC>, methodsData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressMetadata", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getExpressMetadata<QUIC>, methodsData, signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressRequest", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true, true, true>, methodsData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>, Local<Value>(), signature));
@@ -961,6 +1026,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, true>, namesData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, false>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true>, Local<Value>(), signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getExpressHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, true, true>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getFullUrl", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getFullUrl<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "isAncient", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_isAncient<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getBody", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getBody<QUIC>, Local<Value>(), signature));
