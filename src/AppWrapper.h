@@ -178,7 +178,7 @@ static inline void callRouteHandler(PerContextData *perContextData, Isolate *iso
 /* Calls the handler of a request that has others behind it in the same read, or their beginning. As in Node.js, whose
  * parser goes on without a stop, what it queued with process.nextTick and promises runs behind the handler of the last one,
  * or by the loop post handler. It runs at once when the response waits for it, as those behind wait for that, and when
- * the connection closes */
+ * the connection closes or leaves HTTP */
 template <typename RES>
 static inline void callFollowedHandler(PerContextData *perContextData, Isolate *isolate, RES *res, Local<Object> resObject, Local<Function> f, int argc, Local<Value> *argv) {
 #if NODE_MAJOR_VERSION < 24
@@ -193,7 +193,10 @@ static inline void callFollowedHandler(PerContextData *perContextData, Isolate *
 #else
     isolate->SetContinuationPreservedEmbedderData(Undefined(isolate));
 #endif
-    if (getInternalPointer(resObject) || us_socket_is_closed(std::is_same<RES, uWS::HttpResponse<true>>::value, (us_socket_t *) res) || res->closesConnection()) {
+    constexpr bool SSL = std::is_same<RES, uWS::HttpResponse<true>>::value;
+    /* An upgrade moved the socket: the response is no longer where it was */
+    const bool hasLeft = perContextData->resTemplatePointer[SSL] != res;
+    if (getInternalPointer(resObject) || hasLeft || us_socket_is_closed(SSL, (us_socket_t *) res) || res->closesConnection()) {
         RunPendingTicks(isolate);
     } else {
         perContextData->ticksPending = true;
@@ -1040,9 +1043,9 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
     /* This function requires perContextData */
     PerContextData *perContextData = (PerContextData *) Local<External>::Cast(args.Data())->Value();
 
-    /* DESCRIBED: behind res, req and the connection, or undefined, the handler gets whether the method is GET, getFullUrl(),
-     * isAncient() and getExpressHeaders(), and of a body that getDeclaredBody() knows its type and length: as arguments they
-     * cost a fraction of the calls that would ask for them */
+    /* DESCRIBED: behind res, req and the connection, or undefined, the handler gets true for GET or getCaseSensitiveMethod(),
+     * then getFullUrl(), isAncient() and getExpressHeaders(), and of a body that getDeclaredBody() knows its type, or
+     * undefined, and its length: as arguments they cost a fraction of the calls that would ask for them */
     auto handlerOf = [perContextData]<bool DESCRIBED>(NoexceptPersistent<Function> &&cb, std::bool_constant<DESCRIBED>) {
         return [cb = std::move(cb), perContextData](auto *res, auto *req) {
             Isolate *isolate = perContextData->isolate;
@@ -1062,15 +1065,24 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args, Local<Value> upgr
                 if (argc == 2) {
                     argv[argc++] = Undefined(isolate);
                 }
-                argv[argc++] = Boolean::New(isolate, req->getCaseSensitiveMethod() == "GET");
+                std::string_view method = req->getCaseSensitiveMethod();
+                if (method == "GET") {
+                    argv[argc++] = True(isolate);
+                } else {
+                    argv[argc++] = String::NewFromOneByte(isolate, (const uint8_t *) method.data(), NewStringType::kInternalized, (int) method.length()).ToLocalChecked();
+                }
                 argv[argc++] = HttpRequestWrapper::newUtf8String(isolate, req->getFullUrl());
                 argv[argc++] = Boolean::New(isolate, req->isAncient());
                 bool declaresBody;
                 argv[argc++] = getRepeatedHeaders(perContextData, isolate, req, &declaresBody);
                 if (declaresBody) {
                     HttpRequestWrapper::DeclaredBody body = HttpRequestWrapper::getDeclaredBody(req);
-                    if (!body.type.empty()) {
-                        argv[argc++] = String::NewFromOneByte(isolate, (const uint8_t *) body.type.data(), NewStringType::kInternalized, (int) body.type.length()).ToLocalChecked();
+                    if (body.length >= 0) {
+                        if (body.type.data()) {
+                            argv[argc++] = String::NewFromOneByte(isolate, (const uint8_t *) body.type.data(), NewStringType::kInternalized, (int) body.type.length()).ToLocalChecked();
+                        } else {
+                            argv[argc++] = Undefined(isolate);
+                        }
                         argv[argc++] = Number::New(isolate, body.length);
                     }
                 }

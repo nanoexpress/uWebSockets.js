@@ -335,12 +335,13 @@ const linesOf = (value) => {
 };
 
 /* The same of the fields that the Express layer has as a list: names, each with its value or, where that is another in each
- * answer, with its slot among the values of the answer (else -1). own: the fields that only have a place in the pairs and the
- * templates, for the value is not to stay in the process. withValues() and _make() put it in */
+ * answer, with its slot among the values of the answer (else -1), and whether it is added to others of the name. own: the
+ * fields that only have a place in the pairs and the templates, for the value is not to stay in the process: "", or null for
+ * one that is added, which a template does not have. withValues() and _make() put it in */
 const linesOfFields = (fields) => {
     const isOwn = ({ name, slot }) => slot !== -1 || !HARMLESS.test(name);
     return {
-        pairs: fields.map((field) => [field.name, isOwn(field) ? '' : field.value]),
+        pairs: fields.map((field) => [field.name, !isOwn(field) ? field.value : field.isAdded ? null : '']),
         templates: new Map(),
         tagged: new Map(),
         own: fields.flatMap((field, at) => (isOwn(field) ? [{ ...field, at }] : [])),
@@ -351,7 +352,7 @@ const withValues = ({ pairs, own }, values) => {
     const list = pairs.slice();
     for (let i = 0; i < own.length; i++) {
         const { name, value, slot, at } = own[i];
-        list[at] = [name, slot === -1 ? value : values[slot]];
+        list[at] = [name, slot === -1 ? value : String(values[slot])];
     }
     return list;
 };
@@ -363,7 +364,7 @@ const templateWith = (pairs, templates, status) => {
     if (template === undefined) {
         if (templates.size === STATUSES_MAX) templates.clear();
         const response = new Response(null, templateOf(status));
-        template = { response, headers: appendAll(response.headers, pairs) };
+        template = { response, headers: appendAll(response.headers, pairs.filter(([, value]) => value !== null)) };
         templates.set(status, template);
     }
     return template;
@@ -450,6 +451,13 @@ const addressText = (address) => {
     const all = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
     return all.map((group) => group.padStart(4, '0')).join(':');
 };
+
+/* Whether an address needs a look before it is what Node writes: a group of zeros beside "::" (which stands for the longest
+ * run) or a leading zero, capitals, "::" for one group only, a dotted quad behind anything but ::ffff:, or none there */
+const UNLIKE_NODE = /(?:^|:)0|[A-F]|^(?=.*::)(?:[^:]*:){7}|^(?!::ffff:).*:.*\.|^::ffff:[^.]*$/;
+
+/* An IPv4 client of a server that listens on IPv6 as well comes before the look, which costs a twentieth of an answer */
+const isUnlikeNode = (address) => !(address.startsWith('::ffff:') && address.includes('.')) && UNLIKE_NODE.test(address);
 
 /* addressText encoded, by address: a client asks from the same address again and again. Bounded */
 const addressBuffers = new Map();
@@ -988,8 +996,10 @@ class HttpResponse {
             }
             response = new Response(body, template.response);
             for (let i = 0; i < lines.own.length; i++) {
-                const [name, value] = this._headers[lines.own[i].at];
-                response.headers.set(name, value);
+                const { at, isAdded } = lines.own[i];
+                const [name, value] = this._headers[at];
+                if (isAdded) response.headers.append(name, value);
+                else response.headers.set(name, value);
             }
         }
         if (this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
@@ -1634,7 +1644,9 @@ class HttpResponse {
     /* For the Express layer: requestIP() takes over a microsecond, and gives address and port at once. Also for a
      * response that is over: Bun knows the client of its request a little longer, then says null */
     [Symbol.for('uWS.requestIP')]() {
-        return this._server.requestIP(this._request);
+        const peer = this._server.requestIP(this._request);
+        if (peer !== null && peer.family !== 'IPv4' && isUnlikeNode(peer.address)) peer.address = addressText(peer.address);
+        return peer;
     }
 
     getProxiedRemoteAddress() {

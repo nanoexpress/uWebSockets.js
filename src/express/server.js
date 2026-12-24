@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, declaredBody } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY } = require('./http');
 const tracing = require('./router-tracing');
 const { methods } = require('./utils');
 
@@ -45,12 +45,18 @@ let https = null;
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
 
 /* Whether the request expects what node:http does not know. Asked of a request that can have a body, which
- * reads its headers anyway, unless the addon has looked for this field: not of GET and HEAD. One that has none
- * as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth of them all */
+ * reads its headers anyway, unless the addon tells that this field is not there: not of GET and HEAD. One that has none
+ * as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth of them all. An application's own
+ * req.headers is not looked for: node:http asks before the application sees the request, and the look costs more than all
+ * else here */
 function unexpected(req) {
-    if (declaredBody(req) !== null) return false;
+    if (req._headers === null && req._rawHeaders === null && (req._declared !== null || hasNo(req, WITH_BODY))) {
+        req._headersSkipped = true;
+        return false;
+    }
     const expect = isBun || req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
-    return expect !== undefined && !CONTINUE.test(expect);
+    /* as node:http, which reads Expect of HTTP/1.1 only */
+    return expect !== undefined && !CONTINUE.test(expect) && req.httpVersionMinor === 1;
 }
 
 class Server extends Listener {
@@ -88,9 +94,9 @@ class Server extends Listener {
         this._responseProto = null;
         this._Request = null;
         this._Response = null;
-        this._onRequest = (uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength) => {
+        this._onRequest = (uwsRes, uwsReq, connection, given, url, ancient, headers, bodyType, bodyLength) => {
             tracing.look();
-            this._serve(uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength);
+            this._serve(uwsRes, uwsReq, connection, given, url, ancient, headers, bodyType, bodyLength);
         };
         this._onUpgrade = (uwsRes, uwsReq, connection) => {
             tracing.look();
@@ -229,8 +235,8 @@ class Server extends Listener {
 
     /* connection: what uWS has of it, once the socket of a request before or of 'connection' was asked for. Behind it what
      * the addon tells of a request, see _serveOn(): undefined on Bun, and for one that asked for an upgrade */
-    _serve(uwsRes, uwsReq, connection, isGet, url, ancient, headers, bodyType, bodyLength) {
-        const method = isGet ? 'GET' : uwsReq.getCaseSensitiveMethod();
+    _serve(uwsRes, uwsReq, connection, given, url, ancient, headers, bodyType, bodyLength) {
+        const method = given === true ? 'GET' : given ?? uwsReq.getCaseSensitiveMethod();
         /* compared once; the addon gives the usual methods as internalized strings, as the literals are */
         const get = method === 'GET';
         /* one node:http does not serve, without the application: 400 and the connection closed, as Node answers
@@ -252,7 +258,7 @@ class Server extends Listener {
             this._Response = responseType(response);
         }
         const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
-        const declared = bodyType === undefined ? null : [bodyType, bodyLength];
+        const declared = bodyLength === undefined ? null : [bodyType, bodyLength];
         const req = new this._Request(uwsReq, res, method, url ?? uwsReq.getFullUrl(), ancient, headers, declared);
         res.req = req;
         this._requests++;

@@ -653,6 +653,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     /* For src/express/http.js only */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.isTellingOfBody", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::isTellingOfBody, External::New(isolate, perContextData))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.getField", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::getField)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.getHeaderList", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::getHeaderList, headerObjects)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     /* For src/express/lib/multipart-native.js only */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.forms", NewStringType::kNormal).ToLocalChecked()), FormReader::init(isolate)).ToChecked();
 

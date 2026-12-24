@@ -37,7 +37,7 @@
 #else
 #define OPT_FLAGS " -flto -O3"
 #define LINK_FLAGS " -flto -O3"
-#define LINUX_LINK_EXTRAS "-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -s"
+#define LINUX_LINK_EXTRAS "-static-libstdc++ -static-libgcc -s"
 #define MACOS_LINK_EXTRAS ""
 #endif
 
@@ -192,12 +192,8 @@ void build_boringssl(const char *arch) {
 /* Build for Unix systems */
 void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
 
-    /* Hidden, as is what the static libraries bring along (--exclude-libs): the addon exports what Node.js looks up and,
-     * but for templates of std, no more. What it exports gcc can neither inline nor call but through the PLT, uSockets'
-     * one-line functions as well: that was 4 to 10% of the instructions of a request. clang does both anyway, there the
-     * addon only gets smaller (benchmark/optimizations/gap3-instruction-cache.md) */
-    char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/lsquic/include -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -fvisibility=hidden -I uWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
-    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -fvisibility=hidden -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
+    char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/lsquic/include -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -I uWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
+    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
 
     /* x64 is built for AVX2, BMI2 and FMA: any Intel since Haswell (2013), any AMD since Excavator
      * (2015). On an older processor, or in a virtual machine that hides them (qemu64, kvm64), require() throws

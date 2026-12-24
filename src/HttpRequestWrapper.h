@@ -268,11 +268,11 @@ struct HttpRequestWrapper {
         }
     };
 
-    /* The Content-Type and the Content-Length of a request whose headers say no more of its body: it has each of the two
-     * once, and no Transfer-Encoding, Content-Encoding or Expect. Else the type is empty */
+    /* The Content-Type, if any, and the Content-Length of a request whose headers say no more of its body: it has each of the
+     * two once, and no Transfer-Encoding, Content-Encoding or Expect. Else the length is -1 */
     struct DeclaredBody {
         std::string_view type;
-        double length = 0;
+        double length = -1;
     };
 
     template <typename Request>
@@ -295,6 +295,7 @@ struct HttpRequestWrapper {
         if (length.empty() || length.length() > 15) {
             return {};
         }
+        declared.length = 0;
         for (char c : length) {
             declared.length = declared.length * 10 + (c - '0');
         }
@@ -409,30 +410,24 @@ struct HttpRequestWrapper {
 
     /* The same for the layer of Express, which gets it with every request and reads it for few: behind the number of the keys
      * and their capitals are the lines of the headers in one piece, as they lie in the buffer they came in, the names in
-     * lower case. 0x20 of the second character tells these from the items, and 0x10 that the capitals of a key take 1
-     * character, not 2, as those of Host and Accept. One with capitals behind its 16th letter has the items */
-    template <class REQ>
-    static Local<String> expressHeaders(Isolate *isolate, REQ *req, bool *declaresBody = nullptr) {
-        uint64_t mask = 0;
+     * lower case. 0x20 of the second character tells these from the items, and 0x40 also stands for an Expect */
+    static Local<String> expressHeaders(Isolate *isolate, uWS::HttpRequest *req, bool *declaresBody = nullptr) {
+        static_assert(UWS_HTTP_MAX_HEADERS_COUNT < 0x1000);
+        uint64_t capitals[UWS_HTTP_MAX_HEADERS_COUNT];
         size_t count = 0;
-        const char *lines = nullptr, *end = nullptr;
+        const char *lines = (*req->begin()).first.data(), *end = lines;
         BodyAndConditions has;
         for (auto header = req->begin(); header != req->end(); ++header) {
             auto [name, value] = *header;
-            if (!count++) {
-                lines = name.data();
-            }
+            capitals[count++] = header.capitals();
             end = value.data() + value.length();
-            mask |= header.capitals();
             has.look(name);
+            has.hasBody |= name == "expect";
         }
         if (declaresBody) {
             *declaresBody = has.hasBody;
         }
-        if (count >= 4096 || mask > 0xffff) [[unlikely]] {
-            return joinedHeaders<true>(isolate, req);
-        }
-        const size_t width = mask > 0xff ? 2 : 1, prefix = 2 + width * count, length = prefix + (end - lines);
+        const size_t prefix = 2 + sizeof(uint64_t) * count, length = prefix + (end - lines);
         char stack[4096];
         std::string heap;
         char *joined = stack;
@@ -441,14 +436,9 @@ struct HttpRequestWrapper {
             joined = heap.data();
         }
         joined[0] = (char) count;
-        joined[1] = (char) (count >> 8 | (width == 1 ? 0x30 : 0x20) | has.flags());
-        char *capitals = joined + 2;
-        for (auto header = req->begin(); header != req->end(); ++header) {
-            capitals[0] = (char) header.capitals();
-            if (width == 2) capitals[1] = (char) (header.capitals() >> 8);
-            capitals += width;
-        }
+        joined[1] = (char) (count >> 8 | 0x20 | has.flags());
         if (count) {
+            memcpy(joined + 2, capitals, prefix - 2);
             memcpy(joined + prefix, lines, end - lines);
         }
         return String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked();
@@ -624,8 +614,10 @@ struct HttpRequestWrapper {
         char stack[4096];
         std::string heap;
         char *bytes = stack;
-        size_t length = 0, at = 0;
+        size_t length = 0, at = 0, count = 0;
         bool isLines = false;
+        /* Of lines the one name to stop at, if any */
+        std::string_view wanted;
 
         JoinedHeaders(Isolate *isolate, Local<Value> value) {
             if (!value->IsString() || !value.As<String>()->IsOneByte() || value.As<String>()->Length() < 2) {
@@ -644,8 +636,8 @@ struct HttpRequestWrapper {
 #endif
             const unsigned flags = (uint8_t) bytes[1];
             isLines = flags & 0x20;
-            const size_t width = !isLines ? 8 : flags & 0x10 ? 1 : 2;
-            at = 2 + width * ((uint8_t) bytes[0] | (flags & (width == 1 ? 0x0f : 0x1f)) << 8);
+            count = (uint8_t) bytes[0] | (flags & 0x0f) << 8;
+            at = 2 + sizeof(uint64_t) * count;
         }
 
         bool operator()(std::string_view &key, std::string_view &value) {
@@ -668,6 +660,12 @@ struct HttpRequestWrapper {
 
         /* A name up to the ":", and the value without the blanks around it, as uWS gives them */
         bool nextLine(std::string_view &key, std::string_view &value) {
+            if (wanted.length()) {
+                while (at + wanted.length() < length && (memcmp(bytes + at, wanted.data(), wanted.length()) || bytes[at + wanted.length()] != ':')) {
+                    const char *lineEnd = (const char *) memchr(bytes + at, '\r', length - at);
+                    at = lineEnd ? lineEnd - bytes + 2 : length;
+                }
+            }
             const char *colon = at < length ? (const char *) memchr(bytes + at, ':', length - at) : nullptr;
             if (!colon) {
                 return false;
@@ -690,6 +688,35 @@ struct HttpRequestWrapper {
 
     static void getHeadersObject(const FunctionCallbackInfo<Value> &args) {
         returnHeadersObject(args, JoinedHeaders(args.GetIsolate(), args[0]));
+    }
+
+    /* Of the same string, [key, value, ...] in the order they came, with true the keys as they came. Undefined of what is no
+     * string */
+    static void getHeaderList(const FunctionCallbackInfo<Value> &args) {
+        if (!args[0]->IsString()) {
+            return;
+        }
+        Isolate *isolate = args.GetIsolate();
+        HeaderNames &names = ((HeaderObjects *) Local<External>::Cast(args.Data())->Value())->names;
+        const bool isSpelled = args[1]->BooleanValue(isolate);
+        JoinedHeaders headers(isolate, args[0]);
+        std::vector<Local<Value>> elements;
+        elements.reserve(2 * headers.count);
+        for (std::string_view key, value; elements.size() < 2 * headers.count && headers(key, value); ) {
+            uint64_t capitals;
+            memcpy(&capitals, headers.bytes + 2 + sizeof(capitals) * (elements.size() / 2), sizeof(capitals));
+            if (isSpelled) {
+                std::string spelled(key);
+                for (size_t i = 0; i < spelled.length() && i < 64; i++) {
+                    spelled[i] ^= (char) ((capitals >> i & 1) << 5);
+                }
+                elements.push_back(newUtf8String(isolate, spelled));
+            } else {
+                elements.push_back(names.get(isolate, key, capitals));
+            }
+            elements.push_back(String::NewFromOneByte(isolate, (const uint8_t *) value.data(), NewStringType::kNormal, (int) value.length()).ToLocalChecked());
+        }
+        args.GetReturnValue().Set(Array::New(isolate, elements.data(), elements.size()));
     }
 
     /* The data of the functions that make those objects */
@@ -1083,6 +1110,9 @@ struct HttpRequestWrapper {
         std::string_view value;
         std::string joined;
         bool isKey = withKey(args, [&](std::string_view name) {
+            if constexpr (requires { next.wanted; }) {
+                next.wanted = name;
+            }
             for (std::string_view key, each; next(key, each); ) {
                 if (key != name) {
                     continue;
@@ -1110,7 +1140,7 @@ struct HttpRequestWrapper {
         }
     }
 
-    /* The same of what getJoinedHeadersWithCapitals returned, in args[1] */
+    /* The same of what getJoinedHeadersWithCapitals or getExpressHeaders returned, in args[1] */
     static void getField(const FunctionCallbackInfo<Value> &args) {
         returnField(args, JoinedHeaders(args.GetIsolate(), args[1]));
     }

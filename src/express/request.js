@@ -6,7 +6,7 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
-const { IncomingMessage, keyOf, conditionsOf, requestField, bunField } = require('./http');
+const { IncomingMessage, keyOf, conditionsOf, requestField, bunField, trustsSocket } = require('./http');
 
 const fieldOf = process.versions.bun !== undefined ? bunField : (req, name) => req.headers[name];
 
@@ -85,7 +85,7 @@ req.is = function is(...types) {
 defineGetter('protocol', function protocol() {
     const proto = this.socket.encrypted ? 'https' : 'http';
     const trust = this.app.get('trust proxy fn');
-    if (!trust(this.socket.remoteAddress, 0)) return proto;
+    if (!trustsSocket(this.socket, this.socket.remoteAddress, trust)) return proto;
     /* X-Forwarded-Proto is normally one value, but may be a list */
     const value = this.get('X-Forwarded-Proto') || proto;
     const index = value.indexOf(',');
@@ -122,7 +122,7 @@ defineGetter('path', function path() {
 defineGetter('host', function host() {
     const trust = this.app.get('trust proxy fn');
     let value = this.get('X-Forwarded-Host');
-    if (!value || !trust(this.socket.remoteAddress, 0)) {
+    if (!value || !trustsSocket(this.socket, this.socket.remoteAddress, trust)) {
         value = this.get('Host');
     } else if (value.indexOf(',') !== -1) {
         value = value.substring(0, value.indexOf(',')).trimEnd();

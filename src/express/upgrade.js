@@ -12,7 +12,7 @@
 
 const { Duplex } = require('stream');
 const {
-    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, spelledHeaders, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
+    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, rawHeadersOf, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
 } = require('./http');
 
 /* As the listeners of node:http get it: not a request of the application */
@@ -407,7 +407,7 @@ function giveToNode(server, uwsRes, uwsReq) {
     let head = '';
     if (uwsReq !== null) {
         head = `${uwsReq.getCaseSensitiveMethod()} ${uwsReq.getFullUrl()} HTTP/1.${uwsReq.isAncient() ? 0 : 1}\r\n`;
-        const fields = spelledHeaders(uwsReq.getHeadersWithCapitals());
+        const fields = rawHeadersOf(uwsReq);
         for (let i = 0; i < fields.length; i += 2) head += `${fields[i]}: ${fields[i + 1]}\r\n`;
         head += '\r\n';
     }

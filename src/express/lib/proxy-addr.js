@@ -10,7 +10,7 @@
  * 0x) and a zone index ('%' and letters or digits) is ignored. An IPv4-mapped IPv6 address is matched as
  * its IPv4 address. */
 
-const { skipHeaders, bunField } = require('../http.js');
+const { skipHeaders, bunField, trustsSocket } = require('../http.js');
 
 const isBun = process.versions.bun !== undefined;
 
@@ -243,7 +243,7 @@ function compileTrust(subnets) {
     const nets4 = Int32Array.from(nets), masks4 = Int32Array.from(masks);
     const count4 = nets4.length, count6 = subnets6.length;
 
-    return function trust(addr) {
+    function trust(addr) {
         const kind = parseCandidate(addr);
         if (kind === IPV4) {
             for (let k = 0; k < count4; k++) if ((ipv4 & masks4[k]) === nets4[k]) return true;
@@ -259,7 +259,10 @@ function compileTrust(subnets) {
             }
         }
         return false;
-    };
+    }
+    /* itself, as a wrapper may copy the property */
+    trust.compiled = trust;
+    return trust;
 }
 
 function compile(val) {
@@ -283,10 +286,9 @@ function compile(val) {
 }
 
 /* X-Forwarded-For as forwarded reads it, for the list proxyaddr.all returns and for a header that is not a
- * string: the entries right to left, trimmed of spaces, empty ones skipped */
-function parseList(header) {
+ * string: the entries right to left, trimmed of spaces, empty ones skipped, behind those of list */
+function parseList(header, list) {
     let end = header.length;
-    const list = [];
     let start = header.length;
     for (let i = header.length - 1; i >= 0; i--) {
         switch (header.charCodeAt(i)) {
@@ -306,31 +308,32 @@ function parseList(header) {
     return list;
 }
 
+/* On Bun the one field. On Node an application that asks for the address mostly reads another one next, and req.headers has
+ * them all */
+const forwardedFor = (req) => (isBun ? bunField(req, 'x-forwarded-for') : req.headers['x-forwarded-for']) || '';
+
 const socketAddress = (req) => (req.socket ? req.socket.remoteAddress : req.connection.remoteAddress);
 
 /* the socket address, then X-Forwarded-For right to left */
 function forwarded(req, header) {
-    const proxyAddrs = parseList(header);
-    return [socketAddress(req)].concat(proxyAddrs);
+    return parseList(header, [socketAddress(req)]);
 }
 
 /* the list cut after the first address not trusted; trust(addr, i) is asked of all but the last */
-function untilUntrusted(addrs, trust) {
+function untilUntrusted(req, addrs, trust) {
     if (typeof trust !== 'function') trust = compile(trust);
     for (let i = 0; i < addrs.length - 1; i++) {
-        if (trust(addrs[i], i)) continue;
+        if (i === 0 ? trustsSocket(req.socket, addrs[0], trust) : trust(addrs[i], i)) continue;
         addrs.length = i + 1;
     }
     return addrs;
 }
 
-/* (of a node:http request, or any object with headers, as they are) */
-const forwardedFor = (req) => (isBun && req._response !== undefined ? bunField(req, 'x-forwarded-for') : req.headers['x-forwarded-for']) || '';
-
 function alladdrs(req, trust) {
     if (!req) throw new TypeError('argument req is required');
+    if (trust === trustNone && skipHeaders(req, true)) return [socketAddress(req)];
     const addrs = forwarded(req, forwardedFor(req));
-    return trust ? untilUntrusted(addrs, trust) : addrs;
+    return trust ? untilUntrusted(req, addrs, trust) : addrs;
 }
 
 /* The last address of alladdrs(req, trust), without the list: the header is read right to left only as far
@@ -341,20 +344,19 @@ function proxyaddr(req, trust) {
     if (trust === trustNone && skipHeaders(req)) return socketAddress(req);
     const header = forwardedFor(req);
     if (typeof header !== 'string') {
-        const addrs = untilUntrusted(forwarded(req, header), trust);
+        const addrs = untilUntrusted(req, forwarded(req, header), trust);
         return addrs[addrs.length - 1];
     }
-    const socketAddr = socketAddress(req);
+    let addr = socketAddress(req);
     if (typeof trust !== 'function') trust = compile(trust);
-    if (trust === trustNone) return socketAddr;
+    if (trust === trustNone) return addr;
 
-    let addr = socketAddr;
     let end = header.length;
     for (let i = 0; ; i++) {
         /* the next entry: skip the separators, then back to the comma before it */
         let c;
         while (end > 0 && ((c = header.charCodeAt(end - 1)) === 0x20 || c === 0x2c)) end--;
-        if (end === 0 || !trust(addr, i)) return addr;
+        if (end === 0 || !(i === 0 ? trustsSocket(req.socket, addr, trust) : trust(addr, i))) return addr;
         let start = end - 1;
         while (start > 0 && header.charCodeAt(start - 1) !== 0x2c) start--;
         let first = start;

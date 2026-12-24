@@ -14,7 +14,7 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, hasPlainHeaders, typeText, addValue } = require('./http');
+const { ServerResponse, endTagged, hasPlainHeaders, typeBody, addValue } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -70,11 +70,14 @@ function utf8Type(type) {
 }
 
 /* What res.type() makes of "html" or ".png", or of a type as it is */
-function namedType(name) {
+const namedType = (name) => (name.indexOf('/') === -1 ? mime.contentType(name) || 'application/octet-stream' : name);
+
+/* The same as res.set() then makes it, of a text */
+function namedContentType(name) {
     let type = NAMED_TYPES.get(name);
     if (type === undefined) {
-        type = name.indexOf('/') === -1 ? mime.contentType(name) || 'application/octet-stream' : name;
-        if (typeof name === 'string' && NAMED_TYPES.size < TYPES_MAX) NAMED_TYPES.set(name, type);
+        type = contentTypeOf(namedType(name));
+        if (NAMED_TYPES.size < TYPES_MAX) NAMED_TYPES.set(name, type);
     }
     return type;
 }
@@ -111,7 +114,7 @@ res.send = function send(body) {
     switch (typeof chunk) {
         case 'string':
             encoding = 'utf8';
-            if (this.get === plainGet && this.set === plainSet && this.type === plainType && hasPlainHeaders(this)) typeText(this, setTextType);
+            if (typesPlainly(this)) typeBody(this, setTextType, 'typedText');
             else setTextType(this);
             break;
         case 'boolean':
@@ -120,7 +123,8 @@ res.send = function send(body) {
             if (chunk === null) {
                 chunk = '';
             } else if (ArrayBuffer.isView(chunk)) {
-                if (!this.get('Content-Type')) this.type('bin');
+                if (typesPlainly(this)) typeBody(this, setBytesType, 'typedBytes');
+                else setBytesType(this);
             } else {
                 return this.json(chunk);
             }
@@ -129,6 +133,9 @@ res.send = function send(body) {
 
     return sendBody(this, req, app, chunk, encoding);
 };
+
+/* Whether nothing of the program sees what send() does to the Content-Type */
+const typesPlainly = (res) => res.get === plainGet && res.set === plainSet && res.type === plainType && hasPlainHeaders(res);
 
 /* Whether send() asks no getter and no method of the program for the answer to a HEAD request, which one call then can
  * send as well. (150 ns: too much for the answer to any GET) */
@@ -139,6 +146,10 @@ function setTextType(res) {
     const type = res.get('Content-Type');
     if (typeof type === 'string') res.set('Content-Type', utf8Type(type));
     else res.type('html');
+}
+
+function setBytesType(res) {
+    if (!res.get('Content-Type')) res.type('bin');
 }
 
 function sendBody(res, req, app, chunk, encoding) {
@@ -363,7 +374,9 @@ res.download = function download(filePath, filename, options, callback) {
 };
 
 res.contentType = res.type = function contentType(type) {
-    return this.set('Content-Type', namedType(type));
+    if (typeof type !== 'string' || this.set !== plainSet) return this.set('Content-Type', namedType(type));
+    this.setHeader('Content-Type', namedContentType(type));
+    return this;
 };
 const plainType = res.type;
 
