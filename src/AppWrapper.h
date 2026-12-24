@@ -1174,7 +1174,8 @@ void uWS_App_close(const FunctionCallbackInfo<Value> &args) {
 /* The HTTP connections of an app: how many there are, after closing none, the idle ones or all of them. With a port
  * only those accepted on it. WebSockets are in contexts of their own, and stay. A connection whose TLS handshake waits
  * for its turn is in a queue of the loop, not in the list of its context: it counts, and goes with all of them, but
- * it is not idle, as no request of it was served yet */
+ * it is not idle, as no request of it was served yet. With true as second argument, which the layer of src/express gives,
+ * those that have sent nothing yet are closed in place of the idle ones */
 enum Closing { CLOSE_NONE, CLOSE_IDLE, CLOSE_ALL };
 
 template <typename APP, Closing CLOSING>
@@ -1189,6 +1190,8 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
     auto counts = [onlyPort = !args[0]->IsUndefined(), port](us_socket_t *s) {
         return !onlyPort || us_socket_local_port(SSL, s) == port;
     };
+
+    bool onlyUnused = args[1]->IsTrue();
 
     us_socket_context_t *context = app->getHttpContext();
     /* before isIdle() is asked: what waits to be sent keeps a connection from being idle */
@@ -1224,7 +1227,8 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
             if (!counts(s)) {
                 continue;
             }
-            if (CLOSING == CLOSE_IDLE && ((uWS::HttpResponseData<SSL> *) us_socket_ext(SSL, s))->isIdle()) {
+            auto *data = (uWS::HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            if (CLOSING == CLOSE_IDLE && (onlyUnused ? !data->bytesRead : data->isIdle())) {
                 idle.push_back(s);
             } else {
                 left++;

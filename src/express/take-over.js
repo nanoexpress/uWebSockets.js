@@ -188,8 +188,6 @@ class Behind extends Server {
         /* the socket that the listeners of 'connection' have just now, and whether they read theirs */
         this._opening = null;
         this._isRead = false;
-        /* what uWS has of each connection, for closeIdleConnections() */
-        this._open = UNUSED_IS_IDLE ? new Set() : null;
     }
 
     /* The server listens: from now on uWS gets the connections that the handle accepts */
@@ -273,7 +271,7 @@ class Behind extends Server {
             return this._accepting === null;
         }
         /* (an emit of its own may be a getter, which is not to run here) */
-        return UNUSED_IS_IDLE || server._events.connection !== readByNode || Object.hasOwn(server, 'emit') || server.emit !== EventEmitter.prototype.emit || connected.hasSubscribers;
+        return server._events.connection !== readByNode || Object.hasOwn(server, 'emit') || server.emit !== EventEmitter.prototype.emit || connected.hasSubscribers;
     }
 
     /* The listeners of a connection are told of it, or the server that has closed of its end */
@@ -284,27 +282,19 @@ class Behind extends Server {
             this._restWhenDone();
             return;
         }
-        if (UNUSED_IS_IDLE) {
-            const connection = uwsRes.getConnection();
-            this._open.add(connection);
-            connection.onClose(() => this._open.delete(connection));
-        }
-        if (server._events.connection !== readByNode || server.emit !== EventEmitter.prototype.emit || connected.hasSubscribers) {
-            const socket = this._opening = Object.setPrototypeOf(socketOn(uwsRes.getConnection(), this), NewSocket.prototype);
-            socket._opening = uwsRes;
-            try {
-                server.emit('connection', socket);
-                if (connected.hasSubscribers) connected.publish({ socket });
-            } finally {
-                this._opening = socket._opening = null;
-            }
+        const socket = this._opening = socketOn(uwsRes.getConnection(), this, NewSocket);
+        socket._opening = uwsRes;
+        try {
+            server.emit('connection', socket);
+            if (connected.hasSubscribers) connected.publish({ socket });
+        } finally {
+            this._opening = socket._opening = null;
         }
     }
 
     closeIdleConnections() {
         super.closeIdleConnections();
-        if (!UNUSED_IS_IDLE) return;
-        for (const connection of this._open) if (connection.getBytesRead() === 0) connection.close();
+        if (UNUSED_IS_IDLE) this._uws?.closeIdleConnections(undefined, true);
     }
 
     _emitRequest(req, res) {

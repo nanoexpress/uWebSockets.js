@@ -303,13 +303,13 @@ function socketType(Base) {
 
         _getpeername() {
             const raw = this._raw;
-            if (this._peername === null && raw !== null) this._peername = addressOf(raw.getRemoteAddressAsText(), raw.getRemotePort());
+            if (this._peername === null && raw !== null) this._peername = addressOf(raw.getRemoteAddressAsText(true), raw.getRemotePort());
             return this._peername ?? {};
         }
 
         _getsockname() {
             const raw = this._raw;
-            if (this._sockname === null && raw !== null) this._sockname = addressOf(raw.getLocalAddressAsText(), raw.getLocalPort());
+            if (this._sockname === null && raw !== null) this._sockname = addressOf(raw.getLocalAddressAsText(true), raw.getLocalPort());
             return this._sockname ?? {};
         }
 

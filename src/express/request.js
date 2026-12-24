@@ -6,7 +6,9 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
-const { IncomingMessage, keyOf, conditionsOf, requestField } = require('./http');
+const { IncomingMessage, keyOf, conditionsOf, requestField, bunField } = require('./http');
+
+const fieldOf = process.versions.bun !== undefined ? bunField : (req, name) => req.headers[name];
 
 /* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
 let accepts;
@@ -28,8 +30,8 @@ req.get = req.header = function header(name) {
     if (typeof name !== 'string') throw new TypeError('name must be a string to req.get');
     /* name.toLowerCase(), kept for the next request */
     const lc = keyOf(name);
-    if (lc === 'referer' || lc === 'referrer') return this.headers.referrer || this.headers.referer;
-    return this.headers[lc];
+    if (lc === 'referer' || lc === 'referrer') return fieldOf(this, 'referrer') || fieldOf(this, 'referer');
+    return fieldOf(this, lc);
 };
 
 req.accepts = function (...types) {

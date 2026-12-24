@@ -622,7 +622,7 @@ struct HttpResponseWrapper {
             bool closeConnection = args.Length() >= 2 && args[1]->BooleanValue(isolate);
             bool viewAllowed = false;
             if constexpr (PROTOCOL < 2) {
-                viewAllowed = !closeConnection && !res->closesConnection();
+                viewAllowed = !closeConnection && !res->mayClose();
             }
             if (!withAsciiString(args, args[0], [&](std::string_view data) {
                 invalidateResObject(args);
@@ -806,7 +806,7 @@ struct HttpResponseWrapper {
         if (!withAsciiString(args, args[2], [&](std::string_view body) {
             invalidateResObject(args);
             writeResponse<SSL>(res, head, hasBody, body, closeConnection);
-        }, !closeConnection && !res->closesConnection())) {
+        }, !closeConnection && !res->mayClose())) {
             return;
         }
 
@@ -856,7 +856,7 @@ struct HttpResponseWrapper {
             head->appendLine("ETag", {tag, tagLength});
             invalidateResObject(args);
             writeResponse<SSL>(res, head, true, body, closeConnection);
-        }, !closeConnection && !res->closesConnection())) {
+        }, !closeConnection && !res->mayClose())) {
             return;
         }
 

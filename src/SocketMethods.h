@@ -51,11 +51,19 @@ struct SocketMethods {
         }
     }
 
+    /* An ArrayBuffer, or with true as argument, which the Express layer gives, a string */
+    static void returnAddress(const FunctionCallbackInfo<Value> &args, std::string_view address) {
+        if (args[0]->IsTrue()) {
+            args.GetReturnValue().Set(String::NewFromOneByte(args.GetIsolate(), (const uint8_t *) address.data(), NewStringType::kNormal, (int) address.length()).ToLocalChecked());
+        } else {
+            args.GetReturnValue().Set(ArrayBuffer_NewCopy(args.GetIsolate(), (void *) address.data(), address.length()));
+        }
+    }
+
     template <bool SSL>
     static void getRemoteAddressAsText(const FunctionCallbackInfo<Value> &args) {
         if (auto *socket = WRAPPER::template getSocket<SSL>(args)) {
-            std::string_view address = socket->getRemoteAddressAsText();
-            args.GetReturnValue().Set(ArrayBuffer_NewCopy(args.GetIsolate(), (void *) address.data(), address.length()));
+            returnAddress(args, socket->getRemoteAddressAsText());
         }
     }
 
@@ -69,8 +77,7 @@ struct SocketMethods {
     template <bool SSL>
     static void getLocalAddressAsText(const FunctionCallbackInfo<Value> &args) {
         if (auto *socket = WRAPPER::template getSocket<SSL>(args)) {
-            std::string_view address = socket->getLocalAddressAsText();
-            args.GetReturnValue().Set(ArrayBuffer_NewCopy(args.GetIsolate(), (void *) address.data(), address.length()));
+            returnAddress(args, socket->getLocalAddressAsText());
         }
     }
 

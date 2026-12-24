@@ -10,7 +10,9 @@
  * 0x) and a zone index ('%' and letters or digits) is ignored. An IPv4-mapped IPv6 address is matched as
  * its IPv4 address. */
 
-const { skipHeaders } = require('../http.js');
+const { skipHeaders, bunField } = require('../http.js');
+
+const isBun = process.versions.bun !== undefined;
 
 const DIGIT_REGEXP = /^[0-9]+$/;
 
@@ -65,8 +67,28 @@ function parseDotted(str, start, end, auto) {
     }
 }
 
+/* Four decimal parts without leading zeros, which is how a socket and nearly every proxy write an address: read in one
+ * pass, half the time of a trust check. False for all else, which parseIPv4() reads as ipaddr.js does */
+function plainIPv4(str) {
+    let address = 0, part = 0, digits = 0, dots = 0;
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 0x2e) {
+            if (digits === 0 || ++dots === 4) return false;
+            address = (address << 8) | part;
+            part = digits = 0;
+        } else if (c < 0x30 || c > 0x39 || (digits === 1 && part === 0) || (part = part * 10 + c - 0x30) > 255) {
+            return false;
+        } else digits++;
+    }
+    if (digits === 0 || dots !== 3) return false;
+    ipv4 = (address << 8) | part;
+    return true;
+}
+
 /* four parts of up to 255, or one of up to 0xffffffff */
 function parseIPv4(str) {
+    if (plainIPv4(str)) return IPV4;
     const count = parseDotted(str, 0, str.length, true);
     if (count === 4) {
         if (dotted[0] > 255 || dotted[1] > 255 || dotted[2] > 255 || dotted[3] > 255) return NONE;
@@ -302,9 +324,12 @@ function untilUntrusted(addrs, trust) {
     return addrs;
 }
 
+/* (of a node:http request, or any object with headers, as they are) */
+const forwardedFor = (req) => (isBun && req._response !== undefined ? bunField(req, 'x-forwarded-for') : req.headers['x-forwarded-for']) || '';
+
 function alladdrs(req, trust) {
     if (!req) throw new TypeError('argument req is required');
-    const addrs = forwarded(req, req.headers['x-forwarded-for'] || '');
+    const addrs = forwarded(req, forwardedFor(req));
     return trust ? untilUntrusted(addrs, trust) : addrs;
 }
 
@@ -314,7 +339,7 @@ function proxyaddr(req, trust) {
     if (!req) throw new TypeError('req argument is required');
     if (!trust) throw new TypeError('trust argument is required');
     if (trust === trustNone && skipHeaders(req)) return socketAddress(req);
-    const header = req.headers['x-forwarded-for'] || '';
+    const header = forwardedFor(req);
     if (typeof header !== 'string') {
         const addrs = untilUntrusted(forwarded(req, header), trust);
         return addrs[addrs.length - 1];

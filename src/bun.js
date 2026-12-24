@@ -319,40 +319,54 @@ const LINES_MAX = 256;
 const LINES_LENGTH_MAX = 1024;
 
 /* The pairs of header lines. An application sends the same few again and again: those that come a second time are kept (null
- * after the first), with a Response by status that has them, of which another gets all at once. Nobody writes to the pairs */
+ * after the first), with a Response by status that has them, of which another gets all at once. Nobody writes to the pairs.
+ * templates: of answers without a tag, tagged: with one. own: see linesOfFields() */
+const NO_FIELDS = [];
 const linesOf = (value) => {
     const kept = LINES.get(value);
     if (kept) return kept;
-    const lines = { pairs: headerLines(value), templates: kept === null ? new Map() : null, tagged: null };
+    const isKept = kept === null;
+    const lines = { pairs: headerLines(value), templates: isKept ? new Map() : null, tagged: isKept ? new Map() : null, own: NO_FIELDS };
     if (typeof value === 'string' && value.length <= LINES_LENGTH_MAX && lines.pairs.every(([key]) => HARMLESS.test(key))) {
         if (LINES.size === LINES_MAX) LINES.clear();
-        LINES.set(value, kept === null ? lines : null);
+        LINES.set(value, isKept ? lines : null);
     }
     return lines;
 };
 
-const templateWith = ({ pairs, templates }, status) => {
+/* The same of the fields that the Express layer has as a list: names, each with its value or, where that is another in each
+ * answer, with its slot among the values of the answer (else -1). own: the fields that only have a place in the pairs and the
+ * templates, for the value is not to stay in the process. withValues() and _make() put it in */
+const linesOfFields = (fields) => {
+    const isOwn = ({ name, slot }) => slot !== -1 || !HARMLESS.test(name);
+    return {
+        pairs: fields.map((field) => [field.name, isOwn(field) ? '' : field.value]),
+        templates: new Map(),
+        tagged: new Map(),
+        own: fields.flatMap((field, at) => (isOwn(field) ? [{ ...field, at }] : [])),
+    };
+};
+
+const withValues = ({ pairs, own }, values) => {
+    const list = pairs.slice();
+    for (let i = 0; i < own.length; i++) {
+        const { name, value, slot, at } = own[i];
+        list[at] = [name, slot === -1 ? value : values[slot]];
+    }
+    return list;
+};
+
+/* An application may take the status from the request */
+const STATUSES_MAX = 16;
+const templateWith = (pairs, templates, status) => {
     let template = templates.get(status);
     if (template === undefined) {
-        template = new Response(null, templateOf(status));
-        appendAll(template.headers, pairs);
+        if (templates.size === STATUSES_MAX) templates.clear();
+        const response = new Response(null, templateOf(status));
+        template = { response, headers: appendAll(response.headers, pairs) };
         templates.set(status, template);
     }
     return template;
-};
-
-/* The same with a tag behind the lines. It is written to the Response the others are taken from, right before each: written to
- * the new one it would make Bun build an object for its Headers */
-const taggedWith = (lines, status, tag) => {
-    const tagged = lines.tagged ??= new Map();
-    let template = tagged.get(status);
-    if (template === undefined) {
-        const response = new Response(null, templateWith(lines, status));
-        template = { response, headers: response.headers };
-        tagged.set(status, template);
-    }
-    template.headers.set('ETag', tag);
-    return template.response;
 };
 
 const arrayBuffer = (chunk) => (chunk.byteLength === chunk.buffer.byteLength
@@ -958,13 +972,27 @@ class HttpResponse {
     _make(body) {
         const status = this._status;
         const lines = this._lines;
-        const begun = lines === null ? 0 : lines.pairs.length;
-        /* the lines and the tag, and nothing else */
-        const isTagged = this._tag !== null && this._headers.length === begun + 1;
-        const response = isTagged ? new Response(body, taggedWith(lines, status, this._tag))
-            : lines !== null ? new Response(body, templateWith(lines, status))
-            : status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
-        if (!isTagged && this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
+        let begun = 0;
+        let response;
+        if (lines === null) {
+            response = status === 0 || status === 200 ? new Response(body) : new Response(body, templateOf(status));
+        } else {
+            begun = lines.pairs.length;
+            /* The lines and the tag, and nothing else. The tag is written to the template, right before each answer is taken from
+             * it: written to the new Response it would make Bun build an object for its Headers */
+            const isTagged = this._tag !== null && this._headers.length === begun + 1;
+            const template = templateWith(lines.pairs, isTagged ? lines.tagged : lines.templates, status);
+            if (isTagged) {
+                template.headers.set('ETag', this._tag);
+                begun++;
+            }
+            response = new Response(body, template.response);
+            for (let i = 0; i < lines.own.length; i++) {
+                const [name, value] = this._headers[lines.own[i].at];
+                response.headers.set(name, value);
+            }
+        }
+        if (this._headers !== undefined && this._headers.length !== begun) appendAll(response.headers, this._headers, begun);
         return this._head && !this._dateless ? dated(response) : response;
     }
 
@@ -1219,11 +1247,11 @@ class HttpResponse {
      * to close (told so now or by a head before) the lines say so, unless they have a Connection field.
      * The status is written then, 200 if there is none. The addon says so also to a client that asked to
      * close, which Bun closes too: reading that header would make Bun build the request's Headers for
-     * every answer. tag is that of respondWithETag(), the last of the lines */
-    _writeHead(code, lines, closeConnection, tag) {
+     * every answer. tag is that of respondWithETag(), the last of the lines. values: see linesOfFields() */
+    _writeHead(code, lines, closeConnection, tag, values) {
         if (code !== undefined) this._setCode(code);
         else if (this._status === 0) this._status = 200;
-        const pairs = lines.pairs;
+        const pairs = values === undefined ? lines.pairs : withValues(lines, values);
         const closes = closeConnection || this._closes;
         if (closes) this._closes = true;
         if (this._headOut()) return;
@@ -1233,7 +1261,7 @@ class HttpResponse {
                 if (tag !== undefined && !pairs.some(isTag)) this._tag = tag;
             }
             /* a copy: the lines are kept for other answers */
-            if (pairs.length !== 0) this._headers = pairs.slice();
+            if (pairs.length !== 0) this._headers = values === undefined ? pairs.slice() : pairs;
         } else {
             this._headers.push(...pairs);
         }
@@ -1314,6 +1342,18 @@ class HttpResponse {
         if (typeof body !== 'string') body = bytes(body);
         this._writeHead(code, read, closeConnection, tag);
         this.end(BODILESS.has(this._status) ? undefined : body, closeConnection);
+        return tag;
+    }
+
+    /* respondWithETag(), or respond() where weak is undefined, for the Express layer. head: its fields, for linesOfFields(),
+     * and the lines that come of them. values: those of this response. Nothing was written before */
+    respondWithFields(status, head, values, body, weak, fast) {
+        this._open();
+        const code = status === undefined ? undefined : codeOf(headText(status), STATUS_INVALID);
+        const tag = weak === undefined ? undefined : etag(body ?? null, weak, fast);
+        if (typeof body !== 'string') body = bytes(body);
+        this._writeHead(code, head.lines ??= linesOfFields(head.fields), false, tag, values);
+        this.end(tag !== undefined && BODILESS.has(this._status) ? undefined : body);
         return tag;
     }
 
@@ -1589,6 +1629,12 @@ class HttpResponse {
         this._open();
         const address = this._server.requestIP(this._request);
         return address === null ? 0 : address.port;
+    }
+
+    /* For the Express layer: requestIP() takes over a microsecond, and gives address and port at once. Also for a
+     * response that is over: Bun knows the client of its request a little longer, then says null */
+    [Symbol.for('uWS.requestIP')]() {
+        return this._server.requestIP(this._request);
     }
 
     getProxiedRemoteAddress() {

@@ -4,8 +4,9 @@
  * application on uWS, see server.js */
 
 const { resolve } = require('path');
+const { isProxy } = require('util').types;
 const Router = require('./router');
-const { handleApp } = Router;
+const { handleApp, isPassedBy, foresee } = Router;
 const View = require('./view');
 const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
 
@@ -83,15 +84,52 @@ function receive(req, res, app) {
     }
 }
 
+/* Only for Node.js 22, and to be deleted with it, as foresee() in router.js: takeRequest() and takeResponse() then are
+ * Object.setPrototypeOf(). There V8 makes a new hidden class each time a property is added to an object that had some when
+ * its prototype was changed, and each later access to the object takes thousands of instructions. So what will probably come
+ * is added before a mounted application changes the prototype. Not an if in handle(), which V8 inlines only while it is so
+ * small. Objects made of a request or response, and proxies, are left alone */
+const isForgetful = Number.parseInt(process.versions.node) < 24;
+const isLayers = (object, field) => !isProxy(object) && Object.hasOwn(object, field);
+const PASSING = Symbol('passing');
+const takeRequest = isForgetful ? (req, request, mounted) => {
+    if (!isLayers(req, '_uwsReq')) {
+        Object.setPrototypeOf(req, request);
+    } else if (foresee(mounted.router, req)) {
+        /* where req.query is kept */
+        const { _parsedUrl, _queryText, _queryFound } = req;
+        req._parsedUrl = _parsedUrl;
+        req._queryText = _queryText;
+        req._queryFound = _queryFound;
+        Object.setPrototypeOf(req, request);
+    } else {
+        /* A middleware comes before the route, and adds what it likes. A property that is there only while the prototype
+         * changes makes the request a hash table: its class stays the same whatever is added */
+        req[PASSING] = true;
+        Object.setPrototypeOf(req, request);
+        delete req[PASSING];
+    }
+} : Object.setPrototypeOf;
+const takeResponse = isForgetful ? (res, response) => {
+    if (isLayers(res, '_uws')) {
+        /* where res.locals, the values of header fields and what req.ip asks are kept */
+        const { _locals, _ownValues, _socket } = res;
+        res._locals = _locals;
+        res._ownValues = _ownValues;
+        res._socket = _socket;
+    }
+    Object.setPrototypeOf(res, response);
+} : Object.setPrototypeOf;
+
 app.handle = function handle(req, res, callback) {
     if (isPowered(this)) res.setHeader('X-Powered-By', 'Express');
     if (res._uws === undefined || res.app === undefined) receive(req, res, this);
     /* each check right behind a store to its object: there V8 knows the prototype, else it calls a function of C++ */
     const { request, response } = this;
     req.res = res;
-    if (Object.getPrototypeOf(req) !== request) Object.setPrototypeOf(req, request);
+    if (Object.getPrototypeOf(req) !== request) takeRequest(req, request, this);
     res.req = req;
-    if (Object.getPrototypeOf(res) !== response) Object.setPrototypeOf(res, response);
+    if (Object.getPrototypeOf(res) !== response) takeResponse(res, response);
     /* the layer's responses make res.locals when it is first read (see http.js); others, those of node:http, get it now */
     if (res._uws === undefined && res.locals === undefined) res.locals = Object.create(null);
     handleApp(this.router, req, res, callback, this);
@@ -103,7 +141,17 @@ const { handle } = app;
  * objects have the prototypes and each other. The usual way where a tool has put another handle() in its place */
 function handleOwn(app, req, res) {
     if (app.handle !== handle || isPowered(app)) app(req, res);
-    else handleApp(app.router, req, res, undefined, app);
+    else handleApp(app.router, req, res, undefined, app, true);
+}
+
+/* Whether a request that a mounted application passes on without calling anything would come back from it as it is. Its
+ * prototypes then need not be changed there and back, for which V8 looks up each property of the two objects anew: 36,000
+ * instructions from Node 24 on. A request of node:http is another, and a tool may have put another handle() in its place */
+function isUnmoved(mounted, req, res) {
+    if (mounted.handle !== handle || res._uws === undefined) return false;
+    const { app } = req;
+    return app != null && req.res === res && res.req === req
+        && Object.getPrototypeOf(req) === app.request && Object.getPrototypeOf(res) === app.response;
 }
 
 app.use = function use(...args) {
@@ -119,6 +167,10 @@ app.use = function use(...args) {
         fn.mountpath = path;
         fn.parent = this;
         router.use(path, function mounted_app(req, res, next) {
+            if (isUnmoved(fn, req, res) && isPassedBy(fn.router, req)) {
+                if (isPowered(fn)) res.setHeader('X-Powered-By', 'Express');
+                return next();
+            }
             const orig = req.app;
             fn.handle(req, res, (err) => {
                 Object.setPrototypeOf(req, orig.request);

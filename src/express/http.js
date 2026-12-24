@@ -126,12 +126,18 @@ function formatAddress(text) {
 
 const isLoopback = (address) => address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.');
 
-/* An address as uWS gives it, the way Node does. A path has none. The port of a client that has left is asked of the system in
- * vain: uWS says -1 then, without its sign */
-function addressOf(text, port) {
-    if (text.byteLength === 0) return {};
-    const address = formatAddress(Buffer.from(text).toString('latin1'));
-    return { address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port: port >= 0 && port <= 65535 ? port : undefined };
+/* The port of a client that has left is asked of the system in vain: uWS says -1 then, without its sign */
+const endpointOf = (address, port) => ({ address, family: address.indexOf(':') === -1 ? 'IPv4' : 'IPv6', port: port >= 0 && port <= 65535 ? port : undefined });
+
+/* An address as uWS gives it, the way Node does. A path has none */
+const addressOf = (text, port) => (text === '' ? {} : endpointOf(formatAddress(text), port));
+
+const REQUEST_IP = Symbol.for('uWS.requestIP');
+
+/* On Bun the client is asked for with each request. Bun writes an address as Node does */
+function bunPeerOf(res) {
+    const peer = res[REQUEST_IP]();
+    return peer === null ? {} : endpointOf(peer.address, peer.port);
 }
 
 /* The emitter of a socket, set up as Node sets up that of a stream: with the usual events as fields of _events from the
@@ -142,8 +148,7 @@ function addressOf(text, port) {
  * (benchmark/optimizations/express-young-generation.md). On Bun a socket is made for each request */
 function SocketEvents() {
     if (!isBun) {
-        /* (a literal with __proto__: null is a hash table in V8, of five times the size) */
-        this._events = Object.setPrototypeOf({ close: undefined, error: undefined, prefinish: undefined, finish: undefined, drain: undefined, data: undefined, end: undefined, readable: undefined }, null);
+        this._events = { close: undefined, error: undefined, prefinish: undefined, finish: undefined, drain: undefined, data: undefined, end: undefined, readable: undefined };
     }
     EventEmitter.call(this);
 }
@@ -170,13 +175,7 @@ class Socket extends SocketEvents {
         this._idle = null;
         this._peername = null;
         this._sockname = null;
-        this._paused = false;
-        /* whether end() was called, and destroy(), with what: null for nothing */
-        this._ended = false;
-        this._error = undefined;
         this._destroyed = false;
-        /* 'close' was emitted */
-        this._closed = false;
         /* the bytes, once the connection is closed */
         this._bytesRead = 0;
         this._bytesWritten = 0;
@@ -200,15 +199,16 @@ class Socket extends SocketEvents {
     }
 
     _getpeername() {
-        const uws = this._uws;
-        if (this._peername === null && uws !== null) this._peername = addressOf(uws.getRemoteAddressAsText(), uws.getRemotePort());
+        /* on Bun a listener of 'finish' may be the first to ask, with the response over */
+        const uws = isBun ? this._response._uws : this._uws;
+        if (this._peername === null && uws !== null) this._peername = isBun ? bunPeerOf(uws) : addressOf(uws.getRemoteAddressAsText(true), uws.getRemotePort());
         return this._peername ?? {};
     }
 
     _getsockname() {
         if (this._sockname === null) {
             const connection = this._connection;
-            this._sockname = connection === null ? this._listenedOn() : addressOf(connection.getLocalAddressAsText(), connection.getLocalPort());
+            this._sockname = connection === null ? this._listenedOn() : addressOf(connection.getLocalAddressAsText(true), connection.getLocalPort());
         }
         return this._sockname;
     }
@@ -457,7 +457,8 @@ function emitSocketClose(socket) {
 
 /* uWS closed the connection, or has made it a WebSocket. 'close' comes in a later phase of the loop, as when a handle of
  * Node is closed, or with the end of the response this cuts off, see aborted() */
-function connectionClosed(socket, bytesRead, bytesWritten) {
+function connectionClosed(bytesRead, bytesWritten, connection) {
+    const socket = connection[SOCKET];
     /* upgrade.js has taken it */
     if (socket._connection === null) return;
     socket._connection = null;
@@ -471,14 +472,14 @@ function connectionClosed(socket, bytesRead, bytesWritten) {
 /* What the object of uWS for a connection has its socket by */
 const SOCKET = Symbol('socket');
 
-/* The socket of a connection, or one of its own for null */
-function socketOn(connection, server) {
+/* The socket of a connection, or one of its own for null. Type: the class of one that is made */
+function socketOn(connection, server, Type = server._ssl ? TLSSocket : Socket) {
     let socket = connection?.[SOCKET];
     if (socket === undefined) {
-        socket = server._ssl ? new TLSSocket(connection, server) : new Socket(connection, server);
+        socket = new Type(connection, server);
         if (connection !== null) {
             connection[SOCKET] = socket;
-            connection.onClose((bytesRead, bytesWritten) => connectionClosed(socket, bytesRead, bytesWritten));
+            connection.onClose(connectionClosed, true);
         }
     }
     return socket;
@@ -515,7 +516,7 @@ function assignSocket(res, socket) {
     }
     /* Node sets it anew with each request but the first */
     if (!isFirst) socket.timeout = res._server.timeout;
-    socket._paused = false;
+    if (socket._paused) socket._paused = false;
     socket._response = res;
     res._socket = socket;
 }
@@ -746,6 +747,23 @@ function requestField(req, name) {
 }
 
 const keptField = (req, name) => (req._uwsReq !== null ? req._uwsReq.getField(name) : getField(name, req._joinedHeaders));
+
+/* What one field of Bun's Headers is not as in req.headers: a list, joined with "; ", or what a plain object has without
+ * any header */
+const UNLIKE_HEADERS = new Set(['set-cookie', 'cookie', 'constructor', '__proto__']);
+
+/* req.headers[name] on Bun, for req.get() and X-Forwarded-For: one of its Headers takes a twentieth of the time of the
+ * object of all of them. Not used on Node, where that object, made once, takes less than the fields from the third on */
+function bunField(req, name) {
+    /* not for a request of node:http or a Proxy of one */
+    if (UNLIKE_HEADERS.has(name) || req._response?.req !== req) return req.headers[name];
+    try {
+        return requestField(req, name);
+    } catch {
+        /* Headers throw for what is no name of a header */
+        return req.headers[name];
+    }
+}
 
 /* What req.fresh asks of a request: null when none of its fields begins with "if-", as the string of keepHeaders tells;
  * else the three fields that lib/fresh.js reads, for which the headers are not made */
@@ -1845,6 +1863,17 @@ function isShared(known, value) {
     return typeof value === 'string' && known.key !== 'set-cookie' && value.length <= SHARED_VALUE_MAX;
 }
 
+/* The last step from a list, with a value of the response's own if it has one. A field in the middle that gets another value
+ * has set its bit already, and is not the last of the step */
+function takeStep(res, fields, value) {
+    if (fields.stepValue === OWN) {
+        if (fields.slots === 0) res._ownValues = [value];
+        else res._ownValues[fields.slots] = value;
+    }
+    res._fields = fields.step;
+    res._fieldNames |= fields.step.known.bit;
+}
+
 /* A field takes the place of the one of its key, else it goes behind the others. With added, it is one more value of the
  * last field; the name of that step is the HeaderName, as the name itself is that of the step which sets the field */
 function setField(response, known, value, added = false) {
@@ -1867,12 +1896,7 @@ function setField(response, known, value, added = false) {
         const field = new Fields(isLast ? fields : listBefore(at), known, isOwn ? OWN : value, isOwn ? fields.slots : replaced, added);
         keepStep(fields, name, field.value, isLast ? field : moveOnto(fields, at, field));
     }
-    if (fields.stepValue === OWN) {
-        if (fields.slots === 0) res._ownValues = [value];
-        else res._ownValues[fields.slots] = value;
-    }
-    res._fields = fields.step;
-    res._fieldNames |= known.bit;
+    takeStep(res, fields, value);
 }
 
 const ADDED_MAX = 64;
@@ -2063,6 +2087,44 @@ const KEPT_USES = 8;
 function inOnePiece(fields) {
     if (fields.uses < KEPT_USES && ++fields.uses === KEPT_USES) fields.lines = Buffer.from(fields.lines, 'latin1').toString('latin1');
     return fields.lines;
+}
+
+/* Under Bun a list that responses come to again and again has a head for respondWithFields(), cheaper than lines, which
+ * src/bun.js would have to take apart: its fields, each with the value the list has, or where that is the response's own with
+ * its place in _ownValues. A count until then, and null where a name comes twice */
+Fields.prototype.head = 0;
+
+function headOfFields(list) {
+    const fields = [];
+    for (let at = list; at.before !== null; at = at.before) {
+        const { known, value, slot } = at;
+        if (at.added || known.key === 'set-cookie') return null;
+        if (known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING)) continue;
+        fields.unshift(value === OWN ? { name: known.name, value: undefined, slot } : { name: known.name, value: String(value), slot: -1 });
+    }
+    return {
+        fields,
+        own: fields.filter(({ slot }) => slot !== -1),
+        isAscii: fields.every(({ value }) => value === undefined || Buffer.byteLength(value) === value.length),
+        /* of src/bun.js */
+        lines: undefined,
+    };
+}
+
+/* That of a response, or null where its lines are needed: it closes the connection, has a field that uWS is told apart, a
+ * list of values, or in UTF-8 other characters than ASCII */
+function keptHead(res) {
+    const fields = res._fields;
+    if (typeof fields.head === 'number' && ++fields.head === KEPT_USES) fields.head = headOfFields(fields);
+    const { head } = fields;
+    if (head === null || typeof head === 'number' || !res.sendDate || res._fieldNames & (CONNECTION | KEEP_ALIVE | DATE | INDEX) || closesConnection(res)) return null;
+    const isUtf8 = res._utf8Head === true;
+    if (isUtf8 && !head.isAscii) return null;
+    for (let i = 0; i < head.own.length; i++) {
+        const value = res._ownValues[head.own[i].slot];
+        if (typeof value !== 'string' || (isUtf8 && Buffer.byteLength(value) !== value.length)) return null;
+    }
+    return head;
 }
 
 /* The application's Connection goes instead of uWS's Connection and Keep-Alive, its Keep-Alive instead of the latter
@@ -2258,8 +2320,10 @@ function headLength(res) {
  * no Content-Length, and the fields of the application go as it set them; with one, uWS writes its
  * length. The connection closes as for writeHead() */
 function respond(res, uws, body) {
-    if (res._tagging !== NOT_TAGGING) {
-        respondTagged(res, uws, body);
+    if (res._tagging !== NOT_TAGGING) return respondTagged(res, uws, body);
+    const head = isBun && body !== undefined ? keptHead(res) : null;
+    if (head !== null) {
+        uws.respondWithFields(givenStatus(res), head, res._ownValues, body);
     } else if (res._utf8Head === true) {
         uws.respond(utf8(statusLine(res)), utf8(headerLines(res, uws, body !== undefined)), body, closesConnection(res));
     } else {
@@ -2327,11 +2391,13 @@ function endTagged(res, chunk, encoding, weak, fast) {
     return true;
 }
 
-/* Whether end() would go straight through to respondTagged(), and nothing sees it go. Under Bun it is no dearer */
+/* Whether end() would go straight through to respondTagged(), and nothing sees it go. Under Bun end() also holds the
+ * answer back while a body is to come, and corks one that is made after the handler */
 function isUntouched(res) {
-    return !isBun && !res._headerSent && !res._ended && !res.destroyed && res._encoder === null
+    return !res._headerSent && !res._ended && !res.destroyed && res._encoder === null
         && res.statusMessage === undefined && Number.isInteger(res.statusCode)
-        && res.writeHead === ownWriteHead && res._implicitHeader === implicitHeader;
+        && res.writeHead === ownWriteHead && res._implicitHeader === implicitHeader
+        && (!isBun || (current === res && !waitsForBody(res)));
 }
 
 /* What end(text, 'utf-8') comes to for such a response */
@@ -2358,7 +2424,9 @@ function respondTagged(res, uws, body) {
     /* the response keeps a text: fieldsOf() makes the tag of it again. Bun's is there already */
     const isLate = !isBun && owner === res && typeof body === 'string' && body === res._endChunk;
     res._tagging = NOT_TAGGING;
-    const tag = res._utf8Head === true
+    const head = isBun ? keptHead(res) : null;
+    const tag = head !== null ? uws.respondWithFields(givenStatus(res), head, res._ownValues, body, weak, fast)
+        : res._utf8Head === true
         ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast, isLate)
         : uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast, isLate);
     owner._tag = isLate ? kind : tag;
@@ -2683,6 +2751,8 @@ function coldFields(proto, defaults) {
     }
 }
 coldFields(ServerResponse.prototype, { _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
+/* (whether end() was called, and destroy(), with what: null for nothing; whether 'close' was emitted) */
+coldFields(Socket.prototype, { _paused: false, _ended: false, _error: undefined, _closed: false });
 coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
@@ -2725,6 +2795,10 @@ const responseType = perPrototype((proto) => {
 /* The constructor of requests with the prototype given (an application's). All fields, in one order, but body and
  * route: middleware asks whether a body parser ('body' in req) or a route ('route' in req) has set them */
 const requestType = perPrototype((proto) => {
+    /* Bun's IncomingMessage has an accessor of this name further up. JavaScriptCore takes a slow path for every store past one,
+     * some 600 instructions; not for a property defined with the descriptor written out there. An accessor of the application's
+     * own is called, by the store */
+    const definesAborted = isBun && lookupGetter.call(proto, 'aborted') === undefined;
     function Request(uwsReq, res, method, url, ancient, joined = null, declared = null) {
         this._events = undefined;
         this._eventsCount = 0;
@@ -2737,7 +2811,8 @@ const requestType = perPrototype((proto) => {
         this.next = undefined;
         this.res = res;
         this.complete = false;
-        this.aborted = false;
+        if (definesAborted) Object.defineProperty(this, 'aborted', { value: false, writable: true, enumerable: true, configurable: true });
+        else this.aborted = false;
         this.upgrade = false;
         this._uwsReq = uwsReq;
         this._ancient = ancient;
@@ -2762,9 +2837,11 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     if (this._headerSent) throw headersSentError('set');
     const fields = this._fields;
     if (name === fields.stepName && value === fields.stepValue) {
-        const res = ownerOf(this);
-        res._fields = fields.step;
-        res._fieldNames |= fields.step.known.bit;
+        takeStep(ownerOf(this), fields);
+    } else if (name === fields.stepName && fields.stepValue === OWN) {
+        /* a value that is another with each response: the name was checked */
+        validateHeaderValue(name, value);
+        takeStep(ownerOf(this), fields, value);
     } else {
         const known = validName(name);
         if (known.value !== value) {
@@ -3145,7 +3222,9 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     }
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
-    if (this._aborted) return this;
+    /* nothing goes out on a connection that was destroyed, and no 'finish' comes: its 'close' ends the response, see
+     * socketClosed() */
+    if (this._aborted || (this._socket !== null && this._socket._destroyed)) return this;
     if (isBun && this._heldEnd === null && waitsForBody(this)) {
         this._heldEnd = [chunk, encoding, this._tagging, new AsyncResource('uWS.HttpResponse')];
         /* read or not, all of it has to come now: onBody pauses it no more */
@@ -3281,8 +3360,9 @@ function fileSent(res, sent) {
     sent();
 }
 
-/* The response that ended in the uWS handler that is running, when no one listened to it yet */
-let deferred = null;
+/* Whether the response of the uWS handler that is running ended in it, when no one listened to it yet. Not the response
+ * itself: V8 notes each young object that a variable of a module is set to, for the next collection */
+let isDeferred = false;
 
 /* The response is out: 'prefinish' now, as Node's end() emits it. If it ended in the uWS handler that
  * is running and no one listens, the rest when the handler returns, for what listens by then */
@@ -3293,7 +3373,7 @@ function finished(res) {
      * without a stream, or the place of one. */
     const request = res.req;
     if (current === res && res._events === undefined && request !== undefined && request._streaming === false) {
-        deferred = res;
+        isDeferred = true;
         return;
     }
     finishWithBodyOrEvents(res, request);
@@ -3317,7 +3397,7 @@ function finishWithBodyOrEvents(res, req) {
     if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
     const events = res._events;
     if (events === undefined) {
-        if (current === res) deferred = res;
+        if (current === res) isDeferred = true;
         else finish(res);
         return;
     }
@@ -3403,9 +3483,10 @@ function aborted(res) {
             req.aborted = true;
         }
     }
-    if (socket !== null) emitSocketClose(socket);
     res._closed = true;
     if (res._events !== undefined) res.emit('close');
+    /* after it: Node's server listens to its sockets first, so the response closes before what the application hears of the socket */
+    if (socket !== null) emitSocketClose(socket);
 }
 
 /* (A connection stays open after a response that has finished, as it goes on with the next, Node's too) */
@@ -3569,8 +3650,8 @@ function release(req) {
     if (req._ancient === undefined) isAncient(req);
     if (req._joinedHeaders === null) keepHeaders(req);
     req._uwsReq = null;
-    const res = deferred;
-    deferred = null;
+    const res = isDeferred ? req._response : null;
+    isDeferred = false;
     /* _serve inlines this: what most responses need is here, the rest is not called */
     if (req._streaming || (res !== null && res._events !== undefined)) {
         inScope(req, releaseRest, req, res, uwsReq);
@@ -3677,6 +3758,7 @@ module.exports = {
     typeText,
     addValue,
     requestField,
+    bunField,
     plain,
     hasValidators,
     isNew,

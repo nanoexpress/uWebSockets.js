@@ -37,7 +37,12 @@ struct HttpConnectionWrapper : SocketMethods<HttpConnectionWrapper> {
         Isolate *isolate;
         /* Empty until getConnection() is called */
         NoexceptPersistent<Object> connection;
-        std::vector<NoexceptPersistent<Function>> closeHandlers;
+        struct CloseHandler {
+            NoexceptPersistent<Function> function;
+            /* Whether it is given the object of the connection as well, see onClose */
+            bool takesConnection;
+        };
+        std::vector<CloseHandler> closeHandlers;
         std::vector<NoexceptPersistent<Object>> filterResponses;
 
         Data(Isolate *isolate) : isolate(isolate) {}
@@ -60,9 +65,9 @@ struct HttpConnectionWrapper : SocketMethods<HttpConnectionWrapper> {
         void callCloseHandlers(uintmax_t bytesRead, uintmax_t bytesWritten) {
             HandleScope hs(isolate);
             auto handlers = std::move(closeHandlers);
-            Local<Value> argv[] = {Number::New(isolate, (double) bytesRead), Number::New(isolate, (double) bytesWritten)};
+            Local<Value> argv[] = {Number::New(isolate, (double) bytesRead), Number::New(isolate, (double) bytesWritten), connection.Get(isolate)};
             for (auto &handler : handlers) {
-                CallJS(isolate, handler.Get(isolate), 2, argv);
+                CallJS(isolate, handler.function.Get(isolate), handler.takesConnection ? 3 : 2, argv);
             }
         }
     };
@@ -145,12 +150,13 @@ struct HttpConnectionWrapper : SocketMethods<HttpConnectionWrapper> {
         }
     }
 
-    /* Takes a function of the bytes read and written, called beside those of earlier calls. Returns this */
+    /* Takes a function of the bytes read and written, called beside those of earlier calls. Returns this. With true behind
+     * it, which the Express layer gives, the function gets the connection too: then one does for all of them */
     template <bool SSL>
     static void onClose(const FunctionCallbackInfo<Value> &args) {
         auto *res = getSocket<SSL>(args);
         if (res && !notAFunction(args, 0)) {
-            getData(res)->closeHandlers.emplace_back(args.GetIsolate(), Local<Function>::Cast(args[0]));
+            getData(res)->closeHandlers.push_back({NoexceptPersistent<Function>(args.GetIsolate(), Local<Function>::Cast(args[0])), args[1]->IsTrue()});
             args.GetReturnValue().Set(args.This());
         }
     }
