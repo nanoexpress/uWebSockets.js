@@ -3630,17 +3630,8 @@ private:
     }
 };
 
-/* parse(text, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf, spare): the value of the text as JSON.parse
- * makes it, undefined when it is not made here. src/json.js asks JSON.parse then, for the value or for its error. With
- * spare, a number (see Kept), the text is kept: memory starts with its number then, or 0 */
-static void parse(const FunctionCallbackInfo<Value> &args) {
-    State &state = *threadState;
+static void parseBytes(const FunctionCallbackInfo<Value> &args, State &state, const uint8_t *buf, size_t len, double *number) {
     Scratch &scratch = state.scratch;
-    const uint8_t *buf;
-    size_t len;
-    double *number = args[6]->IsNumber() ? (double *) args[1].As<ArrayBuffer>()->Data() : nullptr;
-    if (number) *number = 0;
-    if (!Builder::takes(args[0]) || !bytesOf(args.GetIsolate(), args[0], scratch.copy, buf, len)) return;
     /* what JSON.parse makes of a large text V8 puts where it stays, what the API makes it moves there later: past 2 MB
      * only objects are still made sooner here */
     if (len > 2 << 20 && std::count(buf, buf + 4096, '{') < 8) return;
@@ -3662,6 +3653,27 @@ static void parse(const FunctionCallbackInfo<Value> &args) {
         if (builder.left) left = {start, 100};
     }
     scratch.release();
+}
+
+/* parse(text, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf, spare): the value of the text as JSON.parse
+ * makes it, undefined when it is not made here. src/json.js asks JSON.parse then, for the value or for its error. With
+ * spare, a number (see Kept), the text is kept: memory starts with its number then, or 0 */
+static void parse(const FunctionCallbackInfo<Value> &args) {
+    State &state = *threadState;
+    const uint8_t *buf;
+    size_t len;
+    double *number = args[6]->IsNumber() ? (double *) args[1].As<ArrayBuffer>()->Data() : nullptr;
+    if (number) *number = 0;
+    if (!Builder::takes(args[0]) || !bytesOf(args.GetIsolate(), args[0], state.scratch.copy, buf, len)) return;
+    parseBytes(args, state, buf, len, number);
+}
+
+/* The bytes of a held body are only borrowed for this call. */
+static void parseCollected(const FunctionCallbackInfo<Value> &args) {
+    HttpRequestWrapper::CollectedBody *collected = HttpRequestWrapper::getCollected(args.This());
+    if (!collected || !collected->isHeld || !args[5]->IsFunction()) return;
+    parseBytes(args, *threadState, (const uint8_t *) collected->parts.data(), collected->parts.length(), nullptr);
+    if (!args.GetReturnValue().Get()->IsUndefined()) collected->isHeld = false;
 }
 
 /* json.validate(text): whether JSON.parse takes the text */

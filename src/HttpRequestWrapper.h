@@ -24,6 +24,10 @@
 #include <v8.h>
 using namespace v8;
 
+namespace Json {
+static void parseCollected(const FunctionCallbackInfo<Value> &args);
+}
+
 /* This one is the same for SSL and non-SSL, but for onData, collectBody and getConnection */
 struct HttpRequestWrapper {
 
@@ -771,8 +775,21 @@ struct HttpRequestWrapper {
     struct CollectedBody {
         std::string parts;
         std::string_view last;
+        bool isWhole = false;
+        bool isHeld = false;
+
+        bool hasOnlyAscii() const {
+            /* Stop at the first group with a non-ASCII byte. */
+            for (size_t i = 0; i < parts.length(); i += 4096) {
+                if (!isAscii(parts.data() + i, std::min<size_t>(4096, parts.length() - i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         void add(std::string_view data, uint64_t remaining) {
+            isWhole = !remaining;
             if (!remaining && parts.empty()) {
                 last = data;
                 return;
@@ -792,7 +809,8 @@ struct HttpRequestWrapper {
     }
 
     static void dropCollected(const Local<Object> &body) {
-        if (CollectedBody *collected = getCollected(body)) {
+        CollectedBody *collected = getCollected(body);
+        if (collected && !collected->isHeld) {
             setInternalPointer(body, nullptr, 2);
             delete collected;
         }
@@ -838,7 +856,18 @@ struct HttpRequestWrapper {
             if (CollectedBody *collected = getCollected(body)) {
                 collected->add(data, maxRemainingBodyLength);
                 if (!maxRemainingBodyLength) {
-                    tellOfBody(perContextData, body->GetInternalField(1).As<Value>().As<Function>());
+                    /* The receiver may be destroyed by the callback. */
+                    PerContextData *context = perContextData;
+                    Local<Function> handler = body->GetInternalField(1).As<Value>().As<Function>();
+                    tellOfBody(context, handler);
+                    collected = getCollected(body);
+                    if (collected && collected->isHeld) {
+                        /* Where nextTick did not run in the first call, settle the body now. */
+                        tellOfBody(context, handler);
+                        if (CollectedBody *held = getCollected(body)) {
+                            held->isHeld = false;
+                        }
+                    }
                     /* The last part is in the memory of uWS, which reads on into it */
                     dropCollected(body);
                 }
@@ -1012,6 +1041,48 @@ struct HttpRequestWrapper {
             parts.clear();
         }
         collected->last = {};
+        collected->isHeld = false;
+    }
+
+    /* Keep a complete body in its own memory through the final callback, even if the connection closes.
+     * A body that came in one part is a view of memory owned by uWS and cannot be held. */
+    static void body_hold(const FunctionCallbackInfo<Value> &args) {
+        CollectedBody *collected = getCollected(args.This());
+        if (collected && collected->isWhole && !collected->parts.empty() && args[0]->IsNumber() &&
+            (double) collected->parts.length() == args[0].As<Number>()->Value() && (!args[1]->IsTrue() || collected->hasOnlyAscii())) {
+            collected->isHeld = true;
+            args.GetReturnValue().Set(true);
+        }
+    }
+
+    /* Give a reader the size of the buffered parts and release their memory when the client has gone. */
+    static void body_drop(const FunctionCallbackInfo<Value> &args) {
+        CollectedBody *collected = getCollected(args.This());
+        if (collected && args[0]->IsNumber() && (double) collected->parts.length() >= args[0].As<Number>()->Value()) {
+            args.GetReturnValue().Set((double) collected->parts.length());
+            std::string().swap(collected->parts);
+        }
+    }
+
+    /* Decode as Buffer.toString() does, optionally leaving non-ASCII bytes to the Buffer path. */
+    static void body_text(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        CollectedBody *collected = getCollected(args.This());
+        if (!collected || collected->parts.empty() || collected->parts.length() > (size_t) String::kMaxLength ||
+            (args[0]->IsTrue() && !collected->hasOnlyAscii())) {
+            return;
+        }
+        const std::string &body = collected->parts;
+#if V8_MAJOR_VERSION >= 13
+        Local<Value> text;
+        if (node::TryEncode(isolate, body.data(), body.length(), node::UTF8).ToLocal(&text)) {
+            args.GetReturnValue().Set(text);
+            collected->isHeld = false;
+        }
+#else
+        args.GetReturnValue().Set(node::Encode(isolate, body.data(), body.length(), node::UTF8));
+        collected->isHeld = false;
+#endif
     }
 
     /* Takes a function, which gets the parts from now on, as with req.onData(). What was collected and not taken is dropped */
@@ -1245,6 +1316,10 @@ struct HttpRequestWrapper {
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_resume<SSL>, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "take", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_take, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_onData, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_hold", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_hold, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_drop", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_drop, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_text", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_text, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_parse", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, Json::parseCollected, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_readForm", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, FormReader::readForm<SSL>, Local<Value>(), signature));
         Local<Object> bodyObjectLocal = bodyTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
         setInternalPointer(bodyObjectLocal, nullptr);
