@@ -10,16 +10,21 @@ const defer = setImmediate;
 
 /* ee-first for one emitter: the first of the events removes the listeners of all and calls
  * done(error), with the argument of an "error" event, else null; returns the removal */
-const first = (emitter, events, done) => {
-    const listeners = events.map((event) => {
+const first = (emitter, a, b, done) => {
+    const listen = (event) => {
         const onevent = (arg) => {
             cancel();
             done(event === 'error' ? arg : null);
         };
         emitter.on(event, onevent);
         return onevent;
-    });
-    const cancel = () => events.forEach((event, i) => emitter.removeListener(event, listeners[i]));
+    };
+    const one = listen(a);
+    const two = listen(b);
+    const cancel = () => {
+        emitter.removeListener(a, one);
+        emitter.removeListener(b, two);
+    };
     return cancel;
 };
 
@@ -39,13 +44,13 @@ function attachFinishedListener(msg, callback) {
         finished = true;
         callback(error);
     };
-    const cancelMessage = first(msg, ['end', 'finish'], onFinish);
+    const cancelMessage = first(msg, 'end', 'finish', onFinish);
     /* the message's until a socket is listened to, as in on-finished */
     let cancelSocket = cancelMessage;
     const onSocket = (socket) => {
         msg.removeListener('socket', onSocket);
         if (finished || cancelSocket !== cancelMessage) return;
-        cancelSocket = first(socket, ['error', 'close'], onFinish);
+        cancelSocket = first(socket, 'error', 'close', onFinish);
     };
     if (msg.socket) {
         onSocket(msg.socket);

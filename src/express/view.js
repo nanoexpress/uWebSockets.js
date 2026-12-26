@@ -49,12 +49,16 @@ View.prototype.lookup = function lookup(name) {
     return file;
 };
 
+function rendered(callback, receiver, args) {
+    callback.apply(receiver, args);
+}
+
 /* The callback is always called asynchronously, also when the engine calls it synchronously */
 View.prototype.render = function render(options, callback) {
     let sync = true;
     this.engine(this.path, options, function onRender(...args) {
         if (!sync) return callback.apply(this, args);
-        return process.nextTick(() => callback.apply(this, args));
+        return process.nextTick(rendered, callback, this, args);
     });
     sync = false;
 };
