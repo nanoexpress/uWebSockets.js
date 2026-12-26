@@ -12,7 +12,7 @@ const finalhandler = require('./finalhandler');
 const Layer = require('./router-layer');
 const Route = require('./router-route');
 const { followPromise } = Layer;
-const { STATIC, PATTERN } = require('./router-path');
+const { STATIC, PATTERN, REGEXP } = require('./router-path');
 const tracing = require('./router-tracing');
 const { waiting, settle, isMount } = require('./prototypes');
 const { methods } = require('./utils');
@@ -282,6 +282,27 @@ class Index {
     }
 }
 
+/* A program may change a RegExp it has given: then the layers are told apart anew */
+class RegExpIndex extends Index {
+    constructor(stack) {
+        super(stack);
+        this.regexps = this.layers.flatMap((layer) => (isOwn(layer) ? layer.paths : [])).filter(({ kind }) => kind === REGEXP);
+    }
+
+    find(path) {
+        const { regexps } = this;
+        for (let i = 0; i < regexps.length; i++) {
+            if (!regexps[i].isChanged()) continue;
+            this.root = null;
+            break;
+        }
+        return super.find(path);
+    }
+}
+
+const hasRegExp = (layer) => isOwn(layer) && layer.kind >= REGEXP;
+const indexOf = (stack) => (stack.some(hasRegExp) ? new RegExpIndex(stack) : new Index(stack));
+
 /* ---- a request going through a router ---- */
 
 function getPathname(req) {
@@ -437,7 +458,7 @@ function dispatch(router, req, res, callback, app, isNew) {
     req.originalUrl = req.originalUrl || req.url;
     const protohost = getProtohost(req.url);
     const known = router._known;
-    const index = (known.index ??= new Index(router._stack));
+    const index = (known.index ??= indexOf(router._stack));
     const node = locate(index, req, protohost);
     if (index.stack.length !== 0 && (node === null || (node.start.next.layer === null && !known.isShared))) {
         /* no layer can match: what a walk sets on the request would be put back at once */
@@ -554,7 +575,7 @@ const isCurrent = ({ known, index, step }) => (known.index === index && known.is
 /* Takes the next step, in a new index where the stack has changed */
 function takeStep(walk) {
     if (isCurrent(walk)) return (walk.step = walk.step.next);
-    walk.index = walk.known.index = new Index(walk.index.stack);
+    walk.index = walk.known.index = indexOf(walk.index.stack);
     walk.step = stepBefore(walk.index.find(walk.path), walk.step.passed);
     return takeStep(walk);
 }

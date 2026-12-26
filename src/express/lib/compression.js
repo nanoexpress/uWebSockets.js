@@ -10,6 +10,7 @@ const { getDefaultHighWaterMark } = require('stream');
 const zlib = require('zlib');
 const bytes = require('./bytes');
 const vary = require('./vary');
+const { ownOnBun } = require('./cached');
 const { ServerResponse, requestField, plain } = require('../http');
 
 /* compress(body, done, codec, ...parameters) of the addon, see src/Compressor.h. Not there on Bun, nor without an addon */
@@ -43,7 +44,7 @@ function remembering(fn) {
         let index = texts.indexOf(text);
         if (index === -1) {
             if (texts.length === 32) texts.length = results.length = 0;
-            index = texts.push(text) - 1;
+            index = texts.push(ownOnBun(text)) - 1;
             results.push(fn(text));
         }
         return results[index];

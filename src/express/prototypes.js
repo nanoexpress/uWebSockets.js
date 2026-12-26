@@ -76,15 +76,19 @@ const MOUNT = Symbol('mount');
 /* Whether a layer leads into a mounted application, and calls nothing else */
 const isMount = ({ handle, _handle, handleRequest: call }) => handle[MOUNT] === handle && handle === _handle && call === handleRequest && !tracing.isOn;
 
-/* The routers that applications made for themselves. app.router is not read for a look ahead: a program may have put a getter of
- * its own there, that is asked once for each request */
-const ownRouters = new WeakMap();
+/* The routers that applications made for themselves, or the last request got. app.router is not read for a look ahead: a program
+ * may have put a getter of its own there, that is asked once for each request */
+const routers = new WeakMap();
 
 /* The server makes the next request for such a path with the prototypes of this application. When that is wrong, settle()
  * puts it right. Not where a middleware comes first, see comesFirst(). And not on Bun, where a change costs a tenth,
  * and a request has url and method on its prototype, which hides from hidesFields() what a program puts there */
 function learn(server, url, app, isNew) {
-    const index = isBun ? null : ownRouters.get(server._app)?._known?.index;
+    if (isBun) return;
+    const router = routers.get(server._app);
+    /* The application has not made a router, so the program put one there: from now on note the one that requests get */
+    if (router === undefined) server._handleOwn &&= server._handleOwn.noting;
+    const index = router?._known?.index;
     if (!index?.root) return;
     const node = index.find(url);
     if (node.first === undefined) return;
@@ -120,4 +124,4 @@ function canStartWith(app, outer) {
 const hidesFields = (request) => 'url' in request || 'method' in request || 'originalUrl' in request || 'baseUrl' in request
     || 'params' in request || 'next' in request;
 
-module.exports = { ownRouters, waiting, settle, beginWaiting, takeRequest, takeResponse, isMount, hidesFields, MOUNT };
+module.exports = { routers, waiting, settle, beginWaiting, takeRequest, takeResponse, isMount, hidesFields, MOUNT };

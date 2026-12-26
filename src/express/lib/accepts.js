@@ -64,7 +64,7 @@ const best = (entries, provided, prepare, specificity) => {
 /* all the entries the header takes, best first */
 const all = (entries) => entries.filter((entry) => entry.q > 0).sort((a, b) => (b.q - a.q) || (a.i - b.i)).map((entry) => entry.value);
 
-/* media ranges: no header takes everything. answers: see type() */
+/* media ranges: no header takes everything. answers: see type(), null for a header that was not asked before */
 const mediaRanges = cached((accept) => {
     const entries = parseList(accept === undefined ? '*/*' : accept || '');
     const ranges = [];
@@ -80,7 +80,7 @@ const mediaRanges = cached((accept) => {
             names: others, values: others.map((parameter) => (parameters[parameter] || '').toLowerCase()), q: quality(parameters), i,
         });
     }
-    return { ranges, answers: [] };
+    return { ranges, answers: null };
 });
 
 const prepareMediaType = cached((type) => {
@@ -183,6 +183,24 @@ const isSameList = (a, b) => {
     return true;
 };
 
+/* the list offered last, in strings of its own: the answers for another header go with the same one */
+let lastOffered = [];
+
+/* Keeps an answer for the ranges of a header, that to a list of nothing but strings: an object may be another one next time */
+const keepAnswer = (known, types, at) => {
+    if (known.answers === null) {
+        /* most headers that are new do not come again */
+        known.answers = [];
+        return;
+    }
+    if (known.answers.length === ANSWERS_MAX) return;
+    if (!isSameList(lastOffered, types)) {
+        for (let i = 0; i < types.length; i++) if (typeof types[i] !== 'string') return;
+        lastOffered = types.map(ownString);
+    }
+    known.answers.push({ types: lastOffered, answer: at !== -1 && lastOffered[at] });
+};
+
 /* The answer for the value of the header and the arguments given, of each of the four. Those to the first lists of
  * types are kept with the ranges of the header, as an application offers the same few */
 const type = (accept, args) => {
@@ -191,15 +209,11 @@ const type = (accept, args) => {
     if (!accept) return types[0];
     const known = mediaRanges(accept);
     const { answers } = known;
-    for (let i = 0; i < answers.length; i++) if (isSameList(answers[i].types, types)) return answers[i].answer;
+    if (answers !== null) for (let i = 0; i < answers.length; i++) if (isSameList(answers[i].types, types)) return answers[i].answer;
     const mimes = types.map(extToMime);
     const first = best(known.ranges, mimes.filter(isMime), prepareMediaType, mediaSpecificity);
     const at = first ? mimes.indexOf(first) : -1;
-    if (answers.length < ANSWERS_MAX) {
-        /* a copy: the list is the application's */
-        const own = types.map(ownString);
-        answers.push({ types: own, answer: at !== -1 && own[at] });
-    }
+    keepAnswer(known, types, at);
     return at !== -1 && types[at];
 };
 
