@@ -631,7 +631,7 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             /* The handler gets the key with a character for each byte, and upgrade() throws when it is not 24 bytes as UTF-8:
              * with a byte that is no ASCII this is no WebSocket, as with a key of another length */
             std::string_view key = req->getHeader("sec-websocket-key");
-            if (!HttpRequestWrapper::isAscii(key.data(), key.length())) {
+            if (!isAscii(key.data(), key.length())) {
                 req->setYield(true);
                 return;
             }
@@ -1905,6 +1905,31 @@ void uWS_App_missingServerName(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* The objects that those the handlers of this kind of app get are clones of. Most programs have apps of one kind: those of
+ * the others would be some 100 kB of the JavaScript heap in each thread */
+template <typename APP>
+static void makeTemplates(PerContextData *perContextData, Local<External> externalPerContextData) {
+    static constexpr int TYPE = getAppTypeIndex<APP>();
+    if (!perContextData->reqTemplate[TYPE].IsEmpty()) {
+        return;
+    }
+    Isolate *isolate = perContextData->isolate;
+    perContextData->reqTemplate[TYPE].Reset(isolate, HttpRequestWrapper::init<TYPE>(isolate, externalPerContextData, perContextData->headerObjects.Get(isolate)));
+    perContextData->resTemplate[TYPE].Reset(isolate, HttpResponseWrapper::init<TYPE>(isolate, externalPerContextData));
+    if constexpr (TYPE != 2) {
+        perContextData->bodyTemplate[TYPE].Reset(isolate, HttpRequestWrapper::initBody<TYPE>(isolate));
+        perContextData->wsTemplate[TYPE].Reset(isolate, WebSocketWrapper::init<TYPE>(isolate));
+        perContextData->connectionTemplate[TYPE].Reset(isolate, HttpConnectionWrapper::init<TYPE == 1>(isolate));
+    }
+    if constexpr (TYPE == 0) {
+        /* of a route with a cache, which only this kind of app has */
+        perContextData->resTemplate[3].Reset(isolate, HttpResponseWrapper::init<3>(isolate, externalPerContextData));
+    }
+    if constexpr (TYPE == 1) {
+        perContextData->rawTemplate[1].Reset(isolate, RawSocketWrapper::init<true>(isolate));
+    }
+}
+
 template <typename APP>
 void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
@@ -1946,6 +1971,8 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
 
         app = new APP(options);
     }
+
+    makeTemplates<APP>((PerContextData *) args.Data().As<External>()->Value(), args.Data().As<External>());
 
     appTemplate->InstanceTemplate()->SetInternalFieldCount(1);
     /* Called on what is not this app (a method taken off its object), a method throws a TypeError */

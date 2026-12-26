@@ -110,6 +110,8 @@ const LOOKED_AT_MAX = 16;
 const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
 const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
 const decode = decodeURIComponent;
+/* Bun's parser calls the decodeURIComponent() of the moment: one that a program has put in place since is left to it */
+const isParserUnchanged = () => querystring.unescape === nodeUnescape && decodeURIComponent === decode;
 
 /* A value that may have a "+" or a "%" in it. What decodeURIComponent() refuses, node's parser has its own ways with */
 function decodeValue(value) {
@@ -136,13 +138,12 @@ function queryOfFound(text) {
 
 /* req: the request that the query is of, for the next time it is asked for. url: a string that ends with text, whose
  * characters V8 reads in fewer steps than those of a part cut out of it */
-exports.parsePlainQuery = function parsePlainQuery(text, req = null, url = text) {
-    /* Bun's parser calls the decodeURIComponent() of the moment: one that a program has put in place since is left to it */
-    if (querystring.unescape !== nodeUnescape || decodeURIComponent !== decode) return undefined;
+const parsePlainQuery = exports.parsePlainQuery = function parsePlainQuery(text, req = null, url = text) {
+    if (!isParserUnchanged()) return undefined;
     if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
     parses++;
     const query = Object.create(null);
-    /* on a request of node:http nothing is kept, nor on Bun, where the two fields would be new among the request's keys */
+    /* on a request of node:http nothing is kept, and on Bun simpleQueryOf() keeps the parse itself where that pays */
     let isFound = req !== null && req._uwsReq !== undefined && process.versions.bun === undefined;
     const { length } = url;
     const from = length - text.length;
@@ -209,9 +210,77 @@ exports.parsePlainQuery = function parsePlainQuery(text, req = null, url = text)
     return query;
 };
 
+/* A handler that reads its query more than once gets copies of one parse. Whether it will is not known at the first read,
+ * and a copy that nobody asks for is lost time and memory. So a route has a score: a request takes one off it, one that is
+ * read again adds what a parse costs in copies, at least. The first read keeps its parse while the score is above 0, where
+ * copies are the cheaper way. Middleware has one score for all */
+const SCORE_MAX = 8;
+const COPIES_OF_PLAIN = 3;
+const COPIES_OF_EXTENDED = 8;
+const outsideRoutes = { score: 0 };
+
+/* Asked at the first read of a query */
+function isToKeep(req) {
+    const reads = req._queryReads = req.route?._queryReads ?? outsideRoutes;
+    const isKept = reads.score > 0;
+    if (reads.score > -SCORE_MAX) reads.score--;
+    return isKept;
+}
+
+/* Told at each read after it. False when this request was counted before */
+function isSecondRead(req, copies) {
+    const reads = req._queryReads;
+    if (reads === null) return false;
+    req._queryReads = null;
+    /* undefined where the first read found all it needs for the next */
+    if (reads !== undefined) reads.score = Math.min(reads.score + copies, SCORE_MAX);
+    return true;
+}
+
+function copyOfPlain(query) {
+    const copy = Object.create(null);
+    for (const name in query) {
+        const value = query[name];
+        copy[name] = typeof value === 'string' ? value : value.slice();
+    }
+    return copy;
+}
+
+/* What the first read of a query answers, given what its text was parsed to */
+const firstQueryOf = exports.firstQueryOf = function firstQueryOf(req, text, query) {
+    if (req._queryText !== text || !isParserUnchanged()) return query;
+    try {
+        if (!isToKeep(req)) return query;
+        req._simpleQuery = query;
+    } catch {
+        return query;
+    }
+    return copyOfPlain(query);
+};
+
+/* The query as the simple parser reads it, an object of its own each time. Undefined on the first read of a query that
+ * parsePlainQuery() leaves to node's parser, and on each read where a program has put an unescape() of its own in place */
+exports.simpleQueryOf = function simpleQueryOf(req, text, url) {
+    if (req._uwsReq === undefined || !isParserUnchanged()) return parsePlainQuery(text, null, url);
+    try {
+        if (req._queryText !== text) {
+            const query = parsePlainQuery(text, req, url);
+            req._queryText = text;
+            if (req._simpleQuery !== null) req._simpleQuery = null;
+            return query === undefined || req._queryFound === parses ? query : firstQueryOf(req, text, query);
+        }
+        if (req._queryFound === parses) return queryOfFound(text);
+        if (isSecondRead(req, COPIES_OF_PLAIN) && req._simpleQuery === null) return parsePlainQuery(text, req) ?? nodeParse(text);
+        return copyOfPlain(req._simpleQuery ??= parsePlainQuery(text) ?? nodeParse(text));
+    } catch {
+        /* a request that takes no fields, as one that is frozen: nothing is kept */
+        return parsePlainQuery(text, null, url);
+    }
+};
+
 /* The extended parser. qs is loaded when a setting asks for it */
-let qs;
-const parseExtendedQueryString = (str) => qs.parse(str, { allowPrototypes: true });
+let parseExtended;
+const parseExtendedQueryString = (str) => parseExtended(str);
 exports.extendedQueryParser = parseExtendedQueryString;
 
 /* What qs.parse() returns: strings, and objects and arrays of the same */
@@ -223,11 +292,22 @@ function copyOf(value) {
     return copy;
 }
 
-/* The query as the extended parser reads it, an object of its own each time: a copy, which takes a small part of the
- * time of the parser, of one that stays with the request and that the application never has */
+/* The query as the extended parser reads it, an object of its own each time: the first parse itself, or a copy, which takes a
+ * small part of the time of the parser, of one that stays with the request and that the application never has */
 exports.extendedQueryOf = function extendedQueryOf(req, text) {
-    if (req._extendedQuery?.text !== text) req._extendedQuery = { text, query: parseExtendedQueryString(text) };
-    return copyOf(req._extendedQuery.query);
+    try {
+        if (req._extendedText !== text) {
+            const query = parseExtendedQueryString(text);
+            const isKept = isToKeep(req);
+            req._extendedText = text;
+            if (isKept || req._extendedQuery !== null) req._extendedQuery = isKept ? query : null;
+            return isKept ? copyOf(query) : query;
+        }
+        isSecondRead(req, COPIES_OF_EXTENDED);
+        return copyOf(req._extendedQuery ??= parseExtendedQueryString(text));
+    } catch {
+        return parseExtendedQueryString(text);
+    }
 };
 
 exports.compileQueryParser = function compileQueryParser(val) {
@@ -239,7 +319,7 @@ exports.compileQueryParser = function compileQueryParser(val) {
         case false:
             return undefined;
         case 'extended':
-            qs ??= require('./lib/qs');
+            parseExtended ??= require('./lib/qs').parse.prepare({ allowPrototypes: true });
             return parseExtendedQueryString;
         default:
             throw new TypeError('unknown value for query parser function: ' + val);

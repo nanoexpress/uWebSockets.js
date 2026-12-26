@@ -27,25 +27,6 @@ using namespace v8;
 /* This one is the same for SSL and non-SSL, but for onData, collectBody and getConnection */
 struct HttpRequestWrapper {
 
-    /* No byte above 127 */
-    static inline bool isAscii(const char *p, size_t length) {
-        uint64_t bits = 0, chunk;
-        if (length >= 8) {
-            for (size_t i = 0; i + 8 < length; i += 8) {
-                memcpy(&chunk, p + i, 8);
-                bits |= chunk;
-            }
-            /* The last 8 bytes, over again where they overlap, in place of a loop over the rest */
-            memcpy(&chunk, p + length - 8, 8);
-            bits |= chunk;
-        } else {
-            for (size_t i = 0; i < length; i++) {
-                bits |= (unsigned char) p[i];
-            }
-        }
-        return !(bits & 0x8080808080808080ull);
-    }
-
     /* The string String::NewFromUtf8 makes of these bytes. Text that is all ASCII, as URLs, methods
      * and header names nearly always are, reads the same as Latin-1, which V8 copies without
      * running its UTF-8 decoder. Then type tells whether to look the string up among the internalized */

@@ -185,6 +185,11 @@ function decodeParam(value) {
     }
 }
 
+function decodeSegments(value) {
+    const segments = value.split('/');
+    return value.indexOf('%') === -1 ? segments : segments.map(decodeParam);
+}
+
 /* The canonical form a case-insensitive RegExp compares a UTF-16 unit in */
 function canonical(code) {
     const upper = String.fromCharCode(code).toUpperCase();
@@ -255,8 +260,10 @@ class StaticPath {
         if (rest < 0 || (rest !== 0 && path.charCodeAt(text.length) !== 0x2f)) return null;
         const whole = rest === 0 || (this.trailing && rest === 1);
         if (!whole && this.end) return null;
+        if (path.startsWith(text)) return whole ? path : text;
+        if (this.sensitive) return null;
         const found = path.slice(0, text.length);
-        if (found !== text && (this.sensitive || !sameLetters(found, text))) return null;
+        if (!sameLetters(found, text)) return null;
         return whole ? path : found;
     }
 
@@ -374,7 +381,7 @@ class PatternPath {
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
             const key = this.#keys[i - 1];
-            params[key.param ?? key.wildcard] = key.param !== undefined ? decodeParam(m[i]) : m[i].split('/').map(decodeParam);
+            params[key.param ?? key.wildcard] = key.param !== undefined ? decodeParam(m[i]) : decodeSegments(m[i]);
         }
         return params;
     }

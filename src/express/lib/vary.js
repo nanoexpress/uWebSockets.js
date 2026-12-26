@@ -22,7 +22,7 @@ const parse = (header) => {
     return list;
 };
 
-const append = (header, field) => {
+const appended = (header, field) => {
     if (typeof header !== 'string') throw new TypeError('header argument is required');
     if (!field) throw new TypeError('field argument is required');
     /* nearly every call: one name, of which the header has nothing */
@@ -48,6 +48,32 @@ const append = (header, field) => {
     }
     return value;
 };
+
+/* By field and header, what came of adding the one to the other: an application adds the same few in the same order to every
+ * response. The first ones stay, and only short ones, for an application that makes them up */
+const KNOWN_MAX = 64;
+const KNOWN_LENGTH_MAX = 256;
+const KNOWN = new Map();
+let known = 0;
+
+/* a string of its own: one cut out of a longer one keeps that alive */
+const copyOf = (str) => JSON.parse(JSON.stringify(str));
+
+const append = (header, field) => {
+    const value = KNOWN.get(field)?.get(header);
+    return value === undefined ? appendNew(header, field) : value;
+};
+
+function appendNew(header, field) {
+    const value = appended(header, field);
+    /* (an array may be another one the next time) */
+    if (known < KNOWN_MAX && typeof field === 'string' && typeof header === 'string' && header.length + field.length <= KNOWN_LENGTH_MAX) {
+        known++;
+        if (!KNOWN.has(field)) KNOWN.set(copyOf(field), new Map());
+        KNOWN.get(field).set(copyOf(header), copyOf(value));
+    }
+    return value;
+}
 
 const vary = (res, field) => {
     if (!res || !res.getHeader || !res.setHeader) throw new TypeError('res argument is required');

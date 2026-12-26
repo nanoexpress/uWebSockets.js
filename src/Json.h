@@ -125,6 +125,8 @@ struct Text {
     uint32_t *close = nullptr;
     /* false when there is no backslash in the text, as in most: then no string is searched for one (scan()) */
     bool escapes = false;
+    /* whether all of the text is known to be ASCII without a backslash: then a string has as many characters as bytes */
+    bool plain = false;
 
     uint8_t at(uint32_t i) const {
         return buf[idx[i]];
@@ -232,6 +234,7 @@ static std::string_view decode(const Text &t, uint32_t i, std::string &out) {
 /* The length of the string at i as JSON Schema counts it, in code points: a lone surrogate counts one */
 static uint64_t codePoints(const Text &t, uint32_t i) {
     std::string_view raw = t.raw(i);
+    if (t.plain) return raw.size();
     uint64_t count = 0;
     for (unsigned char c : raw) {
         count += (c & 0xC0) != 0x80;
@@ -438,6 +441,7 @@ struct Scratch {
         }
         t.close = close.get();
         t.escapes = memchr(buf, '\\', len);
+        t.plain = false;
         return true;
     }
 
@@ -637,7 +641,7 @@ struct Kept {
         memcpy(idx, t.idx, (t.n + 1) * sizeof(uint32_t));
         memcpy(close, t.close, t.n * sizeof(uint32_t));
         memcpy(close + t.n, t.buf, t.len);
-        place->text = {(const uint8_t *) (close + t.n), t.len, idx, t.n, close, t.escapes};
+        place->text = {(const uint8_t *) (close + t.n), t.len, idx, t.n, close, t.escapes, t.plain};
         return place->number = ++texts * PLACES + (uint64_t) (place - places.data());
     }
 };
@@ -673,7 +677,7 @@ struct Pattern {
 };
 
 /* Formats that are not a pattern. WHOLE and INT32 are of numbers, the others of strings */
-enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, REGEX, WHOLE, INT32 };
+enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, UUID, REGEX, WHOLE, INT32 };
 
 /* The keywords of a schema, by the type of value they are about: a schema has those it uses only */
 struct NumberKeywords {
@@ -1662,6 +1666,7 @@ private:
         if (name == "date-time") string.format = Format::DATE_TIME;
         else if (name == "date") string.format = Format::DATE;
         else if (name == "time") string.format = Format::TIME;
+        else if (name == "uuid") string.format = Format::UUID;
         else if (name == "int32") number.format = Format::INT32;
         else if (name == "int64") number.format = Format::WHOLE;
         else if (name == "regex") {
@@ -2238,6 +2243,8 @@ private:
         case Format::DATE_TIME: ok = isDateTime(s); break;
         case Format::DATE: ok = isDate(s); break;
         case Format::TIME: ok = isTime(s); break;
+        /* once more, as for a pattern */
+        case Format::UUID: look(s.size() + 1); ok = isUuid(s); break;
         case Format::REGEX: ok = isRegex(s); break;
         default: break;
         }
@@ -3070,7 +3077,7 @@ class Builder {
     const FunctionCallbackInfo<Value> &args;
     Isolate *isolate;
     Local<Context> context;
-    const Text &t;
+    Text &t;
     Scratch &scratch;
     Shapes &shapes;
     Word *words;
@@ -3084,12 +3091,13 @@ public:
     /* whether the text is better left to JSON.parse */
     bool left = false;
 
-    Builder(const FunctionCallbackInfo<Value> &args, const Text &t, State &state)
+    Builder(const FunctionCallbackInfo<Value> &args, Text &t, State &state)
         : args(args), isolate(args.GetIsolate()), context(isolate->GetCurrentContext()), t(t), scratch(state.scratch), shapes(state.shapes),
           words(state.words), values(state.scratch.values) {
         uint8_t any = 0;
-        for (size_t k = 0; k < t.len; k++) any |= (t.buf[k] & 0x80) | (t.buf[k] == '\\');
-        special = any ? 0 : t.len;
+        for (size_t k = 0; k < t.len; k++) any |= t.buf[k];
+        t.plain = any < 0x80 && !t.escapes;
+        special = t.plain ? t.len : 0;
         values.clear();
     }
 

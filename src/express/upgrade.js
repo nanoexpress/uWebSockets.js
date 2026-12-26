@@ -7,12 +7,12 @@
  *
  * The socket is a Duplex over that, and inherits the rest from net.Socket, or over TLS from tls.TLSSocket: the
  * methods of those that ask _getpeername() and _getsockname(), or only what a stream has, work on it as they are. It is
- * the socket the connection had, made one of these in place: who has it from 'connection' or from a request before goes on
- * with it. Loaded with the first request of this kind */
+ * the socket the connection had, if somebody has it from 'connection' or from a request before, made one of these in place: whoever
+ * has it goes on with it. Loaded with the first request of this kind */
 
 const { Duplex } = require('stream');
 const {
-    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketOn, rawHeadersOf, addressOf, peerCertificate, validateHeaderName, validateHeaderValue,
+    IncomingMessage, ServerResponse, requestType, responseType, release, readOn, socketToUpgrade, rawHeadersOf, addressOf, peerOf, peerCertificate, validateHeaderName, validateHeaderValue,
 } = require('./http');
 
 /* As the listeners of node:http get it: not a request of the application */
@@ -23,6 +23,10 @@ const Response = responseType(ServerResponse.prototype);
  * before give it everything behind the headers */
 const READS_BODY = Number.parseInt(process.versions.node, 10) >= 26;
 const NO_BYTES = Buffer.alloc(0);
+/* As many are given to uWS as arguments */
+const MAX_PIECES = 16;
+/* What Buffer.from() makes of an ArrayBuffer, without its look at what it was given */
+const FastBuffer = Buffer[Symbol.species];
 /* As uWS limits the trailers of other requests */
 const MAX_TRAILERS = 16384;
 /* The size of a chunk, with the extensions that uWS takes in other requests */
@@ -103,6 +107,44 @@ function closed(socket, hadError) {
     socket.emit('close', hadError);
 }
 
+/* What the raw socket of uWS has its UpgradedSocket by, from its open handler on */
+const SOCKET = Symbol('socket');
+
+/* The handlers of all raw sockets but open: closures would hold the request and its response for as long as the connection
+ * is open */
+function received(raw, data) {
+    const socket = raw[SOCKET];
+    socket._bytesRead += data.byteLength;
+    socket._unrefTimer();
+    const rest = socket._readBody(new FastBuffer(data));
+    if (rest.length !== 0 && !socket.push(rest) && socket._raw !== null) {
+        socket._held = true;
+        raw.pause();
+    }
+}
+
+function drained(raw) {
+    const socket = raw[SOCKET];
+    socket._unrefTimer();
+    if (socket._writing !== null) socket._flush();
+    else if (socket._ending !== null) socket._final(socket._ending);
+}
+
+function ended(raw) {
+    raw[SOCKET]._readEnd();
+}
+
+function rawClosed(raw, failed) {
+    const socket = raw[SOCKET];
+    /* it was destroyed */
+    if (socket === undefined || socket._raw === null) return;
+    socket._raw = null;
+    /* both ends ended: what is not read yet can still be */
+    if (!failed) socket._readEnd();
+    /* once the client has ended, only a write can fail */
+    else socket.destroy(socket._readableState.ended ? systemError('write', 'EPIPE') : systemError('read', 'ECONNRESET'));
+}
+
 /* write() of a socket that the end of the client ended, as net.Socket has it */
 function writeAfterEnd(chunk, encoding, callback) {
     if (!this.writableEnded) return Duplex.prototype.write.call(this, chunk, encoding, callback);
@@ -165,35 +207,16 @@ function socketType(Base) {
                         raw.close();
                         return;
                     }
+                    raw[SOCKET] = this;
                     this._raw = raw;
                     if (timeout > 0) this.setTimeout(timeout);
-                    const rest = this._readBody(Buffer.from(head));
+                    const rest = this._readBody(new FastBuffer(head));
                     if (!this.destroyed) opened(rest);
                 },
-                data: (raw, data) => {
-                    this._bytesRead += data.byteLength;
-                    this._unrefTimer();
-                    const rest = this._readBody(Buffer.from(data));
-                    if (rest.length !== 0 && !this.push(rest) && this._raw !== null) {
-                        this._held = true;
-                        raw.pause();
-                    }
-                },
-                drain: () => {
-                    this._unrefTimer();
-                    if (this._writing !== null) this._flush();
-                    else if (this._ending !== null) this._final(this._ending);
-                },
-                end: () => this._readEnd(),
-                close: (raw, failed) => {
-                    /* it was destroyed */
-                    if (this._raw === null) return;
-                    this._raw = null;
-                    /* both ends ended: what is not read yet can still be */
-                    if (!failed) this._readEnd();
-                    /* once the client has ended, only a write can fail */
-                    else this.destroy(this._readableState.ended ? systemError('write', 'EPIPE') : systemError('read', 'ECONNRESET'));
-                },
+                data: received,
+                drain: drained,
+                end: ended,
+                close: rawClosed,
             });
         }
 
@@ -228,33 +251,49 @@ function socketType(Base) {
         }
 
         _write(chunk, encoding, callback) {
-            this._writing = { chunks: [chunk], length: chunk.length, callback };
-            this._flush();
+            this._unrefTimer();
+            this._sent(this._raw.write(chunk), chunk.length, chunk, callback);
         }
 
         _writev(writes, callback) {
-            const chunks = [];
-            let length = 0;
-            for (const { chunk } of writes) {
-                chunks.push(chunk);
-                length += chunk.length;
-            }
-            this._writing = { chunks, length, callback };
-            this._flush();
-        }
-
-        /* uWS takes what there is room for, and says when there is room for more */
-        _flush() {
             this._unrefTimer();
-            const { chunks, length, callback } = this._writing;
-            let taken = this._raw.write(chunks.length === 1 ? chunks[0] : chunks);
-            let done = 0;
-            while (done < chunks.length && taken >= chunks[done].length) taken -= chunks[done++].length;
-            if (done < chunks.length) {
-                chunks.splice(0, done);
-                chunks[0] = chunks[0].subarray(taken);
+            if (writes.length === 2) {
+                /* A message of ws, its header and what is in it: without a list, as a broadcast comes here for each client */
+                const { chunk: header } = writes[0];
+                const { chunk: payload } = writes[1];
+                this._sent(this._raw.writev(header, payload), header.length + payload.length, writes, callback);
                 return;
             }
+            const chunks = writes.map(({ chunk }) => chunk);
+            const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+            this._sent(chunks.length <= MAX_PIECES ? this._raw.writev(...chunks) : this._raw.write(chunks), length, writes, callback);
+        }
+
+        /* uWS takes what there is room for, and says when there is room for more. data: the chunk of _write or the list of _writev */
+        _sent(taken, length, data, callback) {
+            if (taken === length) {
+                this._bytesWritten += length;
+                callback();
+            } else {
+                this._writing = { chunks: Array.isArray(data) ? data.map(({ chunk }) => chunk) : [data], length, callback };
+                this._keepRest(taken);
+            }
+        }
+
+        /* Returns whether there is any */
+        _keepRest(taken) {
+            const { chunks } = this._writing;
+            let done = 0;
+            while (done < chunks.length && taken >= chunks[done].length) taken -= chunks[done++].length;
+            if (done === chunks.length) return false;
+            chunks.splice(0, done);
+            chunks[0] = chunks[0].subarray(taken);
+            return true;
+        }
+
+        _flush() {
+            const { chunks, length, callback } = this._writing;
+            if (this._keepRest(this._raw.write(chunks))) return;
             this._writing = null;
             this._bytesWritten += length;
             callback();
@@ -303,7 +342,7 @@ function socketType(Base) {
 
         _getpeername() {
             const raw = this._raw;
-            if (this._peername === null && raw !== null) this._peername = addressOf(raw.getRemoteAddressAsText(true), raw.getRemotePort());
+            if (this._peername === null && raw !== null) this._peername = peerOf(raw);
             return this._peername ?? {};
         }
 
@@ -382,15 +421,16 @@ function upgrade(server, uwsRes, uwsReq, method) {
     const connection = uwsReq.getConnection();
     /* shouldUpgradeCallback may have closed it */
     if (connection === undefined) return true;
-    const socket = socketOn(connection, server);
+    const Type = server._ssl
+        ? TLSSocket ??= socketType(require('tls').TLSSocket)
+        : Socket ??= socketType(require('net').Socket);
+    const socket = socketToUpgrade(connection, server, Type);
     if (socket.destroyed) {
         connection.close();
         return true;
     }
-    const Type = server._ssl
-        ? TLSSocket ??= socketType(require('tls').TLSSocket)
-        : Socket ??= socketType(require('net').Socket);
-    Object.setPrototypeOf(socket, Type.prototype);
+    /* of one that somebody has already */
+    if (Object.getPrototypeOf(socket) !== Type.prototype) Object.setPrototypeOf(socket, Type.prototype);
     socket._upgrade(uwsRes, req, (head) => {
         if (!front.emit(event, req, socket, head)) socket.destroy();
     });
@@ -402,8 +442,8 @@ function upgrade(server, uwsRes, uwsReq, method) {
 /* The connection goes to node:http, which reads it as any stream that a program emits 'connection' with: with a request that
  * nobody has seen yet, or without one (null) when it has just opened */
 function giveToNode(server, uwsRes, uwsReq) {
-    const socket = socketOn(uwsRes.getConnection(), server);
-    Object.setPrototypeOf(socket, (Socket ??= socketType(require('net').Socket)).prototype);
+    Socket ??= socketType(require('net').Socket);
+    const socket = Object.setPrototypeOf(socketToUpgrade(uwsRes.getConnection(), server, Socket), Socket.prototype);
     let head = '';
     if (uwsReq !== null) {
         head = `${uwsReq.getCaseSensitiveMethod()} ${uwsReq.getFullUrl()} HTTP/1.${uwsReq.isAncient() ? 0 : 1}\r\n`;

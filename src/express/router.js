@@ -17,7 +17,7 @@ const tracing = require('./router-tracing');
 const { waiting, settle, isMount } = require('./prototypes');
 const { methods } = require('./utils');
 const parseUrl = require('./lib/parseurl');
-const { lastPlain, NOT_PLAIN } = parseUrl;
+const { lastPlain, lastPath, NOT_PLAIN } = parseUrl;
 
 /* router.stack: once others were given it, they may change it unnoticed */
 const STACK = {
@@ -175,7 +175,10 @@ class Node {
             this.end = head.search(/[^/]\/*$/);
             if (this.end > 0) {
                 this.ending = twoBits(head, this.end);
-                this.others = new Node(index, entries.filter((entry) => entry.head === ''), from, room, false);
+                /* With no headless entries, a mismatch always leads to the same empty steps of this index. */
+                this.others = heads.length === entries.length
+                    ? (index.empty ??= new Node(index, [], from, room, false))
+                    : new Node(index, entries.filter((entry) => entry.head === ''), from, room, false);
             }
         }
         this.skip = entries.reduce((least, entry) => Math.min(least, placeOf(entry)), Infinity);
@@ -230,6 +233,7 @@ class Index {
         this.layers = stack.slice();
         this.allOwn = this.layers.every(isOwn);
         this.root = null;
+        this.empty = null;
         this.isUsed = false;
     }
 
@@ -508,7 +512,7 @@ const located = { path: undefined, plain: false };
 function lookThrough(url) {
     SPECIAL.lastIndex = 0;
     if (!SPECIAL.test(url)) {
-        located.path = lastPlain.url = url;
+        located.path = lastPlain.path = lastPlain.url = url;
         lastPlain.queryLength = 0;
         return true;
     }
@@ -522,6 +526,7 @@ function lookThrough(url) {
     if (isQuery) {
         lastPlain.url = url;
         lastPlain.queryLength = url.length - query;
+        lastPlain.path = located.path;
     } else {
         located.plain = false;
     }
@@ -540,7 +545,7 @@ function locate(index, req, protohost) {
         }
         if (node.others !== null && twoBits(url, node.end) !== node.ending) node = node.others;
         if (url === lastPlain.url) {
-            located.path = lastPlain.queryLength === 0 ? url : url.slice(0, url.length - lastPlain.queryLength);
+            located.path = lastPath();
             return node;
         }
         if (url.charCodeAt(0) === 0x2f && lookThrough(url)) return node;
@@ -778,18 +783,23 @@ function call(walk, layer, error, path, prefix) {
 function enterMount(walk, path, prefix) {
     const { req, protohost } = walk;
     const { url } = req;
-    let inner = protohost + url.slice(protohost.length + prefix.length);
-    walk.slashAdded = protohost === '' && inner.charCodeAt(0) !== 0x2f;
+    const cut = protohost.length + prefix.length;
+    walk.slashAdded = protohost === '' && url.charCodeAt(cut) !== 0x2f;
+    let inner = url.slice(cut);
+    /* only where there is something to put in front: to add '' is a call in JavaScriptCore */
     if (walk.slashAdded) inner = '/' + inner;
+    else if (protohost !== '') inner = protohost + inner;
     walk.removed = prefix;
     walk.inner = '';
     /* unless a param callback has set another url, or took so long that the walk went on */
     if (walk.plain && url === walk.url && path === walk.path) {
         walk.inner = lastPlain.url = inner;
         lastPlain.queryLength = url.length - path.length;
+        lastPlain.path = null;
     }
     req.url = inner;
-    req.baseUrl = (walk.savedBaseUrl || '') + (prefix.charCodeAt(prefix.length - 1) === 0x2f ? prefix.slice(0, -1) : prefix);
+    const base = prefix.charCodeAt(prefix.length - 1) === 0x2f ? prefix.slice(0, -1) : prefix;
+    req.baseUrl = walk.savedBaseUrl ? walk.savedBaseUrl + base : base;
 }
 
 function leaveMount(walk) {

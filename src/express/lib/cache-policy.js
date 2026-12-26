@@ -4,8 +4,10 @@
 
 'use strict';
 
-const { inspect } = require('util');
 const { ownOnBun } = require('./cached');
+
+/* for the messages of errors only: under Bun util takes 0.5 ms to load */
+const inspect = (value) => require('util').inspect(value);
 
 const MAX_MAXAGE = 365 * 24 * 60 * 60 * 1000;
 

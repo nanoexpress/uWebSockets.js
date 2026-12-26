@@ -21,7 +21,7 @@
  * it is (a lone surrogate as U+FFFD, as the addon reads it, but for the value, where it stays one), or bytes, read as
  * strict UTF-8 */
 
-const { isAnyArrayBuffer, isSharedArrayBuffer } = require('util').types;
+const { isAnyArrayBuffer, isSharedArrayBuffer } = require('util/types');
 const { isUtf8 } = require('buffer');
 
 const addon = (() => {
@@ -87,11 +87,12 @@ function validate(input) {
 const MANY = 2048;
 const memory = new ArrayBuffer(12 * MANY);
 const doubles = new Float64Array(memory, 0, MANY), integers = new Int32Array(memory, 8 * MANY, MANY);
-const someDoubles = [], someIntegers = [], someRows = [];
-for (let k = 0; addon && k < MANY; k++) {
-  someDoubles.push(0.5);
-  someIntegers.push(0);
-  someRows.push(null);
+/* made when the first array comes: few programs get any */
+let someDoubles, someIntegers, someRows;
+function manyOf(value) {
+  const array = [];
+  for (let k = 0; k < MANY; k++) array.push(value);
+  return array;
 }
 const { slice } = Array.prototype;
 
@@ -100,7 +101,7 @@ function arrayOfDoubles(count, array) {
     for (let k = 0; k < count; k++) array.push(doubles[k]);
     return array;
   }
-  array = slice.call(someDoubles, 0, count);
+  array = slice.call(someDoubles ??= manyOf(0.5), 0, count);
   for (let k = 0; k < count; k++) array[k] = doubles[k];
   return array;
 }
@@ -110,7 +111,7 @@ function arrayOfIntegers(count, array) {
     for (let k = 0; k < count; k++) array.push(integers[k]);
     return array;
   }
-  array = slice.call(someIntegers, 0, count);
+  array = slice.call(someIntegers ??= manyOf(0), 0, count);
   for (let k = 0; k < count; k++) array[k] = integers[k];
   return array;
 }
@@ -118,7 +119,7 @@ function arrayOfIntegers(count, array) {
 /* An array of arrays of numbers, whose lengths are in integers */
 function arrayOfRows(count, array) {
   const start = array === undefined ? 0 : array.length;
-  array ||= slice.call(someRows, 0, count);
+  array ||= slice.call(someRows ??= manyOf(null), 0, count);
   for (let r = 0, k = 0; r < count; r++) {
     const length = integers[r];
     let row;
@@ -126,7 +127,7 @@ function arrayOfRows(count, array) {
     else if (length === 3) row = [doubles[k], doubles[k + 1], doubles[k + 2]];
     else if (length === 1) row = [doubles[k]];
     else {
-      row = slice.call(someDoubles, 0, length);
+      row = slice.call(someDoubles ??= manyOf(0.5), 0, length);
       for (let j = 0; j < length; j++) row[j] = doubles[k + j];
     }
     array[start + r] = row;

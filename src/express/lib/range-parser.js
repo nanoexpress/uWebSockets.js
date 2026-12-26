@@ -63,7 +63,7 @@ function rangeParser(size, str, options) {
         pos = comma + 1;
     }
     if (ranges.length < 1) return -1;
-    return options && options.combine ? combineRanges(ranges) : ranges;
+    return options && options.combine && ranges.length > 1 ? combineRanges(ranges) : ranges;
 }
 
 module.exports = rangeParser;

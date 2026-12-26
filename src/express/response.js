@@ -15,7 +15,7 @@ const { ownString } = require('./lib/cached');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, sendsTagged, countLater, mayCount, endCounted, fieldsOf, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
+const { ServerResponse, endTagged, sendsTagged, countLater, mayCount, endCounted, fieldsOf, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, addValues, setValid } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -79,7 +79,7 @@ function utf8Type(type) {
 }
 
 /* What res.type() makes of "html" or ".png", or of a type as it is */
-const namedType = (name) => (name.indexOf('/') === -1 ? mime.contentType(name) || 'application/octet-stream' : name);
+const namedType = (type) => (type.indexOf('/') === -1 ? mime.contentType(type) || 'application/octet-stream' : type);
 
 /* The same as res.set() then makes it, of a text */
 function namedContentType(name) {
@@ -112,9 +112,14 @@ res.status = function status(code) {
 res.links = function (links) {
     let link = this.get('Link') || '';
     if (link) link += ', ';
-    return this.set('Link', link + Object.keys(links).map((rel) => (Array.isArray(links[rel])
-        ? links[rel].map((single) => `<${single}>; rel="${rel}"`).join(', ')
-        : `<${links[rel]}>; rel="${rel}"`)).join(', '));
+    let separator = '';
+    for (const rel of Object.keys(links)) {
+        link += separator + (Array.isArray(links[rel])
+            ? links[rel].map((single) => `<${single}>; rel="${rel}"`).join(', ')
+            : `<${links[rel]}>; rel="${rel}"`);
+        separator = ', ';
+    }
+    return this.set('Link', link);
 };
 
 res.send = function send(body) {
@@ -214,7 +219,7 @@ function sendBody(res, req, app, chunk, encoding) {
         /* the same without a tag: then all that is asked is req.fresh */
         if (!generateETag && mayCount(res) && hasPlainFields(res)) {
             countLater(res, chunk);
-            isFresh = req.fresh;
+            isFresh = askFresh(req, res);
             if (!isFresh && endCounted(res, chunk, encoding)) {
                 if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
                 return res;
@@ -422,6 +427,7 @@ res.sendFile = function sendFile(filePath, options, callback) {
     const pathname = encodeURI(filePath);
     opts.etag = this.app.enabled('etag');
     const file = (send ??= require('./lib/send'))(req, pathname, opts);
+    file.isSilent = !done;
     sendfile(this, file, opts, (err) => {
         if (done) return done(err);
         if (err && err.code === 'EISDIR') return next();
@@ -509,11 +515,22 @@ res.attachment = function attachment(filename) {
     return this;
 };
 
+/* req.fresh behind countLater(): where a getter of the program throws, the response keeps the length of this body, as with Express */
+function askFresh(req, res) {
+    try {
+        return req.fresh;
+    } catch (err) {
+        fieldsOf(res);
+        throw err;
+    }
+}
+
 /* Whether nothing sees a field go by that is set without these calls */
 const hasPlainFields = (res) => res.get === plainGet && res.set === plainSet && hasPlainHeaders(res);
 
 res.append = function append(field, val) {
-    if (typeof val === 'string' && hasPlainFields(this) && addValue(this, field, val, false)) return this;
+    if (typeof val === 'string' ? hasPlainFields(this) && addValue(this, field, val, false)
+        : Array.isArray(val) && hasPlainFields(this) && addValues(this, field, val)) return this;
     const prev = this.get(field);
     let value = val;
     if (prev) {
@@ -549,7 +566,7 @@ const plainGet = res.get;
 res.clearCookie = function clearCookie(name, options) {
     /* expires in the past, and no maxAge to override it */
     const opts = { path: '/', ...options, expires: new Date(1) };
-    delete opts.maxAge;
+    if ('maxAge' in opts) delete opts.maxAge;
     return this.cookie(name, '', opts);
 };
 

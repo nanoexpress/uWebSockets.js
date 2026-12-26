@@ -67,6 +67,8 @@ function listenOn(app, port, host, path) {
 class Listener extends EventEmitter {
     constructor() {
         super();
+        /* Like net.Server, capture the stream default when this server is created. */
+        this.highWaterMark = require('stream').getDefaultHighWaterMark?.(false);
         /* the uWS app it serves from; whether listen() made it, or the caller gave it */
         this._uws = null;
         this._ownApp = true;

@@ -4,9 +4,13 @@
 
 const path = require('path');
 
+/* loaded at the first look for a template: on Bun it takes 0.6 MB, which an application without views does not need */
+let fs;
+
 function tryStat(file) {
     try {
-        return require('fs').statSync(file);
+        fs ??= require('fs');
+        return fs.statSync(file);
     } catch (e) {
         return undefined;
     }
