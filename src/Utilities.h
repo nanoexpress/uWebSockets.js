@@ -23,21 +23,22 @@
 #include <v8.h>
 using namespace v8;
 
-/* Getting internal pointer is different in recent V8 versions */
+/* Getting internal pointer is different in recent V8 versions. Static inline: an external function of a
+ * shared object may be interposed, so it is called through the PLT and never inlined */
 #if (V8_MAJOR_VERSION == 14)
-    void *getInternalPointer(const Local<Object> &holder) {
+    static inline void *getInternalPointer(const Local<Object> &holder) {
         return holder->GetAlignedPointerFromInternalField(0, 0);
     }
 
-    void setInternalPointer(const Local<Object> &holder, void *value) {
+    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
         holder->SetAlignedPointerInInternalField(0, value, 0);
     }
 #else
-    void *getInternalPointer(const Local<Object> &holder) {
+    static inline void *getInternalPointer(const Local<Object> &holder) {
         return holder->GetAlignedPointerFromInternalField(0);
     }
 
-    void setInternalPointer(const Local<Object> &holder, void *value) {
+    static inline void setInternalPointer(const Local<Object> &holder, void *value) {
         holder->SetAlignedPointerInInternalField(0, value);
     }
 #endif
@@ -113,6 +114,10 @@ struct PerContextData {
     NoexceptPersistent<Object> reqTemplate[2]; // 0 = non-SSL/SSL, 1 = Http3
     NoexceptPersistent<Object> resTemplate[4]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> wsTemplate[2];
+    /* The internal pointer the template object above has now, which its clones start with.
+     * Only compared, never dereferenced */
+    void *reqTemplatePointer[2] = {};
+    void *resTemplatePointer[4] = {};
 
     /* We hold all apps until free */
     std::vector<std::unique_ptr<uWS::App>> apps;

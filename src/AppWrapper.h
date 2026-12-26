@@ -20,6 +20,19 @@
 #include "Utilities.h"
 using namespace v8;
 
+/* A clone of the template that has ptr as its internal pointer. A clone takes the internal fields of
+ * its original with it, so the pointer is set on the template, and only when it is not the one set
+ * last: req is the same for every request parsed at the same stack depth, res for every request of a
+ * socket until another socket has one. That saves a call into V8 per object */
+static inline Local<Object> cloneWithPointer(Isolate *isolate, const NoexceptPersistent<Object> &templateObject, void *&templatePointer, void *ptr) {
+    Local<Object> original = templateObject.Get(isolate);
+    if (templatePointer != ptr) {
+        setInternalPointer(original, ptr);
+        templatePointer = ptr;
+    }
+    return original->Clone();
+}
+
 /* uWS.App.ws('/pattern', behavior) */
 template <typename APP>
 void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
@@ -127,13 +140,8 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
             HandleScope hs(isolate);
 
             Local<Function> upgradeLf = Local<Function>::New(isolate, upgradePf);
-            Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-            //resObject->SetAlignedPointerInInternalField(0, res);
-            setInternalPointer(resObject, res);
-
-            Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
-            //reqObject->SetAlignedPointerInInternalField(0, req);
-            setInternalPointer(reqObject, req);
+            Local<Object> resObject = cloneWithPointer(isolate, perContextData->resTemplate[getAppTypeIndex<APP>()], perContextData->resTemplatePointer[getAppTypeIndex<APP>()], res);
+            Local<Object> reqObject = cloneWithPointer(isolate, perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value], perContextData->reqTemplatePointer[std::is_same<APP, uWS::H3App>::value], req);
 
             Local<Value> argv[3] = {resObject, reqObject, External::New(isolate, (void *) context)};
             CallJS(isolate, upgradeLf, 3, argv);
@@ -468,13 +476,8 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = perContextData->isolate;
         HandleScope hs(isolate);
 
-        Local<Object> resObject = perContextData->resTemplate[getAppTypeIndex<APP>()].Get(isolate)->Clone();
-        //resObject->SetAlignedPointerInInternalField(0, res);
-        setInternalPointer(resObject, res);
-
-        Local<Object> reqObject = perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value].Get(isolate)->Clone();
-        //reqObject->SetAlignedPointerInInternalField(0, req);
-        setInternalPointer(reqObject, req);
+        Local<Object> resObject = cloneWithPointer(isolate, perContextData->resTemplate[getAppTypeIndex<APP>()], perContextData->resTemplatePointer[getAppTypeIndex<APP>()], res);
+        Local<Object> reqObject = cloneWithPointer(isolate, perContextData->reqTemplate[std::is_same<APP, uWS::H3App>::value], perContextData->reqTemplatePointer[std::is_same<APP, uWS::H3App>::value], req);
 
         Local<Value> argv[] = {resObject, reqObject};
         CallJS(isolate, cb.Get(isolate), 2, argv);
