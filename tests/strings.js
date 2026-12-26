@@ -36,11 +36,14 @@ const CASES = {
     'bmp': '中文テスト',
     'astral': 'a\u{1f600}b\u{1f4a9}c',
     'mixed': 'aä中\u{1f600}z',
+    /* no valid utf-8 of its own, sent as U+FFFD like Buffer.from does */
+    'lone surrogate': 'a\ud83db\ude00\ud83d',
     /* past the 128 KB pool in NativeString, so the copy takes the malloc fallback */
     'past the pool, ascii': 'x'.repeat(200 * 1024),
     'past the pool, latin1': 'x'.repeat(200 * 1024) + 'é',
     /* two-byte past a third of the pool: measured first, then malloc or the pool */
     'two-byte past the pool': '€'.repeat(50 * 1024),
+    'lone surrogate past the pool': '\ud83d'.repeat(50 * 1024),
     'two-byte in the pool': 'x'.repeat(100 * 1024) + '€'
 };
 
@@ -75,7 +78,7 @@ app.listen(port, async (token) => {
     }
 
     /* read back as Latin-1, which keeps the bytes that were on the wire */
-    for (const name of ['ascii', 'latin1', 'latin1 edge', 'bmp', 'astral', 'mixed']) {
+    for (const name of ['ascii', 'latin1', 'latin1 edge', 'bmp', 'astral', 'mixed', 'lone surrogate']) {
         const { headers } = await get(`/header/${encodeURIComponent(name)}`);
         const echoed = headers['x-echo'];
         check(`header value, ${name}`, Buffer.from(echoed, 'latin1').toString('hex'), Buffer.from(CASES[name], 'utf8').toString('hex'));

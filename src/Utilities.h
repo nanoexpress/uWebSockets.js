@@ -230,7 +230,9 @@ public:
 
             Local<String> string = Local<String>::Cast(value);
 
-            /* One pass: write straight into what is left of the pool and keep the bytes written.
+            /* A lone surrogate is written as U+FFFD, as Buffer.from does: its own three bytes are no valid UTF-8.
+             *
+             * One pass: write straight into what is left of the pool and keep the bytes written.
              * When not all characters fit, measure the string and write it again.
              * With more characters than free bytes it can never fit: skip the first write.
              * A two-byte string is slow to write and takes up to 3 bytes per unit: past a third of
@@ -241,11 +243,11 @@ public:
             if ((size_t) string->Length() * (string->IsOneByte() ? 1 : 3) <= capacity) {
             #if (V8_MAJOR_VERSION == 14)
                 size_t processed = 0;
-                length = string->WriteUtf8V2(isolate, pool->buffer.data() + pool->offset, capacity, String::WriteFlags::kNone, &processed);
+                length = string->WriteUtf8V2(isolate, pool->buffer.data() + pool->offset, capacity, String::WriteFlags::kReplaceInvalidUtf8, &processed);
                 fits = capacity && processed == (size_t) string->Length();
             #else
                 int processed = 0;
-                length = string->WriteUtf8(isolate, pool->buffer.data() + pool->offset, (int) capacity, &processed, String::WriteOptions::NO_NULL_TERMINATION);
+                length = string->WriteUtf8(isolate, pool->buffer.data() + pool->offset, (int) capacity, &processed, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
                 fits = capacity && processed == string->Length();
             #endif
             }
@@ -257,11 +259,11 @@ public:
                 #if (V8_MAJOR_VERSION == 14)
                     length = string->Utf8LengthV2(isolate);
                     data = alloc(length);
-                    string->WriteUtf8V2(isolate, data, length);
+                    string->WriteUtf8V2(isolate, data, length, String::WriteFlags::kReplaceInvalidUtf8);
                 #else
                     length = string->Utf8Length(isolate);
                     data = alloc(length);
-                    string->WriteUtf8(isolate, data, length, nullptr, String::WriteOptions::NO_NULL_TERMINATION);
+                    string->WriteUtf8(isolate, data, length, nullptr, String::WriteOptions::NO_NULL_TERMINATION | String::WriteOptions::REPLACE_INVALID_UTF8);
                 #endif
             }
 
