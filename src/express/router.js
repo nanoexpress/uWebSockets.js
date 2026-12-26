@@ -197,8 +197,10 @@ class Node {
     }
 }
 
-/* NOT_PLAIN, and with it what else a path is looked at for */
-const SPECIAL = /[\t\n\f\r #\xa0\ufeff?%]/;
+/* NOT_PLAIN, and with it what else a path is looked at for. Global, as lookThrough() goes on in a url with NOT_PLAIN's from
+ * where SPECIAL stopped: each sets lastIndex before its test */
+const SPECIAL = /[\t\n\f\r #\xa0\ufeff?%]/g;
+const NOT_PLAIN_AFTER = new RegExp(NOT_PLAIN.source, 'g');
 
 /* Whether a layer is as this package makes them. Any other is always asked, with match() */
 const isOwn = (layer) => layer instanceof Layer && layer.match === Layer.prototype.match;
@@ -208,7 +210,7 @@ const isOwn = (layer) => layer instanceof Layer && layer.match === Layer.prototy
 function entryOf({ head, open, end, text, rest }, position, isRoute) {
     const known = /^[\0-\x1e -\x3e@-\x7f]*/.exec(head)[0];
     const isKnown = known === head;
-    const isPlain = end && text !== undefined && text.startsWith('/') && !SPECIAL.test(text);
+    const isPlain = end && text !== undefined && text.startsWith('/') && text.search(SPECIAL) === -1;
     return {
         head: known, open: open || !isKnown, end, text: isPlain ? text : null,
         rest: isKnown && rest ? entryOf(rest, position, isRoute) : null, position, isRoute,
@@ -461,6 +463,7 @@ function restore(walk, err) {
     req.next = walk.savedNext;
     req.params = walk.parentParams;
     if (walk.traced) req[tracing.PATTERN] = walk.parentPattern;
+    if (climbing !== null) climbing = callback;
     if (callback) callback(err);
     else finalhandler.handle(req, walk.res, walk.app, err);
 }
@@ -479,6 +482,31 @@ function finish(walk, err) {
 /* What locate() finds beside the node */
 const located = { path: undefined, plain: false };
 
+/* Finds the path of a url that starts with "/" and was not the last one. False when it has what is not plain in it. By itself, as
+ * V8 puts locate() into dispatch() */
+function lookThrough(url) {
+    SPECIAL.lastIndex = 0;
+    if (!SPECIAL.test(url)) {
+        located.path = lastPlain.url = url;
+        lastPlain.queryLength = 0;
+        return true;
+    }
+    const first = SPECIAL.lastIndex - 1;
+    NOT_PLAIN_AFTER.lastIndex = first;
+    if (NOT_PLAIN_AFTER.test(url)) return false;
+    /* the first is the "?" or a "%" of the path */
+    const isQuery = url.charCodeAt(first) === 0x3f;
+    const query = isQuery ? first : url.indexOf('?', first);
+    located.path = query === -1 ? url : url.slice(0, query);
+    if (isQuery) {
+        lastPlain.url = url;
+        lastPlain.queryLength = url.length - query;
+    } else {
+        located.plain = false;
+    }
+    return true;
+}
+
 /* Finds the path of req.url and the node of the layers that can match it, null when there is no path */
 function locate(index, req, protohost) {
     const { url } = req;
@@ -494,24 +522,7 @@ function locate(index, req, protohost) {
             located.path = lastPlain.queryLength === 0 ? url : url.slice(0, url.length - lastPlain.queryLength);
             return node;
         }
-        if (url.charCodeAt(0) === 0x2f) {
-            if (!SPECIAL.test(url)) {
-                located.path = lastPlain.url = url;
-                lastPlain.queryLength = 0;
-                return node;
-            }
-            if (!NOT_PLAIN.test(url)) {
-                const query = url.indexOf('?');
-                located.path = query === -1 ? url : url.slice(0, query);
-                if (located.path.indexOf('%') === -1) {
-                    lastPlain.url = url;
-                    lastPlain.queryLength = url.length - located.path.length;
-                } else {
-                    located.plain = false;
-                }
-                return node;
-            }
-        }
+        if (url.charCodeAt(0) === 0x2f && lookThrough(url)) return node;
     }
     located.plain = false;
     located.path = getPathname(req);
@@ -551,8 +562,27 @@ function takeStep(walk) {
 /* In another turn of the event loop, when others have run */
 function later(step, walk, error) {
     if (waiting.req === walk.req) settle();
-    setImmediate(step, walk, error);
+    setImmediate(proceed, step, walk, error);
 }
+
+/* While proceed() runs, what the last router that was left goes on with */
+let climbing = null;
+
+/* Goes on out of setImmediate(), where nobody catches what is thrown. A router mounted in itself comes back out of as many
+ * routers as calls fit into the stack, and that can take more of it than the way in: on from where it was full */
+function proceed(step, walk, error) {
+    climbing = step;
+    try {
+        step(walk, error);
+    } catch (err) {
+        if (!climbing || climbing === step || !(err instanceof RangeError) || !err.message.startsWith('Maximum call stack')) throw err;
+        setImmediate(proceed, resume, climbing, err);
+    } finally {
+        climbing = null;
+    }
+}
+
+const resume = (callback, err) => callback(err);
 
 const DONE = Symbol('done');
 
