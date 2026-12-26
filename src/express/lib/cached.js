@@ -4,6 +4,10 @@
 const CACHE_MAX = 64;
 const CACHED_LENGTH = 256;
 
+/* A string of its own: one cut from a request would keep all of it. JavaScriptCore gives the piece itself back for
+ * (' ' + text).slice(1), and makes it the name of a property as it is */
+const ownString = (text) => JSON.parse(JSON.stringify(text));
+
 const cached = (parse) => {
     const cache = new Map();
     /* the last one found: a request brings its header as a new string, which is compared faster than it is hashed */
@@ -17,8 +21,7 @@ const cached = (parse) => {
             return known.parsed;
         }
         if (text.length > CACHED_LENGTH) return parse(text);
-        /* a string of its own: one cut from the headers of a request would keep all of them */
-        const own = (' ' + text).slice(1);
+        const own = ownString(text);
         const parsed = parse(own);
         if (cache.size === CACHE_MAX) cache.clear();
         cache.set(own, { text: own, parsed });
@@ -27,3 +30,4 @@ const cached = (parse) => {
 };
 
 module.exports = cached;
+module.exports.ownString = ownString;
