@@ -131,7 +131,12 @@ struct HttpRequestWrapper {
         Isolate *isolate = args.GetIsolate();
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
-            std::string_view method = req->getMethod();
+            /* Lower-cased in a copy: HttpRequest::getMethod() does it in place, where the router and
+             * getCaseSensitiveMethod() read the method as it came */
+            std::string method(req->getCaseSensitiveMethod());
+            for (char &c : method) {
+                c |= 32;
+            }
 
             args.GetReturnValue().Set(String::NewFromUtf8(isolate, method.data(), NewStringType::kNormal, method.length()).ToLocalChecked());
         }
