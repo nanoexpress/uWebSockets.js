@@ -270,14 +270,16 @@ class StaticPath {
  * last is a wildcard, which takes the rest of the path. Making the RegExp takes longer than all else of a route: that of a simple
  * path, which has no `tokens`, is made when it is first asked */
 class PatternPath {
+    /* private, as a program may freeze its layers with all that is in them, and prepare() comes later */
+    #regexp = null;
+    #keys = null;
+    #gaps = null;
+    #wildcardGaps = null;
+
     constructor(path, tokens, { sensitive, end, trailing }) {
         this.kind = PATTERN;
         this.path = path;
         this.tokens = tokens;
-        this.regexp = null;
-        this.keys = null;
-        this.gaps = null;
-        this.wildcardGaps = null;
         this.sensitive = sensitive;
         this.end = end;
         this.trailing = trailing;
@@ -291,12 +293,23 @@ class PatternPath {
             if (i === MAX_COMBINATIONS) throw new PathError('Too many path combinations', this.path);
             return sequenceSource(sequence, keys, this.path);
         }).join('|');
-        this.regexp = new RegExp(`^(?:${source})${this.trailing ? '(?:\\/$)?' : ''}${this.end ? '$' : '(?=\\/|$)'}`, this.sensitive ? '' : 'i');
+        this.#regexp = new RegExp(`^(?:${source})${this.trailing ? '(?:\\/$)?' : ''}${this.end ? '$' : '(?=\\/|$)'}`, this.sensitive ? '' : 'i');
         /* copies: push() leaves room for 16 more in an array, and these live as long as the route */
-        this.keys = keys.slice();
+        this.#keys = keys.slice();
         const gaps = sequences.length === 1 ? gapsOf(sequences[0]) : null;
-        if (keys.at(-1)?.wildcard === undefined) this.gaps = gaps;
-        else this.wildcardGaps = gaps;
+        if (keys.at(-1)?.wildcard === undefined) this.#gaps = gaps;
+        else this.#wildcardGaps = gaps;
+    }
+
+    /* for whoever looks at a layer, nothing here asks for them */
+    get regexp() {
+        if (this.#regexp === null) this.prepare();
+        return this.#regexp;
+    }
+
+    get keys() {
+        if (this.#regexp === null) this.prepare();
+        return this.#keys;
     }
 
     get rest() {
@@ -304,32 +317,33 @@ class PatternPath {
     }
 
     match(path) {
-        if (this.regexp === null) this.prepare();
-        const m = this.regexp.exec(path);
+        if (this.#regexp === null) this.prepare();
+        const m = this.#regexp.exec(path);
         return m === null ? false : { params: this.paramsOf(m), path: m[0] };
     }
 
     test(path) {
-        if (this.regexp === null) this.prepare();
-        return this.regexp.test(path);
+        if (this.#regexp === null) this.prepare();
+        return this.#regexp.test(path);
     }
 
     prefix(path) {
-        if (this.regexp === null) this.prepare();
-        const { gaps } = this;
+        if (this.#regexp === null) this.prepare();
+        const gaps = this.#gaps;
         if (gaps === null) {
-            if (this.wildcardGaps !== null) return this.regexp.test(path) ? path : null;
-            const m = this.regexp.exec(path);
+            if (this.#wildcardGaps !== null) return this.#regexp.test(path) ? path : null;
+            const m = this.#regexp.exec(path);
             return m === null ? null : m[0];
         }
-        if (!this.regexp.test(path)) return null;
+        if (!this.#regexp.test(path)) return null;
         let at = gaps[0];
         for (let i = 1; i < gaps.length; i++) at = endOfSegment(path, at) + gaps[i];
         return this.trailing && at === path.length - 1 ? path : path.slice(0, at);
     }
 
     params(path, params = newParams()) {
-        const { keys, gaps } = this;
+        const keys = this.#keys;
+        const gaps = this.#gaps;
         if (gaps === null) return this.otherParams(path, params);
         let end = 0;
         for (let i = 0; i < keys.length; i++) {
@@ -342,8 +356,9 @@ class PatternPath {
 
     /* By itself, as V8 puts params() into its caller only while it is short */
     otherParams(path, params) {
-        const { keys, wildcardGaps: gaps } = this;
-        if (gaps === null) return this.paramsOf(this.regexp.exec(path), params);
+        const keys = this.#keys;
+        const gaps = this.#wildcardGaps;
+        if (gaps === null) return this.paramsOf(this.#regexp.exec(path), params);
         const last = keys.length - 1;
         let end = 0;
         for (let i = 0; i < last; i++) {
@@ -358,7 +373,7 @@ class PatternPath {
     paramsOf(m, params = newParams()) {
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
-            const key = this.keys[i - 1];
+            const key = this.#keys[i - 1];
             params[key.param ?? key.wildcard] = key.param !== undefined ? decodeParam(m[i]) : m[i].split('/').map(decodeParam);
         }
         return params;
