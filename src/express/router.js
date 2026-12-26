@@ -713,7 +713,10 @@ function visit(walk, layer, error) {
         if (i === paths.length) return error;
         params = paramsIn(walk, paths[i], path);
         if (walk.traced) pattern = Array.isArray(layer.rawPath) ? layer.rawPath[i] : layer.rawPath;
-        if (kind === PATTERN && hasCallbacks(walk.router, params)) keys = Object.keys(paths[i].params(path));
+        if (kind === PATTERN && hasCallbacks(walk.router, params)) {
+            /* Reuse the unmerged parameters unless the application could have replaced paths[i].params. */
+            keys = Object.keys(walk.parentParams || walk.known.isShared ? paths[i].params(path) : params);
+        }
     } else {
         let match;
         try {
@@ -737,15 +740,8 @@ function visit(walk, layer, error) {
     req.params = params;
     /* behind the others: in a mounted application on Node 22 V8 knows nothing of the request from here on */
     if (isRoute) req.route = route;
-    if (keys === undefined) {
-        call(walk, layer, error, path, prefix);
-        return DONE;
-    }
-    processParams(walk, layer, keys, (paramError) => {
-        if (paramError) advance(walk, error || paramError);
-        else call(walk, layer, error, path, prefix);
-        walk.sync = 0;
-    });
+    if (keys === undefined) call(walk, layer, error, path, prefix);
+    else processParams(walk, layer, keys, error, path, prefix);
     return DONE;
 }
 
@@ -815,12 +811,16 @@ function leaveMount(walk) {
     req.url = protohost + removed + url.slice(protohost.length);
 }
 
+/* Parameter names come from the route. Keep their records in a plain object without inherited keys. */
+function ParamCalls() {}
+ParamCalls.prototype = Object.create(null);
+
 /* The router.param callbacks of the parameters of a layer, in order. One called before with the
  * same value in this request is not called again */
-function processParams(walk, layer, keys, finish) {
+function processParams(walk, layer, keys, error, path, prefix) {
     const { req, res } = walk;
     const paramCallbacks = walk.router.params;
-    const paramCalled = (walk.paramCalled ??= Object.create(null));
+    const paramCalled = (walk.paramCalled ??= new ParamCalls());
     let i = 0;
     let key;
     let callbacks;
@@ -828,8 +828,12 @@ function processParams(walk, layer, keys, finish) {
     let callbackIndex = 0;
 
     const param = (err) => {
-        if (err) return finish(err);
-        if (i >= keys.length) return finish();
+        if (err || i >= keys.length) {
+            if (err) advance(walk, error || err);
+            else call(walk, layer, error, path, prefix);
+            walk.sync = 0;
+            return;
+        }
         callbackIndex = 0;
         key = keys[i++];
         const value = req.params[key];
