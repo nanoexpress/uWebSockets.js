@@ -62,13 +62,14 @@ Route.prototype._onlyHandler = function _onlyHandler(method) {
 Route.prototype.dispatch = function dispatch(req, res, done) {
     if (this.stack.length === 0) return done();
     req.route = this;
-    this._runFrom(0, req, res, done);
+    this._runFrom(0, req.method, req, res, done);
 };
 
-/* Runs the handlers for the method of the request from stack[idx] on */
-Route.prototype._runFrom = function _runFrom(idx, req, res, done, error) {
+/* Runs the handlers for a method from stack[idx] on: the one the request came to the route with, whatever a handler makes
+ * of req.method */
+Route.prototype._runFrom = function _runFrom(idx, method, req, res, done, error) {
     const stack = this.stack;
-    const name = this._nameOf(req.method);
+    const name = this._nameOf(method);
     let sync = 0;
     next(error);
 

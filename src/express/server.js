@@ -12,6 +12,7 @@ const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
 const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY } = require('./http');
 const tracing = require('./router-tracing');
+const { waiting, settle, beginWaiting, hidesFields } = require('./prototypes');
 const { methods } = require('./utils');
 
 /* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
@@ -73,6 +74,8 @@ class Server extends Listener {
          * it is called without the cost of emit(), see _serve(). Null while the server closes */
         this._direct = app;
         this._handleOwn = handleOwn;
+        /* the Index of the router by which requests are made with the prototypes of mounted applications, see prototypes.js */
+        this._index = null;
         if (front === undefined) this.on('request', app);
         /* the last app the application was added to as the catch-all route */
         this._routed = null;
@@ -247,23 +250,25 @@ class Server extends Listener {
             return;
         }
         const app = this._app;
-        const request = app.request;
+        url ??= uwsReq.getFullUrl();
+        const guess = this._index !== null ? this._guess(url) : null;
+        const { request, response } = guess !== null ? guess.first : app;
         if (request !== this._requestProto) {
             this._requestProto = request;
             this._Request = requestType(request);
         }
-        const response = app.response;
         if (response !== this._responseProto) {
             this._responseProto = response;
             this._Response = responseType(response);
         }
         const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
         const declared = bodyLength === undefined ? null : [bodyType, bodyLength];
-        const req = new this._Request(uwsReq, res, method, url ?? uwsReq.getFullUrl(), ancient, headers, declared);
+        const req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
         if (connection !== undefined) assignConnection(res, connection);
+        if (guess !== null) beginWaiting(req, app, guess);
         const front = this._front;
         setCurrent(res, uwsReq);
         try {
@@ -287,6 +292,16 @@ class Server extends Listener {
             if (res._uwsDone) release(req);
             else attachLate(req, res, uwsReq);
         }
+    }
+
+    /* The node of the Index with the mounted application that will be the first to call something for a url. Null where none
+     * is known, or somebody gets the request before the application of listen() */
+    _guess(url) {
+        const front = this._front;
+        if (this._handleOwn === undefined || this._connects || front.emit !== emit || front._events.request !== this._direct
+            || created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers) return null;
+        const node = this._index.find(url);
+        return node.first && !hidesFields(node.first.request) ? node : null;
     }
 
     /* A request that asks for an upgrade. With a method that is not served it is no more than that */
@@ -315,6 +330,7 @@ class Server extends Listener {
 
     /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for */
     _expectation(req, res) {
+        if (waiting.req === req) settle();
         if (this._front.listenerCount('checkExpectation') !== 0) {
             this._front.emit('checkExpectation', req, res);
         } else {
