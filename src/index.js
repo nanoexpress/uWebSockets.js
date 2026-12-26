@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+/* What these scripts and the addon call of each other: one more with each change of that, here and in addon.cpp */
+const INTERFACE = 1;
+
 const uWS = (() => {
 	/* Bun does not load the addon: there uWS.App is built on Bun.serve */
 	if (process.versions.bun) {
@@ -23,17 +26,23 @@ const uWS = (() => {
 	/* Linux has a binary for glibc and one for musl libc (Alpine), and musl must never be given the one for glibc: with
 	 * gcompat it loads it and dies inside dlopen. A Node.js built for musl has no RTLD_DEEPBIND, which only glibc has */
 	const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
+	let native;
 	try {
-		const native = require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
+		native = require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
 		/* fs.stat() resolves a path on Windows before libuv sees it: . and .. go as text, and \\?\ lets it be long */
 		if (process.platform === 'win32') {
 			const { readFile } = native, { toNamespacedPath } = require('path');
 			native.readFile = (path, ...rest) => readFile(typeof path === 'string' ? toNamespacedPath(path) : path, ...rest);
 		}
-		return native;
 	} catch (e) {
 		return withoutAddon(e, libc);
 	}
+	/* not left to the first request that calls what is not there */
+	const given = native[Symbol.for('uWS.interface')];
+	if (given !== INTERFACE) {
+		throw new Error(`uWebSockets.js: its scripts (interface ${INTERFACE}) and its addon (interface ${given ?? 'none'}) are of different builds. Install the package again, or build the addon from the same sources.`);
+	}
+	return native;
 })();
 
 /* Where the addon does not load (musl libc, a Node.js or a platform it is not built for, an x64 processor without
@@ -255,5 +264,15 @@ module.exports.DeclarativeResponse = class DeclarativeResponse {
   end(value) {
     this._appendInstructionWithLength(0, value);
     return new Uint8Array(this.instructions).buffer;
+  }
+}
+
+/* What only the addon has is undefined on Bun, not absent: index.mjs has the same names everywhere, and import { H3App }
+ * of a name that a module lacks is an error */
+if (process.versions.bun) {
+  for (const name of ['H3App', 'getString', 'setString', 'getInteger', 'setInteger', 'incInteger', 'getIntegerKeys', 'getStringKeys',
+    'deleteString', 'deleteInteger', 'deleteStringCollection', 'deleteIntegerCollection', 'lock', 'unlock', 'setTimeout', 'clearTimeout',
+    'arm', '_cfg', 'getHeadersObject', '_resp']) {
+    module.exports[name] = undefined;
   }
 }

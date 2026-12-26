@@ -86,13 +86,16 @@ for (const name of ['on', 'addListener', 'prependListener', 'once', 'prependOnce
     };
 }
 const WRITES = new Set(['write', 'end', 'pause']);
+/* The state of a stream: the layer's sockets have it too, but who asks a new one may go on to read it */
+const STATE = new Set(['pending', 'closed', 'readyState', 'errored', 'writableLength', 'bufferSize', 'writableNeedDrain', 'readableHighWaterMark',
+    'writableHighWaterMark', 'readableObjectMode', 'writableObjectMode', 'readableEncoding', 'isPaused']);
 for (let node = net.Socket.prototype; node !== EventEmitter.prototype; node = Object.getPrototypeOf(node)) {
     for (const key of Reflect.ownKeys(node)) {
-        if (key in LayerSocket.prototype && !WRITES.has(key)) continue;
+        if (key in LayerSocket.prototype && !WRITES.has(key) && !STATE.has(key)) continue;
         Object.defineProperty(NewSocket.prototype, key, {
             configurable: true,
             get() {
-                return this._leave(!WRITES.has(key)) ? this[key] : LayerSocket.prototype[key];
+                return this._leave(!WRITES.has(key)) ? this[key] : Reflect.get(LayerSocket.prototype, key, this);
             },
             set(value) {
                 Object.defineProperty(this, key, { configurable: true, enumerable: true, writable: true, value });
@@ -182,6 +185,8 @@ function makeApp() {
 class Behind extends Server {
     constructor(front) {
         super(NO_APPLICATION, front);
+        /* that of the server made first: the default may have changed until it listens */
+        this.highWaterMark = front.highWaterMark;
         /* the handle of Node whose connections it gets, null while the server does not listen */
         this._accepting = null;
         this._isListed = false;
