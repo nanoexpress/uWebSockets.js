@@ -15,7 +15,7 @@ const { ownString } = require('./lib/cached');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, sendsTagged, countLater, endCounted, fieldsOf, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
+const { ServerResponse, endTagged, sendsTagged, countLater, mayCount, endCounted, fieldsOf, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -85,7 +85,8 @@ const namedType = (name) => (name.indexOf('/') === -1 ? mime.contentType(name) |
 function namedContentType(name) {
     let type = NAMED_TYPES.get(name);
     if (type === undefined) {
-        if (NAMED_TYPES.size === TYPES_MAX) return contentTypeOf(namedType(name));
+        /* a program's own req.accepts() may give what is no string */
+        if (typeof name !== 'string' || NAMED_TYPES.size === TYPES_MAX) return contentTypeOf(namedType(name));
         const own = ownString(name);
         type = contentTypeOf(namedType(own));
         NAMED_TYPES.set(own, type);
@@ -211,7 +212,7 @@ function sendBody(res, req, app, chunk, encoding) {
             return res;
         }
         /* the same without a tag: then all that is asked is req.fresh */
-        if (!generateETag && hasPlainFields(res)) {
+        if (!generateETag && mayCount(res) && hasPlainFields(res)) {
             countLater(res, chunk);
             isFresh = req.fresh;
             if (!isFresh && endCounted(res, chunk, encoding)) {
