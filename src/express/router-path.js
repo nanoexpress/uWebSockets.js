@@ -208,7 +208,8 @@ const newParams = process.versions.bun ? () => Object.create(null) : () => ({ ..
  * decode. A path that is a string answers the parts of it as well:
  *   test(path)    whether it matches
  *   prefix(path)  the part of the path that it matches, or null
- *   params(path)  the parameters of a path without a "%" that matches
+ *   params(path)  the parameters of a path without a "%" that matches, in an object that may be given
+ * and has as `rest` what restOf() finds.
  * Every path it matches starts with `head`, but for upper and lower case, and unless it is `open` then
  * ends or goes on with "/": what a router tells its layers apart by */
 
@@ -226,6 +227,7 @@ class StaticPath {
         this.trailing = trailing;
         this.head = text;
         this.open = false;
+        this.rest = null;
     }
 
     match(path) {
@@ -248,23 +250,28 @@ class StaticPath {
         return whole ? path : found;
     }
 
-    params() {
-        return newParams();
+    params(path, params = newParams()) {
+        return params;
     }
 }
 
 /* A path with parameters, compiled to one RegExp. Where each of them ends at a "/" or with the path,
  * `gaps` are the lengths of the texts before them and after the last, by which they are cut out */
 class PatternPath {
-    constructor(head, regexp, keys, gaps, { end, trailing }) {
+    constructor(tokens, regexp, keys, gaps, { end, trailing }) {
         this.kind = PATTERN;
         this.regexp = regexp;
         this.keys = keys;
         this.gaps = gaps;
         this.end = end;
         this.trailing = trailing;
-        this.head = head;
+        this.head = tokens[0].text ?? '';
         this.open = true;
+        this.tokens = tokens;
+    }
+
+    get rest() {
+        return restOf(this.tokens, this.end);
     }
 
     match(path) {
@@ -288,10 +295,9 @@ class PatternPath {
         return this.trailing && at === path.length - 1 ? path : path.slice(0, at);
     }
 
-    params(path) {
+    params(path, params = newParams()) {
         const { keys, gaps } = this;
-        if (gaps === null) return this.paramsOf(this.regexp.exec(path));
-        const params = newParams();
+        if (gaps === null) return this.paramsOf(this.regexp.exec(path), params);
         let end = 0;
         for (let i = 0; i < keys.length; i++) {
             const start = end + gaps[i];
@@ -301,8 +307,7 @@ class PatternPath {
         return params;
     }
 
-    paramsOf(m) {
-        const params = newParams();
+    paramsOf(m, params = newParams()) {
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
             const key = this.keys[i - 1];
@@ -341,6 +346,20 @@ class RegExpPath {
     }
 }
 
+/* What a path goes on with at the "/" behind the first parameter, or its end, told as that of a path; null when a wildcard
+ * or an optional part comes first */
+function restOf(tokens, end) {
+    for (let i = tokens[0].text === undefined ? 0 : 1; i < tokens.length; i++) {
+        const { text, param } = tokens[i];
+        if (text === undefined && param === undefined) return null;
+        const slash = text === undefined ? -1 : text.indexOf('/');
+        if (slash === -1) continue;
+        const left = [{ text: text.slice(slash) }, ...tokens.slice(i + 1)];
+        return { head: left[0].text, open: left.length > 1, end, rest: left.length > 1 ? restOf(left, end) : null };
+    }
+    return { head: '', open: false, end, rest: null };
+}
+
 /* The lengths of the texts around parameters that all end at a "/" or with the path, or null */
 function gapsOf(tokens) {
     const gaps = [0];
@@ -368,7 +387,7 @@ function compile(path, options) {
         return sequenceSource(sequence, keys, path);
     }).join('|');
     const regexp = new RegExp(`^(?:${source})${options.trailing ? '(?:\\/$)?' : ''}${options.end ? '$' : '(?=\\/|$)'}`, options.sensitive ? '' : 'i');
-    return new PatternPath(tokens[0].text ?? '', regexp, keys, sequences.length === 1 ? gapsOf(tokens) : null, options);
+    return new PatternPath(tokens, regexp, keys, sequences.length === 1 ? gapsOf(tokens) : null, options);
 }
 
 module.exports = { compile, STATIC, PATTERN };
