@@ -10,7 +10,6 @@
 'use strict';
 
 const { AsyncResource } = require('node:async_hooks');
-const { internal } = require('../../json.js');
 const { declaredBody, draining, isNew, requestField } = require('../http');
 const contentType = require('./content-type');
 const onFinished = require('./on-finished');
@@ -20,6 +19,10 @@ const { ownOnBun } = require('./cached');
 /* There a field of a request is asked for alone, see hasBody() of type-is.js */
 const isBun = process.versions.bun !== undefined;
 const fieldOf = isBun ? requestField : (req, name) => req.headers[name];
+
+/* What json.js has for the values of bodies. Under Bun it has no addon that makes them, and is not loaded for it, as to read
+ * it is a tenth of a start: of this only keep() is set there, see validate.js */
+const bodies = isBun ? { keep: null, number: 0, parseBody: () => undefined } : require('../../json.js').internal;
 
 /* Loaded on first use, not with the module: http-errors and bytes when the first parser is made, qs when the first
  * urlencoded parser is, node:zlib with the first compressed body */
@@ -625,13 +628,13 @@ class BodyParser {
         let text = body;
         try {
             let value = decode === decodeUtf8 && this.parseBytes !== null ? this.parseBytes(body) : undefined;
-            const number = value === undefined ? 0 : internal.number;
+            const number = value === undefined ? 0 : bodies.number;
             if (value === undefined) {
                 if (decode !== null) text = decode(body);
                 value = this.parse(text, encoding);
             }
             req.body = value;
-            if (internal.keep !== null) internal.keep(req, value, number, body.length);
+            if (bodies.keep !== null) bodies.keep(req, value, number, body.length);
         } catch (error) {
             next(createError(400, error, { body: text, type: error.type || 'entity.parse.failed' }));
             return;
@@ -704,7 +707,7 @@ function json(options) {
     const parser = new BodyParser(options, 'application/json', utfCharset, parse);
     if (typeof reviver !== 'function') {
         parser.parseBytes = (body) => {
-            const value = internal.parseBody(body);
+            const value = bodies.parseBody(body);
             return strict && (typeof value !== 'object' || value === null) ? undefined : value;
         };
     }
@@ -781,4 +784,4 @@ function text(options) {
     };
 }
 
-module.exports = { json, urlencoded, raw, text };
+module.exports = { json, urlencoded, raw, text, bodies };
