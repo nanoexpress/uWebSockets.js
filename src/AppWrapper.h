@@ -20,6 +20,21 @@
 #include "Utilities.h"
 using namespace v8;
 
+/* Called when a request handler has returned. A thread that is ending cuts the handler that runs and calls none any
+ * more: the request is then left unanswered and without an abort handler, for which µWS ends the whole process.
+ * It is only the thread that ends, so its connection is closed instead */
+template <typename APP>
+static inline void closeIfThreadEnds(Isolate *isolate, Local<Object> resObject, auto *res, auto *req) {
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        /* Field 0 is gone after a response, field 1 is the abort handler */
+        if (!req->getYield() && getInternalPointer(resObject) && resObject->GetInternalField(1).As<Value>()->IsUndefined()
+            && !us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res) && !res->hasResponded() && cannotCallJS(isolate)) {
+            setInternalPointer(resObject, nullptr);
+            res->close();
+        }
+    }
+}
+
 /* uWS.App.ws('/pattern', behavior) */
 template <typename APP>
 void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
@@ -137,6 +152,7 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
 
             Local<Value> argv[3] = {resObject, reqObject, External::New(isolate, (void *) context)};
             CallJS(isolate, upgradeLf, 3, argv);
+            closeIfThreadEnds<APP>(isolate, resObject, res, req);
 
             /* Properly invalidate req */
             //reqObject->SetAlignedPointerInInternalField(0, nullptr);
@@ -478,6 +494,7 @@ void uWS_App_get(F f, const FunctionCallbackInfo<Value> &args) {
 
         Local<Value> argv[] = {resObject, reqObject};
         CallJS(isolate, cb.Get(isolate), 2, argv);
+        closeIfThreadEnds<APP>(isolate, resObject, res, req);
 
         /* Properly invalidate req */
         //reqObject->SetAlignedPointerInInternalField(0, nullptr);

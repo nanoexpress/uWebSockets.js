@@ -471,6 +471,7 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 /* This is required when building as a Node.js addon */
 #ifndef ADDON_IS_HOST
 #include <node.h>
+extern "C" void us_internal_free_closed_sockets(struct us_loop_t *loop);
 extern "C" NODE_MODULE_EXPORT void
 NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Context> context) {
     Isolate *isolate = Isolate::GetCurrent();
@@ -483,6 +484,16 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
     node::AddEnvironmentCleanupHook(isolate, [](void *arg) {
 
         PerContextData *perContextData = (PerContextData *) arg;
+
+        /* A thread may end with its apps open, by worker.terminate() or process.exit(). Node.js ends the process over
+         * a handle that is open then. No handler is called any more */
+        for (auto &app : perContextData->apps) {
+            app->close();
+        }
+        for (auto &app : perContextData->sslApps) {
+            app->close();
+        }
+        us_internal_free_closed_sockets((us_loop_t *) uWS::Loop::get());
 
         /* Freeing apps here, it could be done earlier but not sooner */
         perContextData->apps.clear();
