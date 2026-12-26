@@ -15,6 +15,7 @@ const { declaredBody, isNew, requestField } = require('../http');
 const contentType = require('./content-type');
 const onFinished = require('./on-finished');
 const typeis = require('./type-is');
+const { ownOnBun } = require('./cached');
 
 /* There a field of a request is asked for alone, see hasBody() of type-is.js */
 const isBun = process.versions.bun !== undefined;
@@ -257,7 +258,7 @@ function decoderFor(charset) {
     if (decode === undefined) {
         decode = charsetDecoder(charsetKey(charset));
         if (decoders.size === KEPT) decoders.clear();
-        decoders.set(charset, decode);
+        decoders.set(ownOnBun(charset), decode);
     }
     return decode;
 }

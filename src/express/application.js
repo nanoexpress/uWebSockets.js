@@ -6,8 +6,9 @@
 const { resolve } = require('path');
 const Router = require('./router');
 const { handleApp } = Router;
-const { ownRouters, waiting, settle, takeRequest, takeResponse, MOUNT } = require('./prototypes');
+const { routers, waiting, settle, takeRequest, takeResponse, MOUNT } = require('./prototypes');
 const View = require('./view');
+const { ownOnBun } = require('./lib/cached');
 const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
 
 const app = module.exports = {};
@@ -35,7 +36,7 @@ app.init = function init() {
                     caseSensitive: this.enabled('case sensitive routing'),
                     strict: this.enabled('strict routing'),
                 });
-                ownRouters.set(this, router);
+                routers.set(this, router);
             }
             return router;
         },
@@ -116,6 +117,7 @@ function handleOwn(app, req, res) {
         handleApp(app.router, req, res, undefined, app, true);
     }
 }
+
 
 /* The function by which an application is mounted. req and res get the prototypes of the application when something is
  * called in it, see prototypes.js */
@@ -275,7 +277,8 @@ app.render = function render(name, options, callback) {
     let view = renderOptions.cache ? cache[name] : undefined;
     if (!view) {
         const ViewType = this.get('view');
-        view = new ViewType(name, { defaultEngine: this.get('view engine'), root: this.get('views'), engines: this.engines });
+        /* one that is kept is not to keep the url its name may be cut from */
+        view = new ViewType(renderOptions.cache ? ownOnBun(name) : name, { defaultEngine: this.get('view engine'), root: this.get('views'), engines: this.engines });
         if (!view.path) {
             const dirs = Array.isArray(view.root) && view.root.length > 1
                 ? 'directories "' + view.root.slice(0, -1).join('", "') + '" or "' + view.root[view.root.length - 1] + '"'
@@ -284,13 +287,26 @@ app.render = function render(name, options, callback) {
             err.view = view;
             return done(err);
         }
-        if (renderOptions.cache) cache[name] = view;
+        if (renderOptions.cache) cache[ownOnBun(name)] = view;
     }
     tryRender(view, renderOptions, done);
 };
 
 /* Serves the application on uWS: listen() as net.Server takes it, a server as node:http returns it. Where the
  * addon does not load, the server is node:http's, as with Express (index.js makes it) */
+/* The same where a program has put a router of its own at app.router, see learn() */
+function handleNoting(app, req, res) {
+    if (app.handle !== handle || isPowered(app)) {
+        handleOwn(app, req, res);
+        return;
+    }
+    const { router } = app;
+    if (routers.get(app) !== router) routers.set(app, router);
+    handleApp(router, req, res, undefined, app, true);
+}
+handleOwn.noting = handleNoting;
+handleNoting.noting = handleNoting;
+
 app.listen = function listen(...args) {
     const nodeHttpServer = require('../index.js')[Symbol.for('uWS.nodeHttpServer')];
     /* the server of the layer is loaded by the first listen() */

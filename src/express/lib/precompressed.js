@@ -5,6 +5,7 @@
 'use strict';
 
 const { rankEncodings } = require('./accepts');
+const { ownOnBun } = require('./cached');
 
 /* The encodings the option may name, as a rule the smallest files first, and the extension of each */
 const EXTENSION_OF = { br: '.br', zstd: '.zst', gzip: '.gz' };
@@ -36,7 +37,7 @@ function rankedEncodings(header, encodings) {
     if (ranked === undefined) {
         if (rankedByHeader.size >= HEADERS_MAX) rankedByHeader.clear();
         ranked = rankEncodings(header, encodings);
-        rankedByHeader.set(header, ranked);
+        rankedByHeader.set(ownOnBun(header), ranked);
     }
     return ranked;
 }
