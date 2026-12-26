@@ -275,6 +275,11 @@ export interface HttpRequest {
     /** Returns all headers in one array, [key0, value0, key1, value1, ...], in the order they came. The values are Latin-1, one
      * character per byte, as getHeader gives them (forEach decodes them as UTF-8). */
     getHeaders() : string[];
+    /** Returns what getHeaders() returns as one string, its items joined with NUL ("\0") between them:
+     * "key0\0value0\0key1\0value1...", "" when there is no header. One string where getHeaders() makes one per key and
+     * one per value, for headers kept in case they are read after the handler has returned: no key or value has a NUL
+     * in it, so split("\0") gives the items back. */
+    getJoinedHeaders() : string;
     /** Setting yield to true is to say that this route handler did not handle the route, causing the router to continue looking for a matching route handler, or fail. */
     setYield(_yield: boolean) : HttpRequest;
 }

@@ -242,6 +242,43 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* Takes nothing, returns the items of getHeaders() joined into one string with NUL between them:
+     * "key0\0value0\0key1\0value1...", "" for no header. One string, where getHeaders() makes one per key
+     * and value, for headers that are kept in case they are read later. uWS takes no NUL in a key or a
+     * value, so split('\0') gives the items back */
+    template <int QUIC>
+    static void req_getJoinedHeaders(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            /* the length first, then the items into a buffer on the stack, or for headers of more than 4 kB (uWS
+             * takes more when UWS_HTTP_MAX_HEADERS_SIZE says so) one on the heap */
+            size_t length = 0;
+            for (auto header = req->begin(); header != req->end(); ++header) {
+                length += (length != 0) + (*header).first.length() + 1 + (*header).second.length();
+            }
+            char stack[4096];
+            std::string heap;
+            char *joined = stack;
+            if (length > sizeof(stack)) {
+                heap.resize(length);
+                joined = heap.data();
+            }
+            char *at = joined;
+            for (auto header = req->begin(); header != req->end(); ++header) {
+                if (at != joined) {
+                    *at++ = '\0';
+                }
+                memcpy(at, (*header).first.data(), (*header).first.length());
+                at += (*header).first.length();
+                *at++ = '\0';
+                memcpy(at, (*header).second.data(), (*header).second.length());
+                at += (*header).second.length();
+            }
+            args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) joined, NewStringType::kNormal, (int) length).ToLocalChecked());
+        }
+    }
+
     /* Takes int or string, returns string (must be in bounds) */
     template <int QUIC>
     static void req_getParameter(const FunctionCallbackInfo<Value> &args) {
@@ -399,6 +436,7 @@ struct HttpRequestWrapper {
                 delete (HeaderNames *) names;
             }, names);
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC>, External::New(isolate, names)));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC>));
         }
 
 
