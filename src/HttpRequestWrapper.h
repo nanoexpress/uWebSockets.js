@@ -68,8 +68,9 @@ struct HttpRequestWrapper {
             /* Either an integer index or string name */
             std::string_view parameter;
             if (args[0]->IsNumber()) {
-                int index = args[0]->Uint32Value(isolate->GetCurrentContext()).ToChecked();
-                parameter = req->getParameter(index);
+                /* An index past what getParameter(unsigned short) takes has no parameter, where it would wrap around */
+                uint32_t index = args[0]->Uint32Value(isolate->GetCurrentContext()).ToChecked();
+                parameter = index <= 0xffff ? req->getParameter((unsigned short) index) : std::string_view();
             } else {
                 NativeString<true> data(args.GetIsolate(), args[0]);
                 if (data.isInvalid(args)) {

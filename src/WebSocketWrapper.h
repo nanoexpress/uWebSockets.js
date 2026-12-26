@@ -121,13 +121,13 @@ struct WebSocketWrapper {
     template <bool SSL>
     static void uWS_WebSocket_end(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
+        /* Read first: a valueOf may close the WebSocket */
+        uint32_t code = 0;
+        if (args.Length() >= 1 && !args[0]->Uint32Value(isolate->GetCurrentContext()).To(&code)) {
+            return;
+        }
         auto *ws = getWebSocket<SSL>(args);
         if (ws) {
-            int code = 0;
-            if (args.Length() >= 1) {
-                code = args[0]->Uint32Value(isolate->GetCurrentContext()).ToChecked();
-            }
-
             NativeString<true> message(args.GetIsolate(), args[1]);
             if (message.isInvalid(args)) {
                 return;
