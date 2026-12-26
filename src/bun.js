@@ -1908,6 +1908,10 @@ const siblings = new WeakMap();
 const closedServers = new WeakSet();
 /* the behaviors of ws(): the contexts that upgrade() takes */
 const contexts = new WeakSet();
+/* Whether there is such a context, which any app may upgrade with. Until then Bun is given no handlers of WebSockets,
+ * as with them it looks at each route of GET twice, and the open servers are kept here with their apps */
+let hasSockets = false;
+const listening = new Map();
 const BEHAVIOR_HANDLERS = ['upgrade', 'open', 'message', 'drain', 'close', 'dropped', 'ping', 'pong', 'subscription'];
 const subscribersOf = (servers, topic) => servers.reduce((count, server) => count + server.subscriberCount(topic), 0);
 
@@ -2181,8 +2185,13 @@ class TemplatedApp {
 
     /* routes may change while it listens */
     _changed() {
-        for (const server of this._servers) server.reload({ routes: this._routes(), fetch: this._fetch, websocket: websocketHandlers(this._behaviors) });
+        for (const server of this._servers) server.reload(this._handlers());
         return this;
+    }
+
+    /* what Bun may be given anew while it listens */
+    _handlers() {
+        return { routes: this._routes(), fetch: this._fetch, websocket: hasSockets ? websocketHandlers(this._behaviors) : undefined };
     }
 
     /* an uncaught exception, as it is with the addon, and the request does not go on */
@@ -2364,9 +2373,15 @@ class TemplatedApp {
         if (BEHAVIOR_HANDLERS.some((name) => behavior[name] != null && typeof behavior[name] !== 'function')) throw new TypeError(BEHAVIOR_HANDLER_INVALID);
         contexts.add(behavior);
         this._behaviors.push(behavior);
+        if (!hasSockets) {
+            hasSockets = true;
+            for (const app of new Set(listening.values())) app._changed();
+            listening.clear();
+        }
         return this._add('GET', pattern, (res, req) => {
             const key = req.getHeader('sec-websocket-key');
-            if (!key) {
+            /* no WebSocket: for the next handler, as with the addon. upgrade() throws at such a key */
+            if (!/^[\0-\x7f]{24}$/.test(key)) {
                 req.setYield(true);
             } else if (behavior.upgrade) {
                 behavior.upgrade(res, req, behavior);
@@ -2407,12 +2422,11 @@ class TemplatedApp {
                 idleTimeout: this._servedSeconds ??= this._idleSeconds,
                 /* the addon has no limit: an app that reads a body sets its own */
                 maxRequestBodySize: Number.MAX_SAFE_INTEGER,
-                routes: this._routes(),
-                fetch: this._fetch,
-                websocket: websocketHandlers(this._behaviors),
+                ...this._handlers(),
             });
             this._servers.push(server);
             siblings.set(server, this._servers);
+            if (!hasSockets) listening.set(server, this);
         } catch (e) {
             /* the callback is told */
         }
@@ -2472,6 +2486,7 @@ class TemplatedApp {
     close() {
         for (const server of this._servers.splice(0)) {
             closedServers.add(server);
+            listening.delete(server);
             server.stop(true);
         }
         return this;
@@ -2799,6 +2814,7 @@ module.exports = {
     us_listen_socket_close: (listenSocket) => {
         if (closedServers.has(listenSocket)) return;
         closedServers.add(listenSocket);
+        listening.delete(listenSocket);
         listenSocket.stop();
     },
     us_listen_socket_ref: (listenSocket) => listenSocket.ref(),
