@@ -10,7 +10,6 @@ const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');
 const mime = require('./lib/mime-types');
 const statuses = require('./lib/statuses');
-const vary = require('./lib/vary');
 const { ownString } = require('./lib/cached');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
@@ -19,13 +18,14 @@ const { ServerResponse, endTagged, sendsTagged, countLater, mayCount, endCounted
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
-/* What few responses use is loaded on first use: send for files, the cookie modules, content-disposition and the
- * deprecations of res.redirect() here, http-errors where it is called */
+/* What few responses use is loaded on first use: send for files, the cookie modules, content-disposition, vary and
+ * the deprecations of res.redirect() here, http-errors where it is called */
 let send;
 let cookie;
 let cookieSignature;
 let contentDisposition;
 let deprecate;
+let vary;
 
 /* What the body goes to when nothing wrapped res.end(), which then cannot see whether it is a Buffer */
 const plainEnd = ServerResponse.prototype.end;
@@ -618,7 +618,7 @@ res.redirect = function redirect(url) {
 };
 
 res.vary = function (field) {
-    vary(this, field);
+    (vary ??= require('./lib/vary'))(this, field);
     return this;
 };
 const plainVary = res.vary;
