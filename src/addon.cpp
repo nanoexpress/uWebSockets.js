@@ -151,7 +151,11 @@ static uint64_t xxHash64(std::string_view data) {
         return lane;
     };
     auto round = [](uint64_t sum, uint64_t lane) {
-        return std::rotl(sum + lane * PRIME_2, 31) * PRIME_1;
+        sum = std::rotl(sum + lane * PRIME_2, 31) * PRIME_1;
+        /* keeps the lanes in general registers: clang puts the four in one of AVX2, which multiplies no 64 bits, and
+         * hashes at half the speed */
+        asm("" : "+r"(sum));
+        return sum;
     };
 
     const char *p = data.data(), *end = p + data.length();

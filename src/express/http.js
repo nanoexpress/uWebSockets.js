@@ -732,6 +732,9 @@ function conditionsOf(req) {
     }
     keepHeaders(req);
     if ((req._joinedHeaders.charCodeAt(1) & CONDITIONAL) === 0) return null;
+    /* most have one If-None-Match and nothing of the other two that counts, which one call tells, while uWS has the request */
+    const noneMatch = req._uwsReq?.getLoneNoneMatch?.();
+    if (noneMatch !== undefined) return { 'if-none-match': noneMatch };
     return {
         'if-none-match': keptField(req, 'if-none-match'),
         'if-modified-since': keptField(req, 'if-modified-since'),
