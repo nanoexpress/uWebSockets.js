@@ -36,7 +36,8 @@ function canReject(layer, value) {
     if (!isPromise(value)) return false;
     if (!layer._settles || value.then !== then || value.constructor !== Promise) return true;
     if (isFulfilled(value)) return false;
-    layer._settles = false;
+    /* (a frozen layer is asked each time) */
+    Reflect.set(layer, '_settles', false);
     return true;
 }
 
