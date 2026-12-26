@@ -7,7 +7,6 @@ const querystring = require('querystring');
 const contentType = require('./lib/content-type');
 const etag = require('./lib/etag');
 const mime = require('./lib/mime-types');
-const proxyaddr = require('./lib/proxy-addr');
 
 /* http.METHODS, the same on Node 22, 24, 26 and Bun, lowercased */
 exports.methods = ['acl', 'bind', 'checkout', 'connect', 'copy', 'delete', 'get', 'head', 'link', 'lock', 'm-search', 'merge',
@@ -331,12 +330,19 @@ const byHop = new WeakSet();
 const hopTrust = (trust) => (byHop.add(trust), trust);
 exports.needsAddress = (trust) => !byHop.has(trust);
 
+/* What proxy-addr makes of no proxy at all, as the setting is at first: lib/proxy-addr.js is loaded for any other, or when
+ * the address of a client is asked for */
+function trustNone() {
+    return false;
+}
+exports.trustNone = trustNone;
+
 exports.compileTrust = function compileTrust(val) {
     if (typeof val === 'function') return val;
     if (val === true) return hopTrust(() => true);
     if (typeof val === 'number') return hopTrust((address, i) => i < val);
     if (typeof val === 'string') val = val.split(',').map((v) => v.trim());
-    return proxyaddr.compile(val || []);
+    return val ? require('./lib/proxy-addr').compile(val) : trustNone;
 };
 
 exports.setCharset = function setCharset(type, charset) {

@@ -2,17 +2,18 @@
 
 /* The prototype of requests: what lib/request.js of Express defines, over http.js */
 
-const typeis = require('./lib/type-is');
-const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
-const proxyaddr = require('./lib/proxy-addr');
 const { get: getSetting, set: setSetting } = require('./application');
 const { IncomingMessage, keyOf, conditionsOf, requestField, bunField, trustsSocket } = require('./http');
 
 const fieldOf = process.versions.bun !== undefined ? bunField : (req, name) => req.headers[name];
 
-/* Loaded on first use: content negotiation, Range, and node:net for req.subdomains */
+/* Loaded on first use: content negotiation, req.is(), req.fresh, the addresses of proxies, Range, and node:net for
+ * req.subdomains */
 let accepts;
+let typeis;
+let fresh;
+let proxyaddr;
 let parseRange;
 let net;
 
@@ -87,7 +88,7 @@ defineGetter('query', function query() {
 });
 
 req.is = function is(...types) {
-    return typeis(this, Array.isArray(types[0]) ? types[0] : types);
+    return (typeis ??= require('./lib/type-is'))(this, Array.isArray(types[0]) ? types[0] : types);
 };
 
 defineGetter('protocol', function protocol() {
@@ -105,11 +106,11 @@ defineGetter('secure', function secure() {
 });
 
 defineGetter('ip', function ip() {
-    return proxyaddr(this, this.app.get('trust proxy fn'));
+    return (proxyaddr ??= require('./lib/proxy-addr'))(this, this.app.get('trust proxy fn'));
 });
 
 defineGetter('ips', function ips() {
-    const addresses = proxyaddr.all(this, this.app.get('trust proxy fn'));
+    const addresses = (proxyaddr ??= require('./lib/proxy-addr')).all(this, this.app.get('trust proxy fn'));
     /* farthest to closest, without the socket address */
     addresses.reverse().pop();
     return addresses;
@@ -173,7 +174,7 @@ defineGetter('fresh', function () {
         const conditions = conditionsOf(this);
         /* most requests have neither: the fields of the response need not be read for them */
         if (conditions === null || (!conditions['if-modified-since'] && !conditions['if-none-match'])) return false;
-        return fresh(conditions, { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') });
+        return (fresh ??= require('./lib/fresh'))(conditions, { etag: res.get('ETag'), 'last-modified': res.get('Last-Modified') });
     }
     return false;
 });
