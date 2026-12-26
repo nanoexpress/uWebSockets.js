@@ -405,19 +405,6 @@ const singleValue = (key, value) => {
     return FIRSTS.get(key)?.exec(value)?.[0] ?? value;
 };
 
-/* The same for each field that is read alone. To look for the ", " takes longer than all else here, so not in the Content-Type
- * that the last request had too, nor in what is as short as most a Content-Length */
-let loneType;
-function valueAlone(key, value) {
-    if (value === null) return undefined;
-    if (value === loneType || (value.length < 4 && value.charCodeAt(0) !== 44 && value.charCodeAt(1) !== 44)) return value;
-    if (key === 'content-type' && !value.includes(', ')) {
-        loneType = ownOnBun(value);
-        return value;
-    }
-    return singleValue(key, value);
-}
-
 /* lowercase: false for names as uWS gives them, in lowercase already */
 function headersOf(rawHeaders, lowercase) {
     const headers = {};
@@ -525,13 +512,26 @@ function hasNo(req, headers) {
     return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;
 }
 
+/* The Content-Type that the last request had on Bun */
+let loneType;
+
 /* One field, as req.headers has it, whose values are joined with ", ", or If-Modified-Since: while nobody read the headers
  * yet the addon looks for it, in the request while uWS has it, else in the string of keepHeaders, as reading them all takes
- * longer */
+ * longer. On Bun it is singleValue() of the field: to look for the ", " takes longer than all else here, so not in the
+ * Content-Type that the last request had too, nor in what is as short as most a Content-Length. All in one function, which is
+ * too large then for JavaScriptCore to copy it into its callers: into BodyParser.read() it went four times, and to compile that
+ * took 200 million instructions more */
 function requestField(req, name) {
     if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
-    if (isBun) return valueAlone(name, bunHeaders(req).get(name));
-    return keptField(req, name);
+    if (!isBun) return keptField(req, name);
+    const value = bunHeaders(req).get(name);
+    if (value === null) return undefined;
+    if (value === loneType || (value.length < 4 && value.charCodeAt(0) !== 44 && value.charCodeAt(1) !== 44)) return value;
+    if (name === 'content-type' && !value.includes(', ')) {
+        loneType = ownOnBun(value);
+        return value;
+    }
+    return singleValue(name, value);
 }
 
 const keptField = (req, name) => (req._uwsReq !== null ? req._uwsReq.getField(name) : getField(name, req._joinedHeaders));

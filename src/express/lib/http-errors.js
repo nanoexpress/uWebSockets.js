@@ -3,8 +3,10 @@
 /* http-errors@2.0.1 with toidentifier@1.0.1: errors with an HTTP status, and a constructor for each 4xx
  * and 5xx status (createError.NotFound, createError[404], ...) */
 
-const deprecate = require('./depd')('http-errors');
 const statuses = require('./statuses');
+
+/* depd, loaded by the first deprecation */
+let deprecate;
 
 /* util.inherits(): under Bun it takes 0.5 ms to load util, which nothing else here needs */
 const inherits = (constructor, parent) => {
@@ -52,7 +54,7 @@ function createError() {
             throw new TypeError('argument #' + (i + 1) + ' unsupported type ' + type);
         }
     }
-    if (typeof status === 'number' && (status < 400 || status >= 600)) deprecate('non-error status code; use only 4xx or 5xx status codes');
+    if (typeof status === 'number' && (status < 400 || status >= 600)) (deprecate ??= require('./depd')('http-errors'))('non-error status code; use only 4xx or 5xx status codes');
     if (typeof status !== 'number' || (!statuses.message[status] && (status < 400 || status >= 600))) status = 500;
 
     const CodeError = createError[status] || createError[codeClass(status)];
