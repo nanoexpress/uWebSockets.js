@@ -37,6 +37,37 @@ const noop = () => {};
 
 const stripBom = (text) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 const decodeUtf8 = (body) => stripBom(body.toString());
+
+const HELD_LENGTH = 65536;
+
+/* The collector keeps a whole body until it is parsed or decoded, without a Buffer for V8 to collect. */
+class Held {
+    constructor(collector, length, parser) {
+        this.length = this.byteLength = length;
+        this.collector = collector;
+        this.parser = parser;
+        this.value = undefined;
+        this.text = undefined;
+        this.body = null;
+    }
+
+    settle() {
+        const { collector, parser } = this;
+        if (collector === null) return;
+        this.collector = null;
+        try {
+            if (parser.parseCollected !== null) this.value = parser.parseCollected(collector);
+            if (this.value === undefined) {
+                const text = collector._text(!parser.holdsAsciiOnly);
+                if (text !== undefined) this.text = stripBom(text);
+            }
+        } catch {
+            /* Fall back to parsing a Buffer. */
+        }
+        if (this.value === undefined && this.text === undefined) this.body = Buffer.from(collector.take());
+    }
+}
+
 const decodeUtf16le = (body) => stripBom(body.toString('utf16le'));
 const decodeUtf16be = (body) => stripBom(Buffer.from(body.subarray(0, body.length & ~1)).swap16().toString('utf16le'));
 
@@ -321,7 +352,8 @@ function readBody(req, inflater, declaredLength, limit, failure, reading) {
             return;
         }
     }
-    readStream(req, inflater, length, limit, failure, doneOf(reading), scope, takes);
+    const holder = !isBun && length >= HELD_LENGTH && reading.decode === decodeUtf8 && !reading.parser.verify ? reading.parser : null;
+    readStream(req, inflater, length, limit, failure, doneOf(reading), scope, takes, holder);
 }
 
 /* Not made in readBody(), which would then make a context for it on each call */
@@ -329,7 +361,7 @@ const doneOf = (reading) => (error, body) => reading.done(error, body);
 
 /* Keep the stream listener closures and chunk state out of the context of a
  * request whose complete body was available with its headers. */
-function readStream(req, inflater, length, limit, failure, callback, scope, takes) {
+function readStream(req, inflater, length, limit, failure, callback, scope, takes, holder = null) {
     const stream = inflater === null ? req : inflater;
     if (inflater !== null) req.pipe(inflater);
     let first = null;
@@ -350,7 +382,8 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
                 inflater.destroy();
                 req.resume();
             }
-            callback(null, body);
+            if (body instanceof Held) callback(body);
+            else callback(null, body);
             return;
         }
         const failed = createError(400, error);
@@ -404,6 +437,7 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
         } else {
             /* (somebody called setEncoding() meanwhile) */
             if (typeof chunk === 'string') chunk = Buffer.from(chunk);
+            if (chunk === null) return;
             if (first === null) {
                 first = chunk;
                 small = chunk.length < 1024 ? 1 : 0;
@@ -448,9 +482,15 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
     /* As onEnd, for a request that was made no stream by then: with no listeners left, and the length checked */
     const onWhole = () => {
         complete = true;
-        scope.runInAsyncScope(callback, null, null, whole());
+        const body = whole();
+        if (body instanceof Held) scope.runInAsyncScope(callback, null, body);
+        else scope.runInAsyncScope(callback, null, null, body);
     };
-    if (takes && req._awaitBody(length, scope, add, onWhole, onData, onEnd, onAborted, stopListening, limit)) return;
+    if (takes && req._awaitBody(length, scope, add, onWhole, onData, onEnd, onAborted, stopListening, limit)) {
+        /* express.validate() keeps the bytes of bodies for the addon. */
+        if (holder !== null && bodies.keep === null) req._awaited.holder = holder;
+        return;
+    }
 
     const state = stream._readableState;
     let early = failure;
@@ -495,6 +535,7 @@ class Reading {
 
     done(error, body) {
         if (error === null) this.parser.parseBody(this.req, this.res, this.next, body, this.encoding, this.decode);
+        else if (error instanceof Held) this.parser.parseHeld(this.req, this.next, error, this.encoding);
         else this.next.call(undefined, error);
     }
 
@@ -531,6 +572,7 @@ class BodyParser {
         /* what json() has to make the value of bytes of UTF-8 without a string of them: undefined for what it takes the
          * string for, an error above all */
         this.parseBytes = null;
+        this.parseCollected = null;
     }
 
     /* The charset parameter of the request's Content-Type in lowercase ('' when it has none, and for raw bodies),
@@ -613,6 +655,34 @@ class BodyParser {
         }
         const failure = encoding !== null && decode === null ? unsupportedCharset(encoding) : null;
         readBody(req, inflater, length, this.limit, failure, new Reading(this, req, res, next, encoding, decode));
+    }
+
+    /* The original decoder is faster for non-ASCII text where we cannot parse the bytes directly. */
+    get holdsAsciiOnly() {
+        return this.parseCollected === null;
+    }
+
+    hold(collector, length) {
+        return new Held(collector, length, this);
+    }
+
+    parseHeld(req, next, held, encoding) {
+        held.settle();
+        let { value } = held;
+        let text = held.text ?? held.body;
+        held.value = held.text = undefined;
+        try {
+            if (value === undefined) {
+                if (typeof text !== 'string') text = decodeUtf8(text);
+                value = this.parse(text, encoding);
+            }
+            req.body = value;
+            if (bodies.keep !== null) bodies.keep(req, value, 0, held.length);
+        } catch (error) {
+            next(createError(400, error, { body: text, type: error.type || 'entity.parse.failed' }));
+            return;
+        }
+        next();
     }
 
     parseBody(req, res, next, body, encoding, decode) {
@@ -708,6 +778,10 @@ function json(options) {
     if (typeof reviver !== 'function') {
         parser.parseBytes = (body) => {
             const value = bodies.parseBody(body);
+            return strict && (typeof value !== 'object' || value === null) ? undefined : value;
+        };
+        if (!isBun) parser.parseCollected = (collector) => {
+            const value = bodies.parseCollected(collector);
             return strict && (typeof value !== 'object' || value === null) ? undefined : value;
         };
     }
