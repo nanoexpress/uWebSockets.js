@@ -224,6 +224,7 @@ class Behind extends Server {
             this._uws = this._routed = spareApps.pop() ?? makeApp();
             this._uws[BEHIND] = this;
             this._setTimeouts();
+            this._leaveExpectations();
         }
         this._lookAtTimeouts();
         if (server.keepAlive) client.setKeepAlive?.(true, server.keepAliveInitialDelay);

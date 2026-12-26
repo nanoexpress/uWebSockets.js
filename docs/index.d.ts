@@ -846,6 +846,10 @@ export interface TemplatedApp {
      *   app.setTimeouts({ idle: 65, stall: 30, head: 10, request: 120 });
      */
     setTimeouts(timeouts: HttpTimeouts) : TemplatedApp;
+    /** Whether requests whose Expect has anything but 100-continue go to their handlers. Without it, or with false, uWS
+     * answers them 417 and closes the connection. The Express layer sets it for the app it serves from, and answers them
+     * itself. Not under Bun, where they always go to the handlers. */
+    leaveExpectations(leave: boolean) : TemplatedApp;
     /** How many HTTP connections are open, with a port those accepted on it; -1 stands for the unix sockets. One that became
      * a WebSocket or a RawSocket is not counted. Not under Bun, which counts no connections, nor is closeAllConnections. */
     getConnections(port?: number) : number;
