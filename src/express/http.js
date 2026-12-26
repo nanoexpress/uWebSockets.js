@@ -1178,9 +1178,14 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b, 
     return true;
 };
 
-/* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body */
+/* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body, and calls what the
+ * reader put in the place of destroy() */
 function deliverTaken(req, body, deliver, a, b) {
     deliver(body, a, b);
+    if (!req._streaming && req.destroy !== destroy) {
+        req.destroy();
+        return;
+    }
     req._taken = TAKEN_DONE;
     if (!req._streaming) return;
     if (req._readableState.ended) inScope(req, () => req.destroy());
@@ -1596,6 +1601,8 @@ function deliverParked(req, body, deliver, a, b) {
     if (req._streaming) {
         req._taken = TAKEN_DONE;
         inScope(req, () => req.destroy());
+    } else if (req.destroy !== destroy) {
+        req.destroy();
     } else {
         req._taken = finishesFirst(req._response) ? TAKEN_DESTROYED : TAKEN_CLOSING;
         process.nextTick(closeAwaited, req);
@@ -3670,7 +3677,10 @@ function finish(res) {
 function emitFinish(res) {
     if (res._closed) return;
     res._finished = true;
-    dump(res.req);
+    const { req } = res;
+    /* (what is in the place of resume() is called by now, as by the dump of Node's server) */
+    if (req !== undefined && req._parkedTaken && req._streaming === false && req.resume !== resume) startReadable(req);
+    else dump(req);
     process.nextTick(emitClose, res);
     res.emit('finish');
 }
@@ -3944,8 +3954,40 @@ function releaseRest(req, res, uwsReq) {
     if (res !== null) finish(res);
 }
 
+/* What the final handler answers the request with whose handler runs, once that has returned, and the context of
+ * asynchronous storage that it was made in */
+let held = null;
+let heldScope = null;
+
+/* The npm module writes its answer when the request is read, not before next() returns: until then the headers can be
+ * set, and the handler can answer itself. So that it is, without the turn of the event loop that would take */
+function answerAfterHandler(res, answer) {
+    if (!isCurrent(res)) {
+        process.nextTick(answer);
+    } else if (held === null) {
+        held = answer;
+        /* AsyncResource.bind() costs eight times as much */
+        heldScope = new AsyncResource('uWS.HttpResponse');
+    }
+}
+
+function answerHeld() {
+    const answer = held;
+    const scope = heldScope;
+    held = heldScope = null;
+    try {
+        scope.runInAsyncScope(answer);
+    } catch (err) {
+        /* uncaught, as there. What is behind the handler has to run */
+        process.nextTick(() => {
+            throw err;
+        });
+    }
+}
+
 /* At the begin of a handler the response and the request of uWS, at its end null */
 function setCurrent(res, uwsReq) {
+    if (res === null && held !== null) answerHeld();
     current = res;
     if (res !== null) givenRequest = uwsReq;
 }
@@ -4001,6 +4043,7 @@ module.exports = {
     release,
     readOn,
     setCurrent,
+    answerAfterHandler,
     closeWhenSent,
     destroyCurrent,
     setIdleTimeout,
