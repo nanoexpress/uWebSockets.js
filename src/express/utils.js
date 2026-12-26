@@ -197,8 +197,10 @@ exports.parsePlainQuery = function parsePlainQuery(text, req = null, url = text)
         if (end === length) {
             if (isEachOnce && n >= namesDiffering && n < NAMES_MAX) namesDiffering = n + 1;
             if (isFound && n < NAMES_MAX) {
-                req._queryText = text;
-                req._queryFound = parses;
+                try {
+                    req._queryText = text;
+                    req._queryFound = parses;
+                } catch { /* one that takes no more fields: frozen, or a Proxy */ }
             }
             return query;
         }

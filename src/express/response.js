@@ -14,7 +14,7 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, sendsTagged, endCounted, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
+const { ServerResponse, endTagged, sendsTagged, countLater, endCounted, fieldsOf, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -204,13 +204,15 @@ function sendBody(res, req, app, chunk, encoding) {
             if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
             return res;
         }
-        /* the same without a tag: then all that is asked is req.fresh, now rather than with the length set */
+        /* the same without a tag: then all that is asked is req.fresh */
         if (!generateETag && hasPlainFields(res)) {
+            countLater(res, chunk);
             isFresh = req.fresh;
             if (!isFresh && endCounted(res, chunk, encoding)) {
                 if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
                 return res;
             }
+            fieldsOf(res);
         }
 
         len = Buffer.byteLength(chunk, encoding);

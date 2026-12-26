@@ -1234,7 +1234,8 @@ void uWS_App_connections(const FunctionCallbackInfo<Value> &args) {
         context->iterator = context->head_sockets;
         while (us_socket_t *s = context->iterator) {
             if (counts(s)) {
-                us_socket_close(SSL, s, 0, nullptr);
+                /* It sends what is done, where a handler of the socket itself closes all */
+                ((uWS::HttpResponse<SSL> *) s)->close();
             } else {
                 context->iterator = s->next;
             }
@@ -1345,7 +1346,12 @@ void uWS_App_listen_fd(const FunctionCallbackInfo<Value> &args) {
     us_socket_context_t *context = app->getHttpContext();
     us_listen_socket_t *listenSocket = (us_listen_socket_t *) us_create_poll(context->loop, 0, sizeof(us_listen_socket_t) - sizeof(us_poll_t));
     us_poll_init((us_poll_t *) listenSocket, fd, POLL_TYPE_SEMI_SOCKET);
-    us_poll_start((us_poll_t *) listenSocket, context->loop, LIBUS_SOCKET_READABLE);
+    if (int error = us_poll_start((us_poll_t *) listenSocket, context->loop, LIBUS_SOCKET_READABLE)) {
+        args.GetReturnValue().Set(error);
+        close(fd);
+        us_poll_free((us_poll_t *) listenSocket, context->loop);
+        return;
+    }
 
     listenSocket->s.timeout = 255;
     listenSocket->s.long_timeout = 255;

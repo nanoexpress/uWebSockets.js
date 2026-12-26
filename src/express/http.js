@@ -686,7 +686,16 @@ function distinctOf(raw) {
 
 /* On Bun, its Headers of a request: they stay when the request has gone, and make a string of a field when it is asked
  * for. The list and the object of all fields take several times as long */
-const bunHeaders = (req) => req._bunHeaders ??= req._uwsReq.getBunHeaders();
+const bunHeaders = (req) => req._bunHeaders ?? keepBunHeaders(req);
+/* of requests that take no more fields: the application has frozen them */
+const headersOfFrozen = new WeakMap();
+
+function keepBunHeaders(req) {
+    const headers = headersOfFrozen.get(req) ?? req._uwsReq.getBunHeaders();
+    if (Object.isExtensible(req)) req._bunHeaders = headers;
+    else headersOfFrozen.set(req, headers);
+    return headers;
+}
 
 /* Keeps the headers of a request while uWS has it, for whoever asks later: one string, which the object and the
  * list are made of when asked for; on Bun its Headers */
@@ -1100,12 +1109,12 @@ function startReadable(req) {
     /* as Node's request, for which a part that came is no reason to read on: only what is read counts as read, see dump().
      * Not one whose body was taken, but for one that was parked: that is whole, and nothing is read on for it */
     if (!isBun && (req._taken === NOT_TAKEN || req._parkedTaken) && !req._consuming) state.readingMore = true;
+    if (req._parkedParts !== null || req._parkedBody !== null) unpark(req);
     /* the client left before anyone looked: who asks now whether it is over is told so */
     if (req.aborted) {
         state.destroyed = state.closed = state.closeEmitted = true;
         state.errored = nodeError(Error, 'ECONNRESET', 'aborted');
     }
-    if (req._parkedParts !== null || req._parkedBody !== null) unpark(req);
     if (req._taken !== NOT_TAKEN) {
         endTaken(req);
     } else if (req._parkedLate) {
@@ -1611,7 +1620,8 @@ function unpark(req) {
         if (isBun) req._readableState.readingMore = false;
         return;
     }
-    if (parts !== null && parts.length !== 0 && !req.aborted) outside.runInAsyncScope(pushParts, undefined, req, parts);
+    /* (also of a client that has left: they are in the buffer that nobody reads any more) */
+    if (parts !== null && parts.length !== 0) outside.runInAsyncScope(pushParts, undefined, req, parts);
 }
 
 /* The parts as they came, each pushed when it did, and what the stream did in the tick after that (maybeReadMore() of Node) */
@@ -1657,7 +1667,7 @@ function pushParked(req, part, isLast) {
         state.sync = true;
         return;
     }
-    if (!takesMore && !req.complete && !req._paused && !req._response._heldEnd) {
+    if (!takesMore && !req.aborted && !req.complete && !req._paused && !req._response._heldEnd) {
         req._paused = true;
         req._bodyFlow.pause();
     }
@@ -2105,8 +2115,8 @@ function keepStep(fields, name, value, list) {
     step.list = list;
 }
 
-/* Whether the header methods of a response are those of here: nobody sees then what is done without them */
-const hasPlainHeaders = (res) => res.getHeader === ServerResponse.prototype.getHeader && res.setHeader === ServerResponse.prototype.setHeader;
+/* Whether the header methods of a response are those of here, for all responses too: nobody sees then what is done without them */
+const hasPlainHeaders = (res) => res.getHeader === ownGetHeader && res.setHeader === ownSetHeader;
 
 /* What res.send() does to the Content-Type for a text or for bytes, which type() does with the methods of the response: what
  * comes of a list is the same each time, so the list keeps it, as `kept`. Not where the type is a value of the response, in
@@ -2522,7 +2532,7 @@ function sendsTagged(res) {
     const code = res.statusCode;
     if (uws === undefined || res._aborted || res._uwsDone || res._headerSent) return false;
     if (res.end !== ServerResponse.prototype.end || res.writeHead !== ownWriteHead || res._implicitHeader !== implicitHeader
-        || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
+        || res.setHeader !== ownSetHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
     if (code < 200 || code > 999 || code === 205) return false;
     /* (an ETag there is one of no value, '' or 0: Express's send() sets its own in the place of it) */
     if (res._fieldNames & (TRANSFER_ENCODING | TRAILER | ETAG)) return false;
@@ -2636,6 +2646,14 @@ function endAsked(res, body, weak, fast, asked) {
     return true;
 }
 
+/* The response has the length of its body from here on, without counting it: for a req.fresh of the program that looks. What
+ * does not go on with endCounted() makes the field of it with fieldsOf() */
+function countLater(res, chunk) {
+    if (res._fieldNames & TRANSFER_ENCODING) return;
+    res._endChunk = typeof chunk === 'string' ? chunk : byteLengthOf.call(chunk);
+    ownerOf(res)._fieldNames |= CONTENT_LENGTH | COUNTED;
+}
+
 /* res.end(chunk, encoding) of res.send() that makes no tag, for a response that is not fresh: uWS alone counts the body, a
  * text or a Buffer, where nothing sees it go, as in endTagged(). False if not. Not for HEAD, whose length goes where
  * the program's would */
@@ -2696,13 +2714,15 @@ function respondTagged(res, uws, body) {
     /* the response keeps a text: fieldsOf() makes the tag of it again. Bun's is there already */
     const isLate = !isBun && owner === res && typeof body === 'string' && body === res._endChunk ? true : undefined;
     res._tagging = NOT_TAGGING;
+    /* before the head is made: to HTTP/1.0 the length decides whether it says keep-alive */
+    if (!isBodiless(res)) owner._fieldNames |= CONTENT_LENGTH;
     const head = isBun ? keptHead(res) : null;
     const tag = head !== null ? uws.respondWithFields(givenStatus(res), head, res._ownValues, body, weak, fast)
         : res._utf8Head === true
         ? uws.respondWithETag(utf8(statusLine(res)), utf8(headerLines(res, uws, true)), body, weak, closesConnection(res), fast, isLate)
         : uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast, isLate);
     owner._tag = isLate ? kind : tag;
-    owner._fieldNames |= isBodiless(res) ? TAGGED : CONTENT_LENGTH | TAGGED;
+    owner._fieldNames |= TAGGED;
 }
 
 /* The length of the body as the application declared it, -1 for none. A Transfer-Encoding from the
@@ -3157,6 +3177,8 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     return this;
 };
 
+const ownSetHeader = ServerResponse.prototype.setHeader;
+
 /* setHeader() of a value that is known to be valid */
 function setValid(res, name, value) {
     if (res._headerSent) throw headersSentError('set');
@@ -3190,6 +3212,7 @@ ServerResponse.prototype.getHeader = function getHeader(name) {
     if (name === 'Transfer-Encoding' && !(this._fieldNames & TRANSFER_ENCODING)) return undefined;
     return valueOf(this, keyOf(name));
 };
+const ownGetHeader = ServerResponse.prototype.getHeader;
 
 ServerResponse.prototype.hasHeader = function hasHeader(name) {
     validateLookup(name);
@@ -3305,6 +3328,19 @@ function linkNodeHttp() {
     });
 }
 
+/* The fields given to writeHead(): an object, or a list of names and values, in which a name may come twice */
+function setHeadFields(res, headers) {
+    if (!Array.isArray(headers)) {
+        for (const key of Object.keys(headers)) if (key) res.setHeader(key, headers[key]);
+        return;
+    }
+    if (headers.length % 2 !== 0) {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
+    }
+    if (res._fields.before !== null) for (let i = 0; i < headers.length; i += 2) res.removeHeader(headers[i]);
+    for (let i = 0; i < headers.length; i += 2) if (headers[i]) res.appendHeader(headers[i], headers[i + 1]);
+}
+
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
     /* NestJS takes it from app.response, to call it on every response: also on one of node:http, see node-http.js */
     if (this._uws === undefined) return require('http').ServerResponse.prototype.writeHead.apply(this, arguments);
@@ -3321,19 +3357,23 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
         headers ??= reason;
     }
     this.statusCode = code;
-    if (Array.isArray(headers)) {
-        if (headers.length % 2 !== 0) {
-            throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
+    const fields = this._fields;
+    const names = this._fieldNames;
+    try {
+        if (headers) setHeadFields(this, headers);
+        if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
+            throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
         }
-        for (let i = 0; i < headers.length; i += 2) this.removeHeader(headers[i]);
-        for (let i = 0; i < headers.length; i += 2) if (headers[i]) this.appendHeader(headers[i], headers[i + 1]);
-    } else if (headers) {
-        for (const key of Object.keys(headers)) if (key) this.setHeader(key, headers[key]);
+        if (this._fieldNames & TRAILER) checkTrailer(this);
+    } catch (err) {
+        /* as with Node, which keeps nothing of a head that it refuses where no field was set before */
+        if (fields.before === null) {
+            const res = ownerOf(this);
+            res._fields = fields;
+            res._fieldNames = names;
+        }
+        throw err;
     }
-    if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
-        throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
-    }
-    if (this._fieldNames & TRAILER) checkTrailer(this);
     this._head = { statusCode: code, statusMessage: this.statusMessage };
     this._headerSent = true;
     return this;
@@ -4176,7 +4216,9 @@ module.exports = {
     linkNodeHttp,
     endTagged,
     sendsTagged,
+    countLater,
     endCounted,
+    fieldsOf,
     isCopied,
     takeCopySpace,
     leaveCopySpace,
