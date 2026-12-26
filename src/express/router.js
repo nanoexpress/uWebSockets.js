@@ -11,8 +11,10 @@
 const finalhandler = require('./finalhandler');
 const Layer = require('./router-layer');
 const Route = require('./router-route');
+const { followPromise } = Layer;
 const { STATIC, PATTERN } = require('./router-path');
 const tracing = require('./router-tracing');
+const { waiting, settle, isMount } = require('./prototypes');
 const { methods } = require('./utils');
 const parseUrl = require('./lib/parseurl');
 const { lastPlain, NOT_PLAIN } = parseUrl;
@@ -74,9 +76,9 @@ const ENDINGS = [END, bits(0x2f), bits(0x3f)];
 /* What a layer wants at a position of the path: a character, an ending (the end or "/"), anything */
 const ANYTHING = -1;
 const ENDING = -2;
-function wantedAt({ head, open }, at) {
+function wantedAt({ head, open, end }, at) {
     if (at < head.length) return bits(head.charCodeAt(at));
-    return at === head.length && !open ? ENDING : ANYTHING;
+    return !open && (at === head.length || (end && at === head.length + 1)) ? ENDING : ANYTHING;
 }
 
 /* The first position from one on where two of the entries want different things, or -1 */
@@ -93,30 +95,104 @@ function partingPoint(entries, from) {
     }
 }
 
+/* Where the last "/" before the first parameter is, Infinity when nothing is known behind that */
+const placeOf = ({ head, rest }) => (rest === null ? Infinity : head.lastIndexOf('/'));
+
+/* What is left of an entry at the first "/" behind that at `skip`, or at the end */
+function behindOf(entry, skip) {
+    const slash = entry.head.indexOf('/', skip + 1);
+    if (slash !== -1) return { ...entry, head: entry.head.slice(slash) };
+    const { position, isRoute } = entry;
+    return entry.rest ?? (entry.open ? { ...ANY, position, isRoute } : { ...entry, head: '' });
+}
+
+/* How many entries the children of a node have together at most: one that takes anything is in each */
+function placesOf(entries, at) {
+    const wants = entries.map((entry) => wantedAt(entry, at));
+    const children = new Set(wants).size + ENDINGS.length;
+    return wants.reduce((sum, wanted) => sum + (wanted === ANYTHING ? children : wanted === ENDING ? ENDINGS.length : 1), 0);
+}
+
+/* The two characters of a path that end at a position */
+const twoBits = (path, at) => (bits(path.charCodeAt(at - 1)) << 7) | bits(path.charCodeAt(at));
+
+/* What a node takes beside the entries of its children, and what there is for each layer, in places of an array */
+const NODE_SIZE = 128;
+const ROOM_PER_ENTRY = 4096;
+
+/* A layer to try for a path, and the step behind it. Before the first is one without a layer, and behind the last another,
+ * which leads to itself */
+class Step {
+    constructor(layer, passed, isOpen, next) {
+        this.layer = layer;
+        /* the number of layers of the stack that are done with, this one included */
+        this.passed = passed;
+        /* whether every path matches it and leaves no parameters */
+        this.isOpen = isOpen;
+        this.next = next ?? this;
+    }
+}
+
 /* The layers that a path can match as far as it was looked at, and where to look next. Its children
  * are made when a path first leads there, and are no more than the layers ask for: the characters
- * that none of them wants share one */
+ * that none of them wants share one.
+ * Behind the first parameter of any of them they are told apart by the rest of their paths, in a tree of its own, `behind`,
+ * which counts from the first "/" behind that at `skip`. As parameters here in one path and there in another can ask for the
+ * product of the paths, a node has a `room`, in places of an array, that its children share as they share its entries: without
+ * enough its layers are not told apart any further. That depends on the paths alone, not on the urls asked for */
 class Node {
-    constructor(entries, from) {
+    constructor(index, entries, from, room, isBehind) {
         this.at = partingPoint(entries, from);
+        this.places = this.at === -1 ? 0 : placesOf(entries, this.at);
+        this.room = room - this.places - NODE_SIZE;
+        const isFull = isBehind && this.room < 0;
+        if (isFull) this.at = -1;
+        this.isBehind = isBehind;
         this.entries = this.at === -1 ? null : entries;
         this.children = this.at === -1 ? null : new Array(bits(-1) + 1).fill(null);
         this.unwanted = null;
-        /* positions in the stack */
-        this.positions = this.at === -1 ? [...new Set(entries.map((entry) => entry.position))] : null;
+        /* what comes before the first step */
+        this.start = this.at === -1 ? index.stepsTo(new Set(entries.map((entry) => entry.position))) : null;
         /* the path of a route among them: a url that equals it has neither a query nor anything to look at */
         this.text = entries.find((entry) => entry.text !== null)?.text ?? null;
         this.beginsWithRoute = this.at === -1 && entries.length !== 0 && entries[0].isRoute;
+        /* the mounted application that is the first to call something, undefined where none is to be guessed, see prototypes.js */
+        this.first = null;
+        this.guesses = 0;
+        this.wrongGuesses = 0;
+        /* A position where the layers want the same was not looked at. They all want the shortest of their heads, but for those
+         * without one, and its last two characters tell nearly every path of another router: where they end, the characters,
+         * and the node for a path with others */
+        this.end = 0;
+        this.ending = 0;
+        this.others = null;
+        this.skip = Infinity;
+        this.behind = null;
+        if (this.at !== -1 || isFull) return;
+        if (!isBehind) {
+            const heads = entries.map(({ head }) => head).filter(Boolean);
+            const head = heads.reduce((shortest, other) => (other.length < shortest.length ? other : shortest), heads[0] ?? '');
+            this.end = head.search(/[^/]\/*$/);
+            if (this.end > 0) {
+                this.ending = twoBits(head, this.end);
+                this.others = new Node(index, entries.filter((entry) => entry.head === ''), from, room, false);
+            }
+        }
+        this.skip = entries.reduce((least, entry) => Math.min(least, placeOf(entry)), Infinity);
+        if (this.skip === Infinity || this.start.next.next.layer === null) return;
+        const behind = new Node(index, entries.map((entry) => behindOf(entry, this.skip)), 0, this.room, true);
+        if (behind.at !== -1 || behind.behind !== null) this.behind = behind;
     }
 
-    grow(c) {
+    grow(index, c) {
         const { at } = this;
         const left = this.entries.filter((entry) => {
             const wanted = wantedAt(entry, at);
             return wanted === ANYTHING || wanted === c || (wanted === ENDING && ENDINGS.includes(c));
         });
         const isUnwanted = left.every((entry) => wantedAt(entry, at) === ANYTHING);
-        this.children[c] = isUnwanted ? (this.unwanted ??= new Node(left, at + 1)) : new Node(left, at + 1);
+        const make = () => new Node(index, left, at + 1, this.room * left.length / this.places, this.isBehind);
+        this.children[c] = isUnwanted ? (this.unwanted ??= make()) : make();
         return this.children[c];
     }
 }
@@ -127,15 +203,23 @@ const SPECIAL = /[\t\n\f\r #\xa0\ufeff?%]/;
 /* Whether a layer is as this package makes them. Any other is always asked, with match() */
 const isOwn = (layer) => layer instanceof Layer && layer.match === Layer.prototype.match;
 
-/* What a path that a layer matches starts with. Outside ASCII upper and lower case are more than a bit apart */
-function entryOf({ head, open, end, text }, position, isRoute) {
-    const ascii = /^[\0-\x7f]*/.exec(head)[0];
+/* What a path that a layer matches starts with. Outside ASCII upper and lower case are more than a bit apart, and what looks
+ * like a "?" would be taken for the end */
+function entryOf({ head, open, end, text, rest }, position, isRoute) {
+    const known = /^[\0-\x1e -\x3e@-\x7f]*/.exec(head)[0];
+    const isKnown = known === head;
     const isPlain = end && text !== undefined && text.startsWith('/') && !SPECIAL.test(text);
-    return { head: ascii, open: open || ascii !== head, text: isPlain ? text : null, position, isRoute };
+    return {
+        head: known, open: open || !isKnown, end, text: isPlain ? text : null,
+        rest: isKnown && rest ? entryOf(rest, position, isRoute) : null, position, isRoute,
+    };
 }
 
-/* The entry of a layer that is tried whatever the path */
-const ANY = { head: '', open: true, text: null, isRoute: false };
+/* The entry of a layer that is tried whatever the path, or of a path of which no more is known */
+const ANY = { head: '', open: true, end: false, text: null, rest: null, isRoute: false };
+
+/* The number of layers that are all tried for the first request */
+const SMALL = 32;
 
 /* The layers of a stack as they were when it was made, and which of them a path can match */
 class Index {
@@ -147,33 +231,51 @@ class Index {
         this.isUsed = false;
     }
 
-    /* A router may be made for one request: the layers are told apart from the second on */
+    /* A small router may be made for one request: its layers are told apart from the second on. Many would take longer to try,
+     * as a RegExp is compiled when it is first used */
     start() {
         const { layers } = this;
-        if (!this.isUsed) {
+        if (!this.isUsed && layers.length <= SMALL) {
             this.isUsed = true;
-            return new Node(layers.map((layer, position) => ({ ...ANY, position })), 0);
+            return new Node(this, layers.map((layer, position) => ({ ...ANY, position })), 0, 0, false);
         }
         const entries = layers.flatMap((layer, position) =>
             isOwn(layer) && !layer.slash ? layer.paths.map((path) => entryOf(path, position, this.allOwn && layer.route !== undefined)) : { ...ANY, position });
-        return (this.root = new Node(entries, 0));
+        return (this.root = new Node(this, entries, 0, ROOM_PER_ENTRY * entries.length, false));
+    }
+
+    /* The steps through the layers at some positions, in the order of the stack */
+    stepsTo(positions) {
+        const { layers, allOwn } = this;
+        let step = new Step(null, layers.length, false, null);
+        for (const position of [...positions].reverse()) {
+            const layer = layers[position];
+            step = new Step(layer, position + 1, allOwn && layer.slash, step);
+        }
+        return new Step(null, 0, false, step);
     }
 
     /* The node of a path, or of a url: for the path in it, the same */
     find(path) {
         let node = this.root ?? this.start();
-        while (node.at !== -1) {
-            const c = node.at < path.length ? bits(path.charCodeAt(node.at)) : END;
-            node = node.children[c] ?? node.grow(c);
+        for (let start = 0; ; node = node.behind) {
+            while (node.at !== -1) {
+                const at = start + node.at;
+                const c = at < path.length ? bits(path.charCodeAt(at)) : END;
+                node = node.children[c] ?? node.grow(this, c);
+            }
+            if (node.behind === null) return node;
+            start += node.skip + 1;
+            /* to the next "/" or "?" */
+            while (start < path.length && (path.charCodeAt(start) & ~0x10) !== 0x2f) start++;
         }
-        return node;
     }
 
-    /* Whether the layers from one position of the stack to another, or its end, are those the index was made of */
+    /* Whether the layers between two steps, and that of the second, or the end, are those the index was made of */
     isCurrent(from, to) {
         const { stack, layers } = this;
-        if (to === layers.length && stack.length !== to) return false;
-        for (let i = from; i <= to && i < layers.length; i++) if (stack[i] !== layers[i]) return false;
+        if (to.layer === null && stack.length !== layers.length) return false;
+        for (let i = from.passed; i < to.passed; i++) if (stack[i] !== layers[i]) return false;
         return true;
     }
 }
@@ -209,8 +311,10 @@ function nextOf(walk) {
 
 /* Common fields are set here, in one order */
 class Walk {
-    constructor(router, req, res, callback, protohost, index, candidates, app) {
+    constructor(router, known, req, res, callback, protohost, index, step, app) {
         this.router = router;
+        /* router._known: each router is a kind of object by itself to V8, which is slow to read of many */
+        this.known = known;
         this.req = req;
         this.res = res;
         this.callback = callback;
@@ -221,17 +325,16 @@ class Walk {
         this.savedNext = req.next;
         if (req.method === 'OPTIONS') this.options = NO_METHODS;
         this.protohost = protohost;
-        /* the number of layers passed, and those that can match the path, of which the cursor is the next */
         this.index = index;
-        this.idx = 0;
-        this.candidates = candidates;
-        this.cursor = 0;
+        /* the last one taken */
+        this.step = step;
         /* req.url as it was last looked at, its path, and whether the url starts with that as it is and it has no "%" */
         this.url = req.url;
         this.path = located.path;
         this.plain = located.plain;
-        /* the route whose only handler was called with next, and the handlers of it that are done */
+        /* the route whose only handler was called with next, for which method, and the handlers of it that are done */
         this.route = null;
+        this.method = '';
         this.handled = 0;
         this.sync = 0;
         this.next = nextOf(this);
@@ -260,51 +363,56 @@ const plainHandle = Router.prototype.handle;
  * creating it until the application actually falls through or reports an error. isNew: nobody has seen the request yet */
 function handleApp(router, req, res, callback, app, isNew = false) {
     const handle = router.handle;
-    if (!callback && handle === plainHandle) dispatch(router, req, res, null, app, isNew);
-    else Reflect.apply(handle, router, [req, res, callback || finalhandler(req, res, app)]);
+    if (handle === plainHandle && (!callback || waiting.req === req)) {
+        dispatch(router, req, res, callback, app, isNew);
+    } else {
+        if (waiting.req === req) settle();
+        Reflect.apply(handle, router, [req, res, callback || finalhandler(req, res, app)]);
+    }
 }
 
 /* Most new requests end in the first route that matches. Where that comes before all middleware and has one handler for the
- * method, the handler is called at once, and the walk made when it calls next(). Returns -1 then, and else how many of the
- * candidates the walk need not try: a route behind a hundred others would have each of them tested twice.
+ * method, the handler is called at once, and the walk made when it calls next(). Returns null then, and else the last of
+ * the steps that the walk need not try: a route behind a hundred others would have each of them tested twice.
  * Which methods and paths a route takes, and when its only handler may be called without it, are the rules of visit() and
  * call(): a change to one is a change to both. In functions for both, they cost 40 to 200 instructions per request */
-function answerFirst(router, req, res, app, index, candidates) {
+function answerFirst(router, req, res, app, index, start) {
     const { url, method } = req;
     const { path } = located;
-    if (!located.plain || router._known.isShared || tracing.isOn || method === 'OPTIONS') return 0;
-    let cursor = 0;
+    if (!located.plain || router._known.isShared || tracing.isOn || method === 'OPTIONS') return start;
+    let before = start;
+    let step = start.next;
     let route;
     let params;
-    for (; ; cursor++) {
-        if (cursor === candidates.length) return cursor;
-        const { kind, paths, route: own } = index.layers[candidates[cursor]];
-        if (own === undefined || (kind !== STATIC && (kind !== PATTERN || hasCallbacks(router)))) return cursor;
+    for (; ; before = step, step = step.next) {
+        if (step.layer === null) return before;
+        const { kind, paths, route: own } = step.layer;
+        if (own === undefined || (kind !== STATIC && kind !== PATTERN)) return before;
         if (!own._handlesMethod(method) && method !== 'HEAD') continue;
         let i = 0;
         while (i < paths.length && !paths[i].test(path)) i++;
         if (i === paths.length) continue;
         route = own;
         params = paths[i].params(path);
+        if (kind === PATTERN && hasCallbacks(router, params)) return before;
         break;
     }
     const only = route.dispatch === Route.prototype.dispatch ? route._onlyHandler(method) : -1;
-    if (only === -1) return cursor;
+    if (only === -1) return before;
     let walk = null;
     let sync = 1;
     const next = (err) => {
         if (walk === null) {
             /* as it would be behind this route, whatever the handler has done to the request */
-            walk = new Walk(router, req, res, null, '', index, candidates, app);
+            walk = new Walk(router, router._known, req, res, null, '', index, step, app);
             walk.parentParams = walk.savedBaseUrl = walk.savedNext = undefined;
             walk.options = null;
             walk.traced = false;
-            walk.idx = candidates[cursor] + 1;
-            walk.cursor = cursor + 1;
             walk.url = url;
             walk.path = path;
             walk.plain = true;
             walk.route = route;
+            walk.method = method;
             walk.handled = only + 1;
             walk.sync = sync;
             walk.next = next;
@@ -318,48 +426,7 @@ function answerFirst(router, req, res, app, index, candidates) {
     route.stack[only].handleRequest(req, res, next);
     sync = 0;
     if (walk !== null) walk.sync = 0;
-    return -1;
-}
-
-/* Whether a layer matches the path that locate() has found, by the rules of visit(). True also where match() has to tell */
-function mayMatch({ route, kind, paths }) {
-    const { path, plain } = located;
-    if (kind !== STATIC && (kind !== PATTERN || !plain)) return true;
-    for (const each of paths) if (route === undefined ? each.prefix(path) !== null : each.test(path)) return true;
-    return false;
-}
-
-/* Whether dispatch() would come to the callback without a call, as no layer of the router matches the path. The index alone
- * does not tell: it has only what the layers differ in, of a single one nothing */
-function isPassedBy(router, req) {
-    const known = router._known;
-    if (router.handle !== plainHandle || !req.originalUrl || known.isShared || router._stack.length === 0) return false;
-    const index = (known.index ??= new Index(router._stack));
-    const node = locate(index, req, getProtohost(req.url));
-    if (node === null) return true;
-    for (const position of node.positions) if (!index.allOwn || mayMatch(index.layers[position])) return false;
-    return true;
-}
-
-/* Sets req.route for the router of a mounted application to the first route that matches. Returns whether nothing is called
- * before it, or before the router is through where none does */
-function foresee(router, req) {
-    const known = router._known;
-    if (router.handle !== plainHandle || known.isShared || !req.next || hasCallbacks(router)) return false;
-    const index = (known.index ??= new Index(router._stack));
-    const node = locate(index, req, getProtohost(req.url));
-    if (node === null || !index.allOwn) return false;
-    for (const position of node.positions) {
-        const layer = index.layers[position];
-        const { route, kind } = layer;
-        if (!mayMatch(layer)) continue;
-        if (route === undefined || (kind !== STATIC && (kind !== PATTERN || !located.plain))) return false;
-        if (route._handlesMethod(req.method) || req.method === 'HEAD') {
-            req.route = route;
-            return true;
-        }
-    }
-    return true;
+    return null;
 }
 
 /* The constructor of Walk and getProtohost() are inlined here, for which V8 allows 920 bytes of bytecode:
@@ -370,16 +437,16 @@ function dispatch(router, req, res, callback, app, isNew) {
     const known = router._known;
     const index = (known.index ??= new Index(router._stack));
     const node = locate(index, req, protohost);
-    if (router._stack.length !== 0 && (node === null || (node.positions.length === 0 && !known.isShared))) {
+    if (index.stack.length !== 0 && (node === null || (node.start.next.layer === null && !known.isShared))) {
         /* no layer can match: what a walk sets on the request would be put back at once */
         if (callback) callback(undefined);
         else finalhandler.handle(req, res, app, undefined);
         return;
     }
-    const passed = isNew && node !== null && node.beginsWithRoute ? answerFirst(router, req, res, app, index, node.positions) : 0;
-    if (passed === -1) return;
-    const walk = new Walk(router, req, res, callback, protohost, index, node === null ? [] : node.positions, app);
-    walk.cursor = passed;
+    let step = node === null ? index.stepsTo([]) : node.start;
+    if (isNew && waiting.req !== req && node !== null && node.beginsWithRoute) step = answerFirst(router, req, res, app, index, step);
+    if (step === null) return;
+    const walk = new Walk(router, known, req, res, callback, protohost, index, step, app);
     /* whether tools trace the routers, and the pattern restore() puts back then */
     walk.traced = res._uws === undefined ? tracing.look() : tracing.isOn;
     if (walk.traced) walk.parentPattern = req[tracing.PATTERN];
@@ -401,6 +468,7 @@ function restore(walk, err) {
 function finish(walk, err) {
     const { options } = walk;
     if (options === null || err || options === NO_METHODS) return restore(walk, err);
+    if (waiting.req === walk.req) settle();
     try {
         sendOptions(walk.res, options);
     } catch (e) {
@@ -416,11 +484,12 @@ function locate(index, req, protohost) {
     const { url } = req;
     located.plain = true;
     if (protohost === '' && typeof url === 'string' && url.length !== 0) {
-        const node = index.find(url);
+        let node = index.find(url);
         if (url === node.text) {
             located.path = node.text;
             return node;
         }
+        if (node.others !== null && twoBits(url, node.end) !== node.ending) node = node.others;
         if (url === lastPlain.url) {
             located.path = lastPlain.queryLength === 0 ? url : url.slice(0, url.length - lastPlain.queryLength);
             return node;
@@ -457,24 +526,70 @@ function relocate(walk) {
     walk.url = req.url;
     walk.path = located.path;
     walk.plain = located.plain;
-    take(walk, node);
+    walk.step = stepBefore(node, walk.step.passed);
     return true;
 }
 
-/* Goes on with the candidates of a node that are still to come */
-function take(walk, { positions }) {
-    let cursor = 0;
-    while (cursor < positions.length && positions[cursor] < walk.idx) cursor++;
-    walk.candidates = positions;
-    walk.cursor = cursor;
+/* The step to go on from in a node when some layers are passed */
+function stepBefore({ start }, passed) {
+    let { next } = start;
+    while (next.layer !== null && next.passed <= passed) next = next.next;
+    return new Step(null, passed, false, next);
+}
+
+/* Whether the stack is unchanged as far as the next step. With === as advance() */
+const isCurrent = ({ known, index, step }) => (known.index === index && known.isShared === false) || index.isCurrent(step, step.next);
+
+/* Takes the next step, in a new index where the stack has changed */
+function takeStep(walk) {
+    if (isCurrent(walk)) return (walk.step = walk.step.next);
+    walk.index = walk.known.index = new Index(walk.index.stack);
+    walk.step = stepBefore(walk.index.find(walk.path), walk.step.passed);
+    return takeStep(walk);
+}
+
+/* In another turn of the event loop, when others have run */
+function later(step, walk, error) {
+    if (waiting.req === walk.req) settle();
+    setImmediate(step, walk, error);
 }
 
 const DONE = Symbol('done');
 
-/* What next(err) does: back out of the route or the mounted layer that called it, then on to the next layer that
- * matches. All in one function on purpose: V8 does not inline it, so the middlewares that call next() share its code
- * instead of each being compiled with a copy, which crowds the instruction cache */
+/* Whether nothing of a layer was replaced, and its handler is not one for errors */
+const { handleRequest } = Layer.prototype;
+const isPlain = (layer) => layer.handleRequest === handleRequest && layer.handle === layer._handle && layer._length < 4;
+
+/* What next(err) does: on to the next layer that matches. Here the usual middleware is called, in search() any other layer.
+ * Compared with === as V8 tests a value that need not be a boolean against five others. The handler is called as
+ * Layer.handleRequest() calls it, but without the frame of that: on Bun it is two fifths of the stack of a middleware, and
+ * all of them below each other have to fit into the first cache */
 function advance(walk, err) {
+    const { req } = walk;
+    const step = walk.step.next;
+    if (step.isOpen === true && err === undefined && walk.route === null && walk.removed === null && tracing.isOn === false &&
+        req.url === walk.url && walk.sync < 100 && isPlain(step.layer) && isCurrent(walk)) {
+        const { res, next } = walk;
+        const { layer } = step;
+        const { handle } = layer;
+        walk.sync++;
+        walk.step = step;
+        if (waiting.req === req && !isMount(layer)) settle();
+        req.params = withParent(walk, new Params());
+        try {
+            const returned = handle(req, res, next);
+            if (returned !== undefined) followPromise(layer, returned, next);
+        } catch (error) {
+            next(error);
+        }
+        walk.sync = 0;
+    } else {
+        search(walk, err);
+    }
+}
+
+/* Backs out of the route or the mounted layer that called next(), then looks for the next layer that matches, and calls it */
+function search(walk, err) {
     let error = err;
     if (err !== undefined || walk.route !== null || walk.removed !== null) {
         const { route } = walk;
@@ -483,47 +598,32 @@ function advance(walk, err) {
         if (route !== null) {
             walk.route = null;
             if (walk.handled < route.stack.length) {
-                route._runFrom(walk.handled, walk.req, walk.res, walk.next, err);
+                route._runFrom(walk.handled, walk.method, walk.req, walk.res, walk.next, err);
                 return;
             }
             if (err === 'route') error = undefined;
         }
         if (walk.removed !== null) leaveMount(walk);
         if (error === 'router') {
-            setImmediate(finish, walk, null);
+            later(finish, walk, null);
             return;
         }
     }
-    if (walk.idx >= walk.index.stack.length) {
-        setImmediate(finish, walk, error);
+    if (walk.step.passed >= walk.index.stack.length) {
+        later(finish, walk, error);
         return;
     }
     if (++walk.sync > 100) {
-        setImmediate(advance, walk, error);
+        later(advance, walk, error);
         return;
     }
     const { req } = walk;
     if (req.url !== walk.url && !relocate(walk)) return finish(walk, error);
     for (;;) {
-        const { router, index, candidates, cursor } = walk;
-        const { layers } = index;
-        const known = router._known;
-        const position = cursor === candidates.length ? layers.length : candidates[cursor];
-        if ((known.index !== index || known.isShared) && !index.isCurrent(walk.idx, position)) {
-            /* the stack has changed: on with an index of it as it is now */
-            walk.index = new Index(index.stack);
-            if (router._stack === index.stack) known.index = walk.index;
-            take(walk, walk.index.find(walk.path));
-            continue;
-        }
-        if (position === layers.length) {
-            walk.idx = position;
-            return finish(walk, error);
-        }
-        walk.idx = position + 1;
-        walk.cursor = cursor + 1;
-        const layer = layers[position];
-        if (layer.slash && walk.index.allOwn) {
+        const { layer, isOpen } = takeStep(walk);
+        if (layer === null) return finish(walk, error);
+        if (isOpen) {
+            if (waiting.req === req && !isMount(layer)) settle();
             if (walk.traced) req[tracing.PATTERN] = layer.rawPath;
             req.params = withParent(walk, new Params());
             if (error) layer.handleError(error, req, walk.res, walk.next);
@@ -547,7 +647,7 @@ function visit(walk, layer, error) {
     let prefix = '';
     let params;
     let pattern;
-    /* the names of the parameters, when there are router.param callbacks: mergeParams() renumbers them */
+    /* the names of the parameters, when one of them has router.param callbacks: mergeParams() renumbers them */
     let keys;
     if (walk.index.allOwn && (kind === STATIC || (kind === PATTERN && walk.plain))) {
         if (isPassed && (error || walk.options === null)) return error;
@@ -555,9 +655,9 @@ function visit(walk, layer, error) {
         if (isRoute) while (i < paths.length && !paths[i].test(path)) i++;
         else while (i < paths.length && (prefix = paths[i].prefix(path)) === null) i++;
         if (i === paths.length) return error;
-        params = paths[i].params(path);
+        params = paramsIn(walk, paths[i], path);
         if (walk.traced) pattern = Array.isArray(layer.rawPath) ? layer.rawPath[i] : layer.rawPath;
-        if (kind === PATTERN && hasCallbacks(walk.router)) keys = Object.keys(params);
+        if (kind === PATTERN && hasCallbacks(walk.router, params)) keys = Object.keys(paths[i].params(path));
     } else {
         let match;
         try {
@@ -568,16 +668,17 @@ function visit(walk, layer, error) {
         }
         if (!match) return error;
         prefix = match.path;
-        params = match.params;
+        if (hasCallbacks(walk.router, match.params)) keys = match.keys;
+        params = withParent(walk, match.params);
         pattern = match.pattern;
-        if (hasCallbacks(walk.router)) keys = match.keys;
     }
     if (isPassed) {
         if (!error && req.method === 'OPTIONS' && walk.options !== null) walk.options = withMethodsOf(route, walk.options);
         return error;
     }
+    if (waiting.req === req && (keys !== undefined || !isMount(layer))) settle(route);
     if (walk.traced) req[tracing.PATTERN] = pattern;
-    req.params = withParent(walk, params);
+    req.params = params;
     /* behind the others: in a mounted application on Node 22 V8 knows nothing of the request from here on */
     if (isRoute) req.route = route;
     if (keys === undefined) {
@@ -603,6 +704,7 @@ function call(walk, layer, error, path, prefix) {
             layer.handleRequest(req, res, next);
         } else {
             walk.route = route;
+            walk.method = req.method;
             walk.handled = only + 1;
             req.route = route;
             route.stack[only].handleRequest(req, res, next);
@@ -610,8 +712,11 @@ function call(walk, layer, error, path, prefix) {
         return;
     }
     if (prefix !== '') {
-        /* what a RegExp matches need not be where the path starts, or end at a "/" */
-        if (layer.kind !== STATIC && (!path.startsWith(prefix) || (path.length !== prefix.length && path[prefix.length] !== '/'))) return next(error);
+        /* What a RegExp, or layer.match(), takes for the prefix need not be where the path starts, or end at a "/". What
+         * visit() took from a string path of this package is and does: not asked then, as that costs much for a parameter's */
+        const { kind } = layer;
+        const isOwn = walk.index.allOwn && (kind === STATIC || (kind === PATTERN && walk.plain));
+        if (!isOwn && (!path.startsWith(prefix) || (path.length !== prefix.length && path[prefix.length] !== '/'))) return next(error);
         enterMount(walk, path, prefix);
     }
     if (error) layer.handleError(error, req, res, next);
@@ -701,12 +806,22 @@ function processParams(walk, layer, keys, finish) {
     param();
 }
 
-function hasCallbacks(router) {
-    for (const name in router.params) return true;
+function hasCallbacks(router, params) {
+    for (const name in router.params) if (name in params) return true;
     return false;
 }
 
-const withParent = (walk, params) => (walk.router.mergeParams ? mergeParams(params, walk.parentParams, walk.index.allOwn) : params);
+/* mergeParams is usually undefined, compared as in advance() */
+function withParent({ router, parentParams, index }, params) {
+    return router.mergeParams !== undefined && router.mergeParams ? mergeParams(params, parentParams, index.allOwn) : params;
+}
+
+/* withParent() of the parameters that a path has in a url. Those of the parent are copied first, and these put with them */
+function paramsIn({ router, parentParams }, compiled, path) {
+    if (!router.mergeParams || typeof parentParams !== 'object' || !parentParams) return compiled.params(path);
+    if (0 in parentParams) return mergeParams(compiled.params(path), parentParams, true);
+    return compiled.params(path, assign({}, parentParams));
+}
 
 /* Object.assign(target, source). That takes three times as long for an object that is a hash table in V8, which one
  * without a prototype is, as parameters are. What a layer of this package found in a path has no symbols */
@@ -838,4 +953,4 @@ module.exports = Router;
 module.exports.Route = Route;
 module.exports.useArguments = useArguments;
 /* for application.js: express.Router, which is this function, does not show it */
-Object.defineProperties(Router, { handleApp: { value: handleApp }, isPassedBy: { value: isPassedBy }, foresee: { value: foresee } });
+Object.defineProperty(Router, 'handleApp', { value: handleApp });

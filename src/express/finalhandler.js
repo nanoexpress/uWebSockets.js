@@ -10,7 +10,8 @@ const escapeHtml = require('./lib/escape-html');
 const onFinished = require('./lib/on-finished');
 const parseUrl = require('./lib/parseurl');
 const statuses = require('./lib/statuses');
-const { hasNo, WITH_BODY, isPlain: isPlainRequest } = require('./http');
+const { waiting, settle } = require('./prototypes');
+const { hasNo, WITH_BODY, isPlain: isPlainRequest, answerAfterHandler } = require('./http');
 
 const BEFORE_MESSAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n<pre>';
 const AFTER_MESSAGE = '</pre>\n</body>\n</html>\n';
@@ -88,8 +89,14 @@ function write(req, res, status, headers, message, isPlain) {
 }
 
 function send(req, res, status, headers, message, isPlain) {
-    /* a request without a body has nothing to read: it is left alone, and the response goes now */
-    if (!hasBody(req) || onFinished.isFinished(req)) {
+    /* a request without a body has nothing to read: it is left alone, and the response goes when the handler returns */
+    if (res._uws !== undefined && !hasBody(req)) {
+        answerAfterHandler(res, () => {
+            if (!res.headersSent) write(req, res, status, headers, message, isPlain);
+        });
+        return;
+    }
+    if (onFinished.isFinished(req)) {
         write(req, res, status, headers, message, isPlain);
         return;
     }
@@ -106,6 +113,7 @@ function logerror(app, err) {
 }
 
 function handle(req, res, app, err) {
+    if (waiting.req === req) settle();
     if (!err && res.headersSent) return;
     let status;
     let headers;

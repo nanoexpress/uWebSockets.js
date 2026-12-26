@@ -2,6 +2,7 @@
 
 /* A layer of a router or of a route: a path, how it matches, and the handler it calls, as in router 2 */
 
+const { types } = require('util');
 const { compile } = require('./router-path');
 const tracing = require('./router-tracing');
 
@@ -18,6 +19,24 @@ const loosen = (path) => (path instanceof RegExp || path === '/' ? path : String
 function isPromise(value) {
     if (!value || (typeof value !== 'object' && typeof value !== 'function') || typeof value.then !== 'function') return false;
     if (!(value instanceof Promise)) (deprecate ??= require('./lib/depd')('router'))('handlers that are Promise-like are deprecated, use a native Promise instead');
+    return true;
+}
+
+/* Asked of the addon, on Bun of Bun, for which what is no promise is fulfilled too (an object with the prototype of one).
+ * Where the addon does not load, no promise is known to be fulfilled */
+const isFulfilled = process.versions.bun !== undefined
+    ? (value) => Bun.peek.status(value) === 'fulfilled' && types.isPromise(value)
+    : require('../index.js')[Symbol.for('uWS.isFulfilled')] ?? (() => false);
+const { then } = Promise.prototype;
+
+/* Whether what the handler of a layer returned is a promise that can reject. That of an async function which awaited nothing
+ * is fulfilled by now, and to ask costs a fraction of what a then() does. A handler whose promise was not is asked about no
+ * more: most await something each time. (A then() or a constructor, which then() calls, that is not the promise's own is called) */
+function canReject(layer, value) {
+    if (!isPromise(value)) return false;
+    if (!layer._settles || value.then !== then || value.constructor !== Promise) return true;
+    if (isFulfilled(value)) return false;
+    layer._settles = false;
     return true;
 }
 
@@ -44,6 +63,8 @@ function Layer(path, options, fn) {
     /* the handler and its number of parameters as registered: reading that of a function is a call in V8 */
     this._handle = fn;
     this._length = fn.length;
+    /* whether each promise it returned was fulfilled by then, see canReject() */
+    this._settles = true;
     this.route = undefined;
     this.method = undefined;
 }
@@ -68,8 +89,8 @@ Layer.prototype.match = function match(path) {
 };
 
 /* A promise that a handler returns goes to next() when it rejects */
-function onRejected(next) {
-    return (error) => next(error || new Error('Rejected promise'));
+function followPromise(layer, returned, next) {
+    if (canReject(layer, returned)) returned.then(null, (error) => next(error || new Error('Rejected promise')));
 }
 
 Layer.prototype.handleRequest = function handleRequest(req, res, next) {
@@ -79,7 +100,7 @@ Layer.prototype.handleRequest = function handleRequest(req, res, next) {
     if (tracing.isOn && this.route === undefined) return tracing.traceRequest(this, fn, req, res, next);
     try {
         const ret = fn(req, res, next);
-        if (ret !== undefined && isPromise(ret)) ret.then(null, onRejected(next));
+        if (ret !== undefined) followPromise(this, ret, next);
     } catch (err) {
         next(err);
     }
@@ -90,8 +111,7 @@ Layer.prototype.handleError = function handleError(error, req, res, next) {
     if ((fn === this._handle ? this._length : fn.length) !== 4) return next(error);
     if (tracing.isOn) return tracing.traceError(this, fn, error, req, res, next);
     try {
-        const ret = fn(error, req, res, next);
-        if (isPromise(ret)) ret.then(null, onRejected(next));
+        followPromise(this, fn(error, req, res, next), next);
     } catch (err) {
         next(err);
     }
@@ -99,3 +119,4 @@ Layer.prototype.handleError = function handleError(error, req, res, next) {
 
 module.exports = Layer;
 module.exports.isPromise = isPromise;
+module.exports.followPromise = followPromise;
