@@ -295,7 +295,7 @@ class PatternPath {
         /* copies: push() leaves room for 16 more in an array, and these live as long as the route */
         this.keys = keys.slice();
         const gaps = sequences.length === 1 ? gapsOf(sequences[0]) : null;
-        if (keys.at(-1).wildcard === undefined) this.gaps = gaps;
+        if (keys.at(-1)?.wildcard === undefined) this.gaps = gaps;
         else this.wildcardGaps = gaps;
     }
 
