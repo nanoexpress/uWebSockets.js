@@ -716,11 +716,16 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 /* This is required when building as a Node.js addon */
 #ifndef ADDON_IS_HOST
 #include <node.h>
+
+/* How often this thread has loaded the addon: more than once where a program empties require.cache or calls process.dlopen */
+static thread_local int instances = 0;
+
 extern "C" NODE_MODULE_EXPORT void
 NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Context> context) {
     Isolate *isolate = Isolate::GetCurrent();
     /* Integrate uSockets with existing libuv loop */
     uWS::Loop::get(node::GetCurrentEventLoop(isolate));
+    instances++;
     /* Register vanilla V8 addon */
     PerContextData *perContextData = Main(isolate, exports);
 
@@ -752,8 +757,12 @@ NODE_MODULE_INITIALIZER(Local<Object> exports, Local<Value> module, Local<Contex
         us_internal_free_closed_sockets((us_loop_t *) uWS::Loop::get());
         perContextData->apps.clear();
         perContextData->sslApps.clear();
-        /* Freeing the loop here means we give time for our timers to close, etc */
-        uWS::Loop::get()->free();
+        /* Freeing the loop here means we give time for our timers to close, etc. The apps of the other instances need it */
+        if (--instances) {
+            uWS::Loop::get()->removePostHandler(perContextData);
+        } else {
+            uWS::Loop::get()->free();
+        }
 
         /* We can safely delete this since we no longer can call uWS.free */
         delete perContextData;

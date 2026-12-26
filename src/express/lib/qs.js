@@ -3,11 +3,11 @@
 /* qs@6.17.2: query strings with nested objects and arrays. parse() reads a string (or copies an object) as
  * qs does, limits, prototype guards and quirks included; stringify() writes one; formats are its formats.
  *
- * parse() of a string goes one of two ways. When no key has a bracket and the options reshape neither keys
- * nor values (default decoder, no comma lists, no charset sentinel, no dots in keys), the pairs go straight
- * into the result in one pass. Otherwise as qs does: the pairs are collected and duplicates combined, then
- * each key is split into segments and merged into the result, walked in directly while its segments are
- * plain names over plain objects. */
+ * parse() of a string goes one of two ways. When the options reshape neither keys nor values (default decoder,
+ * no comma lists, no charset sentinel, no dots in keys) and no two keys meet in a way that takes a rule of qs,
+ * the pairs go straight into the result in one pass. Otherwise as qs does: the pairs are collected and
+ * duplicates combined, then each key is split into segments and merged into the result, walked in directly
+ * while its segments are plain names over plain objects. */
 
 const has = Object.prototype.hasOwnProperty;
 const toStr = Object.prototype.toString;
@@ -349,19 +349,23 @@ function compactTree(root) {
     return root;
 }
 
+const BRACKET_OPEN = /%5B/gi;
+const BRACKET_CLOSE = /%5D/gi;
+const withBrackets = (str) => str.replace(BRACKET_OPEN, '[').replace(BRACKET_CLOSE, ']');
+
 const PLUS = /\+/g;
 const LATIN1_ESCAPE = /%[0-9a-f]{2}/gi;
 
 /* the default decoder: '+' is a space, then percent-decoding (as escape sequences of bytes for
- * iso-8859-1); malformed UTF-8 leaves the string as it is */
+ * iso-8859-1); malformed UTF-8 leaves the string as it is, but for its brackets, which parse() decodes first */
 function decode(str, defaultDecoder, charset) {
-    if (typeof str === 'string' && str.indexOf('%') === -1) return str.indexOf('+') === -1 ? str : str.replace(/\+/g, ' ');
-    const strWithoutPlus = str.replace(/\+/g, ' ');
+    if (typeof str === 'string' && str.indexOf('%') === -1) return str.indexOf('+') === -1 ? str : str.replace(PLUS, ' ');
+    const strWithoutPlus = str.replace(PLUS, ' ');
     if (charset === 'iso-8859-1') return strWithoutPlus.replace(LATIN1_ESCAPE, unescape);
     try {
         return decodeURIComponent(strWithoutPlus);
     } catch (e) {
-        return strWithoutPlus;
+        return withBrackets(strWithoutPlus);
     }
 }
 
@@ -540,8 +544,6 @@ const topLevelDotsToBrackets = (key) => {
     return result;
 };
 
-const BRACKET_OPEN = /%5B/gi;
-const BRACKET_CLOSE = /%5D/gi;
 const DOT_ESCAPE_LOWER = /%2e/g;
 const DOT_ESCAPE = /%2E/gi;
 
@@ -836,36 +838,169 @@ function parseString(cleanStr, rawStr, options) {
     return options.decoder === decode ? compactTree(obj) : compact(obj);
 }
 
-/* A string whose keys have no brackets, in one pass over it: as parseString() but without the string of each
- * part, the intermediate object (the keys keep their order: integer keys first, then the others as they come)
- * and compactTree() (the arrays made here have neither holes nor undefined). undefined when a part needs the
- * full way: a bracket in a key, a ']=' anywhere, a key dropped (with throwOnLimitExceeded) or with a dot
- * (with allowDots). */
-function parseFlat(clean, options) {
-    const { delimiter, charset, duplicates, allowDots } = options;
+/* Keys split by splitKey(), found by their text: the requests of a server bring the same ones, and decoding and splitting a
+ * key takes longer than putting its value in place.
+ * What is kept: names, never a value, of up to MAX_KEPT_KEY characters, the first PATHS_KEPT that come. A full map takes no
+ * more, so that ever new names cost no more than their splitting.
+ * When it starts over: after MISSES_MAX keys that it did not have, so that names nobody sends any more do not stay.
+ * Why no request can see a name of another: an entry is found only by a key of the same text and says what splitting that
+ * key says; nothing lists the entries or gives one to the application */
+const PATHS_KEPT = 256;
+const MISSES_MAX = 4096;
+const MAX_KEPT_KEY = 64;
+const paths = new Map();
+let misses = 0;
+/* An entry has in next the one that followed it the last time, this one the first of a string: mostly the same key follows
+ * again, and comparing it in place takes less than cutting it out and looking it up. Only entries of the map are linked, and
+ * the links go when it starts over */
+const beforeFirst = { text: '', path: null, next: null };
+
+/* A key as it stands in the string, with its steps: a[b][0][] -> ['a', 'b', 0, null], the last for []. null for a key that
+ * takes the full way: brackets that do not follow each other to its end or are more than depth, a [] that is not the
+ * last, __proto__. last: the entry of the key before it */
+function splitKey(raw, depth, last) {
+    const known = paths.get(raw);
+    if (known !== undefined) {
+        last.next = known;
+        return known;
+    }
+    if (++misses > MISSES_MAX) {
+        misses = 0;
+        paths.clear();
+        beforeFirst.next = null;
+    }
+    const isKept = paths.size < PATHS_KEPT && raw.length <= MAX_KEPT_KEY;
+    /* a copy that shares nothing with raw, which holds the string it was cut from, a whole body perhaps (JavaScriptCore
+     * sees through a concatenation) */
+    const own = isKept ? JSON.parse(JSON.stringify(raw)) : raw;
+    const key = decode(own);
+    let open = key.indexOf('[');
+    const path = [open === -1 ? key : key.slice(0, open)];
+    if (path[0] === '__proto__' || (open !== -1 && path[0] === '')) return null;
+    while (open !== -1) {
+        if (!(path.length <= depth)) return null;
+        const close = key.indexOf(']', open);
+        const next = key.indexOf('[', open + 1);
+        if (close === -1 || close + 1 !== (next === -1 ? key.length : next)) return null;
+        const segment = key.slice(open + 1, close);
+        if (segment === '__proto__' || (segment === '' && next !== -1)) return null;
+        const index = indexOfSegment(key, segment);
+        path.push(segment === '' ? null : index === -1 ? segment : index);
+        open = next;
+    }
+    const split = { text: own, path, next: null };
+    if (isKept) {
+        paths.set(own, split);
+        last.next = split;
+    }
+    return split;
+}
+
+/* The object or array that the last step of a path is a place in, made on the way there when missing. undefined when that
+ * takes a rule of qs: an index that is not the next one or past arrayLimit, a place that holds a value or another kind of
+ * container.
+ * made: the values of repeated keys, lists: the arrays of keys with a [], which qs fills before it merges them */
+function containerOf(obj, path, arrayLimit, made, lists) {
+    let container = obj;
+    for (let i = 1; i < path.length; ++i) {
+        const name = path[i - 1];
+        const step = path[i];
+        let next;
+        if (has.call(container, name)) {
+            next = container[name];
+            if (typeof next !== 'object' || next === null || made?.has(next)) return undefined;
+            if (!isArray(next)) {
+                if (typeof step !== 'string') return undefined;
+            } else if (step === null) {
+                if (!lists.has(next) || next.length + 1 > arrayLimit) return undefined;
+            } else if (typeof step === 'string' || step > next.length || step + 1 > arrayLimit || lists?.has(next)) {
+                return undefined;
+            }
+        } else {
+            if (typeof step === 'string') {
+                next = {};
+            } else {
+                if (step > 0 || !(arrayLimit >= 1)) return undefined;
+                next = [];
+                if (step === null) lists.add(next);
+            }
+            container[name] = next;
+        }
+        container = next;
+    }
+    return container;
+}
+
+const BRACKET_EQUALS = /(?:\]|%5D)=/i;
+
+/* A string in one pass over it: as parseString() but without the string of each part, the intermediate object
+ * (the keys keep their order: integer keys first, then the others as they come) and compactTree() (the arrays
+ * made here have neither holes nor undefined). undefined when a part needs the full way: a key that splitKey()
+ * does not split or containerOf() has no place for, a value where another key made a container, a ']=' after
+ * the first '=', a key dropped (with throwOnLimitExceeded) or with a dot (with allowDots). */
+function parseDirectly(raw, options) {
+    const { delimiter, charset, duplicates, allowDots, arrayLimit, depth } = options;
     const limit = options.parameterLimit;
     const throwOnLimit = options.throwOnLimitExceeded;
     /* (too many parameters are for parseValues() to refuse) */
-    if (throwOnLimit && limit !== Infinity && clean.split(delimiter, limit + 1).length > limit) return undefined;
-    if (clean.indexOf(']=') !== -1) return undefined;
+    if (throwOnLimit && limit !== Infinity && raw.split(delimiter, limit + 1).length > limit) return undefined;
+    const isEncoded = raw.indexOf('%') !== -1 || raw.indexOf('+') !== -1;
+    /* the options of express.urlencoded() and the query parser */
+    const isNested = raw.indexOf('[') !== -1 || (isEncoded && raw.indexOf('%5') !== -1);
+    if (isNested && (!options.allowPrototypes || options.plainObjects || allowDots || !options.parseArrays
+        || options.allowEmptyArrays || charset !== 'utf-8')) return undefined;
 
     const obj = options.plainObjects ? { __proto__: null } : {};
     const guarded = !options.plainObjects && !options.allowPrototypes;
     const empty = options.strictNullHandling ? null : '';
-    const isEncoded = clean.indexOf('%') !== -1 || clean.indexOf('+') !== -1;
-    const { length } = clean;
+    const { length } = raw;
     /* as split() takes its limit */
     const maxParts = limit === Infinity ? length : limit >>> 0;
     let made;
-    let equals = clean.indexOf('=');
+    let lists;
+    let last = beforeFirst;
+    let equals = raw.indexOf('=');
     for (let start = 0, end, parts = 0; start < length && parts < maxParts; start = end + delimiter.length, ++parts) {
-        end = clean.indexOf(delimiter, start);
+        end = raw.indexOf(delimiter, start);
         if (end === -1) end = length;
-        if (equals !== -1 && equals < start) equals = clean.indexOf('=', start);
         const hasValue = equals !== -1 && equals < end;
-        let key = clean.slice(start, hasValue ? equals : end);
-        if (key.indexOf('[') !== -1) return undefined;
-        if (isEncoded) key = decode(key, decode, charset);
+        const keyEnd = hasValue ? equals : end;
+        let val = empty;
+        if (hasValue) {
+            val = raw.slice(equals + 1, end);
+            equals = raw.indexOf('=', equals + 1);
+            if (equals !== -1 && equals < end) {
+                if (BRACKET_EQUALS.test(val)) return undefined;
+                equals = raw.indexOf('=', end);
+            }
+            if (isEncoded) val = decode(val, decode, charset);
+        }
+        let container = obj;
+        let key;
+        let split = isNested ? last.next : null;
+        if (split === null || split.text.length !== keyEnd - start || !raw.startsWith(split.text, start)) {
+            key = raw.slice(start, keyEnd);
+            split = null;
+            if (isNested && (key.indexOf('[') !== -1 || key.indexOf('%') !== -1)) {
+                split = splitKey(key, depth, last);
+                if (split === null) return undefined;
+            }
+        }
+        if (split !== null) {
+            const { path } = split;
+            if (!(path.length <= depth + 1)) return undefined;
+            last = split;
+            key = path[path.length - 1];
+            if (key === null) lists ??= new Set();
+            container = containerOf(obj, path, arrayLimit, made, lists);
+            if (container === undefined) return undefined;
+            if (key === null) {
+                container.push(val);
+                continue;
+            }
+        } else if (isEncoded) {
+            key = decode(key, decode, charset);
+        }
         if (key === '' || key === '__proto__' || (guarded && has.call(Object.prototype, key))) {
             /* dropped, as parse drops it, unless its value could still throw */
             if (throwOnLimit) return undefined;
@@ -873,19 +1008,17 @@ function parseFlat(clean, options) {
         }
         if (allowDots && key.indexOf('.') !== -1) return undefined;
 
-        let val = empty;
-        if (hasValue) {
-            val = clean.slice(equals + 1, end);
-            if (isEncoded) val = decode(val, decode, charset);
+        if (!has.call(container, key)) {
+            container[key] = val;
+            continue;
         }
-
-        if (!has.call(obj, key)) {
-            obj[key] = val;
-        } else if (duplicates === 'combine') {
+        const existing = container[key];
+        if (typeof existing === 'object' && existing !== null && !made?.has(existing)) return undefined;
+        if (duplicates === 'combine') {
             if (made === undefined) made = new Set();
-            obj[key] = combineDuplicate(obj[key], val, made, options);
+            container[key] = combineDuplicate(existing, val, made, options);
         } else if (duplicates === 'last') {
-            obj[key] = val;
+            container[key] = val;
         }
     }
     return obj;
@@ -954,12 +1087,12 @@ function parse(str, opts) {
     if (str === '' || str === null || typeof str === 'undefined') return options.plainObjects ? { __proto__: null } : {};
     if (typeof str !== 'string') return parseInput(str, options);
     const raw = options.ignoreQueryPrefix && str.charCodeAt(0) === 0x3F ? str.slice(1) : str;
-    const clean = raw.indexOf('%5') === -1 ? raw : raw.replace(BRACKET_OPEN, '[').replace(BRACKET_CLOSE, ']');
     if (options.decoder === decode && !options.comma && !options.charsetSentinel && !options.decodeDotInKeys
         && !(options.interpretNumericEntities && options.charset === 'iso-8859-1') && isPlainDelimiter(options.delimiter)) {
-        const flat = parseFlat(clean, options);
-        if (flat !== undefined) return flat;
+        const direct = parseDirectly(raw, options);
+        if (direct !== undefined) return direct;
     }
+    const clean = raw.indexOf('%5') === -1 ? raw : withBrackets(raw);
     return parseString(clean, raw, options);
 }
 

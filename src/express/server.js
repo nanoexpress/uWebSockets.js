@@ -42,22 +42,23 @@ function publish(server, req, res) {
 /* https, loaded by a server that serves TLS */
 let https = null;
 
-/* An expectation node:http knows: uWS answers it itself */
+/* An expectation node:http knows, and what uWS answers of it itself, before the request is here: Bun the field alone */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
+const ANSWERED = isBun ? /^100-continue$/i : /(?:^|,)[ \t]*100-continue[ \t]*(?:$|,)/i;
 
-/* Whether the request expects what node:http does not know. Asked of a request that can have a body, which
- * reads its headers anyway, unless the addon tells that this field is not there: not of GET and HEAD. One that has none
- * as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth of them all. An application's own
- * req.headers is not looked for: node:http asks before the application sees the request, and the look costs more than all
- * else here */
-function unexpected(req) {
+/* Whether the request expects something that uWS has not answered, or 'checkContinue' is listened for. Asked of a
+ * request that can have a body, which reads its headers anyway, unless the addon tells that this field is not there: not of
+ * GET and HEAD. One that has none as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth
+ * of them all. An application's own req.headers is not looked for: node:http asks before the application sees the request,
+ * and the look costs more than all else here */
+function unexpected(req, front) {
     if (req._headers === null && req._rawHeaders === null && (req._declared !== null || hasNo(req, WITH_BODY))) {
         req._headersSkipped = true;
         return false;
     }
     const expect = isBun || req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
     /* as node:http, which reads Expect of HTTP/1.1 only */
-    return expect !== undefined && !CONTINUE.test(expect) && req.httpVersionMinor === 1;
+    return expect !== undefined && req.httpVersionMinor === 1 && !(ANSWERED.test(expect) && front.listenerCount('checkContinue') === 0);
 }
 
 class Server extends Listener {
@@ -279,7 +280,7 @@ class Server extends Listener {
              * response, which is not emitted when no one listens to it */
             const traced = front.emit !== emit;
             if (traced) res._events ??= { __proto__: null };
-            if (!get && method !== 'HEAD' && unexpected(req)) {
+            if (!get && method !== 'HEAD' && unexpected(req, front)) {
                 this._expectation(req, res);
             } else if (!traced && front._events.request === this._direct) {
                 if (isSeen || this._connects || this._handleOwn === undefined) app(req, res);
@@ -328,10 +329,22 @@ class Server extends Listener {
         return !socket.destroyed;
     }
 
-    /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for */
+    /* An expectation other than 100-continue: 417 without the application, unless checkExpectation is listened for. A
+     * listener of checkContinue has the request instead of the application */
     _expectation(req, res) {
         if (waiting.req === req) settle();
-        if (this._front.listenerCount('checkExpectation') !== 0) {
+        const expect = requestField(req, 'expect');
+        if (CONTINUE.test(expect)) {
+            res._continued = ANSWERED.test(expect);
+            if (this._front.listenerCount('checkContinue') !== 0) {
+                /* as Node, unless writeContinue() is called: the body may come or not */
+                res.shouldKeepAlive = false;
+                this._front.emit('checkContinue', req, res);
+            } else {
+                res.writeContinue();
+                this._emitRequest(req, res);
+            }
+        } else if (this._front.listenerCount('checkExpectation') !== 0) {
             this._front.emit('checkExpectation', req, res);
         } else {
             res.writeHead(417);

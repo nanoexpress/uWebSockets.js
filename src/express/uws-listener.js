@@ -4,11 +4,11 @@
  * no descriptors (server.js serves the requests; net-listener.js is this on Node elsewhere). Each listen() is an
  * App of its own, so close() can end the connections left open, or the app the caller gave */
 
+/* node:dns, node:net and node:util are loaded where they are used, as node:fs and node:os in http.js: few servers need
+ * them, and they are a tenth of a start on Bun */
 const EventEmitter = require('events');
-const dns = require('dns');
 const http = require('http');
-const net = require('net');
-const { promisify, types } = require('util');
+const { isProxy } = require('util/types');
 const uWS = require('../index.js');
 const { linkNodeHttp } = require('./http');
 const { isUwsApp, isSslApp, onClose } = require('./uws-app');
@@ -22,7 +22,7 @@ const isClusterWorker = () => process.channel !== undefined && require('cluster'
 const errorOf = (Base, code, message) => Object.assign(new Base(message), { code });
 
 /* Whether a tool traces what Bun.serve() serves, for which it has put a function or a Proxy in its place */
-const isServeTraced = () => typeof Bun !== 'undefined' && (types.isProxy(Bun.serve) || !String(Bun.serve).includes('[native code]'));
+const isServeTraced = () => typeof Bun !== 'undefined' && (isProxy(Bun.serve) || !String(Bun.serve).includes('[native code]'));
 
 /* (port, host, backlog, callback), (path, callback), (options, callback), (callback) as net.Server.listen takes them */
 function listenArguments(args) {
@@ -110,7 +110,7 @@ class Listener extends EventEmitter {
             this._bind(given, port, undefined, path);
         } else {
             /* as Node does, also for an address, which it listens on a tick later */
-            dns.lookup(host, (err, address) => {
+            require('dns').lookup(host, (err, address) => {
                 if (id !== this._listeningId) return;
                 if (err) this.emit('error', err);
                 else this._bind(given, port, address);
@@ -157,7 +157,7 @@ class Listener extends EventEmitter {
 
     /* uWS tells that it could not listen, not why: Node's net is asked, with the same listen() */
     _emitListenError(port, host, path) {
-        const server = net.createServer();
+        const server = require('net').createServer();
         server.once('error', (err) => this.emit('error', err));
         server.listen({ port, host, path, exclusive: true }, () => server.close(() => {
             this.emit('error', errorOf(Error, 'UNKNOWN', `listen UNKNOWN: unknown error ${path ?? `${host ?? '::'}:${port}`}`));
@@ -169,7 +169,7 @@ class Listener extends EventEmitter {
         if (this._path !== undefined) return this._path;
         const host = this._host;
         if (host === undefined) return { address: '::', family: 'IPv6', port: this._port };
-        return { address: host, family: net.isIP(host) === 6 ? 'IPv6' : 'IPv4', port: this._port };
+        return { address: host, family: require('net').isIP(host) === 6 ? 'IPv6' : 'IPv4', port: this._port };
     }
 
     /* Stops listening; once the requests in flight are answered, the connections are closed and 'close'
@@ -223,7 +223,7 @@ class Listener extends EventEmitter {
     }
 
     async [Symbol.asyncDispose]() {
-        await promisify(this.close).call(this);
+        await require('util').promisify(this.close).call(this);
     }
 
     /* Called for each connection that closes after close(): 'close' waits for the requests here, and for the connections

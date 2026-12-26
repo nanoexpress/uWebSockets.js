@@ -26,9 +26,9 @@ const takeRequest = isForgetful ? (req, request, route) => {
         Object.setPrototypeOf(req, request);
     } else if (route !== undefined && !('route' in request)) {
         /* where req.query is kept */
-        const { _parsedUrl, _queryText, _queryFound } = req;
+        const { _parsed, _queryText, _queryFound } = req;
         req.route = route;
-        req._parsedUrl = _parsedUrl;
+        req._parsed = _parsed;
         req._queryText = _queryText;
         req._queryFound = _queryFound;
         Object.setPrototypeOf(req, request);

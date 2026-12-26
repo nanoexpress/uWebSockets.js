@@ -16,12 +16,10 @@
  * of a Readable is only made when somebody else than a body parser reads the body; a response does not
  * use Node's writing at all */
 
-const fs = require('fs');
 /* in Node the globals are accessors, which cost a call each time */
 const process = require('process');
 const { Buffer } = require('buffer');
-const { AsyncResource } = require('async_hooks');
-const { constants } = require('os');
+const { AsyncResource, executionAsyncId } = require('async_hooks');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
@@ -384,6 +382,11 @@ class Socket extends SocketEvents {
         res._stream.callbacks.push(() => this.destroy());
     }
 
+    /* (uWS closes in order, without a reset) */
+    resetAndDestroy() {
+        return this.destroy();
+    }
+
     setTimeout(msecs, callback) {
         this.timeout = msecs;
         if (callback) {
@@ -625,6 +628,29 @@ const SINGLE_HEADERS = new Set(['age', 'authorization', 'content-length', 'conte
     'if-modified-since', 'if-unmodified-since', 'last-modified', 'location', 'max-forwards', 'proxy-authorization', 'referer',
     'retry-after', 'server', 'user-agent']);
 
+/* On Bun a field that came more than once is one value, joined with ", ". The first of them ends where a whole value, as its
+ * name has them, stands before a ", ": one alone has nothing behind it. User-Agent, From, Server and the other schemes of
+ * Authorization can hold a ", " anywhere, and stay as Bun gives them. Bun refuses a second Host, and a second Content-Length
+ * that is not the same */
+const firstOf = (value) => new RegExp(`^(?:${value}|)(?=, )`, 'i');
+const DATE_OR_NUMBER = firstOf('[a-z]{3,9}, [^,]* GMT|\\d+');
+const URL_ALONE = firstOf('\\S+');
+const CREDENTIALS = firstOf('(?:Basic|Bearer) [^\\s,]+');
+const FIRSTS = new Map([
+    ...['age', 'content-length', 'expires', 'if-modified-since', 'if-unmodified-since', 'last-modified', 'max-forwards', 'retry-after']
+        .map((key) => [key, DATE_OR_NUMBER]),
+    ['content-type', firstOf('[^\\s,;"]+(?:; *[^\\s,;"=]+=(?:"[^"]*"|[^\\s,;"]+))*')],
+    ['etag', firstOf('(?:W/)?"[^"]*"')],
+    ['location', URL_ALONE],
+    ['referer', URL_ALONE],
+    ['authorization', CREDENTIALS],
+    ['proxy-authorization', CREDENTIALS],
+]);
+const singleValue = (key, value) => {
+    const first = FIRSTS.get(key);
+    return first !== undefined && value?.includes(', ') ? first.exec(value)?.[0] ?? value : value;
+};
+
 /* lowercase: false for names as uWS gives them, in lowercase already */
 function headersOf(rawHeaders, lowercase) {
     const headers = {};
@@ -637,7 +663,7 @@ function headersOf(rawHeaders, lowercase) {
         if (typeof previous === 'string') {
             if (!SINGLE_HEADERS.has(key)) headers[key] = previous + (key === 'cookie' ? '; ' : ', ') + value;
         } else if (key !== 'set-cookie') {
-            headers[key] = value;
+            headers[key] = isBun ? singleValue(key, value) : value;
         } else if (previous === undefined) {
             headers[key] = [value];
         } else {
@@ -712,7 +738,7 @@ function hasNo(req, headers) {
  * longer */
 function requestField(req, name) {
     if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
-    if (isBun) return bunHeaders(req).get(name) ?? undefined;
+    if (isBun) return singleValue(name, bunHeaders(req).get(name) ?? undefined);
     return keptField(req, name);
 }
 
@@ -741,7 +767,7 @@ function conditionsOf(req) {
     if (req._lowerHeaders !== null || !skipHeaders(req)) return req.headers;
     if (isBun) {
         const headers = bunHeaders(req);
-        return { 'if-none-match': headers.get('if-none-match'), 'if-modified-since': headers.get('if-modified-since'), 'cache-control': headers.get('cache-control') };
+        return { 'if-none-match': headers.get('if-none-match'), 'if-modified-since': singleValue('if-modified-since', headers.get('if-modified-since')), 'cache-control': headers.get('cache-control') };
     }
     keepHeaders(req);
     if ((req._joinedHeaders.charCodeAt(1) & CONDITIONAL) === 0) return null;
@@ -805,6 +831,7 @@ function keptHeaders(req) {
         /* takes half the time of forEach(). Set-Cookie is a list in it as well */
         const headers = bunHeaders(req).toJSON();
         if (Object.hasOwn(headers, '__proto__')) delete headers.__proto__;
+        for (const key of FIRSTS.keys()) if (headers[key] !== undefined) headers[key] = singleValue(key, headers[key]);
         return headers;
     }
     keepHeaders(req);
@@ -850,6 +877,8 @@ Object.defineProperties(IncomingMessage.prototype, {
         get() {
             if (this._taken !== NOT_TAKEN) return this._reader !== null;
             if (this._streaming) return readableGetter.get.call(this);
+            /* (a parked body is dropped a little later: until then its stream has it) */
+            if (this._parkedLate) return true;
             const res = this._response;
             return !res._finished && !res._aborted;
         },
@@ -963,6 +992,16 @@ Object.defineProperties(IncomingMessage.prototype, {
             this.socket = value;
         },
     },
+    client: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this.socket;
+        },
+        set(value) {
+            Object.defineProperty(this, 'client', { value, writable: true, enumerable: true, configurable: true });
+        },
+    },
     httpVersion: {
         configurable: true,
         enumerable: true,
@@ -1004,12 +1043,25 @@ IncomingMessage.prototype._bodyFlow = null;
 IncomingMessage.prototype._scope = null;
 /* the reader of a request that looks like a stream, and is none yet, see _awaitBody() */
 IncomingMessage.prototype._awaited = null;
+/* Node's streams know the request of a server by these two: what gives up reading one, as a for await that is left, takes
+ * its socket from it, so that the response still goes out */
+IncomingMessage.prototype._consuming = false;
+IncomingMessage.prototype._dumped = false;
+
+/* Whether this is an object made of a request (Object.create(req), a Proxy), not the request that uWS has */
+const isDerived = (req) => req._response !== undefined && req._response.req !== req;
+
+/* The request that has the state, which an object made of it has by its prototype */
+function originOf(req) {
+    while (!Object.hasOwn(req, '_response')) req = Object.getPrototypeOf(req);
+    return req;
+}
 
 /* A listener of 'timeout' (connect-timeout's, req.setTimeout()) is no reader: the state of the Readable, which its on()
  * asks for whatever the event, is not made for it */
 IncomingMessage.prototype.on = function on(name, listener) {
     /* (a parked body: the stream is made first, with the listeners of a Readable in their places, as it would have been) */
-    if (this._streaming === false && (hasParked(this) || this._reader !== null)) startReadable(this);
+    if (this._streaming !== true && (isDerived(this) || (this._streaming === false && (hasParked(this) || this._reader !== null)))) startReadable(this);
     const { on: add } = name === 'timeout' && !this._streaming ? Stream.prototype : Object.getPrototypeOf(IncomingMessage.prototype);
     return add.call(this, name, listener);
 };
@@ -1029,6 +1081,7 @@ IncomingMessage.prototype._reader = null;
 IncomingMessage.prototype._parkedLate = false;
 
 function startReadable(req) {
+    if (isDerived(req)) req = originOf(req);
     req._streaming = true;
     if (req._awaited !== null) {
         startAwaited(req);
@@ -1039,9 +1092,19 @@ function startReadable(req) {
     if (reader !== null) giveBack(req, reader.parked);
     /* only its end is to come: what reads it has another, see _read(), and so has who ends the response, see finished() */
     if (req._taken !== NOT_TAKEN || req._response._ended) req._scope = new AsyncResource('uWS.HttpRequest');
+    /* (the constructor forgets the domain that the request was added to) */
+    const { domain } = req;
     Readable.call(req);
-    /* the client left before anyone looked */
-    if (req.aborted) req._readableState.destroyed = true;
+    if (domain) req.domain = domain;
+    const state = req._readableState;
+    /* as Node's request, for which a part that came is no reason to read on: only what is read counts as read, see dump().
+     * Not one whose body was taken, but for one that was parked: that is whole, and nothing is read on for it */
+    if (!isBun && (req._taken === NOT_TAKEN || req._parkedTaken) && !req._consuming) state.readingMore = true;
+    /* the client left before anyone looked: who asks now whether it is over is told so */
+    if (req.aborted) {
+        state.destroyed = state.closed = state.closeEmitted = true;
+        state.errored = nodeError(Error, 'ECONNRESET', 'aborted');
+    }
     if (req._parkedParts !== null || req._parkedBody !== null) unpark(req);
     if (req._taken !== NOT_TAKEN) {
         endTaken(req);
@@ -1051,8 +1114,13 @@ function startReadable(req) {
         dump(req);
     } else if (req._response._finished) {
         /* made after the response: Node's server read the request to its end then (dump()), unread */
-        if (req.complete) endDumped(req._readableState);
-        else req.resume();
+        if (req.complete) {
+            endDumped(req._readableState);
+            /* (a parked body flowed by, see dropParked()) */
+            if (req._parkedLength !== 0) req._readableState.flowing = req._readableState.dataEmitted = true;
+        } else {
+            req.resume();
+        }
     } else if (req.complete && !req._bodyStarted) {
         /* the body ended before anyone read it */
         req.push(null);
@@ -1105,7 +1173,8 @@ function endTaken(req) {
     const state = req._readableState;
     /* what its "data" listener left; one that was awaited began to flow long ago, see isPlain() */
     state.flowing = true;
-    if (req._consuming) resume.call(req);
+    /* (a resume() that the application put there is for the end of the response to call, see dump(): here only if that was before) */
+    if (req._consuming || !req._response._finished) resume.call(req);
     else req.resume();
     /* (a chunked one may be empty) */
     state.dataEmitted = req._bodyStarted;
@@ -1146,6 +1215,7 @@ const takenEvents = readableEvents.join() === 'close,error,data,end,readable'
 IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b, read) {
     const uwsReq = this._uwsReq;
     const res = this._response;
+    if (isDerived(this)) return false;
     if (this._parkedBody !== null) return takeParked(this, length, deliver, a, b, read);
     /* (an empty one ends as a stream does, without onData; under Bun a body never comes with its head) */
     if (isBun || length === 0 || uwsReq === null || res._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
@@ -1178,11 +1248,13 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b, 
     return true;
 };
 
+const isDestroyReplaced = (req) => req.destroy !== destroy || req._destroy !== _destroy;
+
 /* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body, and calls what the
  * reader put in the place of destroy() */
 function deliverTaken(req, body, deliver, a, b) {
     deliver(body, a, b);
-    if (!req._streaming && req.destroy !== destroy) {
+    if (!req._streaming && isDestroyReplaced(req)) {
         req.destroy();
         return;
     }
@@ -1217,7 +1289,7 @@ function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose,
  * changed, where that is not known to come to the same. With null as the length (of a chunked body) the stream is made for the
  * part that goes over limit */
 IncomingMessage.prototype._awaitBody = function _awaitBody(length, scope, add, deliver, onData, onEnd, onAborted, onClose, limit) {
-    if (length === 0 || this._response._uwsDone || this._streaming || this.complete || this._events !== undefined || !isPlain(this)) return false;
+    if (length === 0 || this._response._uwsDone || this._streaming || this.complete || this._events !== undefined || isDerived(this) || !isPlain(this)) return false;
     /* (one that is whole, and of another length, or too long already: the stream tells) */
     if (this._parkedBody !== null || (length === null && this._parkedLength > limit)) return false;
     const awaited = new Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose, limit);
@@ -1257,10 +1329,13 @@ function isAlone(req) {
 /* The other methods that change the listeners look at the state, which makes the stream */
 for (const name of ['prependListener', 'removeAllListeners']) {
     IncomingMessage.prototype[name] = function (...args) {
-        if (this._streaming === UNMADE || (this._streaming === false && (hasParked(this) || this._reader !== null))) {
+        if (this._streaming === UNMADE || (this._streaming === false && (hasParked(this) || this._reader !== null || isDerived(this)))) {
             startReadable(this);
         }
-        return Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
+        const result = Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
+        /* a stream emits what the listener waits for: as on() of Readable, which has none of these, makes it behind the listener */
+        if (name === 'prependListener' && args[0] !== 'timeout' && this._streaming === false) startReadable(this);
+        return result;
     };
 }
 
@@ -1296,6 +1371,7 @@ function startAwaited(req) {
         req._scope = awaited.scope;
     } else {
         state.resumeScheduled = true;
+        if (!isBun) state.readingMore = true;
     }
     req._readableState = state;
     if (req.complete) req.push(null);
@@ -1357,7 +1433,7 @@ function closeAwaited(req) {
  * lib/multipart-reader.js), past the stream, which ends when that has it all. Not from a call of onBody. Returns false, and
  * nothing changed, when all of it has come, or somebody reads the stream beside the one pipe() of the parser's */
 IncomingMessage.prototype._feed = function _feed(parser) {
-    if (this._bodyFlow === null || this.complete || this.destroyed || this._parkedParts !== null || this.readableLength !== 0) return false;
+    if (isDerived(this) || this._bodyFlow === null || this.complete || this.destroyed || this._parkedParts !== null || this.readableLength !== 0) return false;
     if (this.listenerCount('data') !== 1 || this.listenerCount('readable') !== 0) return false;
     readOn(this);
     this._parser = parser;
@@ -1372,10 +1448,14 @@ function cutOff(req) {
 
 IncomingMessage.prototype._read = _read;
 function _read() {
-    if (!this._consuming && !this.complete) this._scope = new AsyncResource('uWS.HttpRequest');
+    const req = isDerived(this) ? originOf(this) : this;
     /* someone reads: Node's server leaves the rest of the body to them when the response is out */
-    this._consuming = true;
-    readOn(this);
+    if (!req._consuming) {
+        if (!req.complete) req._scope = new AsyncResource('uWS.HttpRequest');
+        req._readableState.readingMore = false;
+        req._consuming = true;
+    }
+    readOn(req);
 }
 
 /* uWS reads the body on, which onBody paused, unless the socket is paused: until the response is out */
@@ -1395,7 +1475,12 @@ function _destroy(err, callback) {
         this.aborted = true;
         this.emit('aborted');
         const socket = this.socket;
-        if (!socket.destroyed) socket.destroy(err);
+        if (socket === null) {
+            /* what end() held back for the rest of the body goes out, as with the end of the connection */
+            if (this._response._heldEnd) endHeld(this._response);
+        } else if (!socket.destroyed) {
+            socket.destroy(err);
+        }
     }
     if (err == null && !this.aborted && !finishesFirst(this._response)) {
         callback();
@@ -1523,7 +1608,7 @@ function unpark(req) {
         if ((req._response._finished && !req._parkedLate) || req.aborted) return;
         outside.runInAsyncScope(pushParked, undefined, req, body, true);
         /* the tick after the part is long over, as in pushParts() */
-        req._readableState.readingMore = false;
+        if (isBun) req._readableState.readingMore = false;
         return;
     }
     if (parts !== null && parts.length !== 0 && !req.aborted) outside.runInAsyncScope(pushParts, undefined, req, parts);
@@ -1532,6 +1617,7 @@ function unpark(req) {
 /* The parts as they came, each pushed when it did, and what the stream did in the tick after that (maybeReadMore() of Node) */
 function pushParts(req, parts) {
     for (const part of parts) pushParked(req, part, false);
+    if (!isBun) return;
     const state = req._readableState;
     while (!state.reading && !state.ended && (state.length < state.highWaterMark || (state.flowing && state.length === 0))) {
         const length = state.length;
@@ -1601,7 +1687,7 @@ function deliverParked(req, body, deliver, a, b) {
     if (req._streaming) {
         req._taken = TAKEN_DONE;
         inScope(req, () => req.destroy());
-    } else if (req.destroy !== destroy) {
+    } else if (isDestroyReplaced(req)) {
         req.destroy();
     } else {
         req._taken = finishesFirst(req._response) ? TAKEN_DESTROYED : TAKEN_CLOSING;
@@ -2435,7 +2521,7 @@ function sendsTagged(res) {
     const req = res.req;
     const code = res.statusCode;
     if (uws === undefined || res._aborted || res._uwsDone || res._headerSent) return false;
-    if (res.end !== ServerResponse.prototype.end || res.writeHead !== ServerResponse.prototype.writeHead
+    if (res.end !== ServerResponse.prototype.end || res.writeHead !== ownWriteHead || res._implicitHeader !== implicitHeader
         || res.setHeader !== ServerResponse.prototype.setHeader || (res._encoder !== null && !res._encoder.settings.early)) return false;
     if (code < 200 || code > 999 || code === 205) return false;
     /* (an ETag there is one of no value, '' or 0: Express's send() sets its own in the place of it) */
@@ -2951,10 +3037,12 @@ function coldFields(proto, defaults) {
     }
 }
 /* (_head: the status that writeHead() made the head with) */
-coldFields(ServerResponse.prototype, { _head: null, _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
+/* (_errored: what destroy() was called with, else null. _continued: whether uWS has sent the 100 Continue that the request
+ * expects, undefined where nobody asked, or it expects none) */
+coldFields(ServerResponse.prototype, { _head: null, _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null, _errored: null, _continued: undefined });
 /* (whether end() was called, and destroy(), with what: null for nothing; whether 'close' was emitted) */
 coldFields(Socket.prototype, { _paused: false, _ended: false, _error: undefined, _closed: false });
-coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _rawCount: undefined, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
+coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _rawCount: undefined, _parsed: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
 const responseType = perPrototype((proto) => {
@@ -3278,7 +3366,8 @@ function interimLine(name, value) {
 }
 
 ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
-    if (this._headerSent) throw headersSentError('write');
+    /* (Node 22 never throws here. A destroyed response sends nothing, so nor does this) */
+    if (this._headerSent && !(BEFORE_NODE_24 && this.destroyed)) throw headersSentError('write');
     if (typeof statusCode !== 'number') {
         throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "statusCode" argument must be of type number. Received ${describe(statusCode)}`);
     }
@@ -3308,6 +3397,11 @@ ServerResponse.prototype.writeInformation = function writeInformation(statusCode
 };
 
 ServerResponse.prototype.writeContinue = function writeContinue(cb) {
+    if (this._continued !== undefined) this._keepAlive = undefined;
+    if (this._continued && !this._headerSent && !this.destroyed) {
+        if (typeof cb === 'function') process.nextTick(cb);
+        return;
+    }
     this.writeInformation(100, null, cb);
 };
 
@@ -3421,6 +3515,10 @@ function wrote(res, callback) {
 const byteLengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
 const bytesIn = (chunk, encoding) => (typeof chunk === 'string' ? Buffer.byteLength(chunk, encoding) : byteLengthOf.call(chunk));
 
+/* Whether an end() with a body makes the head: not on a response that is destroyed. req.destroy() does not count until the
+ * tick after, as with Node, where that long nothing but the socket knows of it */
+const headsEnd = (res) => !res.destroyed || (res._errored === null && !res._aborted);
+
 ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (typeof chunk === 'function') {
         callback = chunk;
@@ -3453,7 +3551,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
             && this._hasBody() && !nodeChunked(this, !this._headerSent);
     }
     /* as Node, which makes the head for an end() without a body even when the connection is gone */
-    if (!this._headerSent && (!chunk || !this.destroyed)) {
+    if (!this._headerSent && (!chunk || headsEnd(this))) {
         if (typeof chunk === 'string') {
             this._endChunk = encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk;
         } else {
@@ -3465,9 +3563,12 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (chunk && encoding && encoding !== 'utf8' && !this.destroyed && this._hasBody()) chunk = bodyOf(chunk, encoding);
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
-    /* nothing goes out on a connection that was destroyed, and no 'finish' comes: its 'close' ends the response, see
-     * socketClosed() */
-    if (this._aborted || (this._socket !== null && this._socket._destroyed)) return this;
+    /* nothing goes out on a connection that was destroyed, and 'prefinish' comes, but no 'finish': its 'close' ends the
+     * response, see socketClosed() */
+    if (this._aborted || (this._socket !== null && this._socket._destroyed)) {
+        if (this._events !== undefined && this._events.prefinish !== undefined) this.emit('prefinish');
+        return this;
+    }
     if (isBun && this._heldEnd === null && waitsForBody(this)) {
         this._heldEnd = [chunk, encoding, this._tagging, new AsyncResource('uWS.HttpResponse')];
         /* read or not, all of it has to come now: onBody pauses it no more */
@@ -3569,7 +3670,8 @@ ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, se
     if (this.writeHead !== ServerResponse.prototype.writeHead) {
         /* on-headers calls its listeners once: for the head of the error, when the file cannot be read */
         try {
-            fs.accessSync(path, fs.constants.R_OK);
+            const { accessSync, constants } = require('fs');
+            accessSync(path, constants.R_OK);
         } catch {
             return false;
         }
@@ -3667,11 +3769,26 @@ function finish(res) {
     if (res._stream !== null) callBack(res);
     if (res._events === undefined) {
         res._finished = true;
-        res._closed = true;
+        res._closed = turn();
         dump(res.req);
     } else {
         process.nextTick(emitFinish, res);
     }
+}
+
+/* The callback that is running, as a number other than 0. All jobs of promises are one, and on Bun, which does not tell, none */
+const turn = isBun ? () => true : () => -1 - (executionAsyncId() | 0);
+
+/* Who called end() may listen behind it in the same callback: then 'finish' and 'close' come as if one had listened before */
+for (const name of ['on', 'addListener', 'prependListener']) {
+    const add = EventEmitter.prototype[name];
+    ServerResponse.prototype[name] = function (event, listener) {
+        if ((event === 'finish' || event === 'close') && typeof this._closed === 'number' && this._closed === turn()) {
+            this._finished = this._closed = false;
+            process.nextTick(emitFinish, this);
+        }
+        return add.call(this, event, listener);
+    };
 }
 
 function emitFinish(res) {
@@ -3720,7 +3837,7 @@ function settle(res) {
 function cancelWrites(stream) {
     const callbacks = [...stream.callbacks.splice(0), ...stream.endCallbacks ?? []];
     if (callbacks.length === 0) return;
-    const err = Object.assign(new Error('write ECANCELED'), { errno: -constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' });
+    const err = Object.assign(new Error('write ECANCELED'), { errno: -require('os').constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' });
     for (const callback of callbacks) callback(err);
 }
 
@@ -3753,6 +3870,8 @@ let byResponse = false;
 /* (A connection stays open after a response that has finished, as it goes on with the next, Node's too) */
 ServerResponse.prototype.destroy = function destroy(err) {
     if (this._finished) return this;
+    /* (req.destroy() before it does not count, as for headsEnd()) */
+    if (this._errored === null && !this._aborted && !(isBun ? this._ended : this._closed)) this._errored = err;
     byResponse = true;
     try {
         socketOf(this).destroy(err);
@@ -3830,9 +3949,9 @@ Object.defineProperties(ServerResponse.prototype, {
     writableHighWaterMark: { configurable: true, get() { return 16384; } },
     writableObjectMode: { configurable: true, get() { return false; } },
     writableCorked: { configurable: true, get() { return 0; } },
-    destroyed: { configurable: true, get() { return this._closed || (this._socket !== null && this._socket.destroyed); } },
-    closed: { configurable: true, get() { return this._closed; } },
-    errored: { configurable: true, get() { return null; } },
+    destroyed: { configurable: true, get() { return this._closed !== false || (this._socket !== null && this._socket.destroyed); } },
+    closed: { configurable: true, get() { return this._closed !== false; } },
+    errored: { configurable: true, get() { return this._errored; } },
     /* a body written in parts with no length, or one that ended in chunks all the same */
     chunkedEncoding: {
         configurable: true,

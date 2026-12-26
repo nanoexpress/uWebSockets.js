@@ -628,6 +628,14 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     /* Upgrade handler is always optional */
     if (upgradePf != Undefined(isolate)) {
         behavior.upgrade = [upgradePf = std::move(upgradePf), perContextData](auto *res, auto *req, auto *context) {
+            /* The handler gets the key with a character for each byte, and upgrade() throws when it is not 24 bytes as UTF-8:
+             * with a byte that is no ASCII this is no WebSocket, as with a key of another length */
+            std::string_view key = req->getHeader("sec-websocket-key");
+            if (!HttpRequestWrapper::isAscii(key.data(), key.length())) {
+                req->setYield(true);
+                return;
+            }
+
             Isolate *isolate = perContextData->isolate;
             HandleScope hs(isolate);
 

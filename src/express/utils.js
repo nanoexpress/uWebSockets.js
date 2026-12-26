@@ -64,7 +64,7 @@ exports.compileETag = function compileETag(val) {
     }
 };
 
-/* What keeps node's query parser fast for a server whose requests all bring the same one key (`?name=…`).
+/* What keeps node's query parser fast for a server whose requests all bring the same one key (`?name=...`).
  *
  * querystring.parse() stores each pair with `obj[key] = value` on an object without a prototype, which to V8 is a hash
  * table, and the inline cache of that store knows a key by identity. While a process has parsed one key only, every
@@ -91,21 +91,27 @@ exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1
  * module loaded or after: node's parser calls that for each part. The requests of a server bring the same few names, so the
  * one that stood at a place in the query before is looked for there first: it is a property name to V8 already, where one
  * cut out of the query is copied, hashed and looked up.
- * querystring.parse stops at 1000 pairs. Reuse the same 16 slots even for longer queries.
+ * querystring.parse stops at 1000 pairs. Reuse the same 32 slots even for longer queries.
  *
  * A handler that reads req.query.a and then req.query.b gets two objects. The second is made of what the first parse found,
- * unless a value had to be decoded: the names are in namesSeen, valueEnds has where their values end. The request has the
- * number of that parse and the text: kept here the text would outlive the request, and it can hold a token */
-const NAMES_MAX = 16;
+ * unless a name came twice: the names are in namesSeen, valueEnds has where their values end, less than 0 for one that is to
+ * be decoded. The request has the number of that parse and the text: kept here the text would outlive the request, and it
+ * can hold a token */
+const NAMES_MAX = 32;
 const namesSeen = new Array(NAMES_MAX).fill('');
 const valueEnds = new Array(NAMES_MAX).fill(0);
 /* 0 is a request that has none */
 let parses = 1;
+/* So many of namesSeen, from the first on, all differ: while a query has the same ones, none of its names comes twice */
+let namesDiffering = 0;
+/* The characters of a value that are looked at one by one, for each of which V8 looks up what the text is a slice of.
+ * indexOf() finds the end of a longer value sooner */
+const LOOKED_AT_MAX = 16;
 const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
 const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
 const decode = decodeURIComponent;
 
-/* A value with a "+" or a "%" in it. What decodeURIComponent() refuses, node's parser has its own ways with */
+/* A value that may have a "+" or a "%" in it. What decodeURIComponent() refuses, node's parser has its own ways with */
 function decodeValue(value) {
     const spaced = value.indexOf('+') === -1 ? value : value.replaceAll('+', ' ');
     if (value.indexOf('%') === -1) return spaced;
@@ -120,14 +126,17 @@ function queryOfFound(text) {
     const query = Object.create(null);
     for (let n = 0, at = 0; at <= text.length; n++) {
         const name = namesSeen[n];
-        query[name] = text.slice(at + name.length + 1, valueEnds[n]);
-        at = valueEnds[n] + 1;
+        const end = Math.abs(valueEnds[n]);
+        const value = text.slice(at + name.length + 1, end);
+        query[name] = valueEnds[n] < 0 ? decodeValue(value) : value;
+        at = end + 1;
     }
     return query;
 }
 
-/* req: the request that the query is of, for the next time it is asked for */
-exports.parsePlainQuery = function parsePlainQuery(text, req = null) {
+/* req: the request that the query is of, for the next time it is asked for. url: a string that ends with text, whose
+ * characters V8 reads in fewer steps than those of a part cut out of it */
+exports.parsePlainQuery = function parsePlainQuery(text, req = null, url = text) {
     /* Bun's parser calls the decodeURIComponent() of the moment: one that a program has put in place since is left to it */
     if (querystring.unescape !== nodeUnescape || decodeURIComponent !== decode) return undefined;
     if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
@@ -135,48 +144,58 @@ exports.parsePlainQuery = function parsePlainQuery(text, req = null) {
     const query = Object.create(null);
     /* on a request of node:http nothing is kept, nor on Bun, where the two fields would be new among the request's keys */
     let isFound = req !== null && req._uwsReq !== undefined && process.versions.bun === undefined;
-    const { length } = text;
-    let at = 0;
+    const { length } = url;
+    const from = length - text.length;
+    let at = from;
+    let isEachOnce = true;
     for (let n = 0; n < 1000; n++) {
         const slot = n % NAMES_MAX;
         let name = namesSeen[slot];
         let end = at + name.length;
-        if (name === '' || text.charCodeAt(end) !== 0x3d || !text.startsWith(name, at)) {
+        if (name === '' || url.charCodeAt(end) !== 0x3d || !url.startsWith(name, at)) {
             for (end = at; end < length; end++) {
-                const code = text.charCodeAt(end);
+                const code = url.charCodeAt(end);
                 if (code === 0x3d) break;
                 if (code === 0x26 || code === 0x25 || code === 0x2b) return undefined;
             }
             if (end === at || end === length) return undefined;
-            name = text.slice(at, end);
+            name = url.slice(at, end);
+            namesDiffering = 0;
         }
         const start = end + 1;
         let isEncoded = false;
-        for (end = start; end < length; end++) {
-            const code = text.charCodeAt(end);
+        const near = Math.min(start + LOOKED_AT_MAX, length);
+        for (end = start; end < near; end++) {
+            const code = url.charCodeAt(end);
             if (code > 0x2b) continue;
             if (code === 0x26) break;
             if (code === 0x25 || code === 0x2b) isEncoded = true;
         }
-        let value = text.slice(start, end);
+        if (end === near && near !== length) {
+            end = url.indexOf('&', near);
+            if (end === -1) end = length;
+            /* or not: decodeValue() looks */
+            isEncoded = true;
+        }
+        let value = url.slice(start, end);
         if (isEncoded) {
             value = decodeValue(value);
             if (value === undefined) return undefined;
-            isFound = false;
         }
-        const previous = query[name];
+        const previous = n < namesDiffering ? undefined : query[name];
         if (previous === undefined) {
             query[name] = value;
         } else {
-            isFound = false;
+            isFound = isEachOnce = false;
             if (typeof previous === 'string') query[name] = [previous, value];
             else previous.push(value);
         }
         /* A name may be a slice of the entire URL until it becomes a property key. */
         if (name.length <= 64) namesSeen[slot] = name;
-        else isFound = false;
-        valueEnds[slot] = end;
+        else isFound = isEachOnce = false;
+        valueEnds[slot] = isEncoded ? from - end : end - from;
         if (end === length) {
+            if (isEachOnce && n >= namesDiffering && n < NAMES_MAX) namesDiffering = n + 1;
             if (isFound && n < NAMES_MAX) {
                 req._queryText = text;
                 req._queryFound = parses;

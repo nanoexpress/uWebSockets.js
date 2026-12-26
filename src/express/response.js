@@ -46,6 +46,9 @@ const STRONG = { weak: false };
 const TYPES_MAX = 64;
 const CONTENT_TYPES = new Map();
 const UTF8_TYPES = new Map();
+const UTF8 = '; charset=utf-8';
+/* lowercase as the parser would give it back */
+const BARE_TYPE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/;
 const NAMED_TYPES = new Map();
 
 function contentTypeOf(value) {
@@ -62,7 +65,10 @@ function contentTypeOf(value) {
 function utf8Type(type) {
     let value = UTF8_TYPES.get(type);
     if (value === undefined) {
-        value = setCharset(type, 'utf-8');
+        /* a type with no parameter but the wanted charset, as most have, needs no parser: V8 would compile that one of
+         * content-type at the first response */
+        const bare = type.endsWith(UTF8) ? type.slice(0, -UTF8.length) : type;
+        value = BARE_TYPE.test(bare) ? bare + UTF8 : setCharset(type, 'utf-8');
         if (UTF8_TYPES.size < TYPES_MAX) UTF8_TYPES.set(type, value);
     }
     return value;

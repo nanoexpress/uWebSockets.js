@@ -64,9 +64,13 @@ let readsUntilShown = 0;
 defineGetter('query', function query() {
     const queryparse = this.app.get('query parser fn');
     if (!queryparse) return Object.create(null);
-    const text = parse(this).query;
+    /* what parseurl makes now has a path that ends with the query */
+    const isNew = this._parsed === undefined;
+    const parsed = parse(this);
+    const text = parsed.query;
     if (queryparse === simpleQueryParser) {
-        const query = typeof text === 'string' ? parsePlainQuery(text, this) : undefined;
+        if (text === null) return Object.create(null);
+        const query = typeof text === 'string' ? parsePlainQuery(text, this, isNew ? parsed.path : text) : undefined;
         if (query !== undefined) return query;
         if (showOtherKeys !== null && --readsUntilShown < 0) {
             readsUntilShown = 65536;
@@ -123,6 +127,13 @@ defineGetter('subdomains', function subdomains() {
         end = dot;
     }
     return from === offset ? labels : labels.slice(offset);
+});
+
+/* Express's router leaves what parseurl() gives on every request. This one parses nothing, so it is done when first asked for */
+Object.defineProperty(req, '_parsedUrl', {
+    configurable: true,
+    get() { return this._parsed ?? parse(this); },
+    set(value) { this._parsed = value; },
 });
 
 defineGetter('path', function path() {
