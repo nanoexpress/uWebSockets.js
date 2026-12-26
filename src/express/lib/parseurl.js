@@ -9,13 +9,15 @@ const NOT_PLAIN = /[\t\n\f\r #\xa0\ufeff]/;
 
 /* The last url that the router found to start with "/", to have nothing of that and no "%" in its path, and the length
  * of its query with the "?": the next router asks about the same, or about what is left of it in a mount, and then
- * the application does */
-const lastPlain = { url: '', queryLength: 0 };
+ * the application does. Its path is cut out once for all of them, null until then */
+const lastPlain = { url: '', queryLength: 0, path: null };
+const lastPath = () => (lastPlain.path ??= lastPlain.url.slice(0, lastPlain.url.length - lastPlain.queryLength));
 
 const parsePath = (str) => {
     if (typeof str !== 'string' || str.charCodeAt(0) !== 0x2f) return parse(str);
     let query;
-    if (str === lastPlain.url) query = lastPlain.queryLength === 0 ? -1 : str.length - lastPlain.queryLength;
+    let path;
+    if (str === lastPlain.url) query = lastPlain.queryLength === 0 ? -1 : (path = lastPath()).length;
     else if (NOT_PLAIN.test(str)) return parse(str);
     else query = str.indexOf('?');
     const url = new Url();
@@ -24,7 +26,7 @@ const parsePath = (str) => {
     if (query === -1) {
         url.pathname = str;
     } else {
-        url.pathname = str.slice(0, query);
+        url.pathname = path ?? str.slice(0, query);
         url.query = str.slice(query + 1);
         url.search = str.slice(query);
     }
@@ -61,4 +63,5 @@ parseurl.original = (req) => {
 
 module.exports = parseurl;
 module.exports.lastPlain = lastPlain;
+module.exports.lastPath = lastPath;
 module.exports.NOT_PLAIN = NOT_PLAIN;

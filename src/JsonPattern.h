@@ -549,7 +549,6 @@ static std::string formatPattern(std::string_view name) {
     }
     if (name == "ipv4") return "^(?:(?:" + octet + ")\\.){3}(?:" + octet + ")$";
     if (name == "ipv6") return "^(?:" + address(octet) + ")$";
-    if (name == "uuid") return "^(?:[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:)?" + hex + "{8}-(?:" + hex + "{4}-){3}" + hex + "{12}$";
     if (name == "json-pointer") return "^(?:\\/(?:[^~/]|~[01])*)*$";
     /* RFC 3339, appendix A: in order, at least one, a time after the T */
     if (name == "duration") {
@@ -565,6 +564,25 @@ static inline bool twoDigits(const char *p, int &value) {
     if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return false;
     value = (p[0] - '0') * 10 + (p[1] - '0');
     return true;
+}
+
+/* RFC 9562, perhaps as a URN. Read by hand, as an automaton waits for one character before it takes the next */
+static bool isUuid(std::string_view s) {
+    static constexpr std::string_view URN = "urn:uuid:";
+    if (s.size() == URN.size() + 36) {
+        for (char expected : URN) {
+            if (s[0] != expected && (expected == ':' || s[0] != expected - 'a' + 'A')) return false;
+            s.remove_prefix(1);
+        }
+    }
+    if (s.size() != 36) return false;
+    bool ok = true;
+    for (size_t k = 0; k < 36; k++) {
+        const uint8_t c = (uint8_t) s[k];
+        const bool hyphen = k == 8 || k == 13 || k == 18 || k == 23;
+        ok &= hyphen ? c == '-' : (uint8_t) (c - '0') < 10 || (uint8_t) ((c | 0x20) - 'a') < 6;
+    }
+    return ok;
 }
 
 /* RFC 3339, full-date */
@@ -587,7 +605,7 @@ static bool isTime(std::string_view s) {
         if (k == 9) return false;
     }
     /* a double: past some fifteen digits 59.999... is 60 */
-    double seconds = k < 22 ? second : simdjson::internal::from_chars(&s[6], &s[k]);
+    double seconds = k < 22 ? second : simdjson::internal::from_chars(s.data() + 6, s.data() + k);
     std::string_view zone = s.substr(k);
     int sign = zone.size() && zone[0] == '-' ? -1 : 1;
     if (zone != "Z" && zone != "z") {

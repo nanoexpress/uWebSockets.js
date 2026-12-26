@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -84,6 +85,8 @@ struct State {
     const std::string *openMount = nullptr;
     int openMountFd = -1;
     bool isTmpfs = false;
+    /* The job whose bytes its callback, which is running, has not taken, see lends */
+    Job *lending = nullptr;
     /* The jobs, and the environment itself */
     unsigned int running = 1;
     /* The environment is being torn down: what still runs is dropped, done(doneArg) after the last of it */
@@ -117,6 +120,10 @@ struct Job {
     bool formsTried = false;
     int form = -1;
     uv_stat_t pathStat;
+    /* The callback gets the number of the bytes in their place (uWS.readFile's sixth argument), which then never are the
+     * garbage collector's: until it returns respondWithLent() of a response sends them, and readFile.takeLent() makes the
+     * ArrayBuffer of them after all */
+    bool lends = false;
 };
 
 static bool isReadable(const uv_stat_t &stat, uint64_t maxSize) {
@@ -477,6 +484,35 @@ static Local<Value> statOf(Isolate *isolate, const uv_stat_t &s) {
     return Array::New(isolate, elements, STAT_LENGTH);
 }
 
+/* The bytes of the job, which are the ArrayBuffer's from then on */
+static Local<ArrayBuffer> takeBytes(Isolate *isolate, Job *job) {
+    if (job->length == 0) {
+        return ArrayBuffer::New(isolate, 0);
+    }
+    std::unique_ptr<BackingStore> store = ArrayBuffer::NewBackingStore(job->data, job->length, [](void *data, size_t, void *) {
+        free(data);
+    }, nullptr);
+    job->data = nullptr;
+    return ArrayBuffer::New(isolate, std::move(store));
+}
+
+static void takeLent(const FunctionCallbackInfo<Value> &args) {
+    State *state = threadState;
+    if (state->lending) {
+        args.GetReturnValue().Set(takeBytes(state->isolate, state->lending));
+        state->lending = nullptr;
+    }
+}
+
+/* Of the bytes that are lent now, if any */
+static std::string_view getLent(double offset, double length) {
+    Job *job = threadState ? threadState->lending : nullptr;
+    if (!job || !(offset >= 0 && offset <= (double) job->length && length >= 0)) {
+        return {};
+    }
+    return std::string_view(job->data, job->length).substr((size_t) offset, (size_t) std::min(length, (double) job->length));
+}
+
 /* On the event loop: the callback gets (error or null, the bytes or undefined, the stat or undefined) */
 static void after(uv_work_t *work, int) {
     Job *job = (Job *) work->data;
@@ -494,14 +530,11 @@ static void after(uv_work_t *work, int) {
             argv[0] = node::UVException(isolate, job->error, job->syscall, nullptr, job->path.c_str(), nullptr);
         }
         if (job->read) {
-            if (job->length != 0) {
-                std::unique_ptr<BackingStore> store = ArrayBuffer::NewBackingStore(job->data, job->length, [](void *data, size_t, void *) {
-                    free(data);
-                }, nullptr);
-                job->data = nullptr;
-                argv[1] = ArrayBuffer::New(isolate, std::move(store));
+            if (job->lends) {
+                argv[1] = Number::New(isolate, (double) job->length);
+                state->lending = job;
             } else {
-                argv[1] = ArrayBuffer::New(isolate, 0);
+                argv[1] = takeBytes(isolate, job);
             }
         }
         if (job->stated) {
@@ -511,6 +544,7 @@ static void after(uv_work_t *work, int) {
             }
         }
         job->callback->call(instead.IsEmpty() ? (job->forms.empty() ? 3 : 5) : 0, argv, instead);
+        state->lending = nullptr;
     }
     free(job->data);
     delete job->callback;
@@ -556,8 +590,8 @@ static void throwTypeError(Isolate *isolate, const char *message) {
     isolate->ThrowException(Exception::TypeError(String::NewFromUtf8(isolate, message).ToLocalChecked()));
 }
 
-/* readFile(path: string, maxSize: number, callback, missing?, forms?: string[]): with forms the callback gets two more
- * arguments, the index of the form told (-1 for none) and the stat of the path when it is one */
+/* readFile(path: string, maxSize: number, callback, missing?, forms?: string[], lends?: boolean): with forms the callback
+ * gets two more arguments, the index of the form told (-1 for none) and the stat of the path when it is one */
 static void readFile(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     if (!args[0]->IsString()) {
@@ -603,6 +637,7 @@ static void readFile(const FunctionCallbackInfo<Value> &args) {
     job->path.assign(*path, (size_t) path.length());
     job->maxSize = maxSize < 9007199254740992.0 ? (uint64_t) maxSize : UINT64_MAX;
     job->forms = std::move(forms);
+    job->lends = args[5]->IsTrue();
     job->callback = new AsyncCallback(isolate, args[2].As<Function>(), "uWS.readFile");
     if (args[3]->IsFunction()) {
         job->missing.Reset(isolate, args[3].As<Function>());
@@ -625,6 +660,7 @@ static Local<Function> init(Isolate *isolate) {
     Local<Context> context = isolate->GetCurrentContext();
     Local<Function> function = Function::New(context, readFile, Local<Value>(), 3, ConstructorBehavior::kThrow).ToLocalChecked();
     function->SetName(String::NewFromUtf8(isolate, "readFile").ToLocalChecked());
+    function->Set(context, String::NewFromUtf8Literal(isolate, "takeLent"), Function::New(context, takeLent, Local<Value>(), 0, ConstructorBehavior::kThrow).ToLocalChecked()).Check();
     return function;
 }
 

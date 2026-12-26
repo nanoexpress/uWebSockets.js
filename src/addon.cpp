@@ -211,9 +211,14 @@ size_t entityTag(std::string_view data, bool weak, bool fast, char *tag) {
     tag[length++] = '-';
     if (fast) {
         uint64_t hash = xxHash64(data);
-        for (int i = 15; i >= 0; i--) {
-            tag[length++] = HEX[(hash >> (4 * i)) & 15];
+        /* Without a table, so that the compiler makes all of them at once */
+        char hex[16];
+        for (int i = 0; i < 16; i++) {
+            char digit = (char) ((hash >> (60 - 4 * i)) & 15);
+            hex[i] = (char) (digit + (digit < 10 ? '0' : 'a' - 10));
         }
+        memcpy(tag + length, hex, sizeof(hex));
+        length += sizeof(hex);
     } else {
         uint8_t digest[SHA_DIGEST_LENGTH];
         SHA1(data.length() ? (const uint8_t *) data.data() : (const uint8_t *) "", data.length(), digest);
@@ -590,21 +595,9 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 
     /* One for all, as the values it keeps are the same */
     Local<External> headerObjects = HttpRequestWrapper::initHeaderObjects(isolate);
-    perContextData->reqTemplate[0].Reset(isolate, HttpRequestWrapper::init<0>(isolate, externalPerContextData, headerObjects));
-    perContextData->reqTemplate[1].Reset(isolate, HttpRequestWrapper::init<1>(isolate, externalPerContextData, headerObjects));
-    perContextData->reqTemplate[2].Reset(isolate, HttpRequestWrapper::init<2>(isolate, externalPerContextData, headerObjects));
-    perContextData->bodyTemplate[0].Reset(isolate, HttpRequestWrapper::initBody<0>(isolate));
-    perContextData->bodyTemplate[1].Reset(isolate, HttpRequestWrapper::initBody<1>(isolate));
-    perContextData->resTemplate[0].Reset(isolate, HttpResponseWrapper::init<0>(isolate, externalPerContextData));
-    perContextData->resTemplate[1].Reset(isolate, HttpResponseWrapper::init<1>(isolate, externalPerContextData));
-    perContextData->resTemplate[2].Reset(isolate, HttpResponseWrapper::init<2>(isolate, externalPerContextData));
-    perContextData->resTemplate[3].Reset(isolate, HttpResponseWrapper::init<3>(isolate, externalPerContextData));
-    perContextData->wsTemplate[0].Reset(isolate, WebSocketWrapper::init<0>(isolate));
-    perContextData->wsTemplate[1].Reset(isolate, WebSocketWrapper::init<1>(isolate));
+    perContextData->headerObjects.Reset(isolate, headerObjects);
+    /* uWS.connect takes it without an app. The other templates come with the first app of their kind */
     perContextData->rawTemplate[0].Reset(isolate, RawSocketWrapper::init<false>(isolate));
-    perContextData->rawTemplate[1].Reset(isolate, RawSocketWrapper::init<true>(isolate));
-    perContextData->connectionTemplate[0].Reset(isolate, HttpConnectionWrapper::init<false>(isolate));
-    perContextData->connectionTemplate[1].Reset(isolate, HttpConnectionWrapper::init<true>(isolate));
 
     perContextData->global.Reset(isolate, isolate->GetCurrentContext()->Global());
     perContextData->insideCork = &insideCorkCallback;
@@ -661,6 +654,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "hmac", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_hmac)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "readFile", NewStringType::kNormal).ToLocalChecked(), FileReader::init(isolate)).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, HttpRequestWrapper::getHeadersObject, headerObjects)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    /* INTERFACE of index.js, which loads no addon of another build */
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.interface", NewStringType::kNormal).ToLocalChecked()), Integer::New(isolate, 1)).ToChecked();
     /* For express.compression(), not part of the API */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.compress", NewStringType::kNormal).ToLocalChecked()), Compressor::init(isolate)).ToChecked();
     /* For src/express/http.js only */
