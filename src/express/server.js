@@ -6,11 +6,11 @@
  * or from the app of uWS the caller gives listen() first, for TLS (uWS.SSLApp) and WebSockets, which stays the
  * caller's. This is how it serves; how it listens and closes is in the class it extends */
 
-const { channel } = require('diagnostics_channel');
+const { channel, Channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
+const { requestType, responseType, responseFinish: finished, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
 const tracing = require('./router-tracing');
 const { waiting, settle, beginWaiting, hidesFields } = require('./prototypes');
 const { methods } = require('./utils');
@@ -28,21 +28,38 @@ const published = (name) => (isBun ? { hasSubscribers: false, publish() {} } : c
 const connected = published('net.server.socket');
 const created = published('http.server.response.created');
 const started = published('http.server.request.start');
-const finished = published('http.server.response.finish');
-
-function publish(server, req, res) {
-    const { socket } = req;
-    created.publish({ request: req, response: res });
-    started.publish({ request: req, response: res, socket, server });
-    if (finished.hasSubscribers) {
-        /* while the connection is open uWS knows it */
-        socket._getpeername();
-        res.on('finish', () => finished.publish({ request: req, response: res, socket, server }));
+/* A node:http response begins the entry. Its constructor reads the headers of HTTP/1.1 only when observed.
+ * The creation channel must not report this response. */
+function nodeResponse(method, url, observed) {
+    const kind = Object.getPrototypeOf(created);
+    const isTold = created.hasSubscribers;
+    if (isTold) Object.setPrototypeOf(created, Channel.prototype);
+    try {
+        return new (require('http').ServerResponse)({
+            method, url, httpVersionMajor: 1, httpVersionMinor: 1, get headers() { return observed(); },
+        });
+    } catch {
+        /* A Node that does this another way gives no entries. */
+        return null;
+    } finally {
+        if (isTold) Object.setPrototypeOf(created, kind);
     }
 }
 
+function hasHttpObserver() {
+    let isObserved = false;
+    const response = nodeResponse('GET', '/', () => {
+        isObserved = true;
+        return {};
+    });
+    return isObserved && response !== null;
+}
+
+let diagnostics;
+
 /* https, loaded by a server that serves TLS */
 let https = null;
+function httpsEmit() { return (https ??= require('https')).Server.prototype.emit; }
 
 /* An expectation node:http knows, and what uWS answers of it itself, before the request is here: Bun the field alone */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
@@ -100,6 +117,8 @@ class Server extends Listener {
         this._responseProto = null;
         this._Request = null;
         this._Response = null;
+        /* Probe after the listen callbacks, on the first request. */
+        this._isObserved = isBun ? false : undefined;
         this._onRequest = (uwsRes, uwsReq, connection, given, url, ancient, headers, bodyType, bodyLength) => {
             tracing.look();
             this._serve(uwsRes, uwsReq, connection, given, url, ancient, headers, bodyType, bodyLength);
@@ -133,7 +152,7 @@ class Server extends Listener {
     /* Tools trace the requests of node:http and node:https by patching emit() of http.Server and of https.Server, and
      * tell one from the other by whose was called: over TLS it is that of https.Server */
     get emit() {
-        return this._ssl ? (https ??= require('https')).Server.prototype.emit : super.emit;
+        return this._ssl ? httpsEmit() : super.emit;
     }
 
     set emit(value) {
@@ -274,10 +293,14 @@ class Server extends Listener {
         if (guess !== null) beginWaiting(req, app, guess);
         const front = this._front;
         setCurrent(res, uwsReq);
+        let isSeen = false;
         try {
             if (this._connects && !this._connect(req, res)) return;
-            const isSeen = created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers;
-            if (isSeen) publish(front, req, res);
+            isSeen = created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers || (this._isObserved ??= hasHttpObserver());
+            if (isSeen) {
+                this._serveSeen(req, res, get || method === 'HEAD');
+                return;
+            }
             /* a tool has patched emit(), here or on the prototype: it is to see each request, and the end of each
              * response, which is not emitted when no one listens to it */
             const traced = front.emit !== emit;
@@ -285,16 +308,36 @@ class Server extends Listener {
             if (!get && method !== 'HEAD' && unexpected(req, front)) {
                 this._expectation(req, res);
             } else if (!traced && front._events.request === this._direct) {
-                if (isSeen || this._connects || this._handleOwn === undefined) app(req, res);
+                if (this._connects || this._handleOwn === undefined) app(req, res);
                 else this._handleOwn(app, req, res);
             } else {
                 this._emitRequest(req, res);
             }
         } finally {
             setCurrent(null);
-            if (res._uwsDone) release(req);
-            else attachLate(req, res, uwsReq);
+            if (res._uwsDone) {
+                if (isSeen) diagnostics.end(res);
+                release(req);
+            } else {
+                attachLate(req, res, uwsReq);
+            }
         }
+    }
+
+    /* Keep the observed path apart from the dispatch that runs without observers. */
+    _serveSeen(req, res, hasNoBody) {
+        diagnostics ??= require('./http-diagnostics');
+        /* Timing is no longer needed after the last observer disconnects. */
+        if (this._isObserved !== false) this._isObserved = diagnostics.time(req, res, nodeResponse);
+        const isTold = created.hasSubscribers || started.hasSubscribers || finished.hasSubscribers;
+        if (isTold) diagnostics.publish(this, req, res);
+        const front = this._front;
+        const traced = front.emit !== emit;
+        if (traced) res._events ??= { __proto__: null };
+        if (!hasNoBody && unexpected(req, front)) this._expectation(req, res);
+        else if (traced || front._events.request !== this._direct) this._emitRequest(req, res);
+        else if (isTold || this._connects || this._handleOwn === undefined) this._app(req, res);
+        else this._handleOwn(this._app, req, res);
     }
 
     /* The node of the Index with the mounted application that will be the first to call something for a url. Null where none
