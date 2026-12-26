@@ -28,9 +28,9 @@
 #include <v8.h>
 using namespace v8;
 
-/* NativeString encodes strings itself where String::ValueView exists (V8 13+) and its vector code is
- * written (x86-64, unless UWS_NO_SIMD turns it off); elsewhere V8 encodes them as before */
-#if (V8_MAJOR_VERSION >= 13) && (defined(__SSE2__) || defined(_M_X64)) && !defined(UWS_NO_SIMD)
+/* NativeString encodes strings itself where its vector code is written (x86-64, unless UWS_NO_SIMD turns
+ * it off); elsewhere V8 encodes them */
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(UWS_NO_SIMD)
 #define NATIVE_STRING_ENCODER
 #include <immintrin.h>
 #endif
@@ -479,6 +479,7 @@ public:
             Local<String> string = Local<String>::Cast(value);
 
         #ifdef NATIVE_STRING_ENCODER
+        #if (V8_MAJOR_VERSION >= 13)
             /* Written from the characters in place, in one pass, into room for the most it can take: up to 2 bytes per
              * Latin-1 unit and 3 per two-byte unit. What is left of it in the pool is given back; from malloc, for a long
              * string, it is memory that is never touched. The view lives only while we copy out of it, nothing in that
@@ -493,6 +494,28 @@ public:
                     pool->offset = offset + ((length + 7) & ~(size_t) 7);
                 }
             }
+        #else
+            /* Without ValueView the characters are copied out first, behind where their UTF-8 goes: V8 writes Latin-1
+             * and two-byte strings as UTF-8 a character at a time. The encoder reads each character before its output
+             * gets there */
+            {
+                size_t n = (size_t) string->Length();
+                bool oneByte = string->IsOneByte();
+                size_t offset = pool->offset;
+                data = alloc(n * (oneByte ? 2 : 3) + 1);
+                char *characters = data + n + (n & 1);
+                if (oneByte) {
+                    string->WriteOneByte(isolate, (uint8_t *) characters, 0, (int) n, String::NO_NULL_TERMINATION);
+                    length = toUtf8((const uint8_t *) characters, n, data);
+                } else {
+                    string->Write(isolate, (uint16_t *) characters, 0, (int) n, String::NO_NULL_TERMINATION);
+                    length = toUtf8((const uint16_t *) characters, n, data);
+                }
+                if (pool->offset != offset) {
+                    pool->offset = offset + ((length + 7) & ~(size_t) 7);
+                }
+            }
+        #endif
         #else
             /* One pass: write straight into what is left of the pool and keep the bytes written.
              * When not all characters fit, measure the string and write it again.
