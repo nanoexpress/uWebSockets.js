@@ -3,12 +3,18 @@
 /* Path matching of Express 5. A string path has the syntax of path-to-regexp 8 (":name" and "*name"
  * parameters, names quoted with "", "{optional}" parts, "\\" escapes) and matches as it does; a
  * RegExp matches as router 2 matches it. A path without parameters is compared as a string, any
- * other is compiled to one RegExp */
+ * other is compiled to one RegExp, most of them when they are first asked */
 
-const ID_START = /^[$_\p{ID_Start}]$/u;
-const ID_CONTINUE = /^[$\u200c\u200d\p{ID_Continue}]$/u;
+/* What a name begins and goes on with. V8 takes a millisecond to make the sets of all letters, also those of a literal nobody
+ * uses: they are made of a text, once a name has a letter outside ASCII */
+let startSet;
+let nameSet;
+const startsName = (c = '') => (c < '\x80' ? /^[$_A-Za-z]$/.test(c) : (startSet ??= new RegExp('^\\p{ID_Start}$', 'u')).test(c));
+const goesOnName = (c = '') => (c < '\x80' ? /^[$\w]$/.test(c) : (nameSet ??= new RegExp('^[\\u200c\\u200d\\p{ID_Continue}]$', 'u')).test(c));
 const RESERVED = '}()[]+?!';
 const PATH_SYNTAX = /[\\:*{}()[\]+?!]/;
+/* parameters with an ASCII name that are whole segments, "/users/:id/posts": RegExp refuses none of these unless they are huge */
+const SIMPLE_PATTERN = /^[^\\:*{}()[\]+?!]*:[a-z_$][\w$]*(?:\/[^\\:*{}()[\]+?!]*:[a-z_$][\w$]*)*(?:\/[^\\:*{}()[\]+?!]*)?$/i;
 const MAX_COMBINATIONS = 256;
 /* the capturing groups of a RegExp source, named or numbered */
 const CAPTURING_GROUP = /\((?:\?<(.*?)>)?(?!\?)/g;
@@ -27,8 +33,8 @@ function parse(path) {
 
     function name() {
         let value = '';
-        if (ID_START.test(chars[i])) {
-            do value += chars[i++]; while (ID_CONTINUE.test(chars[i]));
+        if (startsName(chars[i])) {
+            do value += chars[i++]; while (goesOnName(chars[i]));
         } else if (chars[i] === '"') {
             const start = i++;
             for (;;) {
@@ -72,6 +78,10 @@ function parse(path) {
 
     return sequence('');
 }
+
+/* What parse() gives for a path of the form of SIMPLE_PATTERN */
+const simpleTokens = (path) =>
+    path.split(/:([\w$]+)/).map((part, i) => (i % 2 === 1 ? { param: part } : { text: part })).filter(({ text }) => text !== '');
 
 /* Every way to take or leave the optional parts, the longest first, as path-to-regexp orders them, or, when
  * there are too many, more than it allows */
@@ -256,36 +266,59 @@ class StaticPath {
 }
 
 /* A path with parameters, compiled to one RegExp. Where each of them ends at a "/" or with the path,
- * `gaps` are the lengths of the texts before them and after the last, by which they are cut out */
+ * `gaps` are the lengths of the texts before them and after the last, by which they are cut out; `wildcardGaps`, where the
+ * last is a wildcard, which takes the rest of the path. Making the RegExp takes longer than all else of a route: that of a simple
+ * path, which has no `tokens`, is made when it is first asked */
 class PatternPath {
-    constructor(tokens, regexp, keys, gaps, { end, trailing }) {
+    constructor(path, tokens, { sensitive, end, trailing }) {
         this.kind = PATTERN;
-        this.regexp = regexp;
-        this.keys = keys;
-        this.gaps = gaps;
+        this.path = path;
+        this.tokens = tokens;
+        this.regexp = null;
+        this.keys = null;
+        this.gaps = null;
+        this.wildcardGaps = null;
+        this.sensitive = sensitive;
         this.end = end;
         this.trailing = trailing;
-        this.head = tokens[0].text ?? '';
+        this.head = tokens === null ? path.slice(0, path.indexOf(':')) : tokens[0].text ?? '';
         this.open = true;
-        this.tokens = tokens;
+    }
+
+    prepare(sequences = [simpleTokens(this.path)]) {
+        const keys = [];
+        const source = sequences.map((sequence, i) => {
+            if (i === MAX_COMBINATIONS) throw new PathError('Too many path combinations', this.path);
+            return sequenceSource(sequence, keys, this.path);
+        }).join('|');
+        this.regexp = new RegExp(`^(?:${source})${this.trailing ? '(?:\\/$)?' : ''}${this.end ? '$' : '(?=\\/|$)'}`, this.sensitive ? '' : 'i');
+        /* copies: push() leaves room for 16 more in an array, and these live as long as the route */
+        this.keys = keys.slice();
+        const gaps = sequences.length === 1 ? gapsOf(sequences[0]) : null;
+        if (keys.at(-1).wildcard === undefined) this.gaps = gaps;
+        else this.wildcardGaps = gaps;
     }
 
     get rest() {
-        return restOf(this.tokens, this.end);
+        return restOf(this.tokens ?? simpleTokens(this.path), this.end);
     }
 
     match(path) {
+        if (this.regexp === null) this.prepare();
         const m = this.regexp.exec(path);
         return m === null ? false : { params: this.paramsOf(m), path: m[0] };
     }
 
     test(path) {
+        if (this.regexp === null) this.prepare();
         return this.regexp.test(path);
     }
 
     prefix(path) {
+        if (this.regexp === null) this.prepare();
         const { gaps } = this;
         if (gaps === null) {
+            if (this.wildcardGaps !== null) return this.regexp.test(path) ? path : null;
             const m = this.regexp.exec(path);
             return m === null ? null : m[0];
         }
@@ -297,13 +330,28 @@ class PatternPath {
 
     params(path, params = newParams()) {
         const { keys, gaps } = this;
-        if (gaps === null) return this.paramsOf(this.regexp.exec(path), params);
+        if (gaps === null) return this.otherParams(path, params);
         let end = 0;
         for (let i = 0; i < keys.length; i++) {
             const start = end + gaps[i];
             end = endOfSegment(path, start);
             params[keys[i].param] = path.slice(start, end);
         }
+        return params;
+    }
+
+    /* By itself, as V8 puts params() into its caller only while it is short */
+    otherParams(path, params) {
+        const { keys, wildcardGaps: gaps } = this;
+        if (gaps === null) return this.paramsOf(this.regexp.exec(path), params);
+        const last = keys.length - 1;
+        let end = 0;
+        for (let i = 0; i < last; i++) {
+            const start = end + gaps[i];
+            end = endOfSegment(path, start);
+            params[keys[i].param] = path.slice(start, end);
+        }
+        params[keys[last].wildcard] = segmentsFrom(path, end + gaps[last]);
         return params;
     }
 
@@ -322,6 +370,15 @@ function endOfSegment(path, from) {
     return slash === -1 ? path.length : slash;
 }
 
+/* path.slice(from).split('/'), without the call into C++ that V8 makes for split() */
+function segmentsFrom(path, from) {
+    const segments = [];
+    let start = from;
+    for (let slash; (slash = path.indexOf('/', start)) !== -1; start = slash + 1) segments.push(path.slice(start, slash));
+    segments.push(path.slice(start));
+    return segments;
+}
+
 /* A RegExp given as the path: every capturing group is a parameter, named or numbered */
 class RegExpPath {
     constructor(regexp) {
@@ -330,8 +387,16 @@ class RegExpPath {
         this.names = [];
         let number = 0;
         for (const m of regexp.source.matchAll(CAPTURING_GROUP)) this.names.push(m[1] || number++);
-        this.head = '';
         this.open = true;
+        this._head = null;
+    }
+
+    /* Read when a router tells its layers apart, as a program may change the RegExp until then. Not what an exec() of its own
+     * or of its class matches */
+    get head() {
+        const { regexp } = this;
+        if (Object.getPrototypeOf(regexp) !== RegExp.prototype || Object.hasOwn(regexp, 'exec')) return '';
+        return (this._head ??= headOf(regexp));
     }
 
     match(path) {
@@ -344,6 +409,20 @@ class RegExpPath {
         }
         return { params, path: m[0] };
     }
+}
+
+/* The text that all a RegExp matches starts with: the characters behind its "^" that stand for themselves. None where that is
+ * not sure: with a "|" outside of groups the "^" is for the first alternative only; with the flags g and y each call counts, as
+ * it moves lastIndex; with m a "^" is at each line; with u or v and i a "K" is the Kelvin sign as well */
+function headOf({ source, flags }) {
+    if (source[0] !== '^' || !/^[dis]*$/.test(flags)) return '';
+    let outside = source.replace(/\\[^]|\[(?:\\[^]|[^\]\\])*\]/g, '');
+    for (let inner; (inner = outside.replace(/\([^()]*\)/g, '')) !== outside;) outside = inner;
+    if (outside.includes('|')) return '';
+    const [, text, quantifier] = /^((?:[^\\^$.*+?()[\]{}|]|\\[^\w])*)([*+?{]?)/.exec(source.slice(1));
+    const head = text.replace(/\\([^])/g, '$1');
+    /* a quantifier is for the last character, which need not be there then */
+    return quantifier ? head.slice(0, -1) : head;
 }
 
 /* What a path goes on with at the "/" behind the first parameter, or its end, told as that of a path; null when a wildcard
@@ -360,34 +439,33 @@ function restOf(tokens, end) {
     return { head: '', open: false, end, rest: null };
 }
 
-/* The lengths of the texts around parameters that all end at a "/" or with the path, or null */
+/* The lengths of the texts around parameters that all end at a "/" or with the path, but for a wildcard behind the others,
+ * or null */
 function gapsOf(tokens) {
     const gaps = [0];
     for (let i = 0; i < tokens.length; i++) {
-        const { text, param } = tokens[i];
+        const { text, param, wildcard } = tokens[i];
         if (text !== undefined) gaps[gaps.length - 1] = text.length;
         else if (param !== undefined && (i + 1 === tokens.length || tokens[i + 1].text?.startsWith('/'))) gaps.push(0);
+        else if (wildcard !== undefined && i + 1 === tokens.length) gaps.push(0);
         else return null;
     }
-    return gaps;
+    return gaps.slice();
 }
 
 /* options: sensitive, end (the whole path, or a prefix ending at "/"), trailing (a "/" may follow) */
 function compile(path, options) {
     if (path instanceof RegExp) return new RegExpPath(path);
     if (typeof path === 'string' && !PATH_SYNTAX.test(path)) return new StaticPath(path, options);
+    if (typeof path === 'string' && path.length < 1000 && SIMPLE_PATTERN.test(path)) return new PatternPath(path, null, options);
     const tokens = parse(path);
     const sequences = combinations(tokens);
     if (sequences.length === 1 && sequences[0].every((token) => token.text !== undefined)) {
         return new StaticPath(sequences[0].map((token) => token.text).join(''), options);
     }
-    const keys = [];
-    const source = sequences.map((sequence, i) => {
-        if (i === MAX_COMBINATIONS) throw new PathError('Too many path combinations', path);
-        return sequenceSource(sequence, keys, path);
-    }).join('|');
-    const regexp = new RegExp(`^(?:${source})${options.trailing ? '(?:\\/$)?' : ''}${options.end ? '$' : '(?=\\/|$)'}`, options.sensitive ? '' : 'i');
-    return new PatternPath(tokens, regexp, keys, sequences.length === 1 ? gapsOf(tokens) : null, options);
+    const pattern = new PatternPath(path, tokens, options);
+    pattern.prepare(sequences);
+    return pattern;
 }
 
 module.exports = { compile, STATIC, PATTERN };

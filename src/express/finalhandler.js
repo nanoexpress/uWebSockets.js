@@ -101,7 +101,11 @@ function send(req, res, status, headers, message, isPlain) {
         return;
     }
     /* the request is read to its end first; a body that is here whole without a stream, as lib/body-parser.js reads it */
-    const answer = () => write(req, res, status, headers, message, isPlain);
+    const answer = () => {
+        /* another answer may have gone out since, as when a handler throws after next(): write() would throw where nobody
+         * catches it, and end the process */
+        if (!res.headersSent) write(req, res, status, headers, message, isPlain);
+    };
     if (isPlainRequest(req) && req._takeBody(Number(req.headers['content-length']), AsyncResource.bind(answer))) return;
     req.unpipe();
     onFinished(req, answer);

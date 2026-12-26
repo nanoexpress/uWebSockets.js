@@ -36,11 +36,11 @@ const isCurrent = (url, parsed) => parsed instanceof Url && parsed._raw === url;
 const parseurl = (req) => {
     const url = req.url;
     if (url === undefined) return undefined;
-    let parsed = req._parsedUrl;
+    let parsed = req._parsed;
     if (isCurrent(url, parsed)) return parsed;
     parsed = parsePath(url);
     parsed._raw = url;
-    return (req._parsedUrl = parsed);
+    return (req._parsed = parsed);
 };
 
 parseurl.original = (req) => {
