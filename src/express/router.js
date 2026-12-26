@@ -368,6 +368,8 @@ class Walk {
     }
 }
 
+const EMPTY_PARAMS = Symbol('empty params');
+
 /* What {} is, without the room V8 keeps in that for four properties: every middleware gets one */
 function Params() {}
 Params.prototype = Object.prototype;
@@ -631,7 +633,7 @@ function advance(walk, err) {
         walk.sync++;
         walk.step = step;
         if (waiting.req === req && !isMount(layer)) settle();
-        req.params = withParent(walk, new Params());
+        req.params = withParent(walk, EMPTY_PARAMS);
         try {
             const returned = handle(req, res, next);
             if (returned !== undefined) followPromise(layer, returned, next);
@@ -681,7 +683,7 @@ function search(walk, err) {
         if (isOpen) {
             if (waiting.req === req && !isMount(layer)) settle();
             if (walk.traced) req[tracing.PATTERN] = layer.rawPath;
-            req.params = withParent(walk, new Params());
+            req.params = withParent(walk, EMPTY_PARAMS);
             if (error) layer.handleError(error, req, walk.res, walk.next);
             else layer.handleRequest(req, walk.res, walk.next);
             break;
@@ -878,7 +880,8 @@ function hasCallbacks(router, params) {
 
 /* mergeParams is usually undefined, compared as in advance() */
 function withParent({ router, parentParams, index }, params) {
-    return router.mergeParams !== undefined && router.mergeParams ? mergeParams(params, parentParams, index.allOwn) : params;
+    if (router.mergeParams !== undefined && router.mergeParams) return mergeParams(params, parentParams, index.allOwn);
+    return params === EMPTY_PARAMS ? new Params() : params;
 }
 
 /* withParent() of the parameters that a path has in a url. Those of the parent are copied first, and these put with them */
@@ -898,8 +901,13 @@ function assign(target, source, hasNoSymbols) {
 }
 
 function mergeParams(params, parent, isOwn) {
-    if (typeof parent !== 'object' || !parent) return params;
+    if (typeof parent !== 'object' || !parent) return params === EMPTY_PARAMS ? new Params() : params;
     const merged = assign({}, parent);
+    /* An open layer has nothing to add unless it inherits numbered parameters. */
+    if (params === EMPTY_PARAMS) {
+        if (!(0 in Params.prototype)) return merged;
+        params = new Params();
+    }
     if (!(0 in params) || !(0 in parent)) return assign(merged, params, isOwn);
     let i = 0;
     let o = 0;
