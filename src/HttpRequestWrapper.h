@@ -147,6 +147,101 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* The strings of header names, made once and handed out again: getHeaders gives the names that
+     * request after request repeats as the same internalized strings, so neither the name nor, where
+     * it becomes a property key, the key is looked up in V8's string table again. Open addressing in
+     * a table per isolate that is never filled beyond half: a name that finds no place in it any
+     * more is made as before. One of them is the data of getHeaders */
+    struct HeaderNames {
+        static constexpr unsigned SIZE_LOG2 = 8;
+        static constexpr unsigned SIZE = 1 << SIZE_LOG2;
+        static constexpr size_t MAX_LENGTH = 39;
+        /* The names that browsers, proxies and API clients send, put in when the table is made, so that
+         * names a client makes up cannot fill it before them. The rest is left to an application's own */
+        static constexpr std::string_view common[] = {
+            "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cookie", "referer",
+            "origin", "cache-control", "pragma", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
+            "sec-fetch-site", "sec-fetch-user", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "priority",
+            "dnt", "sec-gpc", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "range",
+            "if-range", "content-type", "content-length", "authorization", "x-requested-with", "expect",
+            "transfer-encoding", "te", "upgrade", "sec-websocket-key", "sec-websocket-version",
+            "sec-websocket-extensions", "sec-websocket-protocol", "access-control-request-method",
+            "access-control-request-headers", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+            "x-forwarded-port", "x-real-ip", "forwarded", "via", "x-request-id", "traceparent", "tracestate", "baggage"
+        };
+        static_assert(sizeof(common) / sizeof(common[0]) <= SIZE / 4, "half of what the table takes is left to an application");
+        struct Entry {
+            Global<String> string;
+            uint8_t length = 0;
+            char bytes[MAX_LENGTH];
+        };
+        Entry entries[SIZE];
+        unsigned count = 0;
+
+        Local<String> get(Isolate *isolate, std::string_view name) {
+            size_t length = name.length();
+            /* An empty name counts as too long, so that a length of 0 marks a free entry */
+            if (length - 1 >= MAX_LENGTH) {
+                return newUtf8String(isolate, name, NewStringType::kInternalized);
+            }
+            /* From the first and the last 8 bytes and the length, which tell apart the names that
+             * begin alike (sec-fetch-dest, sec-fetch-mode) */
+            uint64_t head = 0, tail = 0;
+            if (length >= 8) {
+                memcpy(&head, name.data(), 8);
+                memcpy(&tail, name.data() + length - 8, 8);
+            } else {
+                memcpy(&head, name.data(), length);
+            }
+            uint64_t hash = (head ^ (tail * 0xC2B2AE3D27D4EB4Full) ^ length) * 0x9E3779B97F4A7C15ull;
+            for (unsigned i = (unsigned) (hash >> (64 - SIZE_LOG2)); ; i = (i + 1) & (SIZE - 1)) {
+                Entry &entry = entries[i];
+                if (entry.length == length && !memcmp(entry.bytes, name.data(), length)) {
+                    return entry.string.Get(isolate);
+                }
+                if (!entry.length) {
+                    Local<String> string = newUtf8String(isolate, name, NewStringType::kInternalized);
+                    if (count < SIZE / 2) {
+                        count++;
+                        entry.length = (uint8_t) length;
+                        memcpy(entry.bytes, name.data(), length);
+                        entry.string.Reset(isolate, string);
+                    }
+                    return string;
+                }
+            }
+        }
+    };
+
+    /* Takes nothing, returns all headers in one array: [key0, value0, key1, value1, ...] in the order
+     * they came, with the keys forEach gives. The values are Latin-1, one character per byte, as getHeader
+     * and Node.js give them: a copy, where forEach decodes UTF-8 */
+    template <int QUIC>
+    static void req_getHeaders(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *req = getHttpRequest<QUIC>(args);
+        if (req) {
+            HeaderNames *names = (HeaderNames *) Local<External>::Cast(args.Data())->Value();
+            auto newValue = [isolate](std::string_view value) {
+                return String::NewFromOneByte(isolate, (const uint8_t *) value.data(), NewStringType::kNormal, (int) value.length()).ToLocalChecked();
+            };
+            /* Room for what requests have: the headers of a rare one with more are added one by one */
+            Local<Value> elements[200];
+            uint32_t length = 0;
+            auto header = req->begin();
+            for (; length < 200 && header != req->end(); ++header) {
+                elements[length++] = names->get(isolate, (*header).first);
+                elements[length++] = newValue((*header).second);
+            }
+            Local<Array> headers = Array::New(isolate, elements, length);
+            for (Local<Context> context = isolate->GetCurrentContext(); header != req->end(); ++header) {
+                headers->Set(context, length++, names->get(isolate, (*header).first)).Check();
+                headers->Set(context, length++, newValue((*header).second)).Check();
+            }
+            args.GetReturnValue().Set(headers);
+        }
+    }
+
     /* Takes int or string, returns string (must be in bounds) */
     template <int QUIC>
     static void req_getParameter(const FunctionCallbackInfo<Value> &args) {
@@ -296,6 +391,14 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>));
+            HeaderNames *names = new HeaderNames;
+            for (std::string_view name : HeaderNames::common) {
+                names->get(isolate, name);
+            }
+            node::AddEnvironmentCleanupHook(isolate, [](void *names) {
+                delete (HeaderNames *) names;
+            }, names);
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC>, External::New(isolate, names)));
         }
 
 
