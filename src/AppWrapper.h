@@ -175,6 +175,12 @@ static inline void callRouteHandler(PerContextData *perContextData, Isolate *iso
     --*insideCork;
 }
 
+/* Whether the handler of res upgraded it, which moves the socket: res is no longer where it was, and not to be touched */
+template <typename RES>
+static inline bool hasLeft(PerContextData *perContextData, RES *res) {
+    return perContextData->resTemplatePointer[std::is_same<RES, uWS::HttpResponse<true>>::value] != res;
+}
+
 /* Calls the handler of a request that has others behind it in the same read, or their beginning. As in Node.js, whose
  * parser goes on without a stop, what it queued with process.nextTick and promises runs behind the handler of the last one,
  * or by the loop post handler. It runs at once when the response waits for it, as those behind wait for that, and when
@@ -193,10 +199,7 @@ static inline void callFollowedHandler(PerContextData *perContextData, Isolate *
 #else
     isolate->SetContinuationPreservedEmbedderData(Undefined(isolate));
 #endif
-    constexpr bool SSL = std::is_same<RES, uWS::HttpResponse<true>>::value;
-    /* An upgrade moved the socket: the response is no longer where it was */
-    const bool hasLeft = perContextData->resTemplatePointer[SSL] != res;
-    if (getInternalPointer(resObject) || hasLeft || us_socket_is_closed(SSL, (us_socket_t *) res) || res->closesConnection()) {
+    if (getInternalPointer(resObject) || hasLeft(perContextData, res) || us_socket_is_closed(std::is_same<RES, uWS::HttpResponse<true>>::value, (us_socket_t *) res) || res->closesConnection()) {
         RunPendingTicks(isolate);
     } else {
         perContextData->ticksPending = true;
@@ -210,7 +213,12 @@ template <typename APP, typename RES, typename REQ>
 static inline void keepIfYielded(PerContextData *perContextData, Isolate *isolate, RES *res, REQ *req, Local<Object> resObject, Local<Object> reqObject) {
     if constexpr (!std::is_same<APP, uWS::H3App>::value) {
         if (req->getYield()) {
-            keepYielded(perContextData, isolate, res, req, resObject, reqObject);
+            if (hasLeft(perContextData, res)) {
+                /* There is no request left for another handler */
+                req->setYield(false);
+            } else {
+                keepYielded(perContextData, isolate, res, req, resObject, reqObject);
+            }
         }
         /* It closed the connection by the app or by its object, which do not know res: the socket is soon freed */
         if (getInternalPointer(resObject) && us_socket_is_closed(getAppTypeIndex<APP>(), (us_socket_t *) res)) {

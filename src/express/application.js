@@ -59,6 +59,9 @@ app.defaultConfiguration = function defaultConfiguration() {
         Object.setPrototypeOf(this.response, parent.response);
         Object.setPrototypeOf(this.engines, parent.engines);
         Object.setPrototypeOf(this.settings, parent.settings);
+        /* The deletes above have made a dictionary of the settings, where V8 takes long to find that one the application
+         * reads for each request is not there. It gives an object that is made a prototype its fast properties back */
+        Object.create(this.settings);
     });
 
     /* as the settings: render() copies it for each response */

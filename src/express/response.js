@@ -14,7 +14,7 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, hasPlainHeaders, typeBody, addValue } = require('./http');
+const { ServerResponse, endTagged, sendsTagged, hasPlainHeaders, typeBody, addValue } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -32,12 +32,11 @@ const plainEnd = ServerResponse.prototype.end;
 const getterOf = Object.prototype.__lookupGetter__;
 const plainFresh = getterOf.call(request, 'fresh');
 /* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 once for the ETag and
- * the body. There is no limit under Bun, and on x64 from Node 24 on, where the addon writes any string in one pass of
- * its own: no Buffer is as cheap. Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a
- * longer string is made a Buffer once, as Express does */
+ * the body. There is no limit under Bun, and on x64, where the addon encodes any string itself: no Buffer is as cheap.
+ * Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a longer string is made a Buffer
+ * once, as Express does */
 const isBun = process.versions.bun !== undefined;
-const STRING_BODY_MAX = isBun || (process.arch === 'x64' && parseInt(process.versions.v8) >= 13)
-    ? Infinity : 16384;
+const STRING_BODY_MAX = isBun || process.arch === 'x64' ? Infinity : 16384;
 const WEAK = { weak: true };
 const STRONG = { weak: false };
 
@@ -218,17 +217,19 @@ function stringify(value, replacer, spaces, escape) {
     return json;
 }
 
+/* The JSON of a value as the settings of the application say. Read them afresh, including inherited values on mounted
+ * apps, and preserve calls through either accessor when middleware wraps it. */
+function appJson(app, value) {
+    return app.get === getSetting && app.set === setSetting
+        ? stringify(value, app.settings['json replacer'], app.settings['json spaces'], app.settings['json escape'])
+        : stringify(value, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
+}
+
 res.json = function json(obj) {
-    const app = this.app;
-    /* Read settings afresh, including inherited values on mounted apps.
-     * Preserve calls through either accessor when middleware wraps it. */
-    const body = app.get === getSetting && app.set === setSetting
-        ? stringify(obj, app.settings['json replacer'], app.settings['json spaces'], app.settings['json escape'])
-        : stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
+    const body = appJson(this.app, obj);
     if (!this.get('Content-Type')) {
         /* What set() and send() come to when middleware can observe neither header operation. */
-        if (typeof body === 'string' && this.get === plainGet && this.set === plainSet && hasPlainHeaders(this)
-            && this.send === plainSend) {
+        if (typeof body === 'string' && hasPlainFields(this) && this.send === plainSend) {
             this.setHeader('Content-Type', 'application/json; charset=utf-8');
             return sendBody(this, this.req, this.app, body, 'utf8');
         }
@@ -238,36 +239,79 @@ res.json = function json(obj) {
 };
 
 res.jsonp = function jsonp(obj) {
-    const app = this.app;
-    let body = stringify(obj, app.get('json replacer'), app.get('json spaces'), app.get('json escape'));
-    let callback = this.req.query[app.get('jsonp callback name')];
-    if (!this.get('Content-Type')) {
+    const { app } = this;
+    let body = appJson(app, obj);
+    const name = app.get === getSetting && app.set === setSetting ? app.settings['jsonp callback name'] : app.get('jsonp callback name');
+    let callback = this.req.query[name];
+    if (Array.isArray(callback)) callback = callback[0];
+    const isCalled = typeof callback === 'string' && callback.length !== 0;
+    /* a text whose type is set here goes on without send(), which would set it again, as in res.json() */
+    const isPlain = hasPlainFields(this);
+    let isTyped = false;
+    if (!this.get('Content-Type') && !(isCalled && isPlain)) {
         this.set('X-Content-Type-Options', 'nosniff');
         this.set('Content-Type', 'application/json');
+        isTyped = true;
     }
-    if (Array.isArray(callback)) callback = callback[0];
-    if (typeof callback === 'string' && callback.length !== 0) {
+    if (isCalled) {
         this.set('X-Content-Type-Options', 'nosniff');
         this.set('Content-Type', 'text/javascript');
+        isTyped = true;
         callback = callback.replace(/[^[\]\w$.]/g, '');
         if (body === undefined) {
             body = '';
         } else if (typeof body === 'string') {
             /* characters JSON allows and JavaScript does not */
-            body = body.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+            if (body.includes('\u2028')) body = body.replace(/\u2028/g, '\\u2028');
+            if (body.includes('\u2029')) body = body.replace(/\u2029/g, '\\u2029');
         }
         /* the comment guards against "Rosetta Flash" JSONP abuse */
         body = '/**/ typeof ' + callback + " === 'function' && " + callback + '(' + body + ');';
     }
-    return this.send(body);
+    return isTyped && isPlain && typeof body === 'string' && this.send === plainSend ? sendBody(this, this.req, app, body, 'utf8') : this.send(body);
 };
 
 res.sendStatus = function sendStatus(statusCode) {
-    const body = statuses.message[statusCode] || String(statusCode);
+    const message = statuses.message[statusCode];
+    const body = message || String(statusCode);
     this.status(statusCode);
+    if (typeof message === 'string' && this.send === plainSend && this.type === plainType && hasPlainFields(this)
+        && sendMessage(this, message)) return this;
     this.type('txt');
     return this.send(body);
 };
+
+/* The entity tags of the messages of the codes, which are few: made once, for each ETag function of the package */
+const MESSAGE_TAGS = new Map([[weakETag, new Map()], [strongETag, new Map()], [fastETag, new Map()]]);
+
+/* What type() and send() come to for the message of a code, where nothing sees the steps between. False, with nothing
+ * done, where something may */
+function sendMessage(res, message) {
+    const { app, req } = res;
+    if (app.get !== getSetting || app.set !== setSetting || res.removeHeader !== ServerResponse.prototype.removeHeader
+        || !sendsTagged(res) || req.method === 'HEAD') return false;
+    const etagFn = app.settings['etag fn'];
+    const tags = MESSAGE_TAGS.get(etagFn);
+    if (tags === undefined && typeof etagFn === 'function') return false;
+    let body = message;
+    if (res.statusCode === 204 || res.statusCode === 304) {
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Length');
+        body = '';
+    } else {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        /* the messages are ASCII */
+        res.setHeader('Content-Length', String(message.length));
+    }
+    if (tags !== undefined) {
+        let tag = tags.get(message);
+        if (tag === undefined) tags.set(message, tag = etagFn(message, 'utf8'));
+        res.setHeader('ETag', tag);
+    }
+    /* as Express's send(), which makes a Buffer of the text for its tag: the head of what comes with a string is in UTF-8 */
+    res.end(body, tags !== undefined ? 'utf-8' : 'utf8');
+    return true;
+}
 
 /* Pipes the file stream of send into the response; callback(err) once, with ECONNABORTED or EISDIR as Express sets them.
  * The response finishing before the end of the file is an abort, but where send found the file and sent no stream
