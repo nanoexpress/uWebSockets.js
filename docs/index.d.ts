@@ -404,6 +404,13 @@ export function SSLApp(options: AppOptions) : TemplatedApp;
 /** Closes a uSockets listen socket. */
 export function us_listen_socket_close(listenSocket: us_listen_socket) : void;
 
+/** Lets the process end although the listen socket is open, as unref() of a server of Node: what keeps the process going
+ * are then its connections, while there are any. The listen socket must be open. */
+export function us_listen_socket_unref(listenSocket: us_listen_socket) : void;
+
+/** Has the listen socket keep the process going again, as it does from the start. The listen socket must be open. */
+export function us_listen_socket_ref(listenSocket: us_listen_socket) : void;
+
 /** Gets local port of socket (or listenSocket) or -1. */
 export function us_socket_local_port(socket: us_socket | us_listen_socket) : number;
 

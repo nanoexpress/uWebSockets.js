@@ -188,6 +188,24 @@ void uWS_us_socket_local_port(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(port);
 }
 
+#include <uv.h>
+
+/* An open listen socket keeps the loop, and so the process, going unless it is unreferenced, as any handle of Node. The
+ * poll handle is uSockets' own: it is the one on the descriptor of the listen socket */
+template <bool REF>
+void uWS_us_listen_socket_ref(const FunctionCallbackInfo<Value> &args) {
+    if (invalidSocket(args, REF ? "us_listen_socket_ref must be passed the listen socket given by listen." : "us_listen_socket_unref must be passed the listen socket given by listen.")) {
+        return;
+    }
+    void *descriptor = us_socket_get_native_handle(0, (struct us_socket_t *) External::Cast(*args[0])->Value());
+    uv_walk(node::GetCurrentEventLoop(args.GetIsolate()), [](uv_handle_t *handle, void *descriptor) {
+        uv_os_fd_t fd;
+        if (handle->type == UV_POLL && !uv_fileno(handle, &fd) && (void *) (uintptr_t) fd == descriptor) {
+            REF ? uv_ref(handle) : uv_unref(handle);
+        }
+    }, descriptor);
+}
+
 /* Temporary KV store (doesn't belong here) */
 #include <unordered_map>
 #include <string>
@@ -437,6 +455,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_ref", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_ref<true>)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_unref", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_ref<false>)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_socket_local_port", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_socket_local_port)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
 
     /* Compression enum */
