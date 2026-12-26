@@ -262,6 +262,8 @@ export interface HttpRequest {
     getParameter(index: number | RecognizedString) : string | undefined;
     /** Returns the URL including initial /slash */
     getUrl() : string;
+    /** Returns the URL including its querystring as it came, the same as getUrl() + '?' + getQuery() when there is a query, in one call. */
+    getFullUrl() : string;
     /** Returns the lowercased HTTP method, useful for "any" routes. */
     getMethod() : string;
     /** Returns the HTTP method as-is. */
