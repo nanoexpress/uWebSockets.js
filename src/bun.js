@@ -198,6 +198,10 @@ const NOWHERE = { write() {}, flush() {}, end() {} };
 /* what a request tells of its body, NaN where it tells nothing. A header that came twice reads "5, 5" */
 const declaredLength = (request) => parseInt(request.headers.get('content-length'), 10);
 
+/* Bun before 1.5 always sends a length or chunks to HEAD, and the 0 of no body would be wrong. A later one names neither, as the
+ * addon and Node do, when it is given neither. (Node loads this file too, for its getParts() and readFile()) */
+const NAMES_LENGTH = process.versions.bun !== undefined && !Bun.semver.satisfies(Bun.version, '>=1.5.0');
+
 const HEAD_INVALID = 'Status and header lines can only be passed by String, ArrayBuffer or ArrayBufferView.';
 const LINES_INVALID = 'Header lines must each end with \\r\\n.';
 
@@ -218,7 +222,8 @@ const codeOf = (status, message) => {
     let code = codes.get(status);
     if (code === undefined) {
         code = parseInt(statusOf(status, message), 10);
-        if (codes.size < CODES_MAX) codes.set(status, code);
+        /* join(): a text of its own, as one cut from another would keep all of that */
+        if (codes.size < CODES_MAX) codes.set([status, ''].join(''), code);
     }
     return code;
 };
@@ -1178,9 +1183,9 @@ class HttpResponse {
         return !this._blocked;
     }
 
-    /* Bun sends a length or chunks to HEAD, so not the 0 of no body. The app's own goes as it is */
+    /* The app's own goes as it is */
     _beginParts() {
-        if (this._head && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
+        if (this._head && NAMES_LENGTH && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
         this._begin();
     }
 
@@ -1405,9 +1410,8 @@ class HttpResponse {
         if (reportedContentLength !== undefined) reportedContentLength = lengthOf(reportedContentLength, REPORTED_INVALID);
         this._open();
         if (reportedContentLength !== undefined) this.writeHeader('content-length', String(reportedContentLength));
-        /* Bun always sends one of the two to HEAD, and 0 would be wrong. It sends no length with a
-         * Transfer-Encoding, so not where the app has given one */
-        else if (this._head && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
+        /* It sends no length with a Transfer-Encoding, so not where the app has given one */
+        else if (this._head && NAMES_LENGTH && !this._headers?.some(isFraming)) this.writeHeader('transfer-encoding', 'chunked');
         return this.end(undefined, closeConnection);
     }
 
