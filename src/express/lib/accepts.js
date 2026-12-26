@@ -7,6 +7,7 @@
 const contentType = require('./content-type.js');
 const mime = require('./mime-types.js');
 const cached = require('./cached.js');
+const { ownString } = cached;
 
 /* the options for one entry of a list, reused: parse() is synchronous */
 const ENTRY = { comma: true, start: 0 };
@@ -193,10 +194,13 @@ const type = (accept, args) => {
     for (let i = 0; i < answers.length; i++) if (isSameList(answers[i].types, types)) return answers[i].answer;
     const mimes = types.map(extToMime);
     const first = best(known.ranges, mimes.filter(isMime), prepareMediaType, mediaSpecificity);
-    const answer = first ? types[mimes.indexOf(first)] : false;
-    /* a copy: the list is the application's */
-    if (answers.length < ANSWERS_MAX) answers.push({ types: types.slice(), answer });
-    return answer;
+    const at = first ? mimes.indexOf(first) : -1;
+    if (answers.length < ANSWERS_MAX) {
+        /* a copy: the list is the application's */
+        const own = types.map(ownString);
+        answers.push({ types: own, answer: at !== -1 && own[at] });
+    }
+    return at !== -1 && types[at];
 };
 
 const nameOf = (entriesOf, prepare, specificity) => (accept, args) => {
