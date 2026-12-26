@@ -478,7 +478,7 @@ const KEYWORDS = {
   }),
   object: () => ({
     minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: [], patternProperties: [], dependentRequired: [], dependentSchemas: [],
-    additionalProperties: undefined, propertyNames: undefined, unevaluatedProperties: undefined, evaluatesAll: false, evaluatesRest: false, hasMore: false, looks: 0,
+    additionalProperties: undefined, propertyNames: undefined, unevaluatedProperties: undefined, evaluatesAll: false, evaluatesRest: false, hasMore: false, looks: 0, memberSteps: 0,
   }),
 };
 
@@ -632,7 +632,10 @@ class Compiler {
       array.unevaluatedItems = drop(array.unevaluatedItems, ANY_TYPE);
     }
     if (object) {
-      for (const property of object.properties) property.schema = follow(property.schema);
+      for (const property of object.properties) {
+        property.schema = follow(property.schema);
+        object.memberSteps += 1 + (property.name.length >> 6);
+      }
       for (const property of object.patternProperties) property.schema = follow(property.schema);
       object.additionalProperties = drop(object.additionalProperties, ANY_TYPE);
       object.unevaluatedProperties = drop(object.unevaluatedProperties, ANY_TYPE);
@@ -950,13 +953,13 @@ class Validation {
     this.steps = MIN_STEPS + STEPS_PER_BYTE * length;
     this.looks = 0;
     this.depth = 0;
-    this.all = all;
-    /* with all, the failures kept before the rest is validated as without it: what a wrong body can make is bounded */
-    this.maxErrors = maxErrors;
+    /* The limit while collecting failures, false when only the first is needed */
+    this.all = all && maxErrors;
     /* only the verdict is wanted: no failure is kept */
     this.quiet = false;
     /* the key or index of the value, with that of what it is in as outer: null for the root */
     this.path = null;
+    if (addon) this.member = undefined;
     /* the key that propertyNames looks at */
     this.key = undefined;
     /* whether the last failure was inside what Ajv makes a function of */
@@ -968,8 +971,17 @@ class Validation {
     this.halt = undefined;
   }
 
+  /* In the addon fallback a successful leaf needs no path object. Link its key only for a child or a failure. */
+  currentPath() {
+    if (addon && this.member !== undefined) {
+      this.path = { key: this.member, outer: this.path, text: undefined };
+      this.member = undefined;
+    }
+    return this.path;
+  }
+
   stop(node, keyword) {
-    this.halt ??= { path: this.path, node, keyword };
+    this.halt ??= { path: this.currentPath(), node, keyword };
     return false;
   }
 
@@ -985,13 +997,13 @@ class Validation {
   fail(node, keyword, name = '', limit = 0, limit2 = 0) {
     if (this.halt || this.quiet) return false;
     this.inFunction = false;
-    const failure = { path: this.path, node, keyword, name, limit, limit2, key: this.key };
+    const failure = { path: this.currentPath(), node, keyword, name, limit, limit2, key: this.key };
     if (!this.all) {
       this.first = failure;
       return false;
     }
     this.steps -= FAILURE_STEPS;
-    if (this.failures.push(failure) >= this.maxErrors) {
+    if (this.failures.push(failure) >= this.all) {
       /* the last failure after this, mostly that of the schema the others are in, is the last error */
       this.all = false;
       this.capped = true;
@@ -1049,9 +1061,12 @@ class Validation {
       this.steps--;
       return true;
     }
-    const outer = this.path;
-    this.path = { key, outer, text: undefined };
+    const outer = addon ? this.currentPath() : this.path;
+    /* Keep the eager path on Bun, where deferring it increases allocator traffic. */
+    if (addon) this.member = key;
+    else this.path = { key, outer, text: undefined };
     const ok = this.value(value, node);
+    if (addon) this.member = undefined;
     this.path = outer;
     return ok;
   }
@@ -1265,9 +1280,10 @@ class Validation {
     const complete = isComplete(keys, properties);
     if (additionalProperties && !complete) object.propertyIndex ??= new Map(properties.map(({ name }, k) => [name, k]));
     this.look(object.looks);
-    for (const key of keys) {
+    if (complete) this.steps -= object.memberSteps;
+    else for (const key of keys) {
       this.steps -= 1 + (key.length >> 6);
-      if (!additionalProperties || complete) continue;
+      if (!additionalProperties) continue;
       /* a name that is only looked for is not in properties: another member all the same */
       const k = object.propertyIndex.get(key);
       if (k !== undefined && properties[k].schema) continue;
@@ -1276,8 +1292,8 @@ class Validation {
     }
     if (keys.length > maxProperties && !this.fail(node, 'maxProperties', '', maxProperties)) return false;
     if (keys.length < minProperties && !this.fail(node, 'minProperties', '', minProperties)) return false;
-    for (const k of object.required) {
-      if (!complete && !own.call(value, properties[k].name) && !this.fail(node, 'required', properties[k].name)) return false;
+    if (!complete) for (const k of object.required) {
+      if (!own.call(value, properties[k].name) && !this.fail(node, 'required', properties[k].name)) return false;
     }
     if (propertyNames) {
       const outer = this.key;
