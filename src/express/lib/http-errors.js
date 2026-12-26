@@ -3,9 +3,14 @@
 /* http-errors@2.0.1 with toidentifier@1.0.1: errors with an HTTP status, and a constructor for each 4xx
  * and 5xx status (createError.NotFound, createError[404], ...) */
 
-const { inherits } = require('util');
 const deprecate = require('./depd')('http-errors');
 const statuses = require('./statuses');
+
+/* util.inherits(): under Bun it takes 0.5 ms to load util, which nothing else here needs */
+const inherits = (constructor, parent) => {
+    Object.defineProperty(constructor, 'super_', { value: parent, writable: true, configurable: true });
+    Object.setPrototypeOf(constructor.prototype, parent.prototype);
+};
 
 /* "I'm a Teapot" -> "ImATeapot" */
 const toIdentifier = (str) => str.split(' ').map((token) => token.slice(0, 1).toUpperCase() + token.slice(1)).join('').replace(/[^ _0-9a-z]/gi, '');

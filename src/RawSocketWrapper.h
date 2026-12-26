@@ -83,6 +83,51 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
         });
     }
 
+    /* Takes strings and ArrayBuffers, returns how many bytes of them the connection took. As one write also while another
+     * socket has the cork buffer, whose handler writes to this one: they are put together here. (Not for the array of
+     * write(): reading an element of that may run JavaScript, which must find those before it written) */
+    template <bool SSL>
+    static void writev(const FunctionCallbackInfo<Value> &args) {
+        auto *rawSocket = getSocket<SSL>(args);
+        if (!rawSocket) {
+            return;
+        }
+        char gathered[16 * 1024];
+        size_t length = 0, written = 0;
+        bool isValid = true;
+        for (int i = 0; i < args.Length(); i++) {
+            NativeString<true> data(args.GetIsolate(), args[i]);
+            if (data.isInvalid(args)) {
+                /* Those before it are written, as by write() */
+                isValid = false;
+                break;
+            }
+            std::string_view bytes = data.getString();
+            if (bytes.length() <= sizeof(gathered) - length) {
+                length += bytes.copy(gathered + length, bytes.length());
+                continue;
+            }
+            if (SSL && length) {
+                /* Fills the record of TLS, so that a short piece gets none of its own */
+                size_t moved = bytes.copy(gathered + length, sizeof(gathered) - length);
+                bytes.remove_prefix(moved);
+                length += moved;
+            }
+            size_t before = std::exchange(length, 0);
+            size_t taken = rawSocket->write({gathered, before}, bytes);
+            written += taken;
+            if (taken != before + bytes.length()) {
+                break;
+            }
+        }
+        if (length) {
+            written += rawSocket->write({gathered, length});
+        }
+        if (isValid) {
+            args.GetReturnValue().Set((double) written);
+        }
+    }
+
     /* Takes nothing, returns whether the end was sent */
     template <bool SSL>
     static void end(const FunctionCallbackInfo<Value> &args) {
@@ -154,6 +199,8 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
             Local<Object> object = getObject(isolate, rawSocket);
             setInternalPointer(object, rawSocket);
             call(isolate, object, OPEN, ArrayBuffer_NewCopy(isolate, (void *) head.data(), head.length()));
+            /* It is not called again: what it holds, such as the request, need not stay as long as the connection */
+            object->SetInternalField(OPEN, Undefined(isolate));
         };
         behavior.data = [isolate](auto *rawSocket, std::string_view data) {
             HandleScope hs(isolate);
@@ -233,6 +280,7 @@ struct RawSocketWrapper : SocketMethods<RawSocketWrapper> {
             rawSocketTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, name, NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, callback, Local<Value>(), signature));
         };
         method("write", write<SSL>);
+        method("writev", writev<SSL>);
         method("end", end<SSL>);
         method("close", close<SSL>);
         method("pause", pause<SSL>);

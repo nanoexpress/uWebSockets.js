@@ -6,7 +6,9 @@ const KEEP = new Uint8Array(128);
 for (let code = 0x21; code < 0x7f; code++) KEEP[code] = 1;
 for (const char of '"<>`{}') KEEP[char.charCodeAt(0)] = 0;
 
-const PERCENT = Array.from({ length: 256 }, (_, byte) => (byte < 16 ? '%0' : '%') + byte.toString(16).toUpperCase());
+/* what each byte is encoded as: made by the first url that needs it, as it takes more time than loading the module */
+let PERCENT = null;
+const percentTable = () => Array.from({ length: 256 }, (_, byte) => (byte < 16 ? '%0' : '%') + byte.toString(16).toUpperCase());
 const REPLACEMENT = '%EF%BF%BD';
 
 const isHex = (code) => (code >= 0x30 && code <= 0x39) || ((code | 0x20) >= 0x61 && (code | 0x20) <= 0x66);
@@ -18,9 +20,10 @@ const encodeUrl = (url) => {
     let last = 0;
     for (let index = 0; index < length; index++) {
         const code = str.charCodeAt(index);
+        if (code < 0x80 && KEEP[code] === 1 && (code !== 0x25 || (index + 2 < length && isHex(str.charCodeAt(index + 1)) && isHex(str.charCodeAt(index + 2))))) continue;
+        PERCENT ??= percentTable();
         let bytes;
         if (code < 0x80) {
-            if (KEEP[code] === 1 && (code !== 0x25 || (index + 2 < length && isHex(str.charCodeAt(index + 1)) && isHex(str.charCodeAt(index + 2))))) continue;
             bytes = PERCENT[code];
         } else if (code < 0x800) {
             bytes = PERCENT[0xc0 | code >> 6] + PERCENT[0x80 | code & 0x3f];

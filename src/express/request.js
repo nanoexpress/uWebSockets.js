@@ -6,6 +6,7 @@ const typeis = require('./lib/type-is');
 const fresh = require('./lib/fresh');
 const parse = require('./lib/parseurl');
 const proxyaddr = require('./lib/proxy-addr');
+const { get: getSetting, set: setSetting } = require('./application');
 const { IncomingMessage, keyOf, conditionsOf, requestField, bunField, trustsSocket } = require('./http');
 
 const fieldOf = process.versions.bun !== undefined ? bunField : (req, name) => req.headers[name];
@@ -58,24 +59,27 @@ req.range = function range(size, options) {
 
 /* Parsed on every read, as in Express. Before the first read by node's own parser, and every 65,536 after it, that
  * parser is shown other keys than the one every request may bring: showOtherKeys() in utils.js says why */
-const { simpleQueryParser, showOtherKeys, parsePlainQuery, extendedQueryParser, extendedQueryOf, needsAddress } = require('./utils');
+const { simpleQueryParser, showOtherKeys, simpleQueryOf, firstQueryOf, extendedQueryParser, extendedQueryOf, needsAddress } = require('./utils');
 let readsUntilShown = 0;
 
 defineGetter('query', function query() {
-    const queryparse = this.app.get('query parser fn');
+    const { app } = this;
+    /* as in res.json() */
+    const queryparse = app.get === getSetting && app.set === setSetting ? app.settings['query parser fn'] : app.get('query parser fn');
     if (!queryparse) return Object.create(null);
     /* what parseurl makes now has a path that ends with the query */
-    const isNew = this._parsed === undefined;
+    const isNew = this._parsed == null;
     const parsed = parse(this);
     const text = parsed.query;
-    if (queryparse === simpleQueryParser) {
-        if (text === null) return Object.create(null);
-        const query = typeof text === 'string' ? parsePlainQuery(text, this, isNew ? parsed.path : text) : undefined;
+    if (queryparse === simpleQueryParser && text === null) return Object.create(null);
+    if (queryparse === simpleQueryParser && typeof text === 'string') {
+        const query = simpleQueryOf(this, text, isNew ? parsed.path : text);
         if (query !== undefined) return query;
         if (showOtherKeys !== null && --readsUntilShown < 0) {
             readsUntilShown = 65536;
             showOtherKeys();
         }
+        return firstQueryOf(this, text, queryparse(text));
     } else if (queryparse === extendedQueryParser && typeof text === 'string' && this._uwsReq !== undefined) {
         return extendedQueryOf(this, text);
     }
@@ -117,7 +121,7 @@ defineGetter('subdomains', function subdomains() {
     const offset = this.app.get('subdomain offset');
     /* an address ends in a digit where it has no brackets, which isIP() does not take */
     const last = hostname.charCodeAt(hostname.length - 1);
-    if (last >= 0x30 && last <= 0x39 && (net ??= require('net')).isIP(hostname)) return [hostname].slice(offset);
+    if (last >= 0x30 && last <= 0x39 && (net ??= process.getBuiltinModule?.('net') ?? require('net')).isIP(hostname)) return [hostname].slice(offset);
     /* hostname.split('.').reverse().slice(offset), without the two lists on the way for the offsets it is mostly given */
     const from = Number.isInteger(offset) && offset >= 0 ? offset : 0;
     const labels = [];
@@ -133,7 +137,7 @@ defineGetter('subdomains', function subdomains() {
 Object.defineProperty(req, '_parsedUrl', {
     configurable: true,
     get() { return this._parsed ?? parse(this); },
-    set(value) { this._parsed = value; },
+    set(value) { this._parsed = value ?? null; },
 });
 
 defineGetter('path', function path() {

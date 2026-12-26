@@ -29,7 +29,49 @@ const SEMICOLON = 0x3b;
 const EQUALS = 0x3d;
 const QUOTE = 0x22;
 
-const encodeExtended = (str) => "UTF-8''" + encodeURIComponent(str).replace(NOT_ATTR_CHAR, (char) => ATTR_ESCAPES[char]);
+/* attr-char as they are written here: what encodeURIComponent() leaves but '()* */
+const ATTR_CHAR = new Uint8Array(128);
+for (const char of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~') ATTR_CHAR[char.charCodeAt(0)] = 1;
+const PERCENT = Array.from({ length: 256 }, (_, byte) => (byte < 16 ? '%0' : '%') + byte.toString(16).toUpperCase());
+
+const encodeAny = (str) => "UTF-8''" + encodeURIComponent(str).replace(NOT_ATTR_CHAR, (char) => ATTR_ESCAPES[char]);
+
+/* encodeAny() in one pass; surrogates, which it throws on where they are no pair, are left to it */
+const encodeExtended = (str) => {
+    if (typeof str !== 'string') return encodeAny(str);
+    let encoded = "UTF-8''";
+    let last = 0;
+    for (let index = 0; index < str.length; index++) {
+        const code = str.charCodeAt(index);
+        let bytes;
+        if (code < 0x80) {
+            if (ATTR_CHAR[code] === 1) continue;
+            bytes = PERCENT[code];
+        } else if (code < 0x800) {
+            bytes = PERCENT[0xc0 | code >> 6] + PERCENT[0x80 | code & 0x3f];
+        } else if (code < 0xd800 || code > 0xdfff) {
+            bytes = PERCENT[0xe0 | code >> 12] + PERCENT[0x80 | code >> 6 & 0x3f] + PERCENT[0x80 | code & 0x3f];
+        } else {
+            return encodeAny(str);
+        }
+        encoded += str.slice(last, index) + bytes;
+        last = index + 1;
+    }
+    return encoded + str.slice(last);
+};
+
+/* str.replace(NON_ASCII, '?') in one pass */
+const toAscii = (str) => {
+    let ascii = '';
+    let last = 0;
+    for (let index = 0; index < str.length; index++) {
+        const code = str.charCodeAt(index);
+        if (code >= 0x20 && code <= 0x7e) continue;
+        ascii += str.slice(last, index) + '?';
+        last = index + 1;
+    }
+    return last === 0 ? str : ascii + str.slice(last);
+};
 
 /* undefined when the charset is not UTF-8 or ISO-8859-1 or the value is not well formed */
 const decodeExtended = (str) => {
@@ -154,6 +196,19 @@ const filenameParameters = (filename, fallback = true) => {
     return { filename: filename.replace(NON_ASCII, '?'), 'filename*': encodeExtended(filename) };
 };
 
-const create = (filename, options) => format({ type: options?.type || 'attachment', parameters: filenameParameters(filename, options?.fallback) }, { extended: false });
+const createAny = (filename, options) => format({ type: options?.type || 'attachment', parameters: filenameParameters(filename, options?.fallback) }, { extended: false });
+
+/* a filename that needs no escape and no filename* */
+const PLAIN_NAME = /^[\x20!#$&-[\]-~]*$/;
+
+/* what createAny() comes to without options */
+const create = (filename, options) => {
+    if (options !== undefined || typeof filename !== 'string') return createAny(filename, options);
+    if (TOKEN.test(filename) && !filename.includes('%')) return 'attachment; filename=' + filename;
+    if (PLAIN_NAME.test(filename)) return 'attachment; filename="' + filename + '"';
+    const ascii = toAscii(filename);
+    const header = 'attachment; filename=' + (TOKEN.test(ascii) ? ascii : '"' + ascii.replace(QUOTE_CHARS, '\\$&') + '"');
+    return ascii === filename && !HEX_ESCAPE.test(filename) ? header : header + '; filename*=' + encodeExtended(filename);
+};
 
 module.exports = { create, parse, decodeExtended, format, encodeExtended };
