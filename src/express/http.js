@@ -350,10 +350,13 @@ class Socket extends SocketEvents {
             res._uwsDone = true;
             if (isCurrent(res)) current._uwsDone = true;
             /* The close() of the connection sends what waits, which are the answers to the requests before in the same read.
-             * As in Node, nothing is sent of what the handler has written just now: the close() of the response sends nothing.
+             * As in Node, nothing is sent of what the handler has written just now, but by res.destroy() behind such answers.
              * uWS has no such response where an object made of it has ended it, see flushGathered() */
             const wroteNow = isCurrent(res) && res._stream !== null;
-            try { (wroteNow || uws === null ? res._uws : uws).close(); } catch {}
+            try {
+                if (uws === null) res._uws.close();
+                else uws.close(wroteNow, byResponse);
+            } catch {}
         } else if (uws !== null) {
             /* the response is out, but uWS may have to send some of it yet */
             if (this._ended) uws.close();
@@ -369,6 +372,16 @@ class Socket extends SocketEvents {
         if (this._destroyed) return;
         this._destroyed = true;
         process.nextTick(socketClosed, this);
+    }
+
+    /* As that of net.Socket: closes the connection once all is out that was written */
+    destroySoon() {
+        const res = this._response;
+        if (isBun && res && res._ended) res._uws._closeSoon();
+        /* a response that has not ended, of which uWS has a part yet that the client did not take */
+        if (!res || res._ended || res._stream === null || !res._stream.waiting) return void this.end();
+        this._ended = true;
+        res._stream.callbacks.push(() => this.destroy());
     }
 
     setTimeout(msecs, callback) {
@@ -698,7 +711,7 @@ function hasNo(req, headers) {
  * yet the addon looks for it, in the request while uWS has it, else in the string of keepHeaders, as reading them all takes
  * longer */
 function requestField(req, name) {
-    if (req._uwsReq === undefined || req._lowerHeaders !== null || (!isBun && Object.hasOwn(req, 'headers')) || !skipHeaders(req)) return req.headers[name];
+    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
     if (isBun) return bunHeaders(req).get(name) ?? undefined;
     return keptField(req, name);
 }
@@ -798,6 +811,10 @@ function keptHeaders(req) {
     return req._uwsReq ? req._uwsReq.getHeadersObject() : getHeadersObject(req._joinedHeaders);
 }
 
+/* What of rawHeaders makes the headers: as in Node, with what a program changed in it, but not what it appended. Null
+ * while nobody asked for it */
+const givenHeaders = (req) => req._rawHeaders?.slice(0, req._rawCount) ?? null;
+
 /* Ask uWS once whether this is HTTP/1.0, at the latest just before it releases the request */
 function isAncient(req) {
     return req._ancient ??= req._uwsReq.isAncient();
@@ -856,7 +873,7 @@ Object.defineProperties(IncomingMessage.prototype, {
             if (this._headers == null) {
                 /* as in Node, of rawHeaders if that was handed out before, which may have been changed */
                 this._headers = this._rawHeaders === null || this._headersSkipped ? keptHeaders(this) ?? headersOf(lowerHeaders(this), false)
-                    : headersOf(this._rawHeaders, true);
+                    : headersOf(givenHeaders(this), true);
             }
             return this._headers;
         },
@@ -867,7 +884,7 @@ Object.defineProperties(IncomingMessage.prototype, {
     headersDistinct: {
         configurable: true,
         get() {
-            ownProperty(this, 'headersDistinct', distinctOf(this._rawHeaders ?? lowerHeaders(this)));
+            ownProperty(this, 'headersDistinct', distinctOf(givenHeaders(this) ?? lowerHeaders(this)));
             return this.headersDistinct;
         },
         set(value) {
@@ -885,6 +902,8 @@ Object.defineProperties(IncomingMessage.prototype, {
                     keepHeaders(this);
                     this._rawHeaders = getHeaderList(this._joinedHeaders, true);
                 }
+                /* a request that an application made has none */
+                this._rawCount = this._rawHeaders?.length;
             }
             return this._rawHeaders;
         },
@@ -1679,6 +1698,8 @@ const TAGGED = 128;
 const ETAG = 256;
 const CONTENT_TYPE = 512;
 const LAST_MODIFIED = 1024;
+/* nor this: the Content-Length is still to be made, see endCounted() */
+const COUNTED = 2048;
 const NAME_BITS = new Map([['content-length', CONTENT_LENGTH], ['transfer-encoding', TRANSFER_ENCODING], ['trailer', TRAILER],
     ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE], ['etag', ETAG],
     ['content-type', CONTENT_TYPE], ['last-modified', LAST_MODIFIED]]);
@@ -1744,6 +1765,9 @@ class Step {
 
 const NO_STEP = new Step(undefined);
 
+/* see beginEra() */
+let era = 0;
+
 /* The fields of a response, a list from the last one set to the first, behind which is an empty one. A list never changes:
  * each response begins with the empty one of its application, and a field that is set or removed makes another list. As
  * nearly all responses set the same fields in the same order, each list keeps the last step from it: a response that takes
@@ -1766,10 +1790,13 @@ class Fields {
          * frames: without Content-Length and Transfer-Encoding */
         this.own = null;
         this.lines = '';
+        /* whether those that are not OWN are ASCII */
+        this.isAscii = before === null || (before.isAscii && (value === OWN || isAscii(String(value))));
         this.uses = 0;
         this.step = NO_STEP;
-        /* once there was another, the steps from this list by their name */
+        /* once there was another, the steps from this list by their name, and the era they are of, see beginEra() */
         this.steps = null;
+        this.era = era;
         /* the lists that res.send() makes of this one for a text and for bytes, see typeBody() */
         this.typedText = null;
         this.typedBytes = null;
@@ -1908,14 +1935,17 @@ function removeField(response, known) {
 }
 
 /* Routes that set different fields take turns, so a list keeps the step for each name. An application that sets them in
- * ever new orders would keep lists that nobody comes back to: after so many steps each list has its last alone again */
+ * ever new orders would keep lists that nobody comes back to: after so many steps all begin anew, see beginEra() */
 const MORE_STEPS_MAX = 512;
 let moreSteps = 0;
 
 /* The step of a name, which then is the last one of the list; null when there is none */
 function stepOf(fields, name) {
     if (fields.step.name === name) return fields.step;
-    if (moreSteps === MORE_STEPS_MAX) fields.steps = null;
+    if (fields.era !== era) {
+        fields.era = era;
+        fields.steps = null;
+    }
     const step = fields.steps?.get(name);
     if (step === undefined) return null;
     return fields.step = step;
@@ -1952,12 +1982,22 @@ function listOf(step, value) {
     return step.list = list;
 }
 
+/* What was kept so far is dropped, by each list when it is next asked, and counted from zero. Only to stop keeping would
+ * make the routes that take turns from one list build all their lists anew with each request, for good */
+function beginEra(fields) {
+    era++;
+    moreSteps = moreValues = longValues = heads = 0;
+    fields.era = era;
+    fields.steps = null;
+}
+
 function keepStep(fields, name, value, list) {
     let { step } = fields;
     if (step.name !== name) {
         const isAnother = step !== NO_STEP;
         step = fields.step = new Step(name);
-        if ((isAnother || fields.steps !== null) && list.before === fields && moreSteps < MORE_STEPS_MAX) {
+        if (moreSteps === MORE_STEPS_MAX) beginEra(fields);
+        if ((isAnother || fields.steps !== null) && list.before === fields) {
             if (isAnother) moreSteps++;
             (fields.steps ??= new Map()).set(name, step);
         }
@@ -2013,6 +2053,10 @@ function listed(res) {
 
 /* The fields of a response, with the two that uWS made as it sent the body, see respondTagged() */
 function fieldsOf(res) {
+    if (res._fieldNames & COUNTED) {
+        ownerOf(res)._fieldNames &= ~COUNTED;
+        setField(res, nameOf('Content-Length'), String(typeof res._endChunk === 'string' ? Buffer.byteLength(res._endChunk) : res._endChunk));
+    }
     if (res._fieldNames & TAGGED) {
         const owner = ownerOf(res);
         const tag = typeof owner._tag === 'number' ? etag(owner._endChunk, owner._tag !== STRONG_TAG, owner._tag === FAST_TAG) : owner._tag;
@@ -2132,7 +2176,6 @@ function headOfFields(list) {
     return {
         fields,
         own: fields.filter(({ slot }) => slot !== -1),
-        isAscii: fields.every(({ value }) => value === undefined || Buffer.byteLength(value) === value.length),
         /* of src/bun.js */
         lines: undefined,
     };
@@ -2146,11 +2189,11 @@ function keptHead(res) {
     const { head } = fields;
     if (head === null || typeof head === 'number' || !res.sendDate || res._fieldNames & (CONNECTION | KEEP_ALIVE | DATE | INDEX) || closesConnection(res)) return null;
     const isUtf8 = res._utf8Head === true;
-    if (isUtf8 && !head.isAscii) return null;
+    if (isUtf8 && !fields.isAscii) return null;
     for (let i = 0; i < head.own.length; i++) {
         const value = res._ownValues[head.own[i].slot];
         if (typeof value === 'number') continue;
-        if (typeof value !== 'string' || (isUtf8 && Buffer.byteLength(value) !== value.length)) return null;
+        if (typeof value !== 'string' || (isUtf8 && !isAscii(value))) return null;
     }
     return head;
 }
@@ -2181,7 +2224,16 @@ function headOf(res, uws) {
  * a string in UTF-8 (OutgoingMessage _send()): end(string) or a first write(string) with a length,
  * flushHeaders(). _utf8Head says so, decided where Node decides it. UTF-8 goes to uWS as bytes; a text in ASCII,
  * as long in UTF-8 as it is, as it is (Buffer.byteLength() counts that faster than a regex finds it) */
-const utf8 = (text) => (Buffer.byteLength(text, 'utf8') !== text.length ? Buffer.from(text, 'utf8') : text);
+const isAscii = (text) => Buffer.byteLength(text, 'utf8') === text.length;
+const utf8 = (text) => (isAscii(text) ? text : Buffer.from(text, 'utf8'));
+
+/* Whether the head of a framed body is known to be ASCII without a look at its text: the usual status, and no field with a
+ * value of the response alone but its Content-Length, which uWS writes */
+function hasAsciiHead(res) {
+    const { isAscii, own } = res._fields;
+    return isAscii && (own === null || (own.known.bit === CONTENT_LENGTH && own.before.own === null))
+        && headMessage(res) === statuses.message[headCode(res)];
+}
 
 /* Whether Node frames the body in chunks: as the Transfer-Encoding of the application says, or none of its
  * lengths and no length known when the head was stored (when not stored by end()), or trailers announced */
@@ -2353,7 +2405,7 @@ function respond(res, uws, body) {
     const head = isBun && body !== undefined ? keptHead(res) : null;
     if (head !== null) {
         uws.respondWithFields(givenStatus(res), head, res._ownValues, body);
-    } else if (res._utf8Head === true) {
+    } else if (res._utf8Head === true && !hasAsciiHead(res)) {
         uws.respond(utf8(statusLine(res)), utf8(headerLines(res, uws, body !== undefined)), body, closesConnection(res));
     } else {
         uws.respond(givenStatus(res), headerLines(res, uws, body !== undefined), body, closesConnection(res));
@@ -2364,12 +2416,13 @@ function respond(res, uws, body) {
  * as it writes it, in the call that sends the response: the body is written once, whatever its length, and counted
  * nowhere else. Only for a response of uWS that goes out whole, in one respond() with a body, and that nothing sees go:
  * end(), writeHead() and setHeader() as they are, and no conditional request, whose freshness needs the tag before the
- * status is chosen */
+ * status is chosen, but for one that uWS can choose it for, see endAsked() */
 const NOT_TAGGING = 0;
 const WEAK_TAG = 1;
 const STRONG_TAG = 2;
 const FAST_TAG = 3;
 
+/* True, false, or the If-None-Match that uWS compares with the tag it makes */
 function sendsTagged(res) {
     const uws = res._uws;
     const req = res.req;
@@ -2387,20 +2440,33 @@ function sendsTagged(res) {
     if (res._forHead ? res._encoder !== null : method === 'HEAD') return false;
     /* req.fresh reads the request's fields for GET, HEAD or QUERY with 2xx only, false else */
     if ((method !== 'GET' && method !== 'HEAD' && method !== 'QUERY') || code > 299) return true;
-    if (isBun) return !hasValidators(req);
-    if (hasNo(req, CONDITIONAL)) return true;
+    if (isBun ? !hasValidators(req) : hasNo(req, CONDITIONAL)) return true;
+    const asked = tagsAsked(req);
+    if (asked !== null) return asked;
     /* one whose name begins with "if-": which one, req.fresh looks once (conditionsOf) */
     if (req._lowerHeaders === null && skipHeaders(req)) return false;
     return !hasValidators(req);
 }
 
+/* The If-None-Match of a GET or QUERY when it alone decides req.fresh, null for all else, where req.fresh looks */
+function tagsAsked(req) {
+    if (req.method === 'HEAD') return null;
+    const conditions = conditionsOf(req);
+    const noneMatch = conditions?.['if-none-match'];
+    if (typeof noneMatch !== 'string' || noneMatch === '') return null;
+    const cacheControl = conditions['cache-control'];
+    return cacheControl == null || (typeof cacheControl === 'string' && !cacheControl.includes('no-cache')) ? noneMatch : null;
+}
+
 const isBodiless = (res) => res.statusCode === 204 || res.statusCode === 304;
 
 /* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
-function endTagged(res, chunk, encoding, weak, fast) {
+function endTagged(res, chunk, encoding, weak, fast, freshAsksNobody) {
+    const sends = sendsTagged(res);
+    if (sends !== true) return sends !== false && freshAsksNobody(res.req, res) && endAsked(res, chunk, weak || fast, fast, sends);
     /* (of no body uWS says no length to HTTP/1.0, and to HEAD Express says it). Of a request that came as HEAD no body is
      * sent, so none waits, however long */
-    if (!sendsTagged(res) || (res._forHead ? chunk.length === 0 : isKept(chunk))) return false;
+    if (res._forHead ? chunk.length === 0 : isKept(chunk)) return false;
     if (isBodiless(res)) {
         if (res._encoder !== null || res.statusMessage !== undefined || res.removeHeader !== ServerResponse.prototype.removeHeader) return false;
         /* the tag is all they have of the body */
@@ -2433,6 +2499,14 @@ function isUntouched(res) {
 
 /* What end(text, 'utf-8') and end(buffer) come to for such a response */
 function endWhole(res, body) {
+    beginEnd(res, body);
+    respondTagged(res, res._uws, body);
+    res._uwsDone = true;
+    finished(res);
+}
+
+/* What end() does before it sends the body, a text or a Buffer */
+function beginEnd(res, body) {
     res._utf8Head ??= false;
     res._endChunk = typeof body === 'string' ? body : byteLengthOf.call(body);
     res.statusMessage = statuses.message[res.statusCode] || 'unknown';
@@ -2441,9 +2515,83 @@ function endWhole(res, body) {
     keepClient(res);
     readOn(res.req);
     leaveTimeout(res);
-    respondTagged(res, res._uws, body);
+}
+
+/* endWhole() for a conditional request: uWS answers 304 when the tag of the body is asked for, and the response is then as
+ * res.send() leaves it for that. False if somebody would see that, or req.fresh would look at another response */
+function endAsked(res, body, weak, fast, asked) {
+    if (body.length === 0 || isKept(body) || isBodiless(res) || !isUntouched(res) || res._utf8Head === true || res._fieldNames & KEEP_ALIVE
+        || res.req.res !== res || res.removeHeader !== ServerResponse.prototype.removeHeader) return false;
+    beginEnd(res, body);
+    const uws = res._uws;
+    const owner = ownerOf(res);
+    const sent = uws.respondWithETag(givenStatus(res), headerLines(res, uws, true), body, weak, closesConnection(res), fast, asked);
+    if (typeof sent === 'string') {
+        owner._tag = sent;
+        owner._fieldNames |= CONTENT_LENGTH | TAGGED;
+    } else {
+        owner._tag = sent === 1 ? asked : sent === 2 ? `W/${asked}` : sent[0];
+        res.statusCode = 304;
+        res.statusMessage = statuses.message[304];
+        res._endChunk = '';
+        removeField(res, nameOf('Content-Type'));
+        removeField(res, nameOf('Content-Length'));
+        owner._fieldNames |= TAGGED;
+    }
     res._uwsDone = true;
     finished(res);
+    return true;
+}
+
+/* res.end(chunk, encoding) of res.send() that makes no tag, for a response that is not fresh: uWS alone counts the body, a
+ * text or a Buffer, where nothing sees it go, as in endTagged(). False if not. Not for HEAD, whose length goes where
+ * the program's would */
+function endCounted(res, chunk, encoding) {
+    const code = res.statusCode;
+    if (res._uws === undefined || res._aborted || res._uwsDone || res.end !== ServerResponse.prototype.end || !isUntouched(res)
+        || ownerOf(res) !== res || code < 200 || code > 999 || code === 205 || isBodiless(res) || res._forHead || res.req.method === 'HEAD'
+        || res._fieldNames & (TRANSFER_ENCODING | TRAILER) || !(typeof chunk === 'string' || chunk instanceof Uint8Array)
+        || chunk.length === 0 || isKept(chunk)) return false;
+    res._utf8Head ??= encoding === 'utf8';
+    beginEnd(res, chunk);
+    ownerOf(res)._fieldNames |= CONTENT_LENGTH | COUNTED;
+    respond(res, res._uws, chunk);
+    res._uwsDone = true;
+    finished(res);
+    return true;
+}
+
+/* A Uint8Array that res.send() is given is the application's again when send() returns, or earlier, in whatever of the
+ * application runs before uWS has the bytes: Express copies it into a Buffer. Here the copy is made in memory that the next
+ * one takes again, as new memory costs several times the copy. What is longer than COPIED_MAX is not worth the memory
+ * kept for it, and for what is shorter than COPIED_MIN Buffer.from() needs no new memory: it has a pool */
+const COPIED_MIN = 4096;
+const COPIED_MAX = 1024 * 1024;
+let copySpace = null;
+
+/* (one that says another length or value, or is of a class of the application, is copied as Buffer.from() does) */
+function isCopied(res, chunk) {
+    if (Object.getPrototypeOf(chunk) !== Uint8Array.prototype || chunk.valueOf !== Object.prototype.valueOf || res._encoder !== null) return false;
+    const length = byteLengthOf.call(chunk);
+    return chunk.length === length && length >= COPIED_MIN && length <= COPIED_MAX;
+}
+
+/* Memory for a copy of so many bytes: another than the last while that is in use, see leaveCopySpace() */
+function takeCopySpace(length) {
+    const space = copySpace !== null && copySpace.length >= length ? copySpace : Buffer.allocUnsafeSlow(Math.max(65536, 2 ** Math.ceil(Math.log2(length))));
+    copySpace = null;
+    return space;
+}
+
+/* After end() of a copy in that memory: it is free again once uWS has the bytes, and with a copy of those that wait for the
+ * client. In every other case somebody may still have it, and keeps it */
+function leaveCopySpace(res, space) {
+    const stream = res._stream;
+    if (!res._uwsDone) {
+        if (stream === null || stream.pending === null || stream.pending.buffer !== space.buffer) return;
+        stream.pending = copyOf(stream.pending);
+    }
+    copySpace = space;
 }
 
 /* The tag is the last of the fields, as res.set() would have put it, behind the length: fieldsOf() puts them there for who asks */
@@ -2453,7 +2601,7 @@ function respondTagged(res, uws, body) {
     const fast = kind === FAST_TAG;
     const owner = ownerOf(res);
     /* the response keeps a text: fieldsOf() makes the tag of it again. Bun's is there already */
-    const isLate = !isBun && owner === res && typeof body === 'string' && body === res._endChunk;
+    const isLate = !isBun && owner === res && typeof body === 'string' && body === res._endChunk ? true : undefined;
     res._tagging = NOT_TAGGING;
     const head = isBun ? keptHead(res) : null;
     const tag = head !== null ? uws.respondWithFields(givenStatus(res), head, res._ownValues, body, weak, fast)
@@ -2479,7 +2627,7 @@ function streamLength(res) {
 const FILE = Buffer.alloc(0);
 
 function newStream(length) {
-    return { length, offset: 0, head: null, gathered: null, gatheredLength: 0, copies: null, pending: null, queue: [], callbacks: [], waiting: false, held: 0, early: 0, scope: null, ending: false, endChunk: undefined, endEncoding: undefined, endCallbacks: null };
+    return { length, offset: 0, head: null, gathered: null, gatheredLength: 0, copies: null, pending: null, queue: [], callbacks: [], waiting: false, held: 0, early: 0, scope: null, ending: false, endChunk: undefined, endCallbacks: null };
 }
 
 /* Outside the handler of uWS, which corks what it writes, every write() would be a send() of its own, dearer than all else
@@ -2606,7 +2754,7 @@ function sendParts(res) {
     if (head !== null) res._uws.writeHead(head[0], head[1], head[2]);
     let ok = true;
     for (let i = 0; i < gathered.length && !res._uwsDone; i++) {
-        if (stream.pending !== null) stream.queue.push([gathered[i], undefined]);
+        if (stream.pending !== null) stream.queue.push(gathered[i]);
         else ok = writePart(res, gathered[i], undefined);
     }
     return ok;
@@ -2625,7 +2773,7 @@ function writePart(res, chunk, encoding) {
     } else if (stream.gathered !== null) {
         sendGathered(res);
         if (stream.pending !== null) {
-            stream.queue.push([bodyOf(chunk, encoding), encoding]);
+            stream.queue.push(bodyOf(chunk, encoding));
             return false;
         }
         if (res._uwsDone) return true;
@@ -2682,8 +2830,7 @@ function endParts(res, chunk, encoding) {
     if (stream.gathered !== null) {
         sendGathered(res);
         if (stream.pending !== null || isHeld(stream)) {
-            stream.endChunk = chunk;
-            stream.endEncoding = encoding;
+            stream.endChunk = chunk && bodyOf(chunk, encoding);
             return false;
         }
     }
@@ -2742,8 +2889,9 @@ function onWritable(res) {
         if (!sendRaw(res, pending)) return false;
     }
     while (stream.queue.length !== 0) {
-        const [chunk, encoding] = stream.queue.shift();
-        if (!writePart(res, chunk, encoding)) return true;
+        const chunk = stream.queue.shift();
+        /* once the body has its declared length the rest is dropped, as write() drops it */
+        if (!res._uwsDone && !writePart(res, chunk, undefined)) return true;
     }
     stream.held = 0;
     /* All of the body is with uWS, which has not said that the response is done: src/bun.js takes all of a part at once,
@@ -2754,7 +2902,7 @@ function onWritable(res) {
         const chunk = stream.endChunk;
         stream.endChunk = undefined;
         /* or once the rest of that has gone */
-        if (!endParts(res, chunk, stream.endEncoding)) return true;
+        if (!endParts(res, chunk, undefined)) return true;
         settle(res);
         finish(res);
         /* socket.end() waited for this */
@@ -2799,7 +2947,7 @@ function coldFields(proto, defaults) {
 coldFields(ServerResponse.prototype, { _head: null, _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
 /* (whether end() was called, and destroy(), with what: null for nothing; whether 'close' was emitted) */
 coldFields(Socket.prototype, { _paused: false, _ended: false, _error: undefined, _closed: false });
-coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
+coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _rawCount: undefined, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
 
 /* The constructor of responses with the prototype given (an application's). All fields, in one order */
 const responseType = perPrototype((proto) => {
@@ -2913,6 +3061,12 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     }
     return this;
 };
+
+/* setHeader() of a value that is known to be valid */
+function setValid(res, name, value) {
+    if (res._headerSent) throw headersSentError('set');
+    setField(res, validName(name), value);
+}
 
 ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     if (this._headerSent) throw headersSentError('append');
@@ -3231,8 +3385,8 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
         /* throws on an encoding there is not in this call, not when it is its turn */
         chunk = bodyOf(chunk, encoding);
-        stream.queue.push([chunk, encoding]);
-        stream.held += bytesIn(chunk, encoding);
+        stream.queue.push(chunk);
+        stream.held += bytesIn(chunk, undefined);
         this._needDrain = true;
         if (typeof callback === 'function') stream.callbacks.push(callback);
         return false;
@@ -3301,7 +3455,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         this._implicitHeader();
     }
     /* throws on an encoding there is not as Node does: at once, and with the response still open */
-    if (chunk && encoding && !this.destroyed && this._hasBody()) chunk = bodyOf(chunk, encoding);
+    if (chunk && encoding && encoding !== 'utf8' && !this.destroyed && this._hasBody()) chunk = bodyOf(chunk, encoding);
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
     /* nothing goes out on a connection that was destroyed, and no 'finish' comes: its 'close' ends the response, see
@@ -3323,8 +3477,7 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         if (!this._uwsDone && !(isKept(chunk) || isBun ? corked(this, isKept(chunk) ? writeKept : writeEnd, chunk, encoding) : writeEnd(this, chunk, encoding))) return endLater(this, callback);
     } else if (stream.pending !== null || stream.queue.length !== 0 || isHeld(stream)) {
         /* the rest goes when uWS has sent what it holds */
-        stream.endChunk = chunk;
-        stream.endEncoding = encoding;
+        stream.endChunk = chunk && bodyOf(chunk, encoding);
         return endLater(this, callback);
     } else if (stream.gathered !== null && stream.length < 0 && this._trailer === '' && !this._uwsDone && !isLarge(chunk)) {
         endGathered(this, chunk, encoding);
@@ -3584,9 +3737,18 @@ function aborted(res) {
     if (socket !== null) emitSocketClose(socket);
 }
 
+/* Whether it is res.destroy() that destroys the socket */
+let byResponse = false;
+
 /* (A connection stays open after a response that has finished, as it goes on with the next, Node's too) */
 ServerResponse.prototype.destroy = function destroy(err) {
-    if (!this._finished) socketOf(this).destroy(err);
+    if (this._finished) return this;
+    byResponse = true;
+    try {
+        socketOf(this).destroy(err);
+    } finally {
+        byResponse = false;
+    }
     return this;
 };
 
@@ -3852,9 +4014,14 @@ module.exports = {
     linkNodeHttp,
     endTagged,
     sendsTagged,
+    endCounted,
+    isCopied,
+    takeCopySpace,
+    leaveCopySpace,
     hasPlainHeaders,
     typeBody,
     addValue,
+    setValid,
     requestField,
     bunField,
     plain,

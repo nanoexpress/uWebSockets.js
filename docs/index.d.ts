@@ -247,9 +247,13 @@ export interface HttpResponse {
     respond(status?: RecognizedString, headerLines?: RecognizedString, body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
     /** respond with the entity tag of the body, as etag(body, weak, fast) makes it, written as the last of the header
      * lines ("ETag: <tag>\r\n"), and returns that tag. The body is read once, for the tag and for the response, where
-     * etag and respond read it twice. See respond.
+     * etag and respond read it twice. When noneMatch, the If-None-Match of the request, asks for that tag, the response
+     * is "304 Not Modified" instead, with the same header lines but Content-Type, and without the body. What is returned
+     * tells it then: 1 if noneMatch is that tag, 2 if it is the tag without its W/, else (a list, or "*") the tag in an
+     * array. See respond.
     */
     respondWithETag(status: RecognizedString | undefined, headerLines: RecognizedString | undefined, body: RecognizedString, weak?: boolean, closeConnection?: boolean, fast?: boolean) : string;
+    respondWithETag(status: RecognizedString | undefined, headerLines: RecognizedString | undefined, body: RecognizedString, weak: boolean | undefined, closeConnection: boolean | undefined, fast: boolean | undefined, noneMatch: RecognizedString | undefined) : string | 1 | 2 | [tag: string];
     /** Writes the whole response in one call as respond does, with length bytes of a file, from offset on, as its body:
      * the kernel sends them from the page cache to the socket (sendfile), so that none of them pass through this
      * process or wait in its memory for a client that reads slowly. Over TLS they are read and encrypted in it, 64 kB

@@ -58,7 +58,7 @@ req.range = function range(size, options) {
 
 /* Parsed on every read, as in Express. Before the first read by node's own parser, and every 65,536 after it, that
  * parser is shown other keys than the one every request may bring: showOtherKeys() in utils.js says why */
-const { simpleQueryParser, showOtherKeys, parsePlainQuery, extendedQueryParser, extendedQueryOf } = require('./utils');
+const { simpleQueryParser, showOtherKeys, parsePlainQuery, extendedQueryParser, extendedQueryOf, needsAddress } = require('./utils');
 let readsUntilShown = 0;
 
 defineGetter('query', function query() {
@@ -111,8 +111,18 @@ defineGetter('subdomains', function subdomains() {
     const hostname = this.hostname;
     if (!hostname) return [];
     const offset = this.app.get('subdomain offset');
-    const parts = !(net ??= require('net')).isIP(hostname) ? hostname.split('.').reverse() : [hostname];
-    return parts.slice(offset);
+    /* an address ends in a digit where it has no brackets, which isIP() does not take */
+    const last = hostname.charCodeAt(hostname.length - 1);
+    if (last >= 0x30 && last <= 0x39 && (net ??= require('net')).isIP(hostname)) return [hostname].slice(offset);
+    /* hostname.split('.').reverse().slice(offset), without the two lists on the way for the offsets it is mostly given */
+    const from = Number.isInteger(offset) && offset >= 0 ? offset : 0;
+    const labels = [];
+    for (let end = hostname.length, index = 0; end >= 0; index++) {
+        const dot = end === 0 ? -1 : hostname.lastIndexOf('.', end - 1);
+        if (index >= from) labels.push(hostname.slice(dot + 1, end));
+        end = dot;
+    }
+    return from === offset ? labels : labels.slice(offset);
 });
 
 defineGetter('path', function path() {
@@ -122,7 +132,7 @@ defineGetter('path', function path() {
 defineGetter('host', function host() {
     const trust = this.app.get('trust proxy fn');
     let value = this.get('X-Forwarded-Host');
-    if (!value || !trustsSocket(this.socket, this.socket.remoteAddress, trust)) {
+    if (!value || !(needsAddress(trust) ? trustsSocket(this.socket, this.socket.remoteAddress, trust) : trust(undefined, 0))) {
         value = this.get('Host');
     } else if (value.indexOf(',') !== -1) {
         value = value.substring(0, value.indexOf(',')).trimEnd();
