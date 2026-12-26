@@ -296,13 +296,14 @@ const LINES_LENGTH_MAX = 1024;
 
 /* The pairs of header lines. An application sends the same few again and again: those that come a second time are kept (null
  * after the first), with a Response by status that has them, of which another gets all at once. Nobody writes to the pairs.
- * templates: of answers without a tag, tagged: with one. own: see linesOfFields() */
+ * templates: of answers without a tag, tagged: with one. own: see linesOfFields(). hasTag: whether an ETag is
+ * among the names, looked up with the first tag */
 const NO_FIELDS = [];
 const linesOf = (value) => {
     const kept = LINES.get(value);
     if (kept) return kept;
     const isKept = kept === null;
-    const lines = { pairs: headerLines(value), templates: isKept ? new Map() : null, tagged: isKept ? new Map() : null, own: NO_FIELDS };
+    const lines = { pairs: headerLines(value), templates: isKept ? new Map() : null, tagged: isKept ? new Map() : null, own: NO_FIELDS, hasTag: undefined };
     if (typeof value === 'string' && value.length <= LINES_LENGTH_MAX && lines.pairs.every(([key]) => HARMLESS.test(key))) {
         if (LINES.size === LINES_MAX) LINES.clear();
         LINES.set(value, isKept ? lines : null);
@@ -321,6 +322,7 @@ const linesOfFields = (fields) => {
         templates: new Map(),
         tagged: new Map(),
         own: fields.flatMap((field, at) => (isOwn(field) ? [{ ...field, at }] : [])),
+        hasTag: undefined,
     };
 };
 
@@ -335,14 +337,14 @@ const withValues = ({ pairs, own }, values) => {
 
 /* An application may take the status from the request */
 const STATUSES_MAX = 16;
-const templateWith = (pairs, templates, status) => {
-    let template = templates.get(status);
-    if (template === undefined) {
-        if (templates.size === STATUSES_MAX) templates.clear();
-        const response = new Response(null, templateOf(status));
-        template = { response, headers: appendAll(response.headers, pairs.filter(([, value]) => value !== null)) };
-        templates.set(status, template);
-    }
+const templateWith = (pairs, templates, status) => templates.get(status) ?? makeTemplate(pairs, templates, status);
+
+/* By itself, as it runs once for a status: JavaScriptCore would compile it with templateWith() all the same */
+const makeTemplate = (pairs, templates, status) => {
+    if (templates.size === STATUSES_MAX) templates.clear();
+    const response = new Response(null, templateOf(status));
+    const template = { response, headers: appendAll(response.headers, pairs.filter(([, value]) => value !== null)) };
+    templates.set(status, template);
     return template;
 };
 
@@ -1260,7 +1262,7 @@ class HttpResponse {
         if (this._headers === undefined) {
             if (lines.templates !== null) {
                 this._lines = lines;
-                if (tag !== undefined && !pairs.some(isTag)) this._tag = tag;
+                if (tag !== undefined && !(lines.hasTag ??= pairs.some(isTag))) this._tag = tag;
             }
             /* a copy: the lines are kept for other answers */
             if (pairs.length !== 0) this._headers = values === undefined ? pairs.slice() : pairs;

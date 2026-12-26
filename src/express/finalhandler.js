@@ -35,7 +35,8 @@ const NOT_PLAIN_URL = /[\t\n\f\r #\xa0\ufeff]/;
 
 /* The characters of a path alone that encodeUrl() and escapeHtml() leave as it is, without a "%", by their codes. For a
  * short path the lookups cost a fraction of what a call of a regex does */
-const PLAIN_CODES = Uint8Array.from({ length: 128 }, (_, code) => /[!$(-;=@-_a-z|~]/.test(String.fromCharCode(code)));
+const PLAIN_CODES = new Uint8Array(128);
+for (const [first, last] of ['!!', '$$', '(;', '==', '@_', 'az', '||', '~~']) PLAIN_CODES.fill(1, first.charCodeAt(0), last.charCodeAt(0) + 1);
 
 function isPlainPath(url) {
     if (typeof url !== 'string' || url.charCodeAt(0) !== 0x2f) return false;
