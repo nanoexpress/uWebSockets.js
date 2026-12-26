@@ -2621,7 +2621,7 @@ function writePart(res, chunk, encoding) {
     } else if (stream.gathered !== null) {
         sendGathered(res);
         if (stream.pending !== null) {
-            stream.queue.push([chunk, encoding]);
+            stream.queue.push([bodyOf(chunk, encoding), encoding]);
             return false;
         }
         if (res._uwsDone) return true;
@@ -3225,6 +3225,8 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
     }
     const stream = this._stream;
     if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
+        /* throws on an encoding there is not in this call, not when it is its turn */
+        chunk = bodyOf(chunk, encoding);
         stream.queue.push([chunk, encoding]);
         stream.held += bytesIn(chunk, encoding);
         this._needDrain = true;
@@ -3294,6 +3296,8 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
         }
         this._implicitHeader();
     }
+    /* throws on an encoding there is not as Node does: at once, and with the response still open */
+    if (chunk && encoding && !this.destroyed && this._hasBody()) chunk = bodyOf(chunk, encoding);
     if (typeof callback === 'function') this.once('finish', callback);
     this._ended = true;
     /* nothing goes out on a connection that was destroyed, and no 'finish' comes: its 'close' ends the response, see
