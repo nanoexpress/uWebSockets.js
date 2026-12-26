@@ -16,8 +16,11 @@
  */
 
 module.exports = (() => {
+	/* musl libc (Alpine) has its own binary: with gcompat it would load the one for glibc and crash inside dlopen.
+	 * Only a Node.js built for glibc has RTLD_DEEPBIND */
+	const libc = process.platform === 'linux' && !('RTLD_DEEPBIND' in require('os').constants.dlopen) ? '_musl' : '';
 	try {
-		return require('./uws_' + process.platform + '_' + process.arch + '_' + process.versions.modules + '.node');
+		return require('./uws_' + process.platform + '_' + process.arch + libc + '_' + process.versions.modules + '.node');
 	} catch (e) {
 		throw new Error('This version of uWS.js (v20.70.0) supports only Node.js versions 22, 24 and 26 on (glibc) Linux, macOS and Windows, on Tier 1 platforms (https://github.com/nodejs/node/blob/master/BUILDING.md#platform-list).\n\n' + e.toString());
 	}
