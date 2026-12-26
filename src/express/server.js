@@ -10,10 +10,12 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY } = require('./http');
+const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
 const tracing = require('./router-tracing');
 const { waiting, settle, beginWaiting, hidesFields } = require('./prototypes');
 const { methods } = require('./utils');
+/* upgrade.js, once a request asked for one: require() looks a path up each time */
+let upgrades = null;
 
 /* The methods node:http serves. uWS takes any token, and the router any case: "post" would pass where
  * middleware looks for "POST". CONNECT is for proxies: it goes to the 'connect' listeners */
@@ -263,7 +265,7 @@ class Server extends Listener {
             this._Response = responseType(response);
         }
         const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
-        const declared = bodyLength === undefined ? null : [bodyType, bodyLength];
+        const declared = bodyLength === undefined ? null : new Declared(bodyType, bodyLength);
         const req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
         res.req = req;
         this._requests++;
@@ -310,7 +312,7 @@ class Server extends Listener {
         const method = uwsReq.getCaseSensitiveMethod();
         let taken = false;
         try {
-            taken = METHODS.has(method) && require('./upgrade').upgrade(this, uwsRes, uwsReq, method);
+            taken = METHODS.has(method) && (upgrades ??= require('./upgrade')).upgrade(this, uwsRes, uwsReq, method);
         } catch (err) {
             /* as Node leaves the connection when shouldUpgradeCallback throws: open, and without an answer */
             uwsRes.onAborted(() => {});

@@ -7,7 +7,6 @@
  * or flushed goes through such a stream, as with the package */
 
 const { getDefaultHighWaterMark } = require('stream');
-const zlib = require('zlib');
 const bytes = require('./bytes');
 const vary = require('./vary');
 const { ownOnBun } = require('./cached');
@@ -18,8 +17,6 @@ const { [Symbol.for('uWS.compress')]: compress, etag } = require('../../index.js
 const DEFLATE = 0;
 const BROTLI = 1;
 const ZSTD = 2;
-
-const { BROTLI_PARAM_MODE, BROTLI_PARAM_QUALITY, BROTLI_PARAM_LGWIN, ZSTD_c_compressionLevel } = zlib.constants;
 
 /* ---- which responses ---- */
 
@@ -131,6 +128,9 @@ function wholeWith(id, parameters, sync, async, options) {
  * than now is compressed at once. That holds the loop for up to 100 µs, as long as the stream does for its part of the work.
  * For a longer body a thread takes hardly more CPU, and the loop is free (benchmark/optimizations/express-compression.md) */
 function codecsOf(options) {
+    /* not loaded with this module: under Bun it takes 2 ms, and index.mjs loads this module for every application that is imported */
+    const zlib = require('zlib');
+    const { BROTLI_PARAM_MODE, BROTLI_PARAM_QUALITY, BROTLI_PARAM_LGWIN, ZSTD_c_compressionLevel } = zlib.constants;
     const deflates = hasOnly(options, 'filter', 'threshold', 'enforceEncoding', 'brotli', 'zstd', 'level', 'windowBits', 'memLevel', 'strategy');
     const windowBits = integer(options.windowBits, 9, 15, 15);
     const tuning = [integer(options.level, -1, 9, -1), integer(options.memLevel, 1, 9, 8), integer(options.strategy, 0, 4, 0)];
