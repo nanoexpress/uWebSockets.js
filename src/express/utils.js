@@ -225,10 +225,15 @@ exports.compileQueryParser = function compileQueryParser(val) {
     }
 };
 
+/* the trust functions that decide by the number of the hop alone: req.socket is not made to ask these for an address */
+const byHop = new WeakSet();
+const hopTrust = (trust) => (byHop.add(trust), trust);
+exports.needsAddress = (trust) => !byHop.has(trust);
+
 exports.compileTrust = function compileTrust(val) {
     if (typeof val === 'function') return val;
-    if (val === true) return () => true;
-    if (typeof val === 'number') return (address, i) => i < val;
+    if (val === true) return hopTrust(() => true);
+    if (typeof val === 'number') return hopTrust((address, i) => i < val);
     if (typeof val === 'string') val = val.split(',').map((v) => v.trim());
     return proxyaddr.compile(val || []);
 };

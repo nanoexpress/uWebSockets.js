@@ -262,12 +262,15 @@ class Encoder {
     decide(body, weak, fast) {
         const { res } = this;
         this.decided = true;
+        /* again, after a send() that threw before the head was sent: the encoding set for that one is not the application's */
+        if (this.codec !== null && res.getHeader('Content-Encoding') === this.codec.name) res.removeHeader('Content-Encoding');
+        this.codec = null;
         const codec = this.choose(body, weak, fast);
         if (codec === null || this.gone) {
             if (res._encoder === this) res._encoder = null;
             return;
         }
-        if (codec.whole === null) this.open(codec);
+        if (codec.whole === null && this.stream === null) this.open(codec);
         this.codec = codec;
         res.setHeader('Content-Encoding', codec.name);
         res.removeHeader('Content-Length');
@@ -295,7 +298,10 @@ class Encoder {
             reason = undefined;
         }
         if (headers) setHeaders(res, headers);
-        if (!this.decided) {
+        if (this.codec !== null && res.getHeader('Content-Encoding') === this.codec.name) {
+            /* (set again, where a send() before this one threw) */
+            res.removeHeader('Content-Length');
+        } else if (!this.decided || this.codec !== null) {
             this.decide();
             /* changed by the filter */
             if (res.statusCode !== statusCode) return methods.writeHead.call(res, res.statusCode);
@@ -390,9 +396,10 @@ class Encoder {
             stream.removeAllListeners();
         });
         if (this.gone) stream.destroy();
+        const encoder = this;
         const { on: listen } = res;
         const on = function on(type, listener) {
-            return type === 'drain' ? stream.on(type, listener) : listen.call(this, type, listener);
+            return type === 'drain' && encoder.codec !== null ? stream.on(type, listener) : listen.call(this, type, listener);
         };
         res.on = on;
         if (this.held !== null) stream.write(this.held);
