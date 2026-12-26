@@ -394,8 +394,14 @@ function segmentsFrom(path, from) {
     return segments;
 }
 
+const { exec } = RegExp.prototype;
+let stamps = 0;
+
 /* A RegExp given as the path: every capturing group is a parameter, named or numbered */
 class RegExpPath {
+    /* private, as a program may freeze its layers with all that is in them */
+    #stamp = 0;
+
     constructor(regexp) {
         this.kind = REGEXP;
         this.regexp = regexp;
@@ -403,15 +409,27 @@ class RegExpPath {
         let number = 0;
         for (const m of regexp.source.matchAll(CAPTURING_GROUP)) this.names.push(m[1] || number++);
         this.open = true;
-        this._head = null;
     }
 
-    /* Read when a router tells its layers apart, as a program may change the RegExp until then. Not what an exec() of its own
-     * or of its class matches */
+    /* Read when a router tells its layers apart. Not what an exec() of its own or of its class matches. A program may change the
+     * RegExp later: compile() sets its lastIndex to 0, which counts for nothing without the flags g and y, so that is given a
+     * number here by which isChanged() knows it. To compare the source takes as long as to try the RegExp, on Bun longer */
     get head() {
         const { regexp } = this;
-        if (Object.getPrototypeOf(regexp) !== RegExp.prototype || Object.hasOwn(regexp, 'exec')) return '';
-        return (this._head ??= headOf(regexp));
+        this.#stamp = 0;
+        if (Object.getPrototypeOf(regexp) !== RegExp.prototype || regexp.exec !== exec) return '';
+        const head = headOf(regexp);
+        if (head === '') return '';
+        /* (another router may have given it one) */
+        if (regexp.lastIndex === 0 && !Reflect.set(regexp, 'lastIndex', ++stamps)) return '';
+        this.#stamp = regexp.lastIndex;
+        return head;
+    }
+
+    isChanged() {
+        const { regexp } = this;
+        const stamp = this.#stamp;
+        return stamp !== 0 && (regexp.lastIndex !== stamp || regexp.exec !== exec);
     }
 
     match(path) {
@@ -483,4 +501,4 @@ function compile(path, options) {
     return pattern;
 }
 
-module.exports = { compile, STATIC, PATTERN };
+module.exports = { compile, STATIC, PATTERN, REGEXP };

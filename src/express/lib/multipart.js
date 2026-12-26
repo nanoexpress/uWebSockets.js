@@ -12,6 +12,7 @@ const { finished, pipeline, getDefaultHighWaterMark } = require('node:stream');
 const fs = require('node:fs');
 const path = require('node:path');
 const { isNative } = require('./multipart-native');
+const { ownOnBun } = require('./cached');
 const { FormReader, FormStream, validateLimits, parserLimits, unescapeName, tag } = require('./multipart-reader');
 
 /* Loaded on first use: for the names of files */
@@ -92,10 +93,11 @@ const names = new Map();
 function readName(rawName) {
     let name = names.get(rawName);
     if (name === undefined) {
-        name = parseName(rawName);
-        if (rawName.length <= MAX_NAME_LENGTH) {
+        const own = ownOnBun(rawName);
+        name = parseName(own);
+        if (own.length <= MAX_NAME_LENGTH) {
             if (names.size === MAX_NAMES) names.clear();
-            names.set(rawName, name);
+            names.set(own, name);
         }
     }
     return name;
