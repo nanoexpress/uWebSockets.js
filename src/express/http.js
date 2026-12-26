@@ -38,7 +38,8 @@ let current = null;
 let closedDuring = null;
 
 /* The request and the part of a body that uWS gave a handler last. They are valid while that runs, with the ticks and
- * microtasks it leaves, and what is answered meanwhile uWS sends when it is over */
+ * microtasks it leaves, and what is answered meanwhile uWS sends when it is over. The part is kept only where its detached
+ * flag tells closeWhenSent() this: a Buffer, or an ArrayBuffer under Bun, would only keep the last body alive */
 let givenRequest = null;
 let givenPart = null;
 
@@ -1559,7 +1560,8 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         onPart(chunk, isLast, trailers);
         return;
     }
-    givenPart = chunk;
+    const borrowed = chunk instanceof ArrayBuffer;
+    givenPart = borrowed && !isBun ? chunk : null;
     if (req._response._timeout !== null) req._response._timeout.refresh();
     /* (a tool that put its own methods on the request since sees the parts come, as it would have) */
     if (trailers !== undefined || !isPlain(req) || req._parkedLength + chunk.byteLength > DEFAULT_HIGH_WATER_MARK || req._response._ended || req._response._uwsDone) {
@@ -1570,7 +1572,7 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         return;
     }
     if (chunk.byteLength !== 0) {
-        parts.push(chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk);
+        parts.push(borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
         req._parkedLength += chunk.byteLength;
     }
     if (isLast) {
@@ -1739,7 +1741,8 @@ function pushBody(req, chunk, isFirst) {
 /* A part of the body from uWS, and with the last one the trailer fields, if any came. An ArrayBuffer is gone when this
  * returns, so it is copied */
 function onBody(req, chunk, isLast, trailers) {
-    givenPart = chunk;
+    const borrowed = chunk instanceof ArrayBuffer;
+    givenPart = borrowed && !isBun ? chunk : null;
     const res = req._response;
     if (res._timeout !== null) res._timeout.refresh();
     if (!isBun && req._awaited !== null && req._awaited.isListened) {
@@ -1755,7 +1758,7 @@ function onBody(req, chunk, isLast, trailers) {
         /* (of an empty one the end may come before the stream would flow, under Bun) */
         const isExpected = length === null ? received <= limit && (received !== 0 || req._consuming) : isLast ? received === length : received <= length;
         if (isExpected && trailers === undefined && !res._heldEnd && isAlone(req)) {
-            if (chunk.byteLength !== 0) addPart(req, chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk);
+            if (chunk.byteLength !== 0) addPart(req, borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
             if (isLast) {
                 req.complete = true;
                 process.nextTick(endAwaited, req);
