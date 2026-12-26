@@ -417,6 +417,10 @@ export interface MultipartField {
 /** Takes a POSTed body and contentType, and returns an array of parts if the request is a multipart request */
 export function getParts(body: RecognizedString, contentType: RecognizedString) : MultipartField[] | undefined;
 
+/** Returns the HMAC-SHA256 of the data in base64 without padding (43 characters), as signed cookies and tokens carry it. Strings are taken as UTF-8.
+ * Takes a fraction of the time of crypto.createHmac() for data as short as a cookie. */
+export function hmac(data: RecognizedString, key: RecognizedString) : string;
+
 /** WebSocket compression options. Combine any compressor with any decompressor using bitwise OR. */
 export type CompressOptions = number;
 /** No compression (always a good idea if you operate using an efficient binary protocol) */

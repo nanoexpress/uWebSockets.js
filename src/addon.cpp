@@ -109,6 +109,27 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
     /* We'll return undefined on error */
 }
 
+#include <openssl/hmac.h>
+#include <openssl/base64.h>
+
+/* Takes data and key, returns the HMAC-SHA256 of the data in base64 without padding. Strings are taken as UTF-8 */
+void uWS_hmac(const FunctionCallbackInfo<Value> &args) {
+    Isolate *isolate = args.GetIsolate();
+    /* NativeString takes undefined for nothing */
+    auto given = [&](int i) { return args[i]->IsUndefined() ? Local<Value>(Null(isolate)) : args[i]; };
+    NativeString<true> data(isolate, given(0)), key(isolate, given(1));
+    if (data.isInvalid(args) || key.isInvalid(args)) {
+        return;
+    }
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    std::string_view keyBytes = key.getString(), dataBytes = data.getString();
+    HMAC(EVP_sha256(), keyBytes.data(), keyBytes.length(), (const uint8_t *) dataBytes.data(), dataBytes.length(), digest, nullptr);
+    /* 43 characters, one of padding, which is left out, and a null byte */
+    uint8_t text[45];
+    EVP_EncodeBlock(text, digest, sizeof(digest));
+    args.GetReturnValue().Set(String::NewFromOneByte(isolate, text, NewStringType::kNormal, 43).ToLocalChecked());
+}
+
 /* Faster setTimeout, clearTimeout */
 
 //#include "FastTimers.h"
@@ -434,7 +455,8 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
 
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "_cfg", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_cfg)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "getParts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_getParts)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
-    
+    exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "hmac", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_hmac)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+
     /* Expose some µSockets functions directly under uWS namespace */
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_listen_socket_close", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_listen_socket_close)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "us_socket_local_port", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_us_socket_local_port)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
