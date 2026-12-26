@@ -32,11 +32,23 @@ function errorStatus(err) {
  * characters url.parse() would escape, trim, or take as a fragment */
 const NOT_PLAIN_URL = /[\t\n\f\r #\xa0\ufeff]/;
 
-/* A path alone that encodeUrl() and escapeHtml() leave as it is, without a "%", and a method as Node takes them */
-const PLAIN_PATH = /^\/[!$(-;=@-_a-z|~]*$/;
+/* The characters of a path alone that encodeUrl() and escapeHtml() leave as it is, without a "%", by their codes. For a
+ * short path the lookups cost a fraction of what a call of a regex does */
+const PLAIN_CODES = Uint8Array.from({ length: 128 }, (_, code) => /[!$(-;=@-_a-z|~]/.test(String.fromCharCode(code)));
+
+function isPlainPath(url) {
+    if (typeof url !== 'string' || url.charCodeAt(0) !== 0x2f) return false;
+    for (let i = 1; i < url.length; i++) {
+        const code = url.charCodeAt(i);
+        if (code > 127 || PLAIN_CODES[code] === 0) return false;
+    }
+    return true;
+}
+
+/* a method as Node takes them */
 const PLAIN_METHOD = /^[A-Z-]+$/;
 
-const isPlainMiss = (method, url) => typeof url === 'string' && PLAIN_PATH.test(url) && PLAIN_METHOD.test(method);
+const isPlainMiss = (method, url) => isPlainPath(url) && (method === 'GET' || PLAIN_METHOD.test(method));
 
 function encodedName(req) {
     try {

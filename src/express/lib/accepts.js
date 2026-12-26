@@ -63,7 +63,7 @@ const best = (entries, provided, prepare, specificity) => {
 /* all the entries the header takes, best first */
 const all = (entries) => entries.filter((entry) => entry.q > 0).sort((a, b) => (b.q - a.q) || (a.i - b.i)).map((entry) => entry.value);
 
-/* media ranges: no header takes everything */
+/* media ranges: no header takes everything. answers: see type() */
 const mediaRanges = cached((accept) => {
     const entries = parseList(accept === undefined ? '*/*' : accept || '');
     const ranges = [];
@@ -79,7 +79,7 @@ const mediaRanges = cached((accept) => {
             names: others, values: others.map((parameter) => (parameters[parameter] || '').toLowerCase()), q: quality(parameters), i,
         });
     }
-    return ranges;
+    return { ranges, answers: [] };
 });
 
 const prepareMediaType = cached((type) => {
@@ -175,14 +175,28 @@ const offered = (args) => {
     return values;
 };
 
-/* The answer for the value of the header and the arguments given, of each of the four */
+const ANSWERS_MAX = 8;
+const isSameList = (a, b) => {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+};
+
+/* The answer for the value of the header and the arguments given, of each of the four. Those to the first lists of
+ * types are kept with the ranges of the header, as an application offers the same few */
 const type = (accept, args) => {
     const types = offered(args);
-    if (!types || types.length === 0) return all(mediaRanges(accept));
+    if (!types || types.length === 0) return all(mediaRanges(accept).ranges);
     if (!accept) return types[0];
+    const known = mediaRanges(accept);
+    const { answers } = known;
+    for (let i = 0; i < answers.length; i++) if (isSameList(answers[i].types, types)) return answers[i].answer;
     const mimes = types.map(extToMime);
-    const first = best(mediaRanges(accept), mimes.filter(isMime), prepareMediaType, mediaSpecificity);
-    return first ? types[mimes.indexOf(first)] : false;
+    const first = best(known.ranges, mimes.filter(isMime), prepareMediaType, mediaSpecificity);
+    const answer = first ? types[mimes.indexOf(first)] : false;
+    /* a copy: the list is the application's */
+    if (answers.length < ANSWERS_MAX) answers.push({ types: types.slice(), answer });
+    return answer;
 };
 
 const nameOf = (entriesOf, prepare, specificity) => (accept, args) => {

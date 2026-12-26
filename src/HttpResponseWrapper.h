@@ -714,6 +714,25 @@ struct HttpResponseWrapper {
             linesLength += length;
         }
 
+        /* Makes the head read that of a 304: the lines stay, but for Content-Type, as there is no body */
+        void setNotModified() {
+            static constexpr std::string_view status = "304 Not Modified";
+            if (status.length() + linesLength > bytes.size()) {
+                bytes.resize(status.length() + linesLength);
+            }
+            memmove(bytes.data() + status.length(), bytes.data() + statusLength, linesLength);
+            memcpy(bytes.data(), status.data(), status.length());
+            statusLength = status.length();
+            hasStatus = true;
+            size_t start;
+            while ((start = findLine(getLines(), "content-type:")) != std::string_view::npos) {
+                size_t length = getLines().find("\r\n", start) + 2 - start;
+                char *line = bytes.data() + statusLength + start;
+                memmove(line, line + length, linesLength - start - length);
+                linesLength -= length;
+            }
+        }
+
         /* Writes what read() read. When the connection is to close after the response it says so with
          * Connection: close, unless the lines have a Connection field already: uWS does not say it when the
          * request asked for the close, which is said then too, as Node.js does (RFC 9112 9.6) */
@@ -724,30 +743,30 @@ struct HttpResponseWrapper {
             }
             res->writeHeaderLines(getLines());
             if (closeConnection || res->closesConnection()) {
-                if (!hasConnection(getLines())) {
+                if (findLine(getLines(), "connection:") == std::string_view::npos) {
                     res->writeHeader("Connection", "close");
                 }
                 res->closeConnectionAfterResponse();
             }
         }
 
-        /* Whether a line begins with "connection:", in any case */
-        static bool hasConnection(std::string_view lines) {
-            for (size_t start = 0; start + 11 <= lines.length();) {
+        /* Where the first line begins that begins with name, given in lower case with its colon, in any case; npos for none */
+        static size_t findLine(std::string_view lines, std::string_view name) {
+            for (size_t start = 0; start + name.length() <= lines.length();) {
                 size_t i = 0;
-                while (i < 11 && (lines[start + i] | 0x20) == "connection:"[i]) {
+                while (i < name.length() && (lines[start + i] | 0x20) == name[i]) {
                     i++;
                 }
-                if (i == 11) {
-                    return true;
+                if (i == name.length()) {
+                    return start;
                 }
                 size_t end = lines.find("\r\n", start);
                 if (end == std::string_view::npos) {
-                    return false;
+                    break;
                 }
                 start = end + 2;
             }
-            return false;
+            return std::string_view::npos;
         }
 
     private:
@@ -813,6 +832,28 @@ struct HttpResponseWrapper {
         args.GetReturnValue().Set(args.This());
     }
 
+    /* Whether an If-None-Match is for a tag, weak or not: "*", or a list, which is split at its commas without the spaces
+     * around them, as Express does it */
+    static bool isAsked(std::string_view noneMatch, std::string_view tag) {
+        if (noneMatch == tag || noneMatch == "*") {
+            return true;
+        }
+        auto strong = [](std::string_view text) { return text.starts_with("W/") ? text.substr(2) : text; };
+        for (;;) {
+            size_t comma = noneMatch.find(',');
+            std::string_view item = noneMatch.substr(0, comma);
+            while (item.starts_with(' ')) item.remove_prefix(1);
+            while (item.ends_with(' ')) item.remove_suffix(1);
+            if (item == tag || item == strong(tag) || strong(item) == tag) {
+                return true;
+            }
+            if (comma == std::string_view::npos) {
+                return false;
+            }
+            noneMatch.remove_prefix(comma + 1);
+        }
+    }
+
     /* What respond() and respondWithETag() write, corked: the head read, then the body, or none */
     template <int SSL>
     static void writeResponse(uWS::HttpResponse<SSL != 0> *res, Head *head, bool hasBody, std::string_view body, bool closeConnection) {
@@ -833,37 +874,85 @@ struct HttpResponseWrapper {
         });
     }
 
-    /* Takes status, header lines, body, weak, closeConnection and fast: respond() with the ETag of the body, as
-     * uWS.etag(body, weak, fast) makes it, as the last of the header lines. The body is read once, for the tag
-     * and for the response. Returns the tag, unless a seventh argument is true: that is the layer of Express, which
-     * keeps a text and makes the tag of it again for the few who ask */
-    template <int SSL>
-    static void res_respondWithETag(const FunctionCallbackInfo<Value> &args) {
+    /* Writes the response of respondWithETag(), a 304 without the body when isAsked says so of the tag. Returns the tag, which
+     * is in the room given for it, or nothing after throwing */
+    template <int SSL, class F>
+    static std::string_view respondTagged(const FunctionCallbackInfo<Value> &args, char (&room)[ENTITY_TAG_MAX], F &&isAsked) {
         Isolate *isolate = args.GetIsolate();
         auto *res = getHttpResponse<SSL>(args);
         Head *head = Head::ofThread();
         if (!res || !head->read(args)) {
-            return;
+            return {};
         }
 
         /* NativeString takes undefined for nothing, which is no body to tag */
-        char tag[ENTITY_TAG_MAX];
-        size_t tagLength = 0;
+        std::string_view tag;
         bool weak = args[3]->BooleanValue(isolate), fast = args[5]->BooleanValue(isolate);
         bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
-        if (!withAsciiString(args, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2], [&](std::string_view body) {
-            tagLength = entityTag(body, weak, fast, tag);
-            head->appendLine("ETag", {tag, tagLength});
+        withAsciiString(args, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2], [&](std::string_view body) {
+            tag = {room, entityTag(body, weak, fast, room)};
+            head->appendLine("ETag", tag);
+            bool isNotModified = isAsked(tag);
+            if (isNotModified) {
+                head->setNotModified();
+            }
             invalidateResObject(args);
-            writeResponse<SSL>(res, head, true, body, closeConnection);
-        }, !closeConnection && !res->mayClose())) {
-            return;
-        }
+            writeResponse<SSL>(res, head, !isNotModified, body, closeConnection);
+        }, !closeConnection && !res->mayClose());
+        return tag;
+    }
 
-        if (args[6]->IsTrue()) {
+    /* Takes status, header lines, body, weak, closeConnection and fast: respond() with the ETag of the body, as
+     * uWS.etag(body, weak, fast) makes it, as the last of the header lines. The body is read once, for the tag
+     * and for the response. Returns the tag. With a seventh argument, the If-None-Match of the request, see below. If that is
+     * true the tag is not returned: that is the layer of Express, which keeps a text and makes the tag of it again for the
+     * few who ask */
+    template <int SSL>
+    static void res_respondWithETag(const FunctionCallbackInfo<Value> &args) {
+        bool isLate = args[6]->IsTrue();
+        if (!isLate && !args[6]->IsUndefined()) {
+            return respondConditionally<SSL>(args);
+        }
+        char room[ENTITY_TAG_MAX];
+        std::string_view tag = respondTagged<SSL>(args, room, [](std::string_view) { return false; });
+        if (tag.length() && !isLate) {
+            args.GetReturnValue().Set(tagString(args, tag));
+        }
+    }
+
+    static Local<String> tagString(const FunctionCallbackInfo<Value> &args, std::string_view tag) {
+        return String::NewFromOneByte(args.GetIsolate(), (const uint8_t *) tag.data(), NewStringType::kNormal, (int) tag.length()).ToLocalChecked();
+    }
+
+    /* The same with If-None-Match: a 304 without the body when that asks for the tag. The caller, who has that text, is told
+     * so by what is returned: 1 if it is the tag, 2 if it is the tag without its W/, else the tag in an array. The first two
+     * are what clients send, and cost no string */
+    template <int SSL>
+    static void respondConditionally(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        NativeString<true> given(isolate, args[6]);
+        if (given.isInvalid(args)) {
             return;
         }
-        args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) tagLength).ToLocalChecked());
+        std::string_view noneMatch = given.getString();
+        bool isNotModified = false;
+        char room[ENTITY_TAG_MAX];
+        std::string_view tag = respondTagged<SSL>(args, room, [&](std::string_view tag) {
+            return isNotModified = isAsked(noneMatch, tag);
+        });
+        if (!tag.length()) {
+            return;
+        }
+        if (!isNotModified) {
+            args.GetReturnValue().Set(tagString(args, tag));
+        } else if (noneMatch == tag) {
+            args.GetReturnValue().Set(1);
+        } else if (tag.starts_with("W/") && noneMatch == tag.substr(2)) {
+            args.GetReturnValue().Set(2);
+        } else {
+            Local<Value> asked = tagString(args, tag);
+            args.GetReturnValue().Set(Array::New(isolate, &asked, 1));
+        }
     }
 
     /* Takes the last of the body (may be undefined), trailers as header lines and closeConnection. Returns this */
