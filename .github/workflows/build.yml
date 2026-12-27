@@ -1,14 +1,22 @@
 name: Build
 on:
   push:
-    branches: [ master ]
+    branches: [ nanoexpress ]
+  # a run started by hand, from the Actions tab or `gh workflow run`
+  workflow_dispatch:
+# A newer push cancels the run of the one before
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    # Under twice the slowest job of a run that passes (macOS, some 35 minutes): a hang ends here
+    timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        os: [windows-latest, macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [windows-latest, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - name: Setup Windows
         if: matrix.os == 'windows-latest'
@@ -25,30 +33,33 @@ jobs:
           node-version: 26
       - name: Update binaries
         run: |
-          git clone --recursive https://github.com/uNetworking/uWebSockets.js.git
+          git clone --recursive -b nanoexpress https://github.com/nanoexpress/uWebSockets.js.git
           cd uWebSockets.js
           ${{ matrix.os == 'windows-latest' && 'nmake' || 'make' }}
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node esm.mjs && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sql.js && node connect.js && node redis.js && cd ..
           ls dist
           git fetch origin binaries:binaries
           git checkout binaries
           cp dist/*.node .
           cp dist/*.js .
           cp dist/*.mjs .
+          # the Express layer and the SQL client are replaced as a whole: a file removed from them goes from the branch too
+          git rm -r -q --ignore-unmatch express sql
+          cp -r dist/express dist/sql .
           # commit -a takes only files the branch already has
-          git add index.js index.mjs
-          git rev-parse master > source_commit
+          git add index.js index.mjs bun.js json.js s3.js redis.js express sql
+          git rev-parse nanoexpress > source_commit
           ls
-          ${{ matrix.os != 'windows-latest' && 'git checkout master docs/index.d.ts && mv docs/index.d.ts .' || '' }}
+          ${{ matrix.os != 'windows-latest' && 'git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .' || '' }}
           git status
-          git config --global user.email "alexhultman@gmail.com"
-          git config --global user.name "Alex Hultman"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
           git commit -a -m "[GitHub Actions] Updated ${{ matrix.os }} binaries" || true
           # Another job can push in between: then its commit is taken and the push tried again, up to three
           # times. One line, because PowerShell and bash both read && and || left to right. -X theirs keeps
           # this job's version of a file both changed, like source_commit
-          git remote set-url --push origin "https://unetworkingab:${{ secrets.SECRET }}@github.com/uNetworking/uWebSockets.js"
+          git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
           git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries || git pull --rebase -X theirs origin binaries && git push origin binaries
   # musl libc (Alpine): binaries of their own (uws_linux_<arch>_musl_<abi>.node), built by Alpine's own toolchain
   # in a container as build.c does on Ubuntu (gcc and CMake for BoringSSL and lsquic, clang with LTO for the addon,
@@ -77,7 +88,7 @@ jobs:
           cd uWebSockets.js
           make
           ls dist
-          cd tests && npm install ws && node smoke.js && node strings.js && node esm.mjs && cd ..
+          cd tests && npm install ws && node smoke.js && node strings.js && node yield.js && node engines.js && node esm.mjs && node json.js && node request.js && node respond.js && node protocol.js && node readfile.js && node sendfile.js && node tls.js && node processor.js && node api.js && node flow.js && node raw.js && node connection.js && node s3.js && node sql.js && node connect.js && node redis.js && cd ..
           git fetch origin binaries:binaries
           git checkout binaries
           cp dist/*_musl_*.node .

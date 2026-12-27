@@ -1,16 +1,24 @@
 name: Build ASAN
 on:
   push:
-    branches: [ master ]
+    branches: [ nanoexpress ]
+  # a run started by hand, from the Actions tab or `gh workflow run`
+  workflow_dispatch:
+# A newer push cancels the run of the one before
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build-asan:
     runs-on: ${{ matrix.os }}
+    # Under twice the slowest job of a run that passes (macOS, some 35 minutes): a hang ends here
+    timeout-minutes: 60
     permissions:
-      contents: read
+      contents: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -18,7 +26,7 @@ jobs:
           node-version: 25
       - name: Update ASAN binaries
         run: |
-          git clone --recursive https://github.com/uNetworking/uWebSockets.js.git
+          git clone --recursive -b nanoexpress https://github.com/nanoexpress/uWebSockets.js.git
           cd uWebSockets.js
           cc build.c -DWITH_ASAN && ./a.out
           ls dist
@@ -27,15 +35,15 @@ jobs:
           git checkout binaries-asan
           cp dist/*.node .
           cp dist/*.js .
-          git rev-parse master > source_commit
+          git rev-parse nanoexpress > source_commit
           ls
-          git checkout master docs/index.d.ts && mv docs/index.d.ts .
+          git checkout nanoexpress docs/index.d.ts && mv docs/index.d.ts .
           git status
-          git config --global user.email "alexhultman@gmail.com"
-          git config --global user.name "Alex Hultman"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
           git commit -a -m "[GitHub Actions] Updated ${{ matrix.os }} ASAN binaries" || true
           # Another job can push in between: then its commit is taken and the push tried again, up to three
           # times. One line, because PowerShell and bash both read && and || left to right. -X theirs keeps
           # this job's version of a file both changed, like source_commit
-          git remote set-url --push origin "https://unetworkingab:${{ secrets.SECRET }}@github.com/uNetworking/uWebSockets.js"
+          git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
           git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan || git pull --rebase -X theirs origin binaries-asan && git push origin binaries-asan

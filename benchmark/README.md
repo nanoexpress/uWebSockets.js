@@ -40,3 +40,6 @@ The scenarios are in `scenarios.js`: a hello world, a route that reads and write
 POST of `http_load_test` read through `onData`, a microcached route answered natively, and a ws
 echo at 20 bytes and at 4 KB. The server counts what it answered, except on the cached route, which
 runs no JS: there `http_load_test` counts, every 4 seconds, and those rounds last longer.
+
+`postgres.js` and `postgres-memory.js` measure the PostgreSQL client (`SQL`) beside Bun's, `postgres` and `pg`, on a server
+that you start; how is at the top of each, and what they gave in [optimizations/postgres.md](optimizations/postgres.md).
