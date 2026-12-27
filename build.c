@@ -17,6 +17,14 @@
 #define IS_MACOS
 #endif
 
+/* musl libc (Alpine) has binaries of its own: its dlopen does not load the ones for glibc, and crashes in them where
+ * gcompat is installed. index.js takes the one for the libc its Node.js is built for */
+#if defined(IS_LINUX) && !defined(__GLIBC__)
+#define LIBC "_musl"
+#else
+#define LIBC ""
+#endif
+
 /* ASAN vs. optimized build flags (used via C string literal concatenation).
  * OPT_FLAGS / LINK_FLAGS: inserted mid-string, so each definition starts with a space.
  * LINUX_LINK_EXTRAS: passed as a standalone argument, so no leading space.
@@ -136,7 +144,7 @@ void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const
     for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
         run("%s %s -I targets/node-%s/include/node", compiler, c_shared, versions[i].name);
         run("%s %s -I targets/node-%s/include/node", cpp_compiler, cpp_shared, versions[i].name);
-        run("%s -pthread" LINK_FLAGS " *.o uWebSockets/uSockets/boringssl/%s/libssl.a uWebSockets/uSockets/boringssl/%s/libcrypto.a uWebSockets/uSockets/lsquic/%s/src/liblsquic/liblsquic.a -std=c++20 -shared %s -o dist/uws_%s_%s_%s.node", cpp_compiler, arch, arch, arch, cpp_linker, os, arch, versions[i].abi);
+        run("%s -pthread" LINK_FLAGS " *.o uWebSockets/uSockets/boringssl/%s/libssl.a uWebSockets/uSockets/boringssl/%s/libcrypto.a uWebSockets/uSockets/lsquic/%s/src/liblsquic/liblsquic.a -std=c++20 -shared %s -o dist/uws_%s_%s" LIBC "_%s.node", cpp_compiler, arch, arch, arch, cpp_linker, os, arch, versions[i].abi);
     }
 }
 
@@ -214,9 +222,15 @@ int main() {
           ARM64);
 
 #else
-    /* Linux does not cross-compile but picks whatever arch the host is on (we run on both x64 and ARM64) */
+    /* Linux does not cross-compile but picks whatever arch the host is on (we run on both x64 and ARM64). On musl
+     * (Alpine) the clang of the release, as 3.25 packages none of version 18 */
+#ifdef __GLIBC__
     build("clang-18",
           "clang++-18",
+#else
+    build("clang",
+          "clang++",
+#endif
           LINUX_LINK_EXTRAS,
           OS,
           arch);
