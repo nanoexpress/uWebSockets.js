@@ -38,6 +38,7 @@ using namespace v8;
 /* Todo: Apps should be freed once the GC says so BUT ALWAYS before freeing the loop */
 
 #include "Multipart.h"
+#include "ProcessorCheck.h"
 
 /* This function is somewhat of a simplifying wrapper that does not follow the C++ library.
  * It takes a POST:ed body and contentType, and returns an array of parts if
