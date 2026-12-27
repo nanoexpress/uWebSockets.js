@@ -108,7 +108,29 @@ function withoutAddon(cause, libc) {
 	return api;
 }
 
-module.exports = Object.assign({}, uWS);
+/* The package is Express 5 as well: express() makes an application, and the exports of Express are
+ * next to those of uWS, so an application runs unchanged when 'express' resolves to this package.
+ * The layer (./express) is loaded when express() is first called or an export of Express first read */
+let layer = null;
+const loadLayer = () => (layer ??= require('./express/index.js'));
+
+module.exports = Object.assign(function express() {
+  return loadLayer()();
+}, uWS);
+
+/* For app.set('etag', fastETag): the tag of etag(body, true, true). The layer knows it and has uWS make that tag as it
+ * sends the body (express/response.js); this is what anyone else calls, Express with it too */
+module.exports.fastETag = function fastETag(body, encoding) {
+  const asItIs = typeof body !== 'string' || !encoding || encoding === 'utf8' || encoding === 'utf-8';
+  return uWS.etag(asItIs ? body : Buffer.from(body, encoding), true, true);
+};
+
+/* An SSLApp is marked, for app.listen(sslApp, ...) of Express to serve it as TLS: on Bun an App and an
+ * SSLApp are of one class */
+const sslAppMark = Symbol.for('uWS.SSLApp');
+module.exports.SSLApp = function SSLApp(options) {
+  return Object.defineProperty(uWS.SSLApp(options), sslAppMark, { value: true });
+};
 
 /* An export that is loaded when first read */
 const lazy = (name, load) => {
@@ -125,6 +147,9 @@ const lazy = (name, load) => {
   });
 };
 
+for (const name of ['application', 'request', 'response', 'Route', 'Router']) {
+  lazy(name, () => loadLayer()[name]);
+}
 /* The JSON functions of ./json.js: json.parse(), json.validate(), json.compile(), json.get() */
 lazy('json', () => require('./json.js'));
 

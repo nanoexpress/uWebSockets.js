@@ -1,5 +1,6 @@
 /* Writes dist/index.mjs, the ESM entry, from the exports of dist/index.js: the native addon of
- * this Node.js and what index.js adds to it. build.c runs it after the build */
+ * this Node.js, what index.js adds to it, and the exports of Express (which the import then loads).
+ * build.c runs it after the build */
 const fs = require('fs');
 const path = require('path');
 
@@ -12,6 +13,7 @@ const lines = [
   '',
   'export default uws;',
   '',
-  ...Object.keys(uws).map((key) => `export const ${key} = uws.${key};`),
+  /* static, an export of Express, is a reserved word: it cannot name a const */
+  ...Object.keys(uws).map((key) => (key === 'static' ? 'const static_ = uws.static;\nexport { static_ as static };' : `export const ${key} = uws.${key};`)),
 ];
 fs.writeFileSync(path.join(dist, 'index.mjs'), lines.join('\n') + '\n');
