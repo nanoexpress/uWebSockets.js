@@ -147,11 +147,11 @@ const lazy = (name, load) => {
   });
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router']) {
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'raw', 'text', 'urlencoded', 'validate']) {
   lazy(name, () => loadLayer()[name]);
 }
-/* The JSON functions of ./json.js: json.parse(), json.validate(), json.compile(), json.get() */
-lazy('json', () => require('./json.js'));
+/* express.json(), with the JSON functions of ./json.js on it: json.parse(), json.validate(), json.compile(), json.get() */
+lazy('json', () => Object.assign(loadLayer().json, require('./json.js')));
 
 /* The S3 client of Bun: there its own, on Node.js that of ./s3.js */
 for (const name of ['s3', 'S3Client']) {
