@@ -132,6 +132,13 @@ module.exports.SSLApp = function SSLApp(options) {
   return Object.defineProperty(uWS.SSLApp(options), sslAppMark, { value: true });
 };
 
+/* A form with files read from the res of the raw API, loaded when first called */
+let readForm;
+module.exports.readForm = (res, contentType, options, callback) => {
+  readForm ??= require('./express/lib/read-form.js');
+  readForm(res, contentType, options, callback);
+};
+
 /* An export that is loaded when first read */
 const lazy = (name, load) => {
   const define = (value) => Object.defineProperty(module.exports, name, { configurable: true, enumerable: true, writable: true, value });
@@ -147,7 +154,7 @@ const lazy = (name, load) => {
   });
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
   lazy(name, () => loadLayer()[name]);
 }
 /* express.json(), with the JSON functions of ./json.js on it: json.parse(), json.validate(), json.compile(), json.get() */
