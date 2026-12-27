@@ -1679,6 +1679,357 @@ const LAST_MODIFIED = 1024;
 const NAME_BITS = new Map([['content-length', CONTENT_LENGTH], ['transfer-encoding', TRANSFER_ENCODING], ['trailer', TRAILER],
     ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE], ['etag', ETAG],
     ['content-type', CONTENT_TYPE], ['last-modified', LAST_MODIFIED]]);
+const isIndex = (key) => String(key >>> 0) === key && key !== '4294967295';
+
+/* As the name of a property, which V8 keeps once and in one piece: two of them are compared by their address */
+const asKey = (text) => Object.keys({ [text]: 0 })[0];
+
+/* A name, its key, how its line begins in a head, and the last text that was valid for it */
+class HeaderName {
+    constructor(name) {
+        this.name = name;
+        this.key = asKey(name.toLowerCase());
+        this.start = asKey(`${name}: `);
+        this.bit = NAME_BITS.get(this.key) ?? (isIndex(this.key) ? INDEX : 0);
+        this.value = null;
+    }
+}
+
+/* The names known to be valid: an application sets the same few on every response, which then are neither checked nor
+ * lower-cased again. Bounded, for an application that makes up names */
+const NAMES = new Map();
+const NAMES_MAX = 256;
+
+/* What is known of any name, for a lookup: a valid one is kept, since the same few are asked for on every request, set
+ * or not (res.send() asks for ETag and Transfer-Encoding, finalhandler removes Content-Encoding, req.get() the fields
+ * of a request) */
+function nameOf(name) {
+    let known = NAMES.get(name);
+    if (known === undefined) {
+        known = new HeaderName(name);
+        /* Using a slice as a property key on V8 releases its backing string. */
+        if (NAMES.size < NAMES_MAX && TOKEN.test(name)) NAMES.set(isBun ? name : asKey(name), known);
+    }
+    return known;
+}
+
+/* The same of a name to set, which throws if it is not valid */
+function validName(name) {
+    const known = NAMES.get(name);
+    if (known !== undefined) return known;
+    validateHeaderName(name);
+    return nameOf(name);
+}
+
+const keyOf = (name) => nameOf(name).key;
+
+/* The value of a field in a list when each response has its own, and that of a step which took a field away */
+const OWN = Symbol('own');
+const REMOVED = Symbol('removed');
+
+/* What a list becomes with a value of a name, or without the name */
+class Step {
+    constructor(name) {
+        this.name = name;
+        /* the last one: a value, OWN for all of them from then on, or REMOVED */
+        this.value = REMOVED;
+        this.list = null;
+        /* once there was a second value, the lists by their value: routes that send different ones take turns */
+        this.lists = null;
+    }
+}
+
+const NO_STEP = new Step(undefined);
+
+/* The fields of a response, a list from the last one set to the first, behind which is an empty one. A list never changes:
+ * each response begins with the empty one of its application, and a field that is set or removed makes another list. As
+ * nearly all responses set the same fields in the same order, each list keeps the last step from it: a response that takes
+ * that step again has compared two strings where there were a check of the value and two stores, and in the end the lines
+ * of the head are there already. A value of a name that has had more than a few (a date, the id of a request), or that
+ * is no text (a list), is not in the list but in _ownValues of the response: so the steps behind it are the same */
+class Fields {
+    constructor(before = null, known = null, value, slot = 0, added = false) {
+        this.before = before;
+        this.known = known;
+        this.value = value;
+        /* For OWN, the index in _ownValues. For a fixed value, the total length of the lines it replaced or was added to. */
+        this.slot = slot;
+        /* one more value of the field before it, which has the same name: a line behind its line. Who asks for the field gets
+         * a list of them all, which then takes their place, see valueOf() */
+        this.added = added;
+        /* Number of places the fields up to this one take in _ownValues. */
+        this.slots = 0;
+        /* the list that ends with the last field that is OWN, and the lines of those behind it in a head whose body uWS
+         * frames: without Content-Length and Transfer-Encoding */
+        this.own = null;
+        this.lines = '';
+        this.uses = 0;
+        this.step = NO_STEP;
+        /* once there was another, the steps from this list by their name */
+        this.steps = null;
+        /* the lists that res.send() makes of this one for a text and for bytes, see typeBody() */
+        this.typedText = null;
+        this.typedBytes = null;
+        if (before === null) return;
+        if (value === OWN) {
+            this.slots = Math.max(before.slots, slot + 1);
+            this.own = this;
+        } else {
+            this.slots = before.slots;
+            this.own = before.own;
+            this.lines = known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING) ? before.lines : before.lines + linesOf(known, value);
+        }
+    }
+}
+
+/* A field in a head: a line, or one for each value of a list */
+function linesOf(known, value) {
+    if (!Array.isArray(value)) return `${known.start}${value}\r\n`;
+    let lines = '';
+    for (let i = 0; i < value.length; i++) lines += `${known.start}${value[i]}\r\n`;
+    return lines;
+}
+
+/* The list that ends with the field of a key, null when there is none */
+function fieldOf(fields, key) {
+    for (let at = fields; at.before !== null; at = at.before) if (at.known.key === key) return at;
+    return null;
+}
+
+const valueIn = (res, field) => (field.value === OWN ? res._ownValues[field.slot] : field.value);
+
+/* The list with what follows `at` behind another list */
+function moveOnto(fields, at, onto) {
+    const following = [];
+    for (let each = fields; each !== at; each = each.before) following.push(each);
+    let list = onto;
+    while (following.length !== 0) {
+        const { known, value, slot, added } = following.pop();
+        list = new Fields(list, known, value, slot, added);
+    }
+    return list;
+}
+
+/* The response to set a field of: the one that had the first. An object made of a response (Object.create(res)) that has one
+ * shares its fields, and has its own if it is the first, as with node:http */
+const ownerOf = (res) => res._owner ??= res;
+
+/* The list before a field, of which `at` is the last value */
+function listBefore(at) {
+    while (at.added) at = at.before;
+    return at.before;
+}
+
+/* Whether a value may outlive its response, in a list or as the last valid one of its name: a cookie is for one client and
+ * hardly comes twice, and what is long takes memory */
+const SHARED_VALUE_MAX = 8192;
+function isShared(known, value) {
+    /* (0 is left out: it equals -0) */
+    if (typeof value === 'number') return value !== 0 && known.key !== 'set-cookie';
+    return typeof value === 'string' && known.key !== 'set-cookie' && value.length <= SHARED_VALUE_MAX;
+}
+
+/* A field takes the place of the one of its key, else it goes behind the others. With added, it is one more value of the
+ * last field; the name of that step is the HeaderName, as the name itself is that of the step which sets the field */
+function setField(response, known, value, added = false) {
+    const res = ownerOf(response);
+    const fields = res._fields;
+    const name = added ? known : known.name;
+    const step = stepOf(fields, name);
+    let list = step === null ? null : listOf(step, value);
+    if (list === null) {
+        const at = added ? fields : fieldOf(fields, known.key);
+        if (at !== null && !added && !at.added && at.known === known && (at.value === OWN || at.value === value)) {
+            if (at.value === OWN) res._ownValues[at.slot] = value;
+            return;
+        }
+        /* A sequence of overwrites or additions would otherwise keep every value in the steps of the list.
+         * Once the old lines alone exceed 16 KiB, keep the next value on the response, and what is added to it. */
+        const replaced = at === null || at.value === OWN ? 0 : at.slot + at.known.start.length + String(at.value).length + 2;
+        const isOwn = !isShared(known, value) || replaced > 16384 || (added && at.value === OWN)
+            || (step !== null && step.value !== REMOVED && !hasRoom(step, value)) || !hasRoomForLong(value);
+        const isLast = at === null || added;
+        const field = new Fields(isLast ? fields : listBefore(at), known, isOwn ? OWN : value, isOwn ? fields.slots : replaced, added);
+        list = isLast ? field : moveOnto(fields, at, field);
+        keepStep(fields, name, field.value, list);
+    }
+    if (fields.step.value === OWN) {
+        setOwn(res, list, known, value);
+    } else {
+        res._fields = list;
+        res._fieldNames |= known.bit;
+    }
+}
+
+/* A value that only this response has */
+function setOwn(res, list, known, value) {
+    const { slots } = res._fields;
+    if (slots === 0) res._ownValues = [value];
+    else res._ownValues[slots] = value;
+    res._fields = list;
+    res._fieldNames |= known.bit;
+}
+
+const ADDED_MAX = 64;
+
+/* What res.append() and res.cookie() do with a text: the first value of a name, or one more of the last field. False where that
+ * takes more: another field came between, there is a list, a name that Express or uWS treat apart, or very many values, each of
+ * which would leave a step behind. isValid: value was checked */
+function addValue(response, name, value, isValid) {
+    const fields = response._fields;
+    const added = fields.known?.name === name;
+    const known = added ? fields.known : NAMES.get(name);
+    if (known === undefined || known.bit !== 0 || fields.slots > ADDED_MAX || response._headerSent) return false;
+    if (added) {
+        const previous = valueIn(response, fields);
+        if (typeof previous !== 'string' || previous === '') return false;
+    } else if (fieldOf(fields, known.key) !== null) {
+        return false;
+    }
+    if (!isValid && (fields.step.name !== (added ? known : name) || fields.step.value !== value)) validateHeaderValue(name, value);
+    setField(response, known, value, added);
+    return true;
+}
+
+function removeField(response, known) {
+    const fields = response._fields;
+    if (stepOf(fields, known.name)?.value !== REMOVED) {
+        const at = fieldOf(fields, known.key);
+        if (at === null) return;
+        keepStep(fields, known.name, REMOVED, moveOnto(fields, at, listBefore(at)));
+    }
+    const res = ownerOf(response);
+    res._fields = fields.step.list;
+    /* there may be another index */
+    res._fieldNames &= ~known.bit | INDEX;
+}
+
+/* Routes that set different fields take turns, so a list keeps the step for each name. An application that sets them in
+ * ever new orders would keep lists that nobody comes back to: after so many steps each list has its last alone again */
+const MORE_STEPS_MAX = 512;
+let moreSteps = 0;
+
+/* The step of a name, which then is the last one of the list; null when there is none */
+function stepOf(fields, name) {
+    if (fields.step.name === name) return fields.step;
+    if (moreSteps === MORE_STEPS_MAX) fields.steps = null;
+    const step = fields.steps?.get(name);
+    if (step === undefined) return null;
+    return fields.step = step;
+}
+
+/* The values of a step that are kept: as many of one name, no longer than this, and as many of all lists. One more, and
+ * those of the step are dropped: they are different ones each time, and OWN */
+const VALUES_MAX = 8;
+const KEPT_VALUE_MAX = 256;
+const MORE_VALUES_MAX = 128;
+let moreValues = 0;
+
+const hasRoom = (step, value) => typeof value === 'string' && value.length <= KEPT_VALUE_MAX && typeof step.value === 'string'
+    && (step.lists === null || step.lists.size < VALUES_MAX) && moreValues < MORE_VALUES_MAX;
+
+/* The first value of a step may be longer, but there is a step behind each value that is kept: so many characters of such
+ * for all lists */
+const LONG_VALUES_MAX = 128 * 1024;
+let longValues = 0;
+
+function hasRoomForLong(value) {
+    if (typeof value !== 'string' || value.length <= KEPT_VALUE_MAX) return true;
+    if (longValues + value.length > LONG_VALUES_MAX) return false;
+    longValues += value.length;
+    return true;
+}
+
+/* The list that a value makes, null when it is not known yet */
+function listOf(step, value) {
+    if (step.value === OWN || step.value === value) return step.list;
+    const list = step.lists?.get(value);
+    if (list === undefined) return null;
+    step.value = value;
+    return step.list = list;
+}
+
+function keepStep(fields, name, value, list) {
+    let { step } = fields;
+    if (step.name !== name) {
+        const isAnother = step !== NO_STEP;
+        step = fields.step = new Step(name);
+        if ((isAnother || fields.steps !== null) && list.before === fields && moreSteps < MORE_STEPS_MAX) {
+            if (isAnother) moreSteps++;
+            (fields.steps ??= new Map()).set(name, step);
+        }
+    } else if (value === OWN || value === REMOVED) {
+        if (step.lists !== null) moreValues -= step.lists.size - 1;
+        step.lists = null;
+    } else if (step.value !== REMOVED) {
+        moreValues++;
+        (step.lists ??= new Map([[step.value, step.list]])).set(value, list);
+    }
+    step.value = value;
+    step.list = list;
+}
+
+/* Whether the header methods of a response are those of here: nobody sees then what is done without them */
+const hasPlainHeaders = (res) => res.getHeader === ServerResponse.prototype.getHeader && res.setHeader === ServerResponse.prototype.setHeader;
+
+/* What res.send() does to the Content-Type for a text or for bytes, which type() does with the methods of the response: what
+ * comes of a list is the same each time, so the list keeps it, as `kept`. Not where the type is a value of the response, in
+ * _ownValues */
+function typeBody(res, type, kept) {
+    const fields = res._fields;
+    if (fields[kept] !== null && !res._headerSent) {
+        ownerOf(res)._fields = fields[kept];
+        res._owner._fieldNames |= CONTENT_TYPE;
+        return;
+    }
+    const before = fieldOf(fields, 'content-type');
+    type(res);
+    if ((before === null || before.value !== OWN) && fieldOf(res._fields, 'content-type').value !== OWN) fields[kept] = res._fields;
+}
+
+/* Puts a list in the place of the values up to `at`, which is an added one. Returns the field it is in, the last one with
+ * that name */
+function joinValues(res, at) {
+    const values = [];
+    const before = listBefore(at);
+    for (let each = at; each !== before; each = each.before) values.unshift(valueIn(res, each));
+    setField(res, at.known, values);
+    return fieldOf(res._fields, at.known.key);
+}
+
+/* The fields of a response in the order they go out, as lists that end with each */
+function listed(res) {
+    const list = [];
+    for (let at = fieldsOf(res); at.before !== null; at = at.before) {
+        if (at.added) at = joinValues(res, at);
+        list.push(at);
+    }
+    list.reverse();
+    return res._fieldNames & INDEX ? Object.values(Object.fromEntries(list.map((field) => [field.known.key, field]))) : list;
+}
+
+/* The fields of a response, with the two that uWS made as it sent the body, see respondTagged() */
+function fieldsOf(res) {
+    if (res._fieldNames & TAGGED) {
+        const owner = ownerOf(res);
+        const tag = typeof owner._tag === 'number' ? etag(owner._endChunk, owner._tag !== STRONG_TAG, owner._tag === FAST_TAG) : owner._tag;
+        owner._fieldNames &= ~TAGGED;
+        /* the length of the body is in front in the tag, in hexadecimal */
+        if (owner._fieldNames & CONTENT_LENGTH) setField(res, nameOf('Content-Length'), String(parseInt(tag.slice(tag.indexOf('"') + 1), 16)));
+        setField(res, nameOf('ETag'), tag);
+    }
+    return res._fields;
+}
+
+function valueOf(res, key) {
+    const field = fieldOf(fieldsOf(res), key);
+    if (field === null) return undefined;
+    return valueIn(res, field.added ? joinValues(res, field) : field);
+}
+
+/* ---- the response ---- */
+
+/* A Stream, as Node's OutgoingMessage is, not a Writable */
 
 module.exports = {
     validateHeaderName,
@@ -1686,6 +2037,7 @@ module.exports = {
     addressOf,
     peerCertificate,
     IncomingMessage,
+    keyOf,
     CONDITIONAL,
     WITH_BODY,
     skipHeaders,
@@ -1701,6 +2053,9 @@ module.exports = {
     rawHeadersOf,
     assignConnection,
     Socket,
+    hasPlainHeaders,
+    typeBody,
+    addValue,
     requestField,
     bunField,
     hasValidators,
