@@ -1,0 +1,241 @@
+'use strict';
+
+/* What lib/utils.js of Express provides: the method list, the compilers of the "etag", "query parser"
+ * and "trust proxy" settings, and the content type helpers of res.format and res.send */
+
+const querystring = require('querystring');
+const contentType = require('./lib/content-type');
+const etag = require('./lib/etag');
+const mime = require('./lib/mime-types');
+const proxyaddr = require('./lib/proxy-addr');
+
+/* http.METHODS, the same on Node 22, 24, 26 and Bun, lowercased */
+exports.methods = ['acl', 'bind', 'checkout', 'connect', 'copy', 'delete', 'get', 'head', 'link', 'lock', 'm-search', 'merge',
+    'mkactivity', 'mkcalendar', 'mkcol', 'move', 'notify', 'options', 'patch', 'post', 'propfind', 'proppatch', 'purge', 'put',
+    'query', 'rebind', 'report', 'search', 'source', 'subscribe', 'trace', 'unbind', 'unlink', 'unlock', 'unsubscribe'];
+
+const etagGenerator = (options) => (body, encoding) => etag(Buffer.isBuffer(body) ? body : Buffer.from(body, encoding), options);
+
+exports.etag = etagGenerator({ weak: false });
+exports.wetag = etagGenerator({ weak: true });
+
+/* "html" or "text/html;q=0.5" as res.format() compares them: { value, quality, params } */
+function acceptParams(str) {
+    const length = str.length;
+    const semicolon = str.indexOf(';');
+    let index = semicolon === -1 ? length : semicolon;
+    const result = { value: str.slice(0, index).trim(), quality: 1, params: {} };
+    while (index < length) {
+        const equals = str.indexOf('=', index);
+        if (equals === -1) break;
+        const next = str.indexOf(';', index);
+        const end = next === -1 ? length : next;
+        if (equals > end) {
+            index = str.lastIndexOf(';', equals - 1) + 1;
+            continue;
+        }
+        const key = str.slice(index, equals).trim();
+        const value = str.slice(equals + 1, end).trim();
+        if (key === 'q') result.quality = parseFloat(value);
+        else result.params[key] = value;
+        index = end + 1;
+    }
+    return result;
+}
+
+exports.normalizeType = (type) => (type.indexOf('/') !== -1
+    ? acceptParams(type)
+    : { value: mime.lookupName(type) || 'application/octet-stream', params: {} });
+
+exports.normalizeTypes = (types) => types.map(exports.normalizeType);
+
+exports.compileETag = function compileETag(val) {
+    if (typeof val === 'function') return val;
+    switch (val) {
+        case true:
+        case 'weak':
+            return exports.wetag;
+        case false:
+            return undefined;
+        case 'strong':
+            return exports.etag;
+        default:
+            throw new TypeError('unknown value for etag function: ' + val);
+    }
+};
+
+/* What keeps node's query parser fast for a server whose requests all bring the same one key (`?name=…`).
+ *
+ * querystring.parse() stores each pair with `obj[key] = value` on an object without a prototype, which to V8 is a hash
+ * table, and the inline cache of that store knows a key by identity. While a process has parsed one key only, every
+ * parse misses the cache and takes the slow way: 1 µs where it takes 0.4 (the mechanism and the numbers are in
+ * benchmark/optimizations/express-tier-up.md; V8 15.1 looks the key up, and has it no more). Once the store has seen
+ * another key, V8 stops caching by key there, for as long as it keeps the feedback of the function. So the parser is
+ * shown four keys, often enough for V8 to be recording by then: before the first query is parsed, and now and again
+ * after (request.js). It is node's function as it was when this module loaded that is called, with a decoder of its
+ * own: nothing a program put into querystring.parse or querystring.unescape runs for these keys */
+const v8 = process.versions.bun === undefined && process.versions.v8 ? process.versions.v8.split('.').map(Number) : null;
+const OTHER_KEYS = ['aa=1', 'bb=1', 'cc=1', 'dd=1'];
+const AS_IT_IS = { decodeURIComponent: (text) => text };
+const nodeParse = querystring.parse;
+
+/* A program may have replaced parse before this module loaded. Only bypass the built-in parser. */
+exports.simpleQueryParser = typeof nodeParse === 'function' && Function.prototype.toString.call(nodeParse).includes('defSepCodes')
+    ? nodeParse : null;
+exports.showOtherKeys = v8 !== null && (v8[0] < 15 || (v8[0] === 15 && v8[1] < 1)) ? function showOtherKeys() {
+    for (let i = 0; i < 32; i++) for (const text of OTHER_KEYS) nodeParse(text, '&', '=', AS_IT_IS);
+} : null;
+
+/* querystring.parse() of a query as most are: names as they are, not encoded, each with a "=". Undefined for any
+ * other, which is for node's parser, and where a program has put a querystring.unescape() of its own in place, before this
+ * module loaded or after: node's parser calls that for each part. The requests of a server bring the same few names, so the
+ * one that stood at a place in the query before is looked for there first: it is a property name to V8 already, where one
+ * cut out of the query is copied, hashed and looked up.
+ * querystring.parse stops at 1000 pairs. Reuse the same 16 slots even for longer queries.
+ *
+ * A handler that reads req.query.a and then req.query.b gets two objects. The second is made of what the first parse found,
+ * unless a value had to be decoded: the names are in namesSeen, valueEnds has where their values end. The request has the
+ * number of that parse and the text: kept here the text would outlive the request, and it can hold a token */
+const NAMES_MAX = 16;
+const namesSeen = new Array(NAMES_MAX).fill('');
+const valueEnds = new Array(NAMES_MAX).fill(0);
+/* 0 is a request that has none */
+let parses = 1;
+const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
+const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
+const decode = decodeURIComponent;
+
+/* A value with a "+" or a "%" in it. What decodeURIComponent() refuses, node's parser has its own ways with */
+function decodeValue(value) {
+    const spaced = value.indexOf('+') === -1 ? value : value.replaceAll('+', ' ');
+    if (value.indexOf('%') === -1) return spaced;
+    try {
+        return decode(spaced);
+    } catch {
+        return undefined;
+    }
+}
+
+function queryOfFound(text) {
+    const query = Object.create(null);
+    for (let n = 0, at = 0; at <= text.length; n++) {
+        const name = namesSeen[n];
+        query[name] = text.slice(at + name.length + 1, valueEnds[n]);
+        at = valueEnds[n] + 1;
+    }
+    return query;
+}
+
+/* req: the request that the query is of, for the next time it is asked for */
+exports.parsePlainQuery = function parsePlainQuery(text, req = null) {
+    /* Bun's parser calls the decodeURIComponent() of the moment: one that a program has put in place since is left to it */
+    if (querystring.unescape !== nodeUnescape || decodeURIComponent !== decode) return undefined;
+    if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
+    parses++;
+    const query = Object.create(null);
+    /* on a request of node:http nothing is kept, nor on Bun, where the two fields would be new among the request's keys */
+    let isFound = req !== null && req._uwsReq !== undefined && process.versions.bun === undefined;
+    const { length } = text;
+    let at = 0;
+    for (let n = 0; n < 1000; n++) {
+        const slot = n % NAMES_MAX;
+        let name = namesSeen[slot];
+        let end = at + name.length;
+        if (name === '' || text.charCodeAt(end) !== 0x3d || !text.startsWith(name, at)) {
+            for (end = at; end < length; end++) {
+                const code = text.charCodeAt(end);
+                if (code === 0x3d) break;
+                if (code === 0x26 || code === 0x25 || code === 0x2b) return undefined;
+            }
+            if (end === at || end === length) return undefined;
+            name = text.slice(at, end);
+        }
+        const start = end + 1;
+        let isEncoded = false;
+        for (end = start; end < length; end++) {
+            const code = text.charCodeAt(end);
+            if (code > 0x2b) continue;
+            if (code === 0x26) break;
+            if (code === 0x25 || code === 0x2b) isEncoded = true;
+        }
+        let value = text.slice(start, end);
+        if (isEncoded) {
+            value = decodeValue(value);
+            if (value === undefined) return undefined;
+            isFound = false;
+        }
+        const previous = query[name];
+        if (previous === undefined) {
+            query[name] = value;
+        } else {
+            isFound = false;
+            if (typeof previous === 'string') query[name] = [previous, value];
+            else previous.push(value);
+        }
+        /* A name may be a slice of the entire URL until it becomes a property key. */
+        if (name.length <= 64) namesSeen[slot] = name;
+        else isFound = false;
+        valueEnds[slot] = end;
+        if (end === length) {
+            if (isFound && n < NAMES_MAX) {
+                req._queryText = text;
+                req._queryFound = parses;
+            }
+            return query;
+        }
+        at = end + 1;
+    }
+    return query;
+};
+
+/* The extended parser. qs is loaded when a setting asks for it */
+let qs;
+const parseExtendedQueryString = (str) => qs.parse(str, { allowPrototypes: true });
+exports.extendedQueryParser = parseExtendedQueryString;
+
+/* What qs.parse() returns: strings, and objects and arrays of the same */
+function copyOf(value) {
+    if (typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(copyOf);
+    const copy = { ...value };
+    for (const key in copy) if (typeof copy[key] === 'object' && Object.hasOwn(copy, key)) copy[key] = copyOf(copy[key]);
+    return copy;
+}
+
+/* The query as the extended parser reads it, an object of its own each time: a copy, which takes a small part of the
+ * time of the parser, of one that stays with the request and that the application never has */
+exports.extendedQueryOf = function extendedQueryOf(req, text) {
+    if (req._extendedQuery?.text !== text) req._extendedQuery = { text, query: parseExtendedQueryString(text) };
+    return copyOf(req._extendedQuery.query);
+};
+
+exports.compileQueryParser = function compileQueryParser(val) {
+    if (typeof val === 'function') return val;
+    switch (val) {
+        case true:
+        case 'simple':
+            return querystring.parse;
+        case false:
+            return undefined;
+        case 'extended':
+            qs ??= require('./lib/qs');
+            return parseExtendedQueryString;
+        default:
+            throw new TypeError('unknown value for query parser function: ' + val);
+    }
+};
+
+exports.compileTrust = function compileTrust(val) {
+    if (typeof val === 'function') return val;
+    if (val === true) return () => true;
+    if (typeof val === 'number') return (address, i) => i < val;
+    if (typeof val === 'string') val = val.split(',').map((v) => v.trim());
+    return proxyaddr.compile(val || []);
+};
+
+exports.setCharset = function setCharset(type, charset) {
+    if (!type || !charset) return type;
+    const parsed = contentType.parse(type);
+    parsed.parameters.charset = charset;
+    return contentType.format(parsed);
+};
