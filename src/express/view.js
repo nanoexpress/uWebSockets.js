@@ -10,11 +10,34 @@ let fs;
 function tryStat(file) {
     try {
         fs ??= require('fs');
-        return fs.statSync(file);
+        return fs.statSync(file, { bigint: false, throwIfNoEntry: false });
     } catch (e) {
         return undefined;
     }
 }
+
+/* On Bun a statSync() told not to throw costs more than a plain one that finds its file, and an error costs far more than
+ * that. So it is told only where the last lookup found nothing, one bit for each place looked at in turn. That is a guess
+ * about the cost: the answer is the same either way */
+let foundAt = -1;
+let place = 0;
+
+function tryStatOnBun(file) {
+    const bit = 1 << place++;
+    let stat;
+    if (foundAt & bit) {
+        try {
+            fs ??= require('fs');
+            stat = fs.statSync(file);
+        } catch (e) {
+            /* nothing there */
+        }
+    } else stat = tryStat(file);
+    foundAt = stat ? foundAt | bit : foundAt & ~bit;
+    return stat;
+}
+
+const statOf = process.versions.bun === undefined ? tryStat : tryStatOnBun;
 
 function View(name, options) {
     const opts = options || {};
@@ -39,12 +62,19 @@ function View(name, options) {
     this.path = this.lookup(fileName);
 }
 
+function lookupIn(view, root, name) {
+    const loc = path.resolve(root, name);
+    return view.resolve(path.dirname(loc), path.basename(loc));
+}
+
 View.prototype.lookup = function lookup(name) {
-    const roots = [].concat(this.root);
+    const root = this.root;
+    place = 0;
+    if (typeof root === 'string') return lookupIn(this, root, name);
+    const roots = [].concat(root);
     let file;
     for (let i = 0; i < roots.length && !file; i++) {
-        const loc = path.resolve(roots[i], name);
-        file = this.resolve(path.dirname(loc), path.basename(loc));
+        file = lookupIn(this, roots[i], name);
     }
     return file;
 };
@@ -67,10 +97,10 @@ View.prototype.render = function render(options, callback) {
 View.prototype.resolve = function resolve(dir, file) {
     const ext = this.ext;
     let candidate = path.join(dir, file);
-    let stat = tryStat(candidate);
+    let stat = statOf(candidate);
     if (stat && stat.isFile()) return candidate;
     candidate = path.join(dir, path.basename(file, ext), 'index' + ext);
-    stat = tryStat(candidate);
+    stat = statOf(candidate);
     if (stat && stat.isFile()) return candidate;
     return undefined;
 };
