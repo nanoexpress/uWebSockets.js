@@ -2765,6 +2765,421 @@ function onWritable(res) {
 
 /* make(proto), once for each prototype. So the servers of an application have the same hidden classes for its requests, of
  * which supertest(app) makes one for each request */
+function perPrototype(make) {
+    const made = new WeakMap();
+    return (proto) => {
+        let type = made.get(proto);
+        if (type === undefined) {
+            type = make(proto);
+            made.set(proto, type);
+        }
+        return type;
+    };
+}
+
+/* Cold state becomes an own field on first write. Only immutable defaults
+ * live on the prototypes, never a request's data or mutable containers. */
+function coldFields(proto, defaults) {
+    for (const [name, value] of Object.entries(defaults)) {
+        Object.defineProperty(proto, name, { value, configurable: true, writable: true });
+    }
+}
+coldFields(ServerResponse.prototype, { _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
+/* (whether end() was called, and destroy(), with what: null for nothing; whether 'close' was emitted) */
+coldFields(Socket.prototype, { _paused: false, _ended: false, _error: undefined, _closed: false });
+coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
+
+/* The constructor of responses with the prototype given (an application's). All fields, in one order */
+const responseType = perPrototype((proto) => {
+    const noFields = new Fields();
+    function Response(uws, server, forHead) {
+        this._events = undefined;
+        this._eventsCount = 0;
+        this._maxListeners = undefined;
+        this.statusCode = 200;
+        this.statusMessage = undefined;
+        this.req = undefined;
+        this.sendDate = true;
+        this._uws = uws;
+        this._server = server;
+        /* no body for a HEAD request: node:http decides when the request comes in, req.method may change */
+        this._forHead = forHead;
+        this._owner = null;
+        this._fields = noFields;
+        this._fieldNames = 0;
+        /* the ETag that uWS made of the body, or which kind it made of a text, until it is one of them */
+        this._tag = null;
+        /* An implicit-header hook may end another response before this one's respond(). */
+        this._tagging = NOT_TAGGING;
+        this._headerSent = false;
+        this._ended = false;
+        this._finished = false;
+        this._closed = false;
+        this._settled = false;
+        this._uwsDone = false;
+        /* The byte length for _header, or the UTF-8 string whose length is counted only on demand */
+        this._endChunk = undefined;
+        /* the head in UTF-8, as Node writes it then; undefined until Node would have decided */
+        this._utf8Head = undefined;
+    }
+    Response.prototype = proto;
+    return Response;
+});
+
+/* The constructor of requests with the prototype given (an application's). All fields, in one order, but body and
+ * route: middleware asks whether a body parser ('body' in req) or a route ('route' in req) has set them */
+const requestType = perPrototype((proto) => {
+    /* Bun's IncomingMessage has an accessor of this name further up. JavaScriptCore takes a slow path for every store past one,
+     * some 600 instructions; not for a property defined with the descriptor written out there. An accessor of the application's
+     * own is called, by the store */
+    const definesAborted = isBun && lookupGetter.call(proto, 'aborted') === undefined;
+    function Request(uwsReq, res, method, url, ancient, joined = null, declared = null) {
+        this._events = undefined;
+        this._eventsCount = 0;
+        this._maxListeners = undefined;
+        this.method = method;
+        this.url = url;
+        this.originalUrl = undefined;
+        this.baseUrl = undefined;
+        this.params = undefined;
+        this.next = undefined;
+        this.res = res;
+        this.complete = false;
+        if (definesAborted) Object.defineProperty(this, 'aborted', { value: false, writable: true, enumerable: true, configurable: true });
+        else this.aborted = false;
+        this.upgrade = false;
+        this._uwsReq = uwsReq;
+        this._ancient = ancient;
+        this._response = res;
+        this._headers = null;
+        this._headersSkipped = false;
+        /* from the addon with the request, else null until keepHeaders() */
+        this._joinedHeaders = joined;
+        this._declared = declared;
+    }
+    Request.prototype = proto;
+    return Request;
+});
+
+ServerResponse.prototype._hasBody = function _hasBody() {
+    const code = this.statusCode;
+    if (code === 204 || code === 304 || (code >= 100 && code <= 199)) return false;
+    return !this._forHead;
+};
+
+/* Whether a value set before is set again: it was checked then, and the last step is the one that sets it */
+function isKnown(fields, name, value) {
+    const step = stepOf(fields, name);
+    return step !== null && step.value !== OWN && listOf(step, value) !== null;
+}
+
+/* setHeader() of a value that no list has yet, or that is OWN */
+function setNew(res, name, value) {
+    const { step } = res._fields;
+    const known = validName(name);
+    const isOwn = step.name === name && step.value === OWN;
+    if (known.value !== value) {
+        validateHeaderValue(name, value);
+        /* one that is another each time is not looked for the next time */
+        if (!isOwn && isShared(known, value)) known.value = value;
+    }
+    if (isOwn) setOwn(ownerOf(res), step.list, known, value);
+    else setField(res, known, value);
+}
+
+ServerResponse.prototype.setHeader = function setHeader(name, value) {
+    if (this._headerSent) throw headersSentError('set');
+    const fields = this._fields;
+    const { step } = fields;
+    if ((name === step.name && value === step.value) || isKnown(fields, name, value)) {
+        const res = ownerOf(this);
+        const { list } = fields.step;
+        res._fields = list;
+        res._fieldNames |= list.known.bit;
+    } else {
+        setNew(this, name, value);
+    }
+    return this;
+};
+
+ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
+    if (this._headerSent) throw headersSentError('append');
+    const { key } = validName(name);
+    validateHeaderValue(name, value);
+    const field = fieldOf(this._fields, key);
+    if (field === null) return this.setHeader(name, value);
+    const previous = valueOf(this, key);
+    setField(this, field.known, (Array.isArray(previous) ? previous : [previous]).concat(value));
+    return this;
+};
+
+function validateLookup(name) {
+    if (typeof name !== 'string') {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string. Received ${describe(name)}`);
+    }
+}
+
+ServerResponse.prototype.getHeader = function getHeader(name) {
+    validateLookup(name);
+    /* send() and req.fresh ask for these on every untagged response. A tag
+     * made by the addon has no field of its own until fieldsOf materializes it. */
+    if (name === 'Content-Type' && !(this._fieldNames & CONTENT_TYPE)) return undefined;
+    if (name === 'Last-Modified' && !(this._fieldNames & LAST_MODIFIED)) return undefined;
+    if (name === 'ETag' && !(this._fieldNames & (ETAG | TAGGED))) return undefined;
+    if (name === 'Transfer-Encoding' && !(this._fieldNames & TRANSFER_ENCODING)) return undefined;
+    return valueOf(this, keyOf(name));
+};
+
+ServerResponse.prototype.hasHeader = function hasHeader(name) {
+    validateLookup(name);
+    return valueOf(this, keyOf(name)) !== undefined;
+};
+
+ServerResponse.prototype.removeHeader = function removeHeader(name) {
+    validateLookup(name);
+    if (this._headerSent) throw headersSentError('remove');
+    if (this._fields.before !== null) removeField(this, nameOf(name));
+};
+
+ServerResponse.prototype.getHeaders = function getHeaders() {
+    const copy = Object.create(null);
+    for (const field of listed(this)) copy[field.known.key] = valueIn(this, field);
+    return copy;
+};
+
+ServerResponse.prototype.getHeaderNames = function getHeaderNames() {
+    return listed(this).map((field) => field.known.key);
+};
+
+ServerResponse.prototype.getRawHeaderNames = function getRawHeaderNames() {
+    return listed(this).map((field) => field.known.name);
+};
+
+/* Node's setHeader asks this before it checks a value: strictly, as uWS does */
+ServerResponse.prototype._isLenientHeaderValidation = function _isLenientHeaderValidation() {
+    return false;
+};
+
+/* The header methods of node:http (the cookies module calls http.OutgoingMessage.prototype.setHeader
+ * on a response) keep the headers under Node's symbol kOutHeaders, as { lowercased name: [name, value] }.
+ * Reading that symbol on a response gives a view of its own headers: an entry is [name, value] over
+ * them, so that Node's appendHeader can turn the value into a list and push onto it */
+class OutHeader {
+    constructor(res, key) {
+        this.res = res;
+        this.key = key;
+    }
+
+    get 0() {
+        return fieldOf(this.res._fields, this.key).known.name;
+    }
+
+    get 1() {
+        return valueOf(this.res, this.key);
+    }
+
+    set 1(value) {
+        setField(this.res, fieldOf(this.res._fields, this.key).known, value);
+    }
+}
+
+/* The handler of the view; its target is the response */
+const outHeaders = {
+    get(res, key) {
+        return typeof key === 'string' && fieldOf(fieldsOf(res), key) !== null ? new OutHeader(res, key) : undefined;
+    },
+    set(res, key, entry) {
+        setField(res, nameOf(entry[0]), entry[1]);
+        return true;
+    },
+    deleteProperty(res, key) {
+        removeField(res, nameOf(key));
+        return true;
+    },
+    ownKeys(res) {
+        return res.getHeaderNames();
+    },
+    getOwnPropertyDescriptor(res, key) {
+        const value = outHeaders.get(res, key);
+        return value === undefined ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    },
+};
+
+/* node:http is loaded when the first server listens, not with the layer. Requests and responses then
+ * inherit from its IncomingMessage and ServerResponse, and have what only some versions of Node have */
+let linked = false;
+
+/* node:http leaves its prototypes in dictionary mode, which optimized code does not look through: each store in the
+ * constructors below them would be a call. V8 makes a prototype fast when an IC first walks up to it, but walks
+ * from our objects stop at our prototypes, fast already; one from a new object made on node:http's does not */
+function makeFast(prototype) {
+    Object.create(prototype).fast = true;
+}
+
+function linkNodeHttp() {
+    if (linked) return;
+    linked = true;
+    const http = require('http');
+    /* what a handler has answered before it calls process.exit() is sent, as node:http has sent it by then */
+    process.on('exit', () => givenConnection()?.close());
+    Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
+    Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
+    makeFast(http.IncomingMessage.prototype);
+    makeFast(http.ServerResponse.prototype);
+    if ('signal' in http.IncomingMessage.prototype) {
+        Object.defineProperty(IncomingMessage.prototype, 'signal', { configurable: true, get: requestSignal });
+    }
+    if ('writeHeader' in http.ServerResponse.prototype) ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
+    const kOutHeaders = Object.getOwnPropertySymbols(new http.OutgoingMessage()).find((symbol) => symbol.description === 'kOutHeaders');
+    if (kOutHeaders === undefined) return;
+    Object.defineProperty(ServerResponse.prototype, kOutHeaders, {
+        configurable: true,
+        get() {
+            return new Proxy(this, outHeaders);
+        },
+        /* res._headers = null does this on Node 22 */
+        set() {
+            for (const name of this.getHeaderNames()) removeField(this, nameOf(name));
+        },
+    });
+}
+
+ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
+    /* NestJS takes it from app.response, to call it on every response: also on one of node:http, see node-http.js */
+    if (this._uws === undefined) return require('http').ServerResponse.prototype.writeHead.apply(this, arguments);
+    if (this._headerSent) throw headersSentError('write');
+    const code = statusCode | 0;
+    if (code < 100 || code > 999) {
+        throw nodeError(RangeError, 'ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${statusCode}`);
+    }
+    const standard = statuses.message[code];
+    if (typeof reason === 'string') {
+        this.statusMessage = reason;
+    } else {
+        this.statusMessage ||= standard || 'unknown';
+        headers ??= reason;
+    }
+    this.statusCode = code;
+    if (Array.isArray(headers)) {
+        if (headers.length % 2 !== 0) {
+            throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
+        }
+        for (let i = 0; i < headers.length; i += 2) this.removeHeader(headers[i]);
+        for (let i = 0; i < headers.length; i += 2) if (headers[i]) this.appendHeader(headers[i], headers[i + 1]);
+    } else if (headers) {
+        for (const key of Object.keys(headers)) if (key) this.setHeader(key, headers[key]);
+    }
+    if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
+        throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
+    }
+    if (this._fieldNames & TRAILER) checkTrailer(this);
+    this._headerSent = true;
+    return this;
+};
+
+ServerResponse.prototype._implicitHeader = function _implicitHeader() {
+    this.writeHead(this.statusCode);
+};
+const implicitHeader = ServerResponse.prototype._implicitHeader;
+
+ServerResponse.prototype.flushHeaders = function flushHeaders() {
+    if (!this._headerSent) this._implicitHeader();
+    if (this._utf8Head === undefined) this._utf8Head = true;
+    if (this._stream === null && !this._uwsDone && streamLength(this) < 0 && this._hasBody()) {
+        /* a chunked body begins: uWS sends the head now */
+        corked(this, beginParts);
+    }
+};
+
+/* ---- interim responses (1xx), as Node 24 writes them ---- */
+
+function writeInterim(res, status, lines) {
+    res._uws.writeInterim(status, lines);
+}
+
+function interimLine(name, value) {
+    validateHeaderName(name);
+    validateHeaderValue(name, value);
+    return `${name}: ${value}\r\n`;
+}
+
+ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
+    if (this._headerSent) throw headersSentError('write');
+    if (typeof statusCode !== 'number') {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "statusCode" argument must be of type number. Received ${describe(statusCode)}`);
+    }
+    if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 199) {
+        throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "statusCode" is out of range. It must be >= 100 && <= 199. Received ${statusCode}`);
+    }
+    if (statusCode === 101) throw nodeError(RangeError, 'ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${statusCode}`);
+    let lines = '';
+    if (headers !== undefined && headers !== null) {
+        if (Array.isArray(headers)) {
+            if (headers.length !== 0 && Array.isArray(headers[0])) {
+                for (let i = 0; i < headers.length; i++) lines += interimLine(headers[i][0], headers[i][1]);
+            } else {
+                if (headers.length % 2 !== 0) throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
+                for (let i = 0; i < headers.length; i += 2) lines += interimLine(headers[i], headers[i + 1]);
+            }
+        } else if (typeof headers === 'object') {
+            for (const key of Object.keys(headers)) lines += interimLine(key, headers[key]);
+        } else {
+            throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "headers" argument must be of type object. Received ${describe(headers)}`);
+        }
+    }
+    if (this._aborted || this._uwsDone) return false;
+    corked(this, writeInterim, `${statusCode} ${statuses.message[statusCode] || 'unknown'}`, lines);
+    if (typeof cb === 'function') process.nextTick(cb);
+    return true;
+};
+
+ServerResponse.prototype.writeContinue = function writeContinue(cb) {
+    this.writeInformation(100, null, cb);
+};
+
+ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
+    this.writeInformation(102, null, cb);
+};
+
+/* Node's format of a Link value */
+const LINK_VALUE = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+
+const invalidLink = (value) => nodeError(TypeError, 'ERR_INVALID_ARG_VALUE',
+    `The argument 'hints' must be an array or string of format "</styles.css>; rel=preload; as=style". Received ${describe(value)}`);
+
+function linkValue(link) {
+    if (typeof link === 'string') {
+        if (!LINK_VALUE.test(link)) throw invalidLink(link);
+        return link;
+    }
+    if (!Array.isArray(link)) throw invalidLink(link);
+    let value = '';
+    for (let i = 0; i < link.length; i++) {
+        if (link[i] === undefined || !LINK_VALUE.test(link[i])) throw invalidLink(link[i]);
+        value += i === 0 ? link[i] : `, ${link[i]}`;
+    }
+    return value;
+}
+
+ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
+    if (hints === null || typeof hints !== 'object' || Array.isArray(hints)) {
+        throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "hints" argument must be of type object. Received ${describe(hints)}`);
+    }
+    if (hints.link === null || hints.link === undefined) return;
+    const link = linkValue(hints.link);
+    if (link.length === 0) return;
+    if (INVALID_HEADER_CHAR.test(link)) throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in header content ["Link"]');
+    const headers = { __proto__: null, Link: link };
+    for (const key of Object.keys(hints)) if (key !== 'link') headers[key] = hints[key];
+    this.writeInformation(103, headers, cb);
+};
+
+function beginParts(res) {
+    const uws = res._uws;
+    writeHead(res, uws);
+    res._stream = newStream(-1);
+    uws.beginWrite();
+}
 
 module.exports = {
     validateHeaderName,
@@ -2782,6 +3197,8 @@ module.exports = {
     declaredBody,
     isPlain,
     conditionsOf,
+    requestType,
+    responseType,
     readOn,
     setIdleTimeout,
     seconds,
@@ -2790,6 +3207,7 @@ module.exports = {
     rawHeadersOf,
     assignConnection,
     Socket,
+    linkNodeHttp,
     endTagged,
     hasPlainHeaders,
     typeBody,
