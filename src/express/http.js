@@ -3181,6 +3181,624 @@ function beginParts(res) {
     uws.beginWrite();
 }
 
+function writeAfterEnd(res, callback) {
+    const err = nodeError(Error, 'ERR_STREAM_WRITE_AFTER_END', 'write after end');
+    process.nextTick(() => {
+        if (typeof callback === 'function') callback(err);
+        /* as in Node, no error event once the response is closed: the client decides when that is */
+        if (!res.destroyed) res.emit('error', err);
+    });
+}
+
+ServerResponse.prototype.write = function write(chunk, encoding, callback) {
+    if (typeof encoding === 'function') {
+        callback = encoding;
+        encoding = undefined;
+    }
+    validateChunk(chunk);
+    if (this._ended) {
+        writeAfterEnd(this, callback);
+        return false;
+    }
+    /* as Node, which writes nothing once the connection is gone, and says so to the callback */
+    if (this.destroyed) {
+        if (typeof callback === 'function') process.nextTick(callback, nodeError(Error, 'ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
+        return false;
+    }
+    if (!this._headerSent) this._implicitHeader();
+    if (this._timeout !== null) this._timeout.refresh();
+    if (this._utf8Head === undefined && this._hasBody()) {
+        this._utf8Head = typeof chunk === 'string' && (!encoding || encoding === 'utf8') && (chunk.length === 0 || !nodeChunked(this, false));
+    }
+    if (!this._hasBody() || this._uwsDone || chunk.length === 0) {
+        if (typeof callback === 'function') process.nextTick(callback);
+        return true;
+    }
+    const stream = this._stream;
+    if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
+        stream.queue.push([chunk, encoding]);
+        stream.held += bytesIn(chunk, encoding);
+        this._needDrain = true;
+        if (typeof callback === 'function') stream.callbacks.push(callback);
+        return false;
+    }
+    const ok = isGathered(this, chunk) ? gatherPart(this, chunk, encoding) : corked(this, writePart, chunk, encoding);
+    if (typeof callback === 'function') {
+        if (ok) process.nextTick(wrote, this, callback);
+        else this._stream.callbacks.push(callback);
+    }
+    if (!ok) {
+        this._needDrain = true;
+        this._stream.held += bytesIn(chunk, encoding);
+    }
+    return ok;
+};
+
+/* A part that uWS took is on its way with one behind it in the same tick: when that one waits, both callbacks do */
+function wrote(res, callback) {
+    const stream = res._stream;
+    if (stream.waiting && !res._uwsDone) stream.callbacks.splice(stream.early++, 0, callback);
+    else callback();
+}
+
+/* Snapshot the size before a buffer can be detached, without invoking a user-defined length getter. */
+const byteLengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+const bytesIn = (chunk, encoding) => (typeof chunk === 'string' ? Buffer.byteLength(chunk, encoding) : byteLengthOf.call(chunk));
+
+ServerResponse.prototype.end = function end(chunk, encoding, callback) {
+    if (typeof chunk === 'function') {
+        callback = chunk;
+        chunk = undefined;
+        encoding = undefined;
+    } else if (typeof encoding === 'function') {
+        callback = encoding;
+        encoding = undefined;
+    }
+    if (chunk) {
+        if (this._ended) {
+            writeAfterEnd(this, callback);
+            return this;
+        }
+        validateChunk(chunk);
+    } else if (this._ended) {
+        if (typeof callback === 'function') {
+            if (this.writableFinished) {
+                callback(nodeError(Error, 'ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished'));
+            } else {
+                if (this._stream !== null && this._stream.ending) keepEndCallback(this._stream, callback);
+                this.once('finish', callback);
+            }
+        }
+        return this;
+    }
+    if (this._utf8Head === undefined) {
+        /* the head stored now has the length of the body, one stored before has not */
+        this._utf8Head = typeof chunk === 'string' && chunk.length !== 0 && (!encoding || encoding === 'utf8')
+            && this._hasBody() && !nodeChunked(this, !this._headerSent);
+    }
+    /* as Node, which makes the head for an end() without a body even when the connection is gone */
+    if (!this._headerSent && (!chunk || !this.destroyed)) {
+        if (typeof chunk === 'string') {
+            this._endChunk = encoding && encoding !== 'utf8' && encoding !== 'utf-8' ? Buffer.byteLength(chunk, encoding) : chunk;
+        } else {
+            this._endChunk = chunk ? byteLengthOf.call(chunk) : 0;
+        }
+        this._implicitHeader();
+    }
+    if (typeof callback === 'function') this.once('finish', callback);
+    this._ended = true;
+    /* nothing goes out on a connection that was destroyed, and no 'finish' comes: its 'close' ends the response, see
+     * socketClosed() */
+    if (this._aborted || (this._socket !== null && this._socket._destroyed)) return this;
+    if (isBun && this._heldEnd === null && waitsForBody(this)) {
+        this._heldEnd = [chunk, encoding, this._tagging, new AsyncResource('uWS.HttpResponse')];
+        /* read or not, all of it has to come now: onBody pauses it no more */
+        if (!this._uwsDone) this._uws.resume();
+        return this;
+    }
+    keepClient(this);
+    /* uWS reads on with the end of the response: onBody pauses the rest of the body again */
+    if (this.req !== undefined) readOn(this.req);
+    const stream = this._stream;
+    if (stream === null) {
+        /* writeEnd() corks what takes more than one call; respond() corks itself, and needs no cork() of its own, a call into
+         * the addon and one back into JavaScript, most of what an answer that comes after the handler costs more */
+        if (!this._uwsDone && !(isKept(chunk) || isBun ? corked(this, isKept(chunk) ? writeKept : writeEnd, chunk, encoding) : writeEnd(this, chunk, encoding))) return endLater(this, callback);
+    } else if (stream.pending !== null || stream.queue.length !== 0 || isHeld(stream)) {
+        /* the rest goes when uWS has sent what it holds */
+        stream.endChunk = chunk;
+        stream.endEncoding = encoding;
+        return endLater(this, callback);
+    } else if (stream.gathered !== null && stream.length < 0 && this._trailer === '' && !this._uwsDone && !isLarge(chunk)) {
+        endGathered(this, chunk, encoding);
+    } else if (!this._uwsDone && !corked(this, endParts, chunk, encoding)) {
+        return endLater(this, callback);
+    }
+    finished(this);
+    return this;
+};
+
+/* The methods above as they are, for the encoder of express.compression() (lib/compression.js). On a response that has
+ * one, its methods come first: so they need not be set on the response, where res.send() and res.sendFile() would take
+ * them for those of somebody who wants to see the body */
+const plain = { writeHead: ServerResponse.prototype.writeHead, write: ServerResponse.prototype.write, end: ServerResponse.prototype.end };
+
+/* (_encoder is undefined on a response of node:http under Bun, where the layer's constructor never ran) */
+ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
+    return this._encoder == null ? plain.writeHead.call(this, statusCode, reason, headers) : this._encoder.writeHead(statusCode, reason, headers);
+};
+const ownWriteHead = ServerResponse.prototype.writeHead;
+
+ServerResponse.prototype.write = function write(chunk, encoding, callback) {
+    return this._encoder == null ? plain.write.call(this, chunk, encoding, callback) : this._encoder.write(chunk, encoding, callback);
+};
+
+ServerResponse.prototype.end = function end(chunk, encoding, callback) {
+    return this._encoder == null ? plain.end.call(this, chunk, encoding, callback) : this._encoder.end(chunk, encoding, callback);
+};
+
+/* end() with a part of the body still to go: onWritable() ends it. 'prefinish' is emitted now, as Node's end() emits it.
+ * When the client leaves before that, there is no 'finish', but the callback of end() is told, see aborted() */
+function endLater(res, callback) {
+    res._stream.ending = true;
+    if (typeof callback === 'function') keepEndCallback(res._stream, callback);
+    /* of a file that is being sent by fileSent() */
+    if (res._stream.pending !== FILE && res._events !== undefined && res._events.prefinish !== undefined) res.emit('prefinish');
+    return res;
+}
+
+/* For cancelWrites() */
+function keepEndCallback(stream, callback) {
+    (stream.endCallbacks ??= []).push(AsyncResource.bind(callback));
+}
+
+/* Under Bun nothing more comes of a body once the response is complete. The end of the response waits for one with a
+ * Content-Length of up to 1 MB, when the stream of the request is there, or may be when its handler returns: so much
+ * can be kept for a reader that does not read on */
+function waitsForBody(res) {
+    const req = res.req;
+    if (req === undefined || req.complete || req.method === 'GET' || !(req._streaming || current === res)) return false;
+    const length = req._uwsReq !== null ? req._uwsReq.getHeader('content-length') : req.headers['content-length'];
+    return length > 0 && length <= 1024 * 1024;
+}
+
+/* What end() held back, with what endTagged() had told it and the AsyncLocalStorage it ran in: null before, false after */
+ServerResponse.prototype._heldEnd = null;
+
+function endHeld(res) {
+    const [chunk, encoding, tag, scope] = res._heldEnd;
+    res._heldEnd = res._ended = false;
+    res._tagging = tag;
+    try {
+        scope.runInAsyncScope(plain.end, res, chunk, encoding);
+    } finally {
+        res._tagging = NOT_TAGGING;
+    }
+}
+
+/* Has uWS send the body from a file: length bytes of it from offset on. Returns false, with the response as it was,
+ * where it cannot (on Windows; under Bun where Bun would not send the head as it is, see src/bun.js, with a timeout,
+ * as Bun tells nothing of how far it is, or before the request body is whole, which Bun drops once it has the
+ * response), where somebody would miss the stream (a middleware that patched write() or end(), a listener of 'pipe'),
+ * when the body is not those bytes, and when the file does not open. sent() is called when it is out; when the
+ * connection closes before, the response is aborted */
+ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, sent) {
+    const uws = this._uws;
+    if (uws.respondWithFile === undefined || process.platform === 'win32'
+        || (isBun && (this._timeout !== null || (this.req !== undefined && !this.req.complete)))
+        || this.write !== ServerResponse.prototype.write || this.end !== ServerResponse.prototype.end || this.listenerCount('pipe') !== 0
+        || (this._encoder !== null && !this._encoder.passes())
+        || this._uwsDone || !this._hasBody() || streamLength(this) !== length) return false;
+    if (this.writeHead !== ServerResponse.prototype.writeHead) {
+        /* on-headers calls its listeners once: for the head of the error, when the file cannot be read */
+        try {
+            fs.accessSync(path, fs.constants.R_OK);
+        } catch {
+            return false;
+        }
+    }
+    const message = this.statusMessage;
+    this._implicitHeader();
+    keepClient(this);
+    /* what onBody held back of the body is read on, as in end() */
+    if (this.req !== undefined) readOn(this.req);
+    try {
+        /* asked again: a listener of on-headers may have changed it */
+        if (this._hasBody() && streamLength(this) === length && uws.respondWithFile(statusLine(this), headerLines(this, uws, true), path, offset, length, closesConnection(this), (ok) => {
+            if (!ok) return;
+            this._uwsDone = true;
+            process.nextTick(fileSent, this, sent);
+        })) {
+            const stream = this._stream = newStream(length);
+            stream.pending = FILE;
+            stream.waiting = true;
+            return true;
+        }
+    } catch {
+        /* the file does not open: the stream that is tried then says why */
+    }
+    /* nothing is written yet, and an error has a head of its own */
+    this._headerSent = false;
+    this._headerText = null;
+    this.statusMessage = message;
+    return false;
+};
+
+function fileSent(res, sent) {
+    res._ended = true;
+    finished(res);
+    sent();
+}
+
+/* Whether the response of the uWS handler that is running ended in it, when no one listened to it yet. Not the response
+ * itself: V8 notes each young object that a variable of a module is set to, for the next collection */
+let isDeferred = false;
+
+/* The response is out: 'prefinish' now, as Node's end() emits it. If it ended in the uWS handler that
+ * is running and no one listens, the rest when the handler returns, for what listens by then */
+function finished(res) {
+    settle(res);
+    /* A listener can still be added after end(). release checks again when
+     * the handler returns, before marking this response finished. While it runs, no body is parked or awaited
+     * without a stream, or the place of one. */
+    const request = res.req;
+    if (current === res && res._events === undefined && request !== undefined && request._streaming === false) {
+        isDeferred = true;
+        return;
+    }
+    finishWithBodyOrEvents(res, request);
+}
+
+function finishWithBodyOrEvents(res, req) {
+    /* then the response itself is out as well, see attachLate() */
+    if (current !== res && isCurrent(res)) current._uwsDone = current._settled = true;
+    /* nobody is told of a client that leaves after the response: who waits for the body reads it as a stream then */
+    if (req !== undefined && (req._awaited !== null || (req._streaming === false && hasParked(req)))) {
+        /* a whole parked body that nobody looked at, where the response finishes now and nobody is told: the stream that
+         * dump() reads and drops is made only for one who looks before the second tick from now, see startReadable(); then the
+         * body is dropped, and a stream made later is one that ended so */
+        if (req._parkedBody !== null && req._awaited === null && res._events === undefined && current !== res) {
+            req._parkedLate = true;
+            process.nextTick(dropParkedLater, req);
+        } else {
+            startReadable(req);
+        }
+    }
+    if (current === res && res.req._streaming) res.req._scope = new AsyncResource('uWS.HttpRequest');
+    const events = res._events;
+    if (events === undefined) {
+        if (current === res) isDeferred = true;
+        else finish(res);
+        return;
+    }
+    if (events.prefinish !== undefined) res.emit('prefinish');
+    finish(res);
+}
+
+/* (a tick later, where a look in the next tick still sees the body flow by, as with Node's server) */
+const dropParkedLater = (req) => process.nextTick(dropParked, req);
+
+function dropParked(req) {
+    req._parkedLate = false;
+    if (req._streaming === false) req._parkedBody = null;
+}
+
+/* 'finish', then 'close' on a later tick, as Node's server emits them, after it dropped what the
+ * application did not read of the request. With no one listening, all at once */
+function finish(res) {
+    if (res._stream !== null) callBack(res);
+    if (res._events === undefined) {
+        res._finished = true;
+        res._closed = true;
+        dump(res.req);
+    } else {
+        process.nextTick(emitFinish, res);
+    }
+}
+
+function emitFinish(res) {
+    if (res._closed) return;
+    res._finished = true;
+    dump(res.req);
+    process.nextTick(emitClose, res);
+    res.emit('finish');
+}
+
+function emitClose(res) {
+    if (res._closed) return;
+    res._closed = true;
+    res.emit('close');
+}
+
+/* The rest of the body is read and dropped, and the request ends. One that was never read has nothing
+ * to drop and no one to tell, one whose body was taken was read; but for one that had come before, see park() */
+function dump(req) {
+    if (req !== undefined && req._streaming && (req._taken === NOT_TAKEN ? !isRead(req) : req._parkedTaken && !req._consuming)) req._dump();
+}
+
+/* Whether someone reads the stream of the request, or is about to, as Node's server decides it */
+const isRead = (req) => req._consuming || req._readableState.resumeScheduled;
+
+/* Node 22 finishes a response with the write that ends it: writableFinished says so before 'finish', and one that ends
+ * with its request closes before it. Over TLS that write takes longer, and it is as in the later versions */
+const finishesFirst = BEFORE_NODE_24 ? (res) => res._server !== null && !res._server._ssl : () => false;
+
+/* The request no longer counts as in flight for Server.close() */
+function settle(res) {
+    if (res._settled) return;
+    res._settled = true;
+    if (res._timeout !== null) {
+        clearTimeout(res._timeout);
+        res._timeout = null;
+    }
+    if (!isBun && res._socket !== null && res._socket._response === res) res._socket._response = null;
+    if (res._server !== null) res._server._requestDone();
+}
+
+/* The callbacks of what was not sent, as Node calls them when the connection closes */
+function cancelWrites(stream) {
+    const callbacks = [...stream.callbacks.splice(0), ...stream.endCallbacks ?? []];
+    if (callbacks.length === 0) return;
+    const err = Object.assign(new Error('write ECANCELED'), { errno: -constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' });
+    for (const callback of callbacks) callback(err);
+}
+
+/* The client went away before the response was out */
+function aborted(res) {
+    if (res._aborted || res._closed) return;
+    res._aborted = true;
+    res._uwsDone = true;
+    settle(res);
+    const socket = res._socket;
+    if (socket !== null) socket._destroyed = true;
+    if (res._stream !== null && !res._finished) (res._stream.scope ?? outside).runInAsyncScope(cancelWrites, undefined, res._stream);
+    const req = res.req;
+    if (req !== undefined && req._response === res) {
+        if (req._streaming) {
+            if (!req.destroyed) req.destroy(nodeError(Error, 'ECONNRESET', 'aborted'));
+        } else {
+            req.aborted = true;
+        }
+    }
+    res._closed = true;
+    if (res._events !== undefined) res.emit('close');
+    /* after it: Node's server listens to its sockets first, so the response closes before what the application hears of the socket */
+    if (socket !== null) emitSocketClose(socket);
+}
+
+/* (A connection stays open after a response that has finished, as it goes on with the next, Node's too) */
+ServerResponse.prototype.destroy = function destroy(err) {
+    if (!this._finished) socketOf(this).destroy(err);
+    return this;
+};
+
+ServerResponse.prototype.setTimeout = function setTimeout(msecs, callback) {
+    if (callback) this.on('timeout', callback);
+    socketOf(this).setTimeout(msecs);
+    return this;
+};
+
+ServerResponse.prototype.cork = function cork() {};
+ServerResponse.prototype.uncork = function uncork() {};
+
+/* As Node's, which hands its socket to a trace first */
+ServerResponse.prototype._finish = function _finish() {
+    this.emit('prefinish');
+};
+
+/* node:http's own writing, which the layer does with uWS */
+for (const name of ['_send', '_writeRaw', '_storeHeader', '_flush', '_flushOutput', 'assignSocket', 'detachSocket']) {
+    ServerResponse.prototype[name] = function () {
+        throw nodeError(Error, 'ERR_METHOD_NOT_IMPLEMENTED', `The ${name}() method is not implemented`);
+    };
+}
+
+/* Node's, the same for every response here */
+ServerResponse.prototype.writable = true;
+ServerResponse.prototype.useChunkedEncodingByDefault = true;
+ServerResponse.prototype.strictContentLength = false;
+/* set on each response; here for an object made of express.response alone */
+ServerResponse.prototype._owner = null;
+ServerResponse.prototype._fields = new Fields();
+ServerResponse.prototype._fieldNames = 0;
+/* where Node's addTrailers() puts the lines it makes */
+ServerResponse.prototype._trailer = '';
+
+/* The head as Node renders it, once the head is out: middleware reads _header to know whether it is,
+ * and some read what it says. Node's own fields follow those of the application: Date, Connection and
+ * Keep-Alive, and the framing of the body, its Content-Length when the head went with end(), chunked else. To
+ * HTTP/1.0 Node frames nothing */
+function renderHead(res) {
+    let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
+    for (const field of listed(res)) head += linesOf(field.known, valueIn(res, field));
+    const names = res._fieldNames;
+    if (res.sendDate && !(names & DATE)) head += `Date: ${new Date().toUTCString()}\r\n`;
+    if (!(names & CONNECTION)) {
+        const close = closesAsAsked(res);
+        head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\n';
+        const value = close || names & KEEP_ALIVE || res._server === null ? '' : keepAlive(res._server);
+        if (value !== '') head += `Keep-Alive: ${value}\r\n`;
+    }
+    const ancient = res.req !== undefined && isAncient(res.req);
+    if (!ancient && !(names & (CONTENT_LENGTH | TRANSFER_ENCODING)) && res._hasBody()) {
+        const chunk = res._endChunk;
+        if (chunk === undefined || names & TRAILER) head += 'Transfer-Encoding: chunked\r\n';
+        else head += `Content-Length: ${typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk}\r\n`;
+    }
+    return head + '\r\n';
+}
+
+Object.defineProperties(ServerResponse.prototype, {
+    _header: { configurable: true, get() { return this._headerSent ? (this._headerText ??= renderHead(this)) : null; } },
+    headersSent: { configurable: true, get() { return this._headerSent; } },
+    finished: { configurable: true, get() { return this._ended; } },
+    writableEnded: { configurable: true, get() { return this._ended; } },
+    writableFinished: { configurable: true, get() { return this._finished || (finishesFirst(this) && this._ended && this._uwsDone); } },
+    writableNeedDrain: { configurable: true, get() { return this._needDrain && !this._ended && !this.destroyed; } },
+    /* the bytes of the parts that wait, each until all of it is out */
+    writableLength: { configurable: true, get() { return this._stream === null || this._uwsDone ? 0 : this._stream.held + (this._stream.gathered === null ? 0 : this._stream.gatheredLength); } },
+    writableHighWaterMark: { configurable: true, get() { return 16384; } },
+    writableObjectMode: { configurable: true, get() { return false; } },
+    writableCorked: { configurable: true, get() { return 0; } },
+    destroyed: { configurable: true, get() { return this._closed || (this._socket !== null && this._socket.destroyed); } },
+    closed: { configurable: true, get() { return this._closed; } },
+    errored: { configurable: true, get() { return null; } },
+    /* a body written in parts with no length, or one that ended in chunks all the same */
+    chunkedEncoding: {
+        configurable: true,
+        get() {
+            if (this._stream !== null) return this._stream.length < 0;
+            return this._ended && this._hasBody() && endsChunked(this);
+        },
+        set(value) {
+            ownProperty(this, 'chunkedEncoding', value);
+        },
+    },
+    /* uWS closes the connection after the response when the request asked for it */
+    shouldKeepAlive: {
+        configurable: true,
+        get() {
+            if (this._keepAlive !== undefined) return this._keepAlive;
+            const connection = this.req === undefined ? undefined : this.req.headers.connection;
+            return typeof connection !== 'string' || !CONNECTION_CLOSE.test(connection);
+        },
+        set(value) {
+            this._keepAlive = value;
+        },
+    },
+    socket: {
+        configurable: true,
+        get() {
+            return socketOf(this);
+        },
+        set(value) {
+            this._socket = value;
+        },
+    },
+    connection: {
+        configurable: true,
+        get() {
+            return socketOf(this);
+        },
+        set(value) {
+            this._socket = value;
+        },
+    },
+});
+
+/* Called when the uWS handler returns and the response is still open: what is still needed of the
+ * uWS req is copied, and uWS is told to keep the response and the body */
+function attachLate(req, res, uwsReq) {
+    if (res._heldEnd && !req._streaming) {
+        endHeld(res);
+        release(req);
+        return;
+    }
+    if (req._ancient === undefined) isAncient(req);
+    if (req._joinedHeaders === null) keepHeaders(req);
+    req._uwsReq = null;
+    if (res._uwsDone) return;
+    const uws = res._uws;
+    if (closedDuring?.deref() === res && uws.getConnection() === undefined) {
+        res._uwsDone = true;
+        process.nextTick(aborted, res);
+        return;
+    }
+    uws.onAborted(() => {
+        /* while uWS has what it collected */
+        if (req._awaited !== null) startReadable(req);
+        /* that of a socket that was destroyed comes with its 'close', see socketClosed() */
+        if (res._socket === null || res._socket._error === undefined) aborted(res);
+    });
+    if (!req.complete) {
+        if (hasBody(req)) {
+            receive(req, uwsReq);
+        } else {
+            req.complete = true;
+            if (req._streaming) req.push(null);
+        }
+    }
+}
+
+/* Called when the uWS handler returns with the response sent, which it is if it ended there. uWS has the
+ * request until then only: headers nobody read yet are kept now, for a listener of 'finish' (a logger) or a
+ * timer that asks later */
+function release(req) {
+    const uwsReq = req._uwsReq;
+    if (req._ancient === undefined) isAncient(req);
+    if (req._joinedHeaders === null) keepHeaders(req);
+    req._uwsReq = null;
+    const res = isDeferred ? req._response : null;
+    isDeferred = false;
+    /* _serve inlines this: what most responses need is here, the rest is not called */
+    if (req._streaming || (res !== null && res._events !== undefined)) {
+        inScope(req, releaseRest, req, res, uwsReq);
+    } else {
+        /* nobody looked at the body: uWS drops it */
+        req.complete = true;
+        if (res !== null) {
+            res._finished = true;
+            res._closed = true;
+        }
+    }
+}
+
+const NO_BYTES = new Uint8Array(0);
+
+/* A stream of the request gets its body when the response is out, too, as Node's does: whoever reads it gets all
+ * of it, else dump() drops it. And the response that ended in the handler finishes */
+function releaseRest(req, res, uwsReq) {
+    if (!req._streaming) {
+        req.complete = true;
+    } else if (!req.complete) {
+        if (uwsReq.getBody(NO_BYTES) === 0 || (isBun && !isRead(req) && !req._readableState.readableListening)) {
+            req.complete = true;
+            req.push(null);
+        } else if (!isBun) {
+            receive(req, uwsReq);
+        } else {
+            /* its reader gets none of it (see waitsForBody), and no 'end' that says it got all */
+            process.nextTick(cutOff, req);
+        }
+    }
+    if (res !== null) finish(res);
+}
+
+/* At the begin of a handler the response and the request of uWS, at its end null */
+function setCurrent(res, uwsReq) {
+    current = res;
+    if (res !== null) givenRequest = uwsReq;
+}
+
+/* The connection of the request whose handler is running, or what it left, undefined when none is */
+function givenConnection() {
+    try {
+        return givenRequest?.getConnection();
+    } catch {
+        /* uWS has taken the request back */
+        return undefined;
+    }
+}
+
+/* Calls close, which closes connections of a server. When it may be the handler of one that wants it, then as soon as
+ * that is over: a connection that closes before loses the answer it was given */
+function closeWhenSent(close) {
+    const isAnswered = current !== null ? current._uwsDone : givenConnection() !== undefined || givenPart?.detached === false || (!isBun && isTellingOfBody());
+    if (isAnswered) setImmediate(close);
+    else close();
+}
+
+/* Destroys the connection whose handler is running, if it is one of the server: the answers to the requests before in the
+ * same read are sent with that */
+function destroyCurrent(server) {
+    if (current !== null && current._server === server) socketOf(current).destroy();
+}
+
+function noteClose() {
+    /* This may be the last connection to close. Do not keep its request alive. */
+    closedDuring = current === null ? null : new WeakRef(current);
+}
+
 module.exports = {
     validateHeaderName,
     validateHeaderValue,
@@ -3199,7 +3817,12 @@ module.exports = {
     conditionsOf,
     requestType,
     responseType,
+    attachLate,
+    release,
     readOn,
+    setCurrent,
+    closeWhenSent,
+    destroyCurrent,
     setIdleTimeout,
     seconds,
     keepAlive,
@@ -3207,6 +3830,7 @@ module.exports = {
     rawHeadersOf,
     assignConnection,
     Socket,
+    noteClose,
     linkNodeHttp,
     endTagged,
     hasPlainHeaders,
@@ -3214,6 +3838,7 @@ module.exports = {
     addValue,
     requestField,
     bunField,
+    plain,
     hasValidators,
     isNew,
 };
