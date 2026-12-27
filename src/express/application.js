@@ -278,7 +278,8 @@ app.render = function render(name, options, callback) {
     if (!view) {
         const ViewType = this.get('view');
         /* one that is kept is not to keep the url its name may be cut from */
-        view = new ViewType(renderOptions.cache ? ownOnBun(name) : name, { defaultEngine: this.get('view engine'), root: this.get('views'), engines: this.engines });
+        const viewName = renderOptions.cache ? ownOnBun(name) : name;
+        view = new ViewType(viewName, { defaultEngine: this.get('view engine'), root: this.get('views'), engines: this.engines });
         if (!view.path) {
             const dirs = Array.isArray(view.root) && view.root.length > 1
                 ? 'directories "' + view.root.slice(0, -1).join('", "') + '" or "' + view.root[view.root.length - 1] + '"'
@@ -287,7 +288,7 @@ app.render = function render(name, options, callback) {
             err.view = view;
             return done(err);
         }
-        if (renderOptions.cache) cache[ownOnBun(name)] = view;
+        if (renderOptions.cache) cache[viewName] = view;
     }
     tryRender(view, renderOptions, done);
 };
