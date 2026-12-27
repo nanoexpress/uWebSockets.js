@@ -613,16 +613,420 @@ const SINGLE_HEADERS = new Set(['age', 'authorization', 'content-length', 'conte
     'retry-after', 'server', 'user-agent']);
 
 /* lowercase: false for names as uWS gives them, in lowercase already */
+function headersOf(rawHeaders, lowercase) {
+    const headers = {};
+    /* a program may have left a name without a value */
+    for (let i = 0; i < rawHeaders.length - 1; i += 2) {
+        const key = lowercase ? rawHeaders[i].toLowerCase() : rawHeaders[i];
+        const value = rawHeaders[i + 1];
+        /* "constructor" is found in every object, but is no string */
+        const previous = headers[key];
+        if (typeof previous === 'string') {
+            if (!SINGLE_HEADERS.has(key)) headers[key] = previous + (key === 'cookie' ? '; ' : ', ') + value;
+        } else if (key !== 'set-cookie') {
+            headers[key] = value;
+        } else if (previous === undefined) {
+            headers[key] = [value];
+        } else {
+            previous.push(value);
+        }
+    }
+    return headers;
+}
+
+/* The same with all the values of a name in a list */
+function distinctOf(raw) {
+    const distinct = { __proto__: null };
+    for (let i = 0; i < raw.length - 1; i += 2) {
+        const key = raw[i].toLowerCase();
+        if (distinct[key] === undefined) distinct[key] = [raw[i + 1]];
+        else distinct[key].push(raw[i + 1]);
+    }
+    return distinct;
+}
+
+/* On Bun, its Headers of a request: they stay when the request has gone, and make a string of a field when it is asked
+ * for. The list and the object of all fields take several times as long */
+const bunHeaders = (req) => req._bunHeaders ??= req._uwsReq.getBunHeaders();
+
+/* Keeps the headers of a request while uWS has it, for whoever asks later: one string, which the object and the
+ * list are made of when asked for; on Bun its Headers */
+function keepHeaders(req) {
+    if (isBun) bunHeaders(req);
+    else if (req._joinedHeaders === null) req._joinedHeaders = req._uwsReq.getExpressHeaders?.() ?? req._uwsReq.getJoinedHeadersWithCapitals();
+}
+
+/* What the string of keepHeaders tells of the headers, in its second character: one begins with "if-", as those of a
+ * conditional request do, or is Content-Length, Transfer-Encoding or Expect */
+const CONDITIONAL = 0x80;
+const WITH_BODY = 0x40;
+
+const lookupGetter = Object.prototype.__lookupGetter__;
+
+/* Whether req.headers need not be made where Express reads it: nobody has, so the headers are as they came. They count as
+ * read from here on, see the accessor. With checksAccessor nor has anybody put another one in its place, on the request or on
+ * a prototype: on Bun always, where all that reads a field asks here */
+function skipHeaders(req, checksAccessor = isBun) {
+    if (req._headers !== null || req._rawHeaders !== null || (checksAccessor && lookupGetter.call(req, 'headers') !== getHeaders)) return false;
+    req._headersSkipped = true;
+    return true;
+}
+
+/* What the addon gives of a request whose headers say of its body no more than Content-Type [0], if any, and Content-Length [1],
+ * see getDeclaredBody() in src/HttpRequestWrapper.h: req.headers need not be made for these. Null for others, and when
+ * somebody has read the headers, or put others or an accessor in their place, on the request, a prototype or a Proxy */
+function declaredBody(req) {
+    const declared = req._declared;
+    if (declared === undefined || declared === null || req._headers !== null || req._response.req !== req) return null;
+    if ((req._rawHeaders !== null && !req._headersSkipped) || lookupGetter.call(req, 'headers') !== getHeaders) return null;
+    req._headersSkipped = true;
+    return declared;
+}
+
+const CONDITIONS = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
+
+/* Whether a request has none of those headers, where that is known without req.headers. On Bun its Headers are asked, for
+ * the fields that make a request conditional alone; they count as read there too, see closesConnection() */
+function hasNo(req, headers) {
+    if (isBun) return headers === CONDITIONAL && skipHeaders(req) && !CONDITIONS.some((name) => bunHeaders(req).has(name));
+    if (!skipHeaders(req)) return false;
+    keepHeaders(req);
+    return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;
+}
+
+/* One field, as req.headers has it, whose values are joined with ", ", or If-Modified-Since: while nobody read the headers
+ * yet the addon looks for it, in the request while uWS has it, else in the string of keepHeaders, as reading them all takes
+ * longer */
+function requestField(req, name) {
+    if (req._uwsReq === undefined || req._lowerHeaders !== null || (!isBun && Object.hasOwn(req, 'headers')) || !skipHeaders(req)) return req.headers[name];
+    if (isBun) return bunHeaders(req).get(name) ?? undefined;
+    return keptField(req, name);
+}
+
+const keptField = (req, name) => (req._uwsReq !== null ? req._uwsReq.getField(name) : getField(name, req._joinedHeaders));
+
+/* What one field of Bun's Headers is not as in req.headers: a list, joined with "; ", or what a plain object has without
+ * any header */
+const UNLIKE_HEADERS = new Set(['set-cookie', 'cookie', 'constructor', '__proto__']);
+
+/* req.headers[name] on Bun, for req.get() and X-Forwarded-For: one of its Headers takes a twentieth of the time of the
+ * object of all of them. Not used on Node, where that object, made once, takes less than the fields from the third on */
+function bunField(req, name) {
+    /* not for a request of node:http or a Proxy of one */
+    if (UNLIKE_HEADERS.has(name) || req._response?.req !== req) return req.headers[name];
+    try {
+        return requestField(req, name);
+    } catch {
+        /* Headers throw for what is no name of a header */
+        return req.headers[name];
+    }
+}
+
+/* What req.fresh asks of a request: null when none of its fields begins with "if-", as the string of keepHeaders tells;
+ * else the three fields that lib/fresh.js reads, for which the headers are not made */
+function conditionsOf(req) {
+    if (req._lowerHeaders !== null || !skipHeaders(req)) return req.headers;
+    if (isBun) {
+        const headers = bunHeaders(req);
+        return { 'if-none-match': headers.get('if-none-match'), 'if-modified-since': headers.get('if-modified-since'), 'cache-control': headers.get('cache-control') };
+    }
+    keepHeaders(req);
+    if ((req._joinedHeaders.charCodeAt(1) & CONDITIONAL) === 0) return null;
+    return {
+        'if-none-match': keptField(req, 'if-none-match'),
+        'if-modified-since': keptField(req, 'if-modified-since'),
+        'cache-control': keptField(req, 'cache-control'),
+    };
+}
+
+/* Whether a request has If-None-Match or If-Modified-Since, for who asks where Express does not read req.headers: they are
+ * not made for it, nor count as read. The string of keepHeaders says whether any field begins with "if-". Under Bun they do
+ * count, which says close where the headers were read (closesConnection) */
+function hasValidators(req) {
+    if (isBun && skipHeaders(req)) {
+        const headers = bunHeaders(req);
+        return headers.get('if-none-match') !== null || headers.get('if-modified-since') !== null;
+    }
+    if (isBun || req._headers !== null || req._rawHeaders !== null) {
+        const headers = req.headers;
+        return headers['if-none-match'] !== undefined || headers['if-modified-since'] !== undefined;
+    }
+    keepHeaders(req);
+    if (req._lowerHeaders === null) {
+        return (req._joinedHeaders.charCodeAt(1) & CONDITIONAL) !== 0
+            && (keptField(req, 'if-none-match') !== undefined || keptField(req, 'if-modified-since') !== undefined);
+    }
+    const list = req._lowerHeaders;
+    for (let i = 0; i < list.length - 1; i += 2) {
+        if (list[i] === 'if-none-match' || list[i] === 'if-modified-since') return true;
+    }
+    return false;
+}
+
+/* Whether a request is new, as far as can be told without its socket, which on Bun is made for each request: its handler
+ * runs, nobody has read it, and its response is open */
+const isNew = (req) => req._uwsReq != null && req._socket === undefined && !req.complete && req._response._socket === null && !req._response._uwsDone;
+
+/* [key, value, ...] in the order they came, keys in lowercase. Undefined of a request that an application made */
+function lowerHeaders(req) {
+    if (req._lowerHeaders !== null) return req._lowerHeaders;
+    keepHeaders(req);
+    if (!isBun) return req._lowerHeaders = getHeaderList(req._joinedHeaders, false);
+    const list = [];
+    bunHeaders(req).forEach((value, key) => list.push(key, value));
+    return req._lowerHeaders = list;
+}
+
+/* The same with the keys as they came, of a request of uWS */
+const rawHeadersOf = (uwsReq) => getHeaderList(uwsReq.getJoinedHeadersWithCapitals(), true);
+
+/* The headers of a request that has no list of them yet, made by the addon: of the request while uWS has it, else of the
+ * string of keepHeaders. Undefined for the few whose names need a look (one that comes twice). Bun's Headers have each
+ * name once, but for Set-Cookie */
+function keptHeaders(req) {
+    if (req._lowerHeaders !== null) return undefined;
+    if (isBun) {
+        /* takes half the time of forEach(). Set-Cookie is a list in it as well */
+        const headers = bunHeaders(req).toJSON();
+        if (Object.hasOwn(headers, '__proto__')) delete headers.__proto__;
+        return headers;
+    }
+    keepHeaders(req);
+    return req._uwsReq ? req._uwsReq.getHeadersObject() : getHeadersObject(req._joinedHeaders);
+}
+
+/* Ask uWS once whether this is HTTP/1.0, at the latest just before it releases the request */
+function isAncient(req) {
+    return req._ancient ??= req._uwsReq.isAncient();
+}
+
+function IncomingMessage() {}
+IncomingMessage.prototype = Object.create(Readable.prototype, { constructor: { value: IncomingMessage, writable: true, configurable: true } });
+
+const readableGetter = Object.getOwnPropertyDescriptor(Readable.prototype, 'readable');
+const readableAborted = Object.getOwnPropertyDescriptor(Readable.prototype, 'readableAborted');
+
+/* What an accessor stores when it is set, or keeps once it made it: an own property in its place */
+function ownProperty(target, name, value) {
+    Object.defineProperty(target, name, { value, writable: true, configurable: true });
+}
+
+Object.defineProperties(IncomingMessage.prototype, {
+    /* The state of the Readable is made the first time a method of Readable asks for it */
+    _readableState: {
+        configurable: true,
+        get() {
+            startReadable(this);
+            return this._readableState;
+        },
+        set(value) {
+            ownProperty(this, '_readableState', value);
+        },
+    },
+    /* Of a request that was never read: until its response is out, when Node's server reads it to its end.
+     * A body taken whole was read */
+    readable: {
+        configurable: true,
+        get() {
+            if (this._taken !== NOT_TAKEN) return this._reader !== null;
+            if (this._streaming) return readableGetter.get.call(this);
+            const res = this._response;
+            return !res._finished && !res._aborted;
+        },
+        set(value) {
+            readableGetter.set.call(this, value);
+        },
+    },
+    /* What pino-http asks of every request: a stream that was not made yet is none that was aborted unless its client left
+     * before anyone looked, see startReadable() */
+    readableAborted: {
+        configurable: true,
+        get() {
+            if (!this._streaming && !this.aborted) return false;
+            return readableAborted.get.call(this);
+        },
+    },
+    headers: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            if (this._headers == null) {
+                /* as in Node, of rawHeaders if that was handed out before, which may have been changed */
+                this._headers = this._rawHeaders === null || this._headersSkipped ? keptHeaders(this) ?? headersOf(lowerHeaders(this), false)
+                    : headersOf(this._rawHeaders, true);
+            }
+            return this._headers;
+        },
+        set(value) {
+            this._headers = value;
+        },
+    },
+    headersDistinct: {
+        configurable: true,
+        get() {
+            ownProperty(this, 'headersDistinct', distinctOf(this._rawHeaders ?? lowerHeaders(this)));
+            return this.headersDistinct;
+        },
+        set(value) {
+            ownProperty(this, 'headersDistinct', value);
+        },
+    },
+    rawHeaders: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            if (this._rawHeaders === null) {
+                if (isBun) {
+                    this._rawHeaders = lowerHeaders(this).slice();
+                } else {
+                    keepHeaders(this);
+                    this._rawHeaders = getHeaderList(this._joinedHeaders, true);
+                }
+            }
+            return this._rawHeaders;
+        },
+        set(value) {
+            this._rawHeaders = value;
+        },
+    },
+    /* The fields behind a chunked body, from its end on. As in Node, trailers that somebody had sooner get them then, see
+     * onBody(), and a trailersDistinct does not */
+    trailers: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this._trailers ??= headersOf(this.rawTrailers, true);
+        },
+        set(value) {
+            this._trailers = value;
+        },
+    },
+    trailersDistinct: {
+        configurable: true,
+        get() {
+            ownProperty(this, 'trailersDistinct', distinctOf(this.rawTrailers));
+            return this.trailersDistinct;
+        },
+        set(value) {
+            ownProperty(this, 'trailersDistinct', value);
+        },
+    },
+    rawTrailers: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            ownProperty(this, 'rawTrailers', []);
+            return this.rawTrailers;
+        },
+        set(value) {
+            ownProperty(this, 'rawTrailers', value);
+        },
+    },
+    socket: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this._socket === undefined ? socketOf(this._response) : this._socket;
+        },
+        set(value) {
+            this._socket = value;
+        },
+    },
+    connection: {
+        configurable: true,
+        get() {
+            return this.socket;
+        },
+        set(value) {
+            this.socket = value;
+        },
+    },
+    httpVersion: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return isAncient(this) ? '1.0' : '1.1';
+        },
+        set(value) {
+            Object.defineProperty(this, 'httpVersion', { value, writable: true, enumerable: true, configurable: true });
+        },
+    },
+    httpVersionMinor: {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return isAncient(this) ? 0 : 1;
+        },
+        set(value) {
+            Object.defineProperty(this, 'httpVersionMinor', { value, writable: true, enumerable: true, configurable: true });
+        },
+    },
+});
+const getHeaders = lookupGetter.call(IncomingMessage.prototype, 'headers');
+
+IncomingMessage.prototype.httpVersionMajor = 1;
+IncomingMessage.prototype._trailers = null;
+/* what rawHeaders gave or was set to */
+IncomingMessage.prototype._rawHeaders = null;
+/* of the response Node's client receives: null on a request */
+IncomingMessage.prototype.statusCode = null;
+IncomingMessage.prototype.statusMessage = null;
+/* set on each request: in front of the accessor of Bun's IncomingMessage, which the constructor would call */
+IncomingMessage.prototype.aborted = false;
+/* the bytes of the body received, for socket.bytesRead */
+IncomingMessage.prototype._received = 0;
+/* pauses and resumes the body: what uWS's req.onData() gave, which the end of the response leaves valid, or
+ * under Bun uWS's res, which it does not */
+IncomingMessage.prototype._bodyFlow = null;
+/* what its events run in where uWS causes them, see inScope() */
+IncomingMessage.prototype._scope = null;
+/* the reader of a request that looks like a stream, and is none yet, see _awaitBody() */
+IncomingMessage.prototype._awaited = null;
+
+/* A listener of 'timeout' (connect-timeout's, req.setTimeout()) is no reader: the state of the Readable, which its on()
+ * asks for whatever the event, is not made for it */
+IncomingMessage.prototype.on = function on(name, listener) {
+    /* (a parked body: the stream is made first, with the listeners of a Readable in their places, as it would have been) */
+    if (this._streaming === false && (hasParked(this) || this._reader !== null)) startReadable(this);
+    const { on: add } = name === 'timeout' && !this._streaming ? Stream.prototype : Object.getPrototypeOf(IncomingMessage.prototype);
+    return add.call(this, name, listener);
+};
+IncomingMessage.prototype.addListener = IncomingMessage.prototype.on;
+
+/* what gets the body instead of the stream, see _feed() */
+IncomingMessage.prototype._parser = null;
+/* the parts of a body that nobody had asked for when the handler returned, while there is no stream; the body once it is
+ * whole, see park() */
+IncomingMessage.prototype._parkedParts = null;
+IncomingMessage.prototype._parkedLength = 0;
+IncomingMessage.prototype._parkedBody = null;
+IncomingMessage.prototype._parkedTaken = false;
+/* who took the body and waits for it, see _takeBody() */
+IncomingMessage.prototype._reader = null;
+/* a parked body whose response finished in this tick, see finished() */
+IncomingMessage.prototype._parkedLate = false;
 
 module.exports = {
     validateHeaderName,
     validateHeaderValue,
     addressOf,
     peerCertificate,
+    IncomingMessage,
+    CONDITIONAL,
+    WITH_BODY,
+    skipHeaders,
     trustsSocket,
+    hasNo,
+    declaredBody,
+    conditionsOf,
     setIdleTimeout,
     seconds,
     socketOn,
+    rawHeadersOf,
     assignConnection,
     Socket,
+    requestField,
+    bunField,
+    hasValidators,
+    isNew,
 };
