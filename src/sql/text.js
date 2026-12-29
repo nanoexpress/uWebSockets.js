@@ -210,6 +210,7 @@ class Builder {
     const to = this.transform?.column.to;
     name = String(to === undefined ? name : to(String(name)));
     if (name.includes('\0')) throw invalidArgValue('name', name, 'must not contain null bytes');
+    if (!name.includes('"') && !name.includes('.')) return `"${name}"`;
     return `"${name.replaceAll('"', '""').replaceAll('.', '"."')}"`;
   }
 
