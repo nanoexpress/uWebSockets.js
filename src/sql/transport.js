@@ -63,9 +63,10 @@ class Transport {
       };
     }
     const socket = this.socket = require('net').connect(options);
-    socket.on('error', () => this.end());
-    socket.on('end', () => this.end());
-    socket.on('close', () => this.end());
+    const end = () => this.end();
+    socket.on('error', end);
+    socket.on('end', end);
+    socket.on('close', end);
     socket.once('connect', () => {
       if (this.isOver) return;
       this.isOpen = true;
@@ -113,8 +114,9 @@ class Transport {
       if (error.code === 'ECONNRESET' || error.code === 'EPIPE') this.end();
       else this.fail(error);
     });
-    secure.on('end', () => this.end());
-    secure.on('close', () => this.end());
+    const end = () => this.end();
+    secure.on('end', end);
+    secure.on('close', end);
     secure.once('secureConnect', () => {
       if (this.isOver) return;
       const refusal = refusalOf(tls, secure);
