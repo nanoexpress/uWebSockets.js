@@ -25,6 +25,9 @@ exports.sign = function (val, secret) {
     return val + '.' + mac(val, secret);
 };
 
+/* A SHA-256 signature is 43 ASCII bytes. Compare a full buffer even for malformed signatures. */
+const invalidSignature = Buffer.alloc(43);
+
 /* The value before the last '.', or false. The signature is compared in constant time; the value is the
  * same on both sides, so only what follows it is compared. */
 exports.unsign = function (input, secret) {
@@ -32,7 +35,10 @@ exports.unsign = function (input, secret) {
     if (secret == null) throw new TypeError('Secret key must be provided.');
     const dot = input.lastIndexOf('.');
     const value = input.slice(0, dot);
-    const expected = Buffer.from('.' + mac(value, secret));
-    const actual = Buffer.from(input.slice(dot));
-    return expected.length === actual.length && (crypto ??= require('crypto')).timingSafeEqual(expected, actual) ? value : false;
+    /* Keep computing the MAC for malformed input too: an invalid key may throw. */
+    const expected = Buffer.from(mac(value, secret));
+    const actual = dot !== -1 && input.length - dot - 1 === expected.length ? Buffer.from(input.slice(dot + 1)) : invalidSignature;
+    const validLength = actual !== invalidSignature && actual.length === expected.length;
+    const equal = (crypto ??= require('crypto')).timingSafeEqual(expected, validLength ? actual : invalidSignature);
+    return equal && validLength ? value : false;
 };
