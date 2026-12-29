@@ -77,8 +77,10 @@ static int open(Isolate *isolate, Local<Value> value, uint64_t end) {
 
 /* What ends the response res: it is not to be used any more then, as after end(), and the callback is told */
 static auto onEnd(Isolate *isolate, Local<Object> res, Local<Function> callback) {
-    return [isolate, res = NoexceptPersistent<Object>(isolate, res),
+    return [res = NoexceptPersistent<Object>(isolate, res),
             callback = std::make_unique<AsyncCallback>(isolate, callback, "uWS.HttpResponse.respondWithFile")](bool sent) {
+        /* Two pointers fit in MoveOnlyFunction without a heap allocation. */
+        Isolate *isolate = Isolate::GetCurrent();
         HandleScope hs(isolate);
         setInternalPointer(res.Get(isolate), nullptr);
         Local<Value> argv[] = {Boolean::New(isolate, sent)};
