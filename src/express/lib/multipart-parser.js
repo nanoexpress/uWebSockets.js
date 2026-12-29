@@ -160,8 +160,13 @@ const basename = (path) => {
     return name === '.' || name === '..' ? '' : name;
 };
 
+/* The Content-Type as browsers and most clients write it */
+const USUAL_TYPE = new RegExp(`^multipart/form-data; boundary=(${token}+)$`);
+
 /* The boundary that the Content-Type of a request names. Throws where busboy does */
 function boundaryOf(contentType) {
+    const usual = USUAL_TYPE.exec(contentType);
+    if (usual !== null) return usual[1];
     const parsed = parseContentType(contentType, 'boundary');
     if (parsed === null) throw new Error('Malformed content type');
     if (parsed.type !== 'multipart/form-data') throw new Error(`Unsupported content type: ${contentType}`);

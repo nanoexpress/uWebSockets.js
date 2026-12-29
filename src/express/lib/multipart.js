@@ -643,6 +643,7 @@ class Upload {
          * form after the head */
         if (streamHandler === undefined && typeof req._takeBody === 'function') {
             const length = Number(req.headers['content-length']);
+            if (parseWhole !== undefined && typeof req._takeForm === 'function' && req._takeForm(length, parseWhole, readWhole, this, readParts)) return;
             if (req._takeBody(length, readWhole, this, undefined, readParts)) return;
             if (length <= (highWaterMark ?? MAX_AWAITED) && this.awaitWhole(length)) return;
         }
@@ -678,6 +679,9 @@ class Upload {
         req.pipe(this.input);
     }
 }
+
+/* Parses a body where uWS has it. Not on Node 22, where a form took more system time that way than with a copy of the body */
+const parseWhole = isNative && Number.parseInt(process.versions.node, 10) >= 24 ? (body, upload) => upload.form.parser.parse(body) : undefined;
 
 const readParts = (req, length, upload) => upload.scope.runInAsyncScope(() => upload.readParts());
 
