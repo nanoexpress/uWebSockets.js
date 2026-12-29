@@ -520,9 +520,9 @@ let loneType;
  * longer. On Bun it is singleValue() of the field: to look for the ", " takes longer than all else here, so not in the
  * Content-Type that the last request had too, nor in what is as short as most a Content-Length. All in one function, which is
  * too large then for JavaScriptCore to copy it into its callers: into BodyParser.read() it went four times, and to compile that
- * took 200 million instructions more */
-function requestField(req, name) {
-    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
+ * took 200 million instructions more. "headers" is an accessor to ask instead of that of the application */
+function requestField(req, name, headers) {
+    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return headers === undefined ? req.headers[name] : headers.call(req)[name];
     if (!isBun) return keptField(req, name);
     const value = bunHeaders(req).get(name);
     if (value === null) return undefined;
