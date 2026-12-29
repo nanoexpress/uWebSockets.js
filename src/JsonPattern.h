@@ -66,16 +66,21 @@ class Automaton {
     }
 
 public:
+    /* s is UTF-8 or WTF-8, never other bytes: codePointAt() and columnAbove() take that for granted */
     bool test(std::string_view s) const {
         const uint8_t *p = (const uint8_t *) s.data(), *end = p + s.size();
         uint32_t row = first;
         while (p < end) {
-            const uint32_t next = rows[row + (*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p)))];
-            /* a branch, not an assignment: where a row repeats the processor does not wait for it */
-            if (next != row) {
-                row = next;
-                if (row <= width) break;
+            uint32_t next = rows[row + (*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p)))];
+            if (next == row) {
+                /* a loop of its own for the characters that lead back to the row: nothing in it waits for the row that
+                 * was read, as each step of one loop over all the characters would */
+                const uint16_t *cells = &rows[row];
+                while (p < end && (next = cells[*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p))]) == row) {
+                }
             }
+            row = next;
+            if (row <= width) break;
         }
         return rows[row + width - 1] == width;
     }
