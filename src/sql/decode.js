@@ -116,6 +116,20 @@ function bytea(text) {
   if (value.length * 2 !== text.length - 2) throw new Undecodable('INVALID_BYTE_SEQUENCE');
   return value;
 }
+/* The same without a string in between, for the short ones */
+function shortBytea(p, e) {
+  if (e - p > 66 || e - p < 2 || (e - p) % 2 !== 0 || bytes[p] !== 92 || bytes[p + 1] !== 120) return bytea(bytes.latin1Slice(p, e));
+  const value = Buffer.allocUnsafe((e - p) / 2 - 1);
+  for (let i = 0, at = p + 2; i < value.length; i++, at += 2) {
+    const high = nibble(bytes[at]), low = nibble(bytes[at + 1]);
+    if (high < 0 || low < 0) throw new Undecodable('INVALID_BYTE_SEQUENCE');
+    value[i] = high << 4 | low;
+  }
+  return value;
+}
+function nibble(c) {
+  return c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1;
+}
 
 /* Microseconds since 2000, as milliseconds since 1970 rounded down. A double cannot hold all of the 64 bits */
 function timestamp(p) {
@@ -406,7 +420,7 @@ function readerOf(type, binary, bigint) {
     case TYPE.timestamptz:
       return (p, e) => p === e ? null : commonDateTime(p, e) ?? dateTime(ascii(p, e));
     case TYPE.bytea:
-      return (p, e) => bytea(bytes.latin1Slice(p, e));
+      return shortBytea;
     default:
       return ELEMENTS.has(type) ? (p, e) => parseArray(type, bytes.utf8Slice(p, e), bigint) : string;
   }
