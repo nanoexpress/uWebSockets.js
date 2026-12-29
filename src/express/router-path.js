@@ -231,6 +231,10 @@ const newParams = process.versions.bun ? () => Object.create(null) : () => ({ ..
 const STATIC = 1;
 const PATTERN = 2;
 const REGEXP = 3;
+/* a pattern with so many parameters that V8 may refuse its RegExp, which it compiles when it is first run: matched by
+ * layer.match(), where what that throws is caught */
+const LARGE = 4;
+const MANY_PARAMETERS = 500;
 
 /* A path without parameters: "/users", or "" for "/" with a trailing slash loosened away */
 class StaticPath {
@@ -505,6 +509,7 @@ function compile(path, options) {
     }
     const pattern = new PatternPath(path, tokens, options);
     pattern.prepare(sequences);
+    if (pattern.keys.length > MANY_PARAMETERS) pattern.kind = LARGE;
     return pattern;
 }
 
