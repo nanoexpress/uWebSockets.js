@@ -24,7 +24,7 @@
 
 const net = require('net');
 const crypto = require('crypto');
-const { isUtf8 } = require('buffer');
+const { isAscii, isUtf8 } = require('buffer');
 
 const MIB = 1024 * 1024;
 
@@ -1352,8 +1352,10 @@ const validAttributes = (text) => {
 /* The elements of a document, as { name, children, text, plain }; null when it is not well-formed, or has a DOCTYPE.
  * `plain` is whether there is only text in it */
 const parseXml = (body) => {
-    if (!isUtf8(body)) return null;
-    const text = body.utf8Slice();
+    /* then a place in the text is the same place in the bytes */
+    const ascii = isAscii(body);
+    if (!ascii && !isUtf8(body)) return null;
+    const text = ascii ? body.latin1Slice() : body.utf8Slice();
     if (NOT_XML.test(text)) return null;
     const returns = text.includes('\r');
     /* Where the next reference is, or one that was passed */
@@ -1395,7 +1397,8 @@ const parseXml = (body) => {
             from = text.indexOf('<', end);
             const after = from + 2 + name.length;
             if (from !== -1 && text.charCodeAt(from + 1) === 47 && text.charCodeAt(after) === 62 && text.startsWith(name, from + 2)) {
-                const run = text.slice(end + 1, from);
+                /* What a caller keeps: V8 makes a slice of 13 characters or more a view, which keeps all of the text */
+                const run = ascii && from - end > 13 ? body.latin1Slice(end + 1, from) : text.slice(end + 1, from);
                 element.text = run;
                 if (returns || reference !== -1 && reference < from) {
                     element.text = characters(run);
