@@ -70,6 +70,7 @@ function fresh(reqHeaders, resHeaders) {
     }
 
     const lastModified = resHeaders['last-modified'];
+    if (lastModified === modifiedSince && typeof lastModified === 'string') return !Number.isNaN(Date.parse(lastModified));
     return !!lastModified && Date.parse(lastModified) <= Date.parse(modifiedSince);
 }
 
