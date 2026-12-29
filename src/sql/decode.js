@@ -102,6 +102,26 @@ function number(text) {
   return value;
 }
 
+/* The same of a float. As a whole number and as a power of ten, up to 15 digits are exact, so that their quotient is
+ * rounded once, as Number() does it. It gets the longer ones, those with an exponent, and what is no number */
+function decimal(p, e) {
+  const negative = bytes[p] === 45;
+  const start = negative ? p + 1 : p;
+  /* longer, or with an exponent of two digits */
+  if (e - start > 15 || e - start < 1 || bytes[e - 4] === 101) return number(ascii(p, e));
+  let value = 0, scale = 0;
+  for (let i = start; i < e; i++) {
+    const digit = bytes[i] - 48;
+    if (digit >= 0 && digit <= 9) {
+      value = value * 10 + digit;
+      scale *= 10;
+    } else if (digit === -2 && scale === 0 && e - start > 1) scale = 1;
+    else return number(ascii(p, e));
+  }
+  if (scale !== 0) value /= scale;
+  return negative ? -value : value;
+}
+
 /* Its own memory, not a view of the bytes of the socket, but for a value that is most of a message */
 function buffer(p, e) {
   if (limit === bytes.length && (e - p) * 2 > limit && limit > 65536) return bytes.subarray(p, e);
@@ -390,7 +410,7 @@ function readerOf(type, binary, bigint) {
       return int;
     case TYPE.float4:
     case TYPE.float8:
-      return (p, e) => number(ascii(p, e));
+      return decimal;
     case TYPE.int8:
       return bigint ? (p, e) => BigInt(ascii(p, e)) : ascii;
     case TYPE.numeric:
