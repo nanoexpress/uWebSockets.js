@@ -211,7 +211,12 @@ function socketClosed(socket) {
     const err = socket._error;
     /* Node's server listens for the errors of its sockets: an error is no one else's but listeners' */
     if (err && socket.listenerCount('error') !== 0) socket.emit('error', err);
-    if (socket._response) aborted(socket._response);
+    const res = socket._response;
+    if (res) {
+        /* the end() of a body that is out may be still to come: it gets one turn */
+        if (!res._ended && closedAfterAll(res)) setImmediate(abortedUnended, res);
+        else aborted(res);
+    }
     emitSocketClose(socket);
 }
 
@@ -2456,6 +2461,14 @@ function closesAsAsked(res) {
     return asked !== undefined && CONNECTION_CLOSE.test(asked);
 }
 
+/* Whether it was uWS that closed the connection, as the client or the application asked: once it had sent a body of a known
+ * length, which may be before end(). Nothing was cut off then */
+const closedAfterAll = (res) => res._uwsDone && !res._aborted && !res._socket._error && closesAsAsked(res);
+
+function abortedUnended(res) {
+    if (!res._ended) aborted(res);
+}
+
 /* The value of Keep-Alive, as Node makes it of the keepAliveTimeout of the server: empty for none */
 const keepAlive = (server) => (server.keepAliveTimeout > 0 ? `timeout=${Math.floor(server.keepAliveTimeout / 1000)}` : '');
 
@@ -3942,7 +3955,7 @@ function more() {
     if (loaded !== null) return loaded;
     loaded = (fromText('http-more') ?? require('./lib/http-more.js'))(
         AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
-        ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
+        ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closedAfterAll, closesAsAsked,
         closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
         headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
         keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
