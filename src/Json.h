@@ -3380,13 +3380,14 @@ private:
     bool numbers(uint32_t i, Local<Value> &made) {
         double *doubles = shared();
         int32_t *integers = (int32_t *) (doubles + MANY);
-        uint32_t count = 0;
+        uint32_t count = 0, written = 0, total = 0;
         bool small = true;
         Local<Value> first = Undefined(isolate);
         auto write = [&]() {
-            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first};
+            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first, Integer::NewFromUnsigned(isolate, written), Integer::NewFromUnsigned(isolate, total)};
+            written += count;
             count = 0;
-            return args[small ? 3 : 2].As<Function>()->Call(context, Undefined(isolate), 2, call).ToLocal(&first);
+            return args[small ? 3 : 2].As<Function>()->Call(context, Undefined(isolate), 4, call).ToLocal(&first);
         };
         for (;;) {
             const double &read = doubles[count];
@@ -3402,9 +3403,21 @@ private:
                 for (uint32_t k = 0; k < count; k++) values.push_back(Local<Value>(Number::New(isolate, doubles[k])));
                 return true;
             }
-            if (count == MANY && !write()) return false;
+            if (count < MANY) continue;
+            if (first->IsUndefined()) {
+                /* the array is made as long as it will be: the numbers that follow are counted */
+                total = MANY;
+                for (uint32_t j = next;; j += 2) {
+                    if (j + 1 >= t.n || !isNumber(j)) return false;
+                    total++;
+                    if (t.at(j + 1) == ']') break;
+                    if (t.at(j + 1) != ',') return false;
+                }
+            }
+            if (!write()) return false;
         }
         t.close[i] = next - 1;
+        if (first->IsUndefined()) total = count;
         if (small && count < 16 && first->IsUndefined()) {
             Local<Value> items[16];
             for (uint32_t k = 0; k < count; k++) items[k] = Integer::New(isolate, integers[k]);
