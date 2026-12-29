@@ -507,11 +507,14 @@ const queryValue = (query, key) => {
             const nameEnd = equals < end ? equals : end;
             const nameLength = nameEnd - start;
             let match = plainKey && nameLength === keyLength && query.startsWith(key, start);
-            /* decoding never makes a name longer */
+            /* decoding never makes a name longer, and changes only one with a "%" or a "+" */
             if (!match && encoded && nameLength >= keyLength) {
-                const name = queryDecoded(query.slice(start, nameEnd));
-                if (name === null) return new URLSearchParams(query).get(key) ?? undefined;
-                match = name === key;
+                const written = query.slice(start, nameEnd);
+                if (written.includes('%') || written.includes('+')) {
+                    const name = queryDecoded(written);
+                    if (name === null) return new URLSearchParams(query).get(key) ?? undefined;
+                    match = name === key;
+                }
             }
             if (match) {
                 if (nameEnd === end) return '';
