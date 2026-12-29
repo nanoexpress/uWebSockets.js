@@ -74,6 +74,9 @@ const END = /[ \t]*$/y;
 /* The whole header of a part as browsers write it, of which all characters are known to be allowed */
 const PART = new RegExp(`^content-disposition: form-data; name="([^"\\\\]*)"(?:; filename="([^"\\\\]*)"\\r\\ncontent-type: (${token}+/${token}+))?\\r\\n\\r\\n$`, 'i');
 
+/* The value of a Content-Disposition as most clients write it, in a header with other lines than those of PART */
+const DISPOSITION = /^form-data; name="([^"\\]*)"(?:; filename="([^"\\]*)")?$/;
+
 const matchAt = (pattern, text, at) => {
     pattern.lastIndex = at;
     return pattern.exec(text);
@@ -547,6 +550,11 @@ class MultipartParser {
     /* Reads the name of the part and returns its filename, undefined without one, or null for a part to be skipped: it is
      * not form-data, or malformed. The first parameter of a name counts, and filename* before filename */
     disposition(value) {
+        const usual = DISPOSITION.exec(value);
+        if (usual !== null && this.parameterEncoding !== undefined) {
+            this.name = decodeParameter(usual[1], this.parameterEncoding) || undefined;
+            return this.filenameOf(usual[2] && decodeParameter(usual[2], this.parameterEncoding));
+        }
         const type = matchAt(TYPE, value, 0)[0];
         if (type.toLowerCase() !== 'form-data') return null;
         let name;
