@@ -1120,7 +1120,9 @@ class Validation {
     if (any.not && this.passes(value, any.not) && !this.fail(node, 'not')) return false;
     if (any.anyOf.length) {
       const before = this.failures.length;
-      if (any.anyOf.some((schema) => this.branch(value, schema))) this.forget(before);
+      let matched = false;
+      for (let k = 0; k < any.anyOf.length && !matched; k++) matched = this.branch(value, any.anyOf[k]);
+      if (matched) this.forget(before);
       else if (!this.fail(node, 'anyOf')) return false;
     }
     if (any.oneOf.length) {
@@ -1320,7 +1322,8 @@ class Validation {
 
   /* apart from object(), which makes no closure then */
   inPatterns(key, patternProperties) {
-    return patternProperties.some(({ pattern }) => this.matches(pattern, key));
+    for (let k = 0; k < patternProperties.length; k++) if (this.matches(patternProperties[k].pattern, key)) return true;
+    return false;
   }
 
   moreOfMembers(value, node, keys) {
