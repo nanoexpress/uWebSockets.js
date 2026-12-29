@@ -3296,12 +3296,26 @@ ServerResponse.prototype.getHeaders = function getHeaders() {
     return copy;
 };
 
+/* The names alone, without the list of fields that getHeaders() needs */
+function namesOf(res, asWritten) {
+    if (res._fieldNames & INDEX) return listed(res).map((field) => (asWritten ? field.known.name : field.known.key));
+    let count = 0;
+    for (let at = fieldsOf(res); at.before !== null; at = at.before) {
+        /* the values that appendHeader() added become one field, as in listed() */
+        if (at.added) at = joinValues(res, at);
+        count++;
+    }
+    const names = new Array(count);
+    for (let at = fieldsOf(res); at.before !== null; at = at.before) names[--count] = asWritten ? at.known.name : at.known.key;
+    return names;
+}
+
 ServerResponse.prototype.getHeaderNames = function getHeaderNames() {
-    return listed(this).map((field) => field.known.key);
+    return namesOf(this, false);
 };
 
 ServerResponse.prototype.getRawHeaderNames = function getRawHeaderNames() {
-    return listed(this).map((field) => field.known.name);
+    return namesOf(this, true);
 };
 
 /* Node's setHeader asks this before it checks a value: strictly, as uWS does */
