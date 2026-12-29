@@ -782,11 +782,13 @@ function enterMount(walk, path, prefix) {
     const { req, protohost } = walk;
     const { url } = req;
     const cut = protohost.length + prefix.length;
-    walk.slashAdded = protohost === '' && url.charCodeAt(cut) !== 0x2f;
+    const addsSlash = protohost === '' && url.charCodeAt(cut) !== 0x2f;
     let inner = url.slice(cut);
     /* only where there is something to put in front: to add '' is a call in JavaScriptCore */
-    if (walk.slashAdded) inner = '/' + inner;
+    if (addsSlash) inner = '/' + inner;
     else if (protohost !== '') inner = protohost + inner;
+    /* entered again before it was left, as next() was called twice: the slash added before is still to be removed */
+    walk.slashAdded = addsSlash || (walk.removed !== null && walk.slashAdded);
     walk.removed = prefix;
     walk.inner = '';
     /* unless a param callback has set another url, or took so long that the walk went on */
