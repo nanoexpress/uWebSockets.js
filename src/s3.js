@@ -1453,7 +1453,12 @@ const childText = (element, name) => {
 };
 const childNumber = (element, name) => {
     const text = childText(element, name);
-    if (text !== undefined && /^\d{1,15}$/.test(text)) return +text;
+    if (text !== undefined && text.length <= 15) {
+        let number = 0;
+        let at = 0;
+        for (let digit; at < text.length && (digit = text.charCodeAt(at) - 48) >= 0 && digit <= 9; at++) number = number * 10 + digit;
+        if (at === text.length && at > 0) return number;
+    }
     if (text === undefined || !/^\s*[+-]?\d+\s*$/.test(text)) return undefined;
     /* as Bun: what a signed integer of 64 bits holds */
     const number = BigInt(text.trim().replace('+', ''));
