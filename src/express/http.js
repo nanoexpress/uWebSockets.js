@@ -785,7 +785,8 @@ Object.defineProperties(IncomingMessage.prototype, {
         configurable: true,
         enumerable: true,
         get() {
-            return this.socket;
+            /* (none of an object made of express.request alone) */
+            return this._response === undefined ? undefined : this.socket;
         },
         set(value) {
             Object.defineProperty(this, 'client', { value, writable: true, enumerable: true, configurable: true });
@@ -1234,7 +1235,7 @@ for (const name of ['prependListener', 'removeAllListeners']) {
         }
         const result = Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
         /* a stream emits what the listener waits for: as on() of Readable, which has none of these, makes it behind the listener */
-        if (name === 'prependListener' && args[0] !== 'timeout' && this._streaming === false) startReadable(this);
+        if (name === 'prependListener' && args[0] !== 'timeout' && this._streaming === false && this._response !== undefined) startReadable(this);
         return result;
     };
 }
