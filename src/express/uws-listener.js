@@ -24,6 +24,8 @@ const errorOf = (Base, code, message) => Object.assign(new Base(message), { code
 /* Whether a tool traces what Bun.serve() serves, for which it has put a function or a Proxy in its place */
 const isServeTraced = () => typeof Bun !== 'undefined' && (isProxy(Bun.serve) || !String(Bun.serve).includes('[native code]'));
 
+let hasWarned = false;
+
 /* (port, host, backlog, callback), (path, callback), (options, callback), (callback) as net.Server.listen takes them */
 function listenArguments(args) {
     const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
@@ -87,6 +89,18 @@ class Listener extends EventEmitter {
         /* counts listen() and close(): either makes a listen() void that still looks its host up */
         this._listeningId = 0;
         this._onDisconnect = () => this.close();
+    }
+
+    /* What a server on Bun is listened for: 'connection' is emitted by the requests (_connect() of server.js), and
+     * 'upgrade' never, as Bun.serve gives nobody the connection */
+    _noteListeners() {
+        this.on('newListener', (name) => {
+            if (name === 'connection') this._connects = true;
+            else if (name === 'upgrade' && !hasWarned && this._givenApp === null) {
+                hasWarned = true;
+                process.emitWarning("Bun.serve cannot emit 'upgrade'. Enable 'node http' before app.listen() or use http.createServer(app).");
+            }
+        });
     }
 
     get listening() {

@@ -115,7 +115,8 @@ The server stays the one of Node that the application made, with everything it s
 
   What is set later counts as well: for the next connection, and for an open one from its next request on.
 - **To say no**: `app.enable('node http')` before the server listens leaves the servers of that application to
-  node:http, `UWS_NODE_HTTP=1` in the environment those of the whole process. `app.listen()` is not affected.
+  node:http, `UWS_NODE_HTTP=1` in the environment those of the whole process. `app.listen()` is not affected,
+  except on Bun, by the setting: its server is node:http's then, which emits `'upgrade'` as `ws` and socket.io need.
 ## Forms and uploads: which way
 
 The package reads `multipart/form-data` itself. `express.multipart()` takes what `multer()` 2.5 takes and gives what it
