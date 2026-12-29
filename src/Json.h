@@ -1191,6 +1191,8 @@ class Compiler {
     int64_t room;
     /* what is left of the work that its patterns may take: those past that are the engine's */
     int64_t patternWork = 4 * PatternCompiler::MAX_WORK;
+    /* whether what is compiled is kept: the patterns and formats of a definition that nothing refers to are not made */
+    bool keeping = true;
     /* where a schema leads that is only a $ref, past others like it, and how many those are with itself */
     struct Chain {
         uint32_t end, length;
@@ -1218,6 +1220,7 @@ public:
         if (!compileWaiting()) return false;
         /* a definition that nothing refers to is checked, not kept */
         const size_t used = schema.nodes.size();
+        keeping = false;
         for (size_t k = 0; k < definitions.size(); k++) {
             auto it = starts.lower_bound({definitions[k], ""});
             if (it != starts.end() && it->first.first == definitions[k]) continue;
@@ -1610,9 +1613,25 @@ private:
         return true;
     }
 
+    /* Whether the engine takes the source at i as a pattern. That is all a schema that is not kept needs of it */
+    bool isPattern(uint32_t i, Local<String> source) {
+        TryCatch tryCatch(isolate);
+        if (!RegExp::New(isolate->GetCurrentContext(), source, RegExp::kUnicode).IsEmpty()) return true;
+        Local<Value> message;
+        const bool has = tryCatch.Exception()->IsObject() &&
+            tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
+        String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
+        fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
+        return false;
+    }
+
     /* The pattern whose source is at i, or null */
     const Pattern *pattern(uint32_t i) {
         const std::string source = key(i);
+        if (!keeping) {
+            static const Pattern none;
+            return isPattern(i, v8String(isolate, source)) ? &none : nullptr;
+        }
         auto it = state.patterns.try_emplace(source).first;
         Pattern &pattern = it->second;
         if (!schema.patterns.insert(&pattern).second) return &pattern;
@@ -1620,18 +1639,7 @@ private:
         const bool added = !pattern.schemas++;
         pattern.source = it->first;
         Local<String> string = v8String(isolate, source);
-        if (added) {
-            /* the engine says whether it is one */
-            TryCatch tryCatch(isolate);
-            if (RegExp::New(isolate->GetCurrentContext(), string, RegExp::kUnicode).IsEmpty()) {
-                Local<Value> message;
-                const bool has = tryCatch.Exception()->IsObject() &&
-                    tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
-                String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
-                fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
-                return nullptr;
-            }
-        }
+        if (added && !isPattern(i, string)) return nullptr;
         /* another schema may have had no work left for it */
         if (pattern.parts.empty()) pattern.parts = PatternCompiler(source).compile(patternWork);
         if (pattern.parts.size()) {
@@ -1671,7 +1679,7 @@ private:
         else if (name == "int64") number.format = Format::WHOLE;
         else if (name == "regex") {
             string.format = Format::REGEX;
-            state.engine.enter(isolate);
+            if (keeping) state.engine.enter(isolate);
         } else {
             auto found = state.formats.find(name);
             if (found == state.formats.end()) {
@@ -1682,6 +1690,7 @@ private:
                     fail(v, "is \"" + name + "\", a format that is not known: name it in the option formats, or give its pattern");
                     return false;
                 }
+                if (!keeping) return true;
                 int64_t work = PatternCompiler::MAX_WORK;
                 found = state.formats.try_emplace(name).first;
                 found->second.parts = PatternCompiler(source).compile(work);
