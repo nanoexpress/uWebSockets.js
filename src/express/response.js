@@ -467,7 +467,9 @@ function negotiate(res, types) {
 res.format = function (obj) {
     const req = this.req;
     const next = req.next;
-    const keys = Object.keys(obj).filter((v) => v !== 'default');
+    const keys = Object.keys(obj);
+    const fallback = keys.indexOf('default');
+    if (fallback !== -1) keys.splice(fallback, 1);
     const key = negotiate(this, keys);
     if (key) {
         obj[key](req, this, next);
