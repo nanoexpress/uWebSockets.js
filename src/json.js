@@ -274,6 +274,8 @@ const isDeeper = (value, depth) => typeof value === 'object' && value !== null &
 
 /* The length of a string in code points, a lone surrogate counting one */
 function codePoints(string) {
+  /* as many as code units where it is ASCII, which the engine tells sooner than this looks at a long one */
+  if (string.length >= 128 && Buffer.byteLength(string) === string.length) return string.length;
   let count = 0;
   for (let k = 0; k < string.length; k++, count++) {
     const unit = string.charCodeAt(k);
