@@ -577,35 +577,39 @@ const childrenFor = (node, name) => {
     return children.sort((a, b) => a.rank - b.rank);
 };
 
-/* "/user/:id" is ["user", ":"], the names are kept by the handler */
-const segmentsOf = (pattern) => pattern.split('/').slice(1).map((segment) => (segment[0] === ':' ? ':' : segment));
-
-/* Where the parameters of a pattern are in the segments of a url, and their names */
-const parametersOf = (pattern) => {
-    const at = [];
-    let names = null;
-    pattern.split('/').forEach((segment, index) => {
-        if (segment[0] === ':') {
-            (names ??= {})[segment.slice(1)] = at.length;
-            at.push(index);
+/* A pattern cut at its slashes: the names as they are, the segments, where a parameter is ":", and where the parameters are
+ * in them, by their names. Without any, the segments are the names */
+const NO_PARAMETERS = { at: [], names: null };
+const partsOf = (pattern) => {
+    const names = pattern.split('/');
+    let segments = names;
+    let parameters = NO_PARAMETERS;
+    for (let i = 1; i < names.length; i++) {
+        if (names[i][0] !== ':') continue;
+        if (parameters === NO_PARAMETERS) {
+            parameters = { at: [], names: {} };
+            segments = names.slice();
         }
-    });
-    return { at, names };
+        segments[i] = ':';
+        parameters.names[names[i].slice(1)] = parameters.at.length;
+        parameters.at.push(i);
+    }
+    return { names, segments, parameters };
 };
 
 /* What Bun.serve takes as a route and matches as the router does: named parameters, each name
  * once, and a wildcard only as the last segment */
-const isNative = (pattern) => {
-    const segments = pattern.split('/');
+const isNative = (segments) => {
     const names = segments.filter((segment) => segment[0] === ':');
     return segments[0] === '' && segments.length > 1 && names.every((name) => name.length > 1) && new Set(names).size === names.length
         && segments.every((segment, index) => (segment.includes('*') ? segment === '*' && index === segments.length - 1 : !segment.includes(':', 1)));
 };
 
 /* Upgrade routes first. Then static, parameter, wildcard; the tree of use() the other way around */
-function addHandler(tree, pattern, handler, high, wildcardsFirst) {
+function addHandler(tree, segments, handler, high, wildcardsFirst) {
     let node = tree;
-    for (const name of segmentsOf(pattern)) {
+    for (let i = 1; i < segments.length; i++) {
+        const name = segments[i];
         const named = name === '*' || name === ':' ? node.others : node.statics.get(name);
         let child = named === undefined ? undefined : named.find((c) => c.name === name && c.high === high);
         if (!child) {
@@ -739,7 +743,7 @@ class HttpRequest {
         this._segments = segments;
         /* null until the url is read, undefined when it has none */
         this._query = null;
-        /* parametersOf() the pattern of the handler that is running */
+        /* partsOf() the pattern of the handler that is running */
         this._pattern = null;
         this._yield = false;
     }
@@ -2271,21 +2275,20 @@ class TemplatedApp {
      * else are stale: those of a pattern that goes the same way down the tree, as far as both have
      * segments, or that has a parameter or a wildcard where the way parts, as it then looks at
      * every child. Two static segments that differ part the ways for good */
-    _touched(pattern, method) {
+    _touched(changed, method) {
         if (this._servers.length === 0) {
             this._stale = null;
             return;
         }
         const stale = this._stale;
         if (stale === null || (method !== null && !NATIVE_METHODS.includes(method))) return;
-        const changed = segmentsOf(pattern);
         for (const [other, route] of this._native) {
             const segments = route.segments;
-            const length = Math.min(changed.length, segments.length - 1);
-            let at = 0;
+            const length = Math.min(changed.length, segments.length);
+            let at = 1;
             for (; at < length; at++) {
                 const name = changed[at];
-                const segment = segments[at + 1];
+                const segment = segments[at];
                 if (name === '*' || segment === '*' || (segment === ':' && name !== ':')) at = length;
                 else if (name !== ':' && name !== segment) break;
             }
@@ -2406,16 +2409,14 @@ class TemplatedApp {
             /* the method has handlers from now on: what _compile() left out for it is due */
             this._stale = null;
         }
-        const added = isNative(pattern) && !this._native.has(pattern);
+        const { names, segments, parameters } = partsOf(pattern);
+        const added = !this._native.has(pattern) && isNative(names);
         if (added) {
-            const names = pattern.split('/');
-            const segments = names.map((name) => (name[0] === ':' ? ':' : name));
             const fixed = !segments.includes(':') && !segments.includes('*');
             const plain = segments.every((segment) => segment === ':' || PLAIN.test(segment));
             this._native.set(pattern, { segments, names, fixed, plain });
         }
-        const parameters = parametersOf(pattern);
-        addHandler(tree, pattern, handler === null ? null : (res, req) => {
+        addHandler(tree, segments, handler === null ? null : (res, req) => {
             req._pattern = parameters;
             handler(res, req);
             if (req._yield) {
@@ -2425,7 +2426,7 @@ class TemplatedApp {
             if (!res._done && res._onAborted === null) throw new Error(NO_RESPONSE);
             return true;
         }, high, false);
-        this._touched(pattern, added || method === '*' ? null : method);
+        this._touched(segments, added || method === '*' ? null : method);
         return this._changed();
     }
 
@@ -2460,23 +2461,24 @@ class TemplatedApp {
         if (this._locked) throw new Error(ROUTES_LOCKED);
         if (handler !== null && typeof handler !== 'function') throw new TypeError(HANDLER_INVALID);
         pattern = text(pattern);
-        const key = segmentsOf(pattern).join('/');
+        const { segments, parameters } = partsOf(pattern);
+        const key = segments.slice(1).join('/');
         /* every method has handlers from now on: what _compile() left out is due */
         if (this._early.children.length === 0) this._stale = null;
         if (handler === null) {
             this._uses.delete(key);
-            addHandler(this._early, pattern, null, false, true);
-            this._touched(pattern, null);
+            addHandler(this._early, segments, null, false, true);
+            this._touched(segments, null);
             return this._changed();
         }
         let handlers = this._uses.get(key);
         if (handlers === undefined) {
             handlers = [];
             this._uses.set(key, handlers);
-            addHandler(this._early, pattern, (res, req) => this._use(handlers, res, req), false, true);
+            addHandler(this._early, segments, (res, req) => this._use(handlers, res, req), false, true);
         }
-        handlers.push({ handler, parameters: parametersOf(pattern) });
-        this._touched(pattern, null);
+        handlers.push({ handler, parameters });
+        this._touched(segments, null);
         return this._changed();
     }
 
