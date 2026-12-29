@@ -253,45 +253,81 @@ function fromText(type, text, bigint) {
 }
 
 /* {1,NULL,"a \"b\"",{...}}, [0:1]={...} */
-function parseArray(type, text, bigint) {
-  const element = ELEMENTS.get(type), delimiter = type === BOX_ARRAY ? ';' : ',';
-  let at = text[0] === '[' ? text.indexOf('=') + 1 : 0;
-  const malformed = () => new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
-  const level = depth => {
-    if (depth > 6 || text[at++] !== '{') throw malformed();
-    const values = [];
-    if (text[at] === '}') {
-      at++;
-      return values;
-    }
-    for (;;) {
-      if (text[at] === '{') {
-        values.push(level(depth + 1));
-      } else if (text[at] === '"') {
-        let start = ++at, value = '';
-        for (; text[at] !== '"'; at++) {
-          if (at >= text.length) throw malformed();
-          if (text[at] === '\\') {
-            value += text.slice(start, at);
-            start = ++at;
-          }
+let arrayAt = 0;
+function parseArrayLevel(text, element, delimiter, bigint, depth) {
+  if (depth > 6 || text.charCodeAt(arrayAt++) !== 123) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+  const values = [];
+  if (text.charCodeAt(arrayAt) === 125) {
+    arrayAt++;
+    return values;
+  }
+  const { length } = text;
+  for (;;) {
+    const ch = text.charCodeAt(arrayAt);
+    if (ch === 123) {
+      values.push(parseArrayLevel(text, element, delimiter, bigint, depth + 1));
+    } else if (ch === 34) {
+      let start = ++arrayAt, value = '';
+      for (; text.charCodeAt(arrayAt) !== 34; arrayAt++) {
+        if (arrayAt >= length) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+        if (text.charCodeAt(arrayAt) === 92) {
+          value += text.slice(start, arrayAt);
+          start = ++arrayAt;
         }
-        values.push(fromText(element, value + text.slice(start, at++), bigint));
-      } else {
-        const start = at;
-        while (at < text.length && text[at] !== delimiter && text[at] !== '}') at++;
-        if (at === start) throw malformed();
-        const value = text.slice(start, at);
-        values.push(value === 'NULL' ? null : fromText(element, value, bigint));
       }
-      const next = text[at++];
-      if (next === '}') return values;
-      if (next !== delimiter) throw malformed();
+      values.push(fromText(element, value + text.slice(start, arrayAt++), bigint));
+    } else {
+      const start = arrayAt;
+      while (arrayAt < length) {
+        const c = text.charCodeAt(arrayAt);
+        if (c === delimiter || c === 125) break;
+        arrayAt++;
+      }
+      if (arrayAt === start) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+      const value = text.slice(start, arrayAt);
+      values.push(value === 'NULL' ? null : fromText(element, value, bigint));
     }
-  };
-  const array = level(1);
-  if (at !== text.length) throw malformed();
-  return array;
+    const next = text.charCodeAt(arrayAt++);
+    if (next === 125) return values;
+    if (next !== delimiter) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+  }
+}
+
+function parseArray(type, text, bigint) {
+  const element = ELEMENTS.get(type), delimiter = type === BOX_ARRAY ? 59 : 44;
+  const savedAt = arrayAt;
+  arrayAt = text.charCodeAt(0) === 91 ? text.indexOf('=') + 1 : 0;
+  try {
+    const array = parseArrayLevel(text, element, delimiter, bigint, 1);
+    if (arrayAt !== text.length) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+    return array;
+  } finally {
+    arrayAt = savedAt;
+  }
+}
+
+let binArrayAt = 0;
+function readBinaryArrayLevel(dimensions, lengths, size, read, e, depth) {
+  const values = [];
+  if (depth === dimensions) return values;
+  const count = lengths[depth];
+  if (count > (e - binArrayAt) / 4) throw new Undecodable('INVALID_BINARY_DATA');
+  for (let i = 0; i < count; i++) {
+    if (depth + 1 < dimensions) {
+      values.push(readBinaryArrayLevel(dimensions, lengths, size, read, e, depth + 1));
+      continue;
+    }
+    const length = binArrayAt + 4 <= e ? view.getInt32(binArrayAt) : 0;
+    binArrayAt += 4;
+    if (length === -1) {
+      values.push(null);
+      continue;
+    }
+    if (length !== size || binArrayAt + size > e) throw new Undecodable('INVALID_BINARY_DATA');
+    values.push(read(binArrayAt));
+    binArrayAt += size;
+  }
+  return values;
 }
 
 /* What array_send() of the server writes, for int2, int4, float4 and float8 */
@@ -299,50 +335,42 @@ function binaryArray(type) {
   const element = ELEMENTS.get(type);
   const size = element === TYPE.int2 ? 2 : element === TYPE.float8 ? 8 : 4;
   const Typed = element === TYPE.int4 ? Int32Array : element === TYPE.float4 ? Float32Array : null;
-  const invalid = () => new Undecodable('INVALID_BINARY_DATA');
-  const read = element === TYPE.int2 ? p => view.getInt16(p) : element === TYPE.int4 ? p => view.getInt32(p)
+  const isInt4 = element === TYPE.int4;
+  const read = element === TYPE.int2 ? p => view.getInt16(p) : isInt4 ? p => view.getInt32(p)
     : element === TYPE.float4 ? p => view.getFloat32(p) : p => view.getFloat64(p);
   return (p, e) => {
-    if (e - p < 12) throw invalid();
+    if (e - p < 12) throw new Undecodable('INVALID_BINARY_DATA');
     const dimensions = view.getUint32(p);
-    if (dimensions > 6 || view.getUint32(p + 8) !== element || e - p < 12 + dimensions * 8) throw invalid();
-    const lengths = [];
+    if (dimensions > 6 || view.getUint32(p + 8) !== element || e - p < 12 + dimensions * 8) throw new Undecodable('INVALID_BINARY_DATA');
+    /* one dimension without a NULL is a typed array */
+    if (Typed !== null && dimensions <= 1) {
+      if (dimensions === 0) {
+        if (e - p !== 12) throw new Undecodable('INVALID_BINARY_DATA');
+        return new Typed(0);
+      }
+      const len0 = view.getInt32(p + 12);
+      if (len0 <= 0) throw new Undecodable('INVALID_BINARY_DATA');
+      const at = p + 20;
+      if (e - at === len0 * 8) {
+        const values = new Typed(len0);
+        let i = 0;
+        if (isInt4) {
+          for (; i < len0 && view.getInt32(at + i * 8) === 4; i++) values[i] = view.getInt32(at + i * 8 + 4);
+        } else {
+          for (; i < len0 && view.getInt32(at + i * 8) === 4; i++) values[i] = view.getFloat32(at + i * 8 + 4);
+        }
+        if (i === len0) return values;
+      }
+    }
+    const lengths = new Array(dimensions);
     for (let i = 0; i < dimensions; i++) {
       const length = view.getInt32(p + 12 + i * 8);
-      if (length <= 0) throw invalid();
-      lengths.push(length);
+      if (length <= 0) throw new Undecodable('INVALID_BINARY_DATA');
+      lengths[i] = length;
     }
-    let at = p + 12 + dimensions * 8;
-    /* one dimension without a NULL is a typed array */
-    if (Typed !== null && dimensions <= 1 && e - at === (lengths[0] ?? 0) * 8) {
-      const values = new Typed((e - at) / 8);
-      let i = 0;
-      for (; i < values.length && view.getInt32(at + i * 8) === 4; i++) values[i] = read(at + i * 8 + 4);
-      if (i === values.length) return values;
-    }
-    const level = depth => {
-      const values = [];
-      if (depth === dimensions) return values;
-      if (lengths[depth] > (e - at) / 4) throw invalid();
-      for (let i = 0; i < lengths[depth]; i++) {
-        if (depth + 1 < dimensions) {
-          values.push(level(depth + 1));
-          continue;
-        }
-        const length = at + 4 <= e ? view.getInt32(at) : 0;
-        at += 4;
-        if (length === -1) {
-          values.push(null);
-          continue;
-        }
-        if (length !== size || at + size > e) throw invalid();
-        values.push(read(at));
-        at += size;
-      }
-      return values;
-    };
-    const array = level(0);
-    if (at !== e) throw invalid();
+    binArrayAt = p + 12 + dimensions * 8;
+    const array = readBinaryArrayLevel(dimensions, lengths, size, read, e, 0);
+    if (binArrayAt !== e) throw new Undecodable('INVALID_BINARY_DATA');
     return array;
   };
 }
