@@ -2207,7 +2207,15 @@ class TemplatedApp {
         /* a new object: the one Bun was given is not changed */
         const entry = methods === NATIVE_METHODS ? {} : { ...this._table[pattern] };
         if (entry.HEAD === this._fetch) delete entry.HEAD;
+        /* what the methods without handlers of their own have in common, once it is made. HEAD has a response of its own kind */
+        let common;
         for (const method of methods) {
+            const isCommon = method !== 'HEAD' && this._methods.get(method) === undefined;
+            if (isCommon && common !== undefined) {
+                if (common === null) delete entry[method];
+                else entry[method] = common;
+                continue;
+            }
             const handlers = [];
             if (guards !== null) guards.clear();
             const trees = [this._early, this._methods.get(method), this._any];
@@ -2217,6 +2225,7 @@ class TemplatedApp {
             if ((bare && trees[1] === undefined) || !trees.every((tree) => tree == null || collectHandlers(tree, segments, 1, handlers, guards))
                 || (handlers.length === 0 && fixed && plain)) {
                 delete entry[method];
+                if (isCommon) common = null;
                 continue;
             }
             const run = (request, server) => {
@@ -2232,6 +2241,7 @@ class TemplatedApp {
             };
             if (guards === null || guards.size === 0) {
                 entry[method] = run;
+                if (isCommon) common = run;
                 continue;
             }
             /* the name of every parameter, and the values that are not for this route */
@@ -2247,6 +2257,7 @@ class TemplatedApp {
                 }
                 return run(request, server);
             };
+            if (isCommon) common = entry[method];
         }
         /* Bun gives a HEAD request to the handler of GET where there is none of HEAD */
         if (entry.GET !== undefined) entry.HEAD ??= this._fetch;
