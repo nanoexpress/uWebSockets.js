@@ -24,6 +24,12 @@ const errorOf = (Base, code, message) => Object.assign(new Base(message), { code
 /* Whether a tool traces what Bun.serve() serves, for which it has put a function or a Proxy in its place */
 const isServeTraced = () => typeof Bun !== 'undefined' && (isProxy(Bun.serve) || !String(Bun.serve).includes('[native code]'));
 
+const describe = (value) => require('util').inspect(value, { customInspect: false });
+const receivedType = (value) => `type ${typeof value} (${describe(value)})`;
+
+/* A numeric string, including a port with surrounding spaces, takes the TCP form. */
+const isPath = (value) => typeof value === 'string' && !(Number(value) >= 0);
+
 /* (port, host, backlog, callback), (path, callback), (options, callback), (callback) as net.Server.listen takes them */
 function listenArguments(args) {
     const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
@@ -31,38 +37,65 @@ function listenArguments(args) {
     let host;
     let path;
     let exclusive = false;
+    let ipv6Only = false;
+    let signal;
     const first = args[0];
     if (first !== null && typeof first === 'object') {
-        if (first.path !== undefined) path = String(first.path);
-        else port = first.port ?? 0;
+        signal = first.signal;
+        if (signal !== undefined && (signal === null || typeof signal !== 'object' || !('aborted' in signal))) {
+            const received = signal === null ? 'null' : typeof signal === 'object' ? 'an instance of Object' : receivedType(signal);
+            throw errorOf(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.signal" property must be an instance of AbortSignal. Received ${received}`);
+        }
+        if ('port' in first) port = first.port ?? 0;
+        else {
+            path = first.path;
+            if (!isPath(path)) {
+                const why = 'path' in first ? 'is invalid' : 'must have the property "port" or "path"';
+                throw errorOf(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' ${why}. Received ${describe(first)}`);
+            }
+        }
         host = first.host;
         exclusive = Boolean(first.exclusive);
-    } else if (typeof first === 'string' && first !== '' && !/^\d+$/.test(first)) {
+        ipv6Only = first.ipv6Only === true;
+    } else if (isPath(first)) {
         path = first;
-    } else if (first !== undefined && first !== null) {
-        port = first;
+    } else {
+        port = first ?? 0;
         if (typeof args[1] === 'string') host = args[1];
     }
     if (host === '') host = undefined;
-    port = Number(port);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-        throw errorOf(RangeError, 'ERR_SOCKET_BAD_PORT', `options.port should be >= 0 and < 65536. Received ${port}.`);
+    if (typeof port !== 'number' && typeof port !== 'string') {
+        const options = typeof first === 'object' ? first : { port };
+        throw errorOf(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${describe(options)}`);
     }
-    return { port, host, path, exclusive, callback };
+    const value = Number(port);
+    if (!Number.isInteger(value) || value < 0 || value > 65535 || (typeof port === 'string' && !port.trim())) {
+        throw errorOf(RangeError, 'ERR_SOCKET_BAD_PORT', `options.port should be >= 0 and < 65536. Received ${receivedType(port)}.`);
+    }
+    return { port: value, host, path, exclusive, ipv6Only, signal, callback };
 }
 
 /* The listen socket of the app on port and host, or on path; false when it cannot listen there */
-function listenOn(app, port, host, path) {
+function listenOn(app, port, host, path, ipv6Only) {
     const options = isClusterWorker() ? 0 : LISTEN_EXCLUSIVE_PORT;
     let listenSocket = false;
     const done = (socket) => {
         listenSocket = socket;
     };
     if (path !== undefined) app.listen_unix(done, path);
-    else if (host !== undefined) app.listen(host, port, options, done);
+    else if (ipv6Only && typeof Bun !== 'undefined' && typeof app._listen === 'function') {
+        /* Bun.serve takes this option, while the public uWS listen flags have no such bit. */
+        app._listen({ hostname: host, port, ipv6Only, reusePort: port !== 0 && options === 0 }, done);
+    } else if (host !== undefined) app.listen(host, port, options, done);
     else app.listen(port, options, done);
     return listenSocket;
 }
+
+/* Bun holds a server that was stopped until the loop turns, about 20 kB: a program that listens again on each 'close'
+ * would have them pile up, as neither event waits for a turn. So with this many listens in one, 'listening' does, or
+ * 'close' of a server that was closed before it */
+const LISTENS_IN_A_TURN = 16;
+let listens = 0;
 
 class Listener extends EventEmitter {
     constructor() {
@@ -81,8 +114,12 @@ class Listener extends EventEmitter {
         this._host = undefined;
         this._path = undefined;
         this._exclusive = false;
+        this._ipv6Only = false;
+        /* whether 'listening' came since the last listen() */
+        this._listened = false;
         this._ssl = false;
         this._closing = false;
+        this._draining = undefined;
         this._unref = false;
         /* counts listen() and close(): either makes a listen() void that still looks its host up */
         this._listeningId = 0;
@@ -103,23 +140,44 @@ class Listener extends EventEmitter {
      * last, as a server of https stays one when it listens again */
     listen(...args) {
         const given = isUwsApp(args[0]) ? args.shift() : this._givenApp;
-        const { port, host, path, exclusive, callback } = listenArguments(args);
+        const { port, host, path, exclusive, ipv6Only, signal, callback } = listenArguments(args);
         if (this._listenSocket !== null) {
             throw errorOf(Error, 'ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
         }
         this._givenApp = given;
         this._exclusive = exclusive;
+        this._ipv6Only = ipv6Only;
         linkNodeHttp();
         if (callback) this.once('listening', callback);
         const id = ++this._listeningId;
+        /* net.Server remembers the last pipe name even after a failed bind or close. */
+        if (path !== undefined) this._pipeName = path;
+        this._removeAbort?.();
+        if (signal !== undefined) {
+            const abort = () => {
+                if (id === this._listeningId) this.close();
+            };
+            if (signal.aborted) process.nextTick(abort);
+            else {
+                signal.addEventListener('abort', abort, { once: true });
+                this._removeAbort = () => {
+                    signal.removeEventListener('abort', abort);
+                    this._removeAbort = undefined;
+                };
+            }
+        }
         if (host === undefined || path !== undefined) {
             this._bind(given, port, undefined, path);
         } else {
             /* as Node does, also for an address, which it listens on a tick later */
-            require('dns').lookup(host, (err, address) => {
+            require('dns').lookup(host, { all: true }, (err, addresses) => {
                 if (id !== this._listeningId) return;
                 if (err) this.emit('error', err);
-                else this._bind(given, port, address);
+                else {
+                    /* An IPv6 link-local address without a scope is a last resort. */
+                    const chosen = addresses.find(({ address }) => !/^fe[89ab][0-9a-f]:/i.test(address)) ?? addresses[0];
+                    this._bind(given, port, chosen.address);
+                }
             });
         }
         return this;
@@ -130,11 +188,11 @@ class Listener extends EventEmitter {
         this._serveOn(app);
         /* such a tool has patched the emit() of http.Server as well, and would trace each request twice */
         if (isServeTraced()) this.emit = EventEmitter.prototype.emit;
-        let listenSocket = listenOn(app, port, host, path);
-        /* uSockets lets only a port asked for by number be listened on again while connections closed
+        let listenSocket = listenOn(app, port, host, path, this._ipv6Only);
+        /* On Windows the addon lets only a port asked for by number be listened on again while connections closed
          * on it wait (TIME_WAIT), as closeAllConnections() does with an app of its own: so the port it
          * chose is asked for */
-        if (listenSocket && given === null && port === 0 && path === undefined) {
+        if (typeof Bun === 'undefined' && listenSocket && given === null && port === 0 && path === undefined) {
             const chosen = uWS.us_socket_local_port(listenSocket);
             uWS.us_listen_socket_close(listenSocket);
             listenSocket = listenOn(app, chosen, host, path) || listenOn(app, 0, host, path);
@@ -150,14 +208,20 @@ class Listener extends EventEmitter {
         this._ssl = isSslApp(app);
         this._listenSocket = listenSocket;
         this._port = path === undefined ? uWS.us_socket_local_port(listenSocket) : undefined;
-        this._host = host;
+        /* The kernel gives a compressed IPv6 address even when listen() got all eight groups. Bun leaves the scope
+         * of a link-local one out, without which closeAllConnections() cannot listen there again */
+        this._host = host === undefined || host.includes('%') ? host : listenSocket.address?.address ?? host;
         this._path = path;
         this._closing = false;
+        this._listened = false;
         if (this._unref) this.unref();
         /* cluster knows nothing of this listen socket: a worker that is disconnected ends when the server closes */
         if (isClusterWorker()) process.once('disconnect', this._onDisconnect);
-        process.nextTick(() => {
+        /* counted anew in the next turn; not for the first, which is the only one of most programs */
+        if (typeof Bun !== 'undefined' && ++listens === 2) setImmediate(() => { listens = 0; });
+        (listens < LISTENS_IN_A_TURN ? process.nextTick : setImmediate)(() => {
             if (this._listenSocket === null) return;
+            this._listened = true;
             this.emit('listening');
             /* a listener may have closed it */
             if (typeof Bun !== 'undefined' && this._listenSocket !== null && this._port !== undefined && !this._exclusive && isClusterWorker()) this._tellPrimary();
@@ -178,17 +242,43 @@ class Listener extends EventEmitter {
     _emitListenError(port, host, path) {
         const server = require('net').createServer();
         server.once('error', (err) => this.emit('error', err));
-        server.listen({ port, host, path, exclusive: true }, () => server.close(() => {
+        const options = path === undefined ? { port, host, exclusive: true } : { path, exclusive: true };
+        server.listen(options, () => server.close(() => {
             this.emit('error', errorOf(Error, 'UNKNOWN', `listen UNKNOWN: unknown error ${path ?? `${host ?? '::'}:${port}`}`));
         }));
     }
 
     address() {
-        if (this._listenSocket === null) return null;
+        if (this._listenSocket === null) return this._pipeName ?? null;
         if (this._path !== undefined) return this._path;
         const host = this._host;
         if (host === undefined) return { address: '::', family: 'IPv6', port: this._port };
         return { address: host, family: require('net').isIP(host) === 6 ? 'IPv6' : 'IPv4', port: this._port };
+    }
+
+    /* end() can leave bytes in Bun's queue. Keep each listener until its stop
+     * completes, including earlier listens that closeAllConnections must reach.
+     * WebSockets on a supplied app belong to its caller. */
+    _stopBun(app, socket) {
+        const pending = socket.pendingRequests;
+        uWS.us_listen_socket_close(socket);
+        const stopped = app._stopped(socket);
+        if (this._ownApp) {
+            this._routed = this._uws = null;
+            /* stop() leaves a connection with half a request, which nothing could close any more */
+            if (!pending) setImmediate(() => socket.stop(true));
+        }
+        if (!pending || !stopped || (!this._ownApp && socket.pendingWebSockets)) return false;
+        const draining = this._draining ??= new Set();
+        draining.add(socket);
+        stopped.then(() => {
+            draining.delete(socket);
+            if (draining.size) return;
+            this._draining = undefined;
+            /* not in the promise: what a listener throws is an uncaught exception, as in Node */
+            if (this._listenSocket === null) process.nextTick(() => this.emit('close'));
+        });
+        return true;
     }
 
     /* Stops listening; once the requests in flight are answered, the connections are closed and 'close'
@@ -202,28 +292,44 @@ class Listener extends EventEmitter {
             else this.once('close', callback);
         }
         this._listeningId++;
+        this._removeAbort?.();
         process.removeListener('disconnect', this._onDisconnect);
         if (this._listenSocket !== null) {
-            /* not when the app closed it: closeAllConnections() the App of its own, or the caller its app */
+            const socket = this._listenSocket;
             const app = this._uws;
-            if (app !== null && (this._ownApp || this._appIsOpen())) uWS.us_listen_socket_close(this._listenSocket);
             this._listenSocket = null;
+            /* Node keeps the name, Bun's node:http does not */
+            if (typeof Bun !== 'undefined') this._pipeName = undefined;
+            if (app !== null && (this._ownApp || this._appIsOpen())) {
+                if (typeof Bun === 'undefined') uWS.us_listen_socket_close(socket);
+                else if (this._stopBun(app, socket)) return this;
+            }
+        }
+        if (this._draining) return this;
+        if (typeof Bun !== 'undefined' && (this._ownApp || (this._requests === 0 && this._upgrades === 0))) {
+            /* after the 'listening' of a listen() in the same tick, as Bun's node:http has it; Node emits it before */
+            const id = this._listeningId;
+            const isCrowded = !this._listened && listens >= LISTENS_IN_A_TURN;
+            process.nextTick(() => (id === this._listeningId && !isCrowded ? this.emit('close') : setImmediate(() => this.emit('close'))));
+            return this;
         }
         this._closing = true;
         if (this._requests === 0) this._closeConnections();
         return this;
     }
 
-    /* Closes the App of its own, whose listen socket closes with its connections: while the server
-     * listens, a new App listens where it did. Does nothing to an app the caller gave */
+    /* Pending Bun listeners can be stopped individually, even on a shared app. Only
+     * an app of our own can be closed and replaced while still listening. */
     closeAllConnections() {
+        /* a turn of the loop, for uWS to send what it holds */
+        if (this._draining) for (const socket of this._draining) setImmediate(() => socket.stop(true));
         if (this._uws === null || !this._ownApp) return;
         this._uws.close();
         this._uws = null;
         if (this._listenSocket === null) return;
         const app = uWS.App();
         this._serveOn(app);
-        const listenSocket = listenOn(app, this._port, this._host, this._path);
+        const listenSocket = listenOn(app, this._port, this._host, this._path, this._ipv6Only);
         if (!listenSocket) {
             app.close();
             this._listenSocket = null;
@@ -237,6 +343,7 @@ class Listener extends EventEmitter {
 
     /* Where the app cannot close one connection that has no request, all of them, when none has one */
     closeIdleConnections() {
+        if (this._draining) for (const socket of this._draining) socket.closeIdleConnections();
         if (this._uws !== null && this._uws.closeIdleConnections !== undefined) this._uws.closeIdleConnections(this._port);
         else if (this._requests === 0) this.closeAllConnections();
     }
