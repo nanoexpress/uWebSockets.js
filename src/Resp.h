@@ -121,6 +121,10 @@ static inline bool isAscii(std::string_view text) {
             high |= word & 0x8080808080808080;
         }
     }
+    for (; i + 8 <= text.length(); i += 8) {
+        memcpy(&word, text.data() + i, 8);
+        high |= word & 0x8080808080808080;
+    }
     for (; i < text.length(); i++) {
         high |= text[i] & 0x80;
     }
