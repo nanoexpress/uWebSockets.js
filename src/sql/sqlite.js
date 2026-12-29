@@ -322,8 +322,16 @@ class SQLitePool {
   objects(statement, values) {
     const from = this.options.transform?.column.from;
     if (from === undefined) return statement.all(values);
-    const names = statement.columnNames.map(name => from(name));
+    const columns = statement.columnNames;
+    const names = columns.map(name => from(name));
     const rows = statement.values(values);
+    /* When another connection has changed the tables, SQLite compiles the statement again as it runs, and the columns can
+     * be others. (Not only renamed here: what `from` throws is thrown before anything is written) */
+    const current = statement.columnNames;
+    names.length = current.length;
+    for (let c = 0; c < current.length; c++) {
+      if (current[c] !== columns[c]) names[c] = from(current[c]);
+    }
     /* Assignment is enough unless a key can run user code or meet a property on the prototype */
     const assign = names.every(name => typeof name === 'string' && !(name in Object.prototype));
     for (let r = 0; r < rows.length; r++) {
