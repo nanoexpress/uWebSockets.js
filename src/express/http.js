@@ -3375,7 +3375,8 @@ function linkNodeHttp() {
     /* what a handler has answered before it calls process.exit() is sent, as node:http has sent it by then */
     process.on('exit', () => givenConnection()?.close());
     Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
-    Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
+    listening = http.ServerResponse.prototype;
+    Object.setPrototypeOf(ServerResponse.prototype, listening);
     makeFast(http.IncomingMessage.prototype);
     makeFast(http.ServerResponse.prototype);
     if ('signal' in http.IncomingMessage.prototype) {
@@ -3574,15 +3575,17 @@ function finish(res) {
 /* The callback that is running, as a number other than 0. All jobs of promises are one, and on Bun, which does not tell, none */
 const turn = isBun ? () => true : () => -1 - (executionAsyncId() | 0);
 
+/* What a response inherits these from, once linkNodeHttp() has run http.ServerResponse.prototype: a tool may patch them there */
+let listening = EventEmitter.prototype;
+
 /* Who called end() may listen behind it in the same callback: then 'finish' and 'close' come as if one had listened before */
 for (const name of ['on', 'addListener', 'prependListener']) {
-    const add = EventEmitter.prototype[name];
     ServerResponse.prototype[name] = function (event, listener) {
         if ((event === 'finish' || event === 'close') && typeof this._closed === 'number' && this._closed === turn()) {
             this._finished = this._closed = false;
             process.nextTick(emitFinish, this);
         }
-        return add.call(this, event, listener);
+        return listening[name].call(this, event, listener);
     };
 }
 
