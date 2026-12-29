@@ -447,6 +447,23 @@ class NativeString {
                 return i + std::countr_zero(mask);
             }
         }
+        /* Copy short ASCII tails a word at a time. Unaligned reads stay inside the view. */
+        if (i + 8 <= n) {
+            uint64_t word;
+            memcpy(&word, src + i, 8);
+            if (!(word & 0x8080808080808080ULL)) {
+                memcpy(dst + i, &word, 8);
+                i += 8;
+            }
+        }
+        if (i + 4 <= n) {
+            uint32_t word;
+            memcpy(&word, src + i, 4);
+            if (!(word & 0x80808080U)) {
+                memcpy(dst + i, &word, 4);
+                i += 4;
+            }
+        }
         for (; i < n && src[i] < 0x80; i++) {
             dst[i] = (char) src[i];
         }
@@ -519,6 +536,23 @@ class NativeString {
     static size_t toUtf8(const T *src, size_t n, char *dst) {
         char *d = dst;
         size_t i = 0;
+    #if defined(__AVX2__)
+        if constexpr (sizeof(T) == 1) {
+            /* Only batch the initial ASCII run so mixed text does not retry four vectors after every accent. */
+            for (; i + 128 <= n; i += 128) {
+                const __m256i *p = (const __m256i *) (src + i);
+                __m256i a = _mm256_loadu_si256(p), b = _mm256_loadu_si256(p + 1);
+                __m256i c = _mm256_loadu_si256(p + 2), last = _mm256_loadu_si256(p + 3);
+                if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, last)))) break;
+                __m256i *q = (__m256i *) (dst + i);
+                _mm256_storeu_si256(q, a);
+                _mm256_storeu_si256(q + 1, b);
+                _mm256_storeu_si256(q + 2, c);
+                _mm256_storeu_si256(q + 3, last);
+            }
+            d += i;
+        }
+    #endif
         while (i < n) {
             size_t run = asciiRun(src + i, n - i, d);
             d += run;
@@ -669,6 +703,18 @@ public:
         #endif
         } else if (value->IsArrayBufferView()) { /* DataView or TypedArray */
             Local<ArrayBufferView> arrayBufferView = Local<ArrayBufferView>::Cast(value);
+        #if V8_MAJOR_VERSION >= 13
+            /* A view with a backing buffer needs no scratch space. Keep materializing on-heap views below. */
+            if (arrayBufferView->HasBuffer()) {
+                auto bytes = arrayBufferView->GetContents({});
+                /* An out-of-bounds view after resize can have a null span but a non-null buffer. */
+                if (bytes.data()) {
+                    data = (char *) bytes.data();
+                    length = bytes.size();
+                    return;
+                }
+            }
+        #endif
             length = arrayBufferView->ByteLength();
             data = (char *) arrayBufferView->Buffer()->Data() + arrayBufferView->ByteOffset();
         } else if (value->IsArrayBuffer()) {
