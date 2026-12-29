@@ -801,7 +801,6 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
     behavior.close = [closePf = std::move(closePf), isolate](auto *ws, int code, std::string_view message) {
         HandleScope hs(isolate);
 
-        Local<ArrayBuffer> messageArrayBuffer = ArrayBuffer_New(isolate, (void *) message.data(), message.length());
         PerSocketData *perSocketData = (PerSocketData *) ws->getUserData();
         Local<Object> wsObject = Local<Object>::New(isolate, perSocketData->socketPf);
 
@@ -812,15 +811,15 @@ void uWS_App_ws(const FunctionCallbackInfo<Value> &args) {
         /* Only call close handler if we have one set */
         Local<Function> closeLf = Local<Function>::New(isolate, closePf);
         if (!closeLf->IsUndefined()) {
+            Local<ArrayBuffer> messageArrayBuffer = ArrayBuffer_New(isolate, (void *) message.data(), message.length());
             Local<Value> argv[3] = {wsObject, Integer::New(isolate, code), messageArrayBuffer};
             CallJS(isolate, closeLf, 3, argv);
+            /* Again, here we clear the buffer to avoid strange bugs */
+            messageArrayBuffer->Detach();
         }
 
         /* This should technically not be required */
         perSocketData->socketPf.Reset();
-
-        /* Again, here we clear the buffer to avoid strange bugs */
-        messageArrayBuffer->Detach();
     };
 
     app->template ws<PerSocketData>(std::move(patternCopy), std::move(behavior));
