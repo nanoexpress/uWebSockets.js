@@ -542,11 +542,6 @@ static std::string formatPattern(std::string_view name) {
         const std::string atom = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", label = alphanumeric + "(?:[A-Za-z0-9-]*" + alphanumeric + ")?";
         return "^" + atom + "(?:\\." + atom + ")*@(?:" + label + "\\.)+" + label + "$";
     }
-    /* RFC 1123: labels of up to 63 characters, 253 in all but for a dot at the end */
-    if (name == "hostname") {
-        const std::string label = alphanumeric + "(?:[A-Za-z0-9-]{0,61}" + alphanumeric + ")?";
-        return "^(?=.{1,253}\\.?$)" + label + "(?:\\." + label + ")*\\.?$";
-    }
     if (name == "ipv4") return "^(?:(?:" + octet + ")\\.){3}(?:" + octet + ")$";
     if (name == "ipv6") return "^(?:" + address(octet) + ")$";
     if (name == "json-pointer") return "^(?:\\/(?:[^~/]|~[01])*)*$";
@@ -592,6 +587,25 @@ static bool isDate(std::string_view s) {
     if (month < 1 || month > 12 || day < 1) return false;
     if (month == 2) return day <= ((year ? year : century) % 4 ? 28 : 29);
     return day <= 30 + ((month + (month >> 3)) & 1);
+}
+
+/* RFC 1123: labels of 1 to 63 letters, digits and inner hyphens, 253 characters in all but for a dot at the end */
+static bool isHostname(std::string_view s) {
+    const size_t end = s.size() - (s.size() && s.back() == '.');
+    if (!end || end > 253) return false;
+    size_t label = 0;
+    bool isHyphen = false;
+    for (size_t k = 0; k <= end; k++) {
+        const uint8_t c = k < end ? (uint8_t) s[k] : '.', letter = c | 0x20;
+        if (c == '.') {
+            if (k == label || k - label > 63 || isHyphen) return false;
+            label = k + 1;
+            continue;
+        }
+        isHyphen = c == '-';
+        if (isHyphen ? k == label : !((c >= '0' && c <= '9') || (letter >= 'a' && letter <= 'z'))) return false;
+    }
+    return true;
 }
 
 /* RFC 3339, full-time, as ajv-formats reads it: the offset may be of hours only or have no colon, and a minute of 60
