@@ -70,7 +70,12 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
 
         std::pair<std::string_view, std::string_view> headers[10];
 
-        Local<Array> parts = Array::New(args.GetIsolate(), 0);
+        /* The keys of every part, made once: a property name is looked up in V8's string table each time it is a new string */
+        Local<Context> context = isolate->GetCurrentContext();
+        Local<String> dataKey = HttpRequestWrapper::newUtf8String(isolate, "data", NewStringType::kInternalized), typeKey = HttpRequestWrapper::newUtf8String(isolate, "type", NewStringType::kInternalized),
+            nameKey = HttpRequestWrapper::newUtf8String(isolate, "name", NewStringType::kInternalized), filenameKey = HttpRequestWrapper::newUtf8String(isolate, "filename", NewStringType::kInternalized);
+
+        std::vector<Local<Value>> parts;
 
         while (true) {
             std::optional<std::string_view> optionalPart = mp.getNextPart(headers);
@@ -81,14 +86,13 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
             std::string_view part = optionalPart.value();
 
             Local<ArrayBuffer> partArrayBuffer = ArrayBuffer_NewCopy(isolate, (void *) part.data(), part.length());
-            /* Map is 30% faster in this case, but a static Object could be faster still */
             Local<Object> partMap = Object::New(isolate);
-            partMap->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "data", NewStringType::kNormal).ToLocalChecked(), partArrayBuffer).IsNothing();
+            partMap->Set(context, dataKey, partArrayBuffer).IsNothing();
 
             for (int i = 0; headers[i].first.length(); i++) {
                 /* We care about content-type and content-disposition */
                 if (headers[i].first == "content-type") {
-                    partMap->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, "type", NewStringType::kNormal).ToLocalChecked(), String::NewFromUtf8(isolate, headers[i].second.data(), NewStringType::kNormal, headers[i].second.length()).ToLocalChecked()).IsNothing();
+                    partMap->Set(context, typeKey, String::NewFromUtf8(isolate, headers[i].second.data(), NewStringType::kNormal, headers[i].second.length()).ToLocalChecked()).IsNothing();
                 } else if (headers[i].first == "content-disposition") {
                     /* Parse the parameters */
                     uWS::ParameterParser pp(headers[i].second);
@@ -100,16 +104,16 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
 
                         // really anything that has both key and value and is not type or data?
                         if (key == "name" || key == "filename") {
-                            partMap->Set(isolate->GetCurrentContext(), String::NewFromUtf8(isolate, key.data(), NewStringType::kNormal, key.length()).ToLocalChecked(), String::NewFromUtf8(isolate, value.data(), NewStringType::kNormal, value.length()).ToLocalChecked()).IsNothing();
+                            partMap->Set(context, key == "name" ? nameKey : filenameKey, String::NewFromUtf8(isolate, value.data(), NewStringType::kNormal, value.length()).ToLocalChecked()).IsNothing();
                         }
                     }
                 }
             }
 
-            parts->Set(isolate->GetCurrentContext(), parts->Length(), partMap).IsNothing();
+            parts.push_back(partMap);
         }
 
-        args.GetReturnValue().Set(parts);
+        args.GetReturnValue().Set(Array::New(isolate, parts.data(), parts.size()));
     }
 
     /* We'll return undefined on error */
