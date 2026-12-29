@@ -25,6 +25,7 @@
 const net = require('net');
 const crypto = require('crypto');
 const { isUtf8 } = require('buffer');
+const { ownString } = require('./express/lib/cached.js');
 
 const MIB = 1024 * 1024;
 
@@ -321,7 +322,7 @@ const typeOfKey = (key) => {
         type = /^[a-z0-9_-]+$/.test(extension) && require('./express/lib/mime-types.js').lookup('.' + extension) || 'application/octet-stream';
         type = TYPES.get(type) || type;
         /* only so many, as a name can end in anything */
-        if (extensions.size < 2000) extensions.set(extension, type);
+        if (extensions.size < 2000) extensions.set(ownString(extension), type);
     }
     return type;
 };
