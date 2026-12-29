@@ -13,6 +13,24 @@ const parsePos = (str) => {
     return Number(str);
 };
 
+const EMPTY = -1;
+
+/* parsePos() of a part of a string without the blanks around it, EMPTY where nothing is left */
+const positionIn = (str, from, to) => {
+    let value = 0;
+    if (from < to && to - from <= 15) {
+        let i = from;
+        for (; i < to; i++) {
+            const c = str.charCodeAt(i);
+            if (c < 0x30 || c > 0x39) break;
+            value = value * 10 + (c - 0x30);
+        }
+        if (i === to) return value;
+    }
+    const text = str.slice(from, to).trim();
+    return text.length === 0 ? EMPTY : parsePos(text);
+};
+
 /* overlapping and adjacent ranges merged, in the order of the first range of each merge */
 const combineRanges = (ranges) => {
     const ordered = ranges.map((range, index) => ({ start: range.start, end: range.end, index })).sort((a, b) => a.start - b.start);
@@ -41,18 +59,16 @@ function rangeParser(size, str, options) {
     let pos = index + 1;
     for (;;) {
         const comma = str.indexOf(',', pos);
-        const spec = str.slice(pos, comma === -1 ? str.length : comma);
-        const dash = spec.indexOf('-');
-        if (dash === -1) return -2;
-        const startStr = spec.slice(0, dash).trim();
-        const endStr = spec.slice(dash + 1).trim();
-        let start = parsePos(startStr);
-        let end = parsePos(endStr);
-        if (startStr.length === 0) {
+        const specEnd = comma === -1 ? str.length : comma;
+        const dash = str.indexOf('-', pos);
+        if (dash === -1 || dash >= specEnd) return -2;
+        let start = positionIn(str, pos, dash);
+        let end = positionIn(str, dash + 1, specEnd);
+        if (start === EMPTY) {
             /* "-n": the last n */
-            start = size - end;
+            start = size - (end === EMPTY ? NaN : end);
             end = size - 1;
-        } else if (endStr.length === 0) {
+        } else if (end === EMPTY) {
             end = size - 1;
         }
         if (end > size - 1) end = size - 1;
