@@ -367,7 +367,12 @@ const signerOf = (secret, region) => {
         let key = Buffer.from('AWS4' + secret);
         for (const part of [day, region, 's3', 'aws4_request']) key = crypto.createHmac('sha256', key).update(part).digest();
         /* The text that is signed is 124 characters and the region */
-        signer = { inner: keyBlock(key, 0x36, 124 + Buffer.byteLength(region)), outer: keyBlock(key, 0x5c, 32) };
+        const hashAt = 124 + Buffer.byteLength(region);
+        const inner = keyBlock(key, 0x36, hashAt);
+        /* All of it but the time and the hash is the same for each request */
+        inner.latin1Write('AWS4-HMAC-SHA256\n', 64);
+        inner.write(`\n${day}/${region}/s3/aws4_request\n`, 97);
+        signer = { inner, outer: keyBlock(key, 0x5c, 32), hashAt, second: 0 };
         signers.set(name, signer);
     }
     return signer;
@@ -376,8 +381,12 @@ const signerOf = (secret, region) => {
 const sign = (config, region, canonical) => {
     const signer = signerOf(config.secretAccessKey, region);
     const block = signer.inner;
-    const length = block.write(`AWS4-HMAC-SHA256\n${timestamp}\n${day}/${region}/s3/aws4_request\n${crypto.hash('sha256', canonical, 'hex')}`, 64);
-    signer.outer.latin1Write(crypto.hash('sha256', block.subarray(0, 64 + length), 'latin1'), 64);
+    if (signer.second !== second) {
+        signer.second = second;
+        block.latin1Write(timestamp, 81);
+    }
+    block.latin1Write(crypto.hash('sha256', canonical, 'hex'), signer.hashAt);
+    signer.outer.latin1Write(crypto.hash('sha256', block, 'latin1'), 64);
     return crypto.hash('sha256', signer.outer, 'hex');
 };
 
