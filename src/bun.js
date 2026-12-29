@@ -1067,25 +1067,26 @@ class HttpResponse {
         if (this._allTried && !this._done && !this._blocked) this.end();
     }
 
-    _part(chunk) {
+    _part(chunk, owned = false) {
         if (this._waiting === null) {
             this._send(chunk);
             return;
         }
         /* a copy: the caller may reuse its buffer once the call returns */
-        this._waiting.push(typeof chunk === 'string' ? chunk : new Uint8Array(chunk));
+        this._waiting.push(owned || typeof chunk === 'string' ? chunk : new Uint8Array(chunk));
         this._waitingSize += chunk.length;
         this._blocked = this._waitingSize >= STREAM_HIGH_WATER_MARK;
     }
 
     /* Bun sends a length only with a body that is all there, so the parts of one that is not large are
      * kept until they are. If the last one takes its time, the client gets them as they come, chunked */
-    _hold(chunk) {
+    _hold(chunk, owned = false) {
         if (this._held === null) {
             this._held = [];
             this._holding = setTimeout(() => this._release(), HOLD_MS);
         }
-        this._held.push(Buffer.from(chunk));
+        /* A string encoded by _within is ours already. Copy a clipped view so the rest can go. */
+        this._held.push(owned && chunk.byteLength === chunk.buffer.byteLength ? chunk : Buffer.from(chunk));
     }
 
     _release() {
@@ -1094,7 +1095,7 @@ class HttpResponse {
         this._held = null;
         clearTimeout(this._holding);
         this._begin();
-        for (let i = 0; i < held.length; i++) this._part(held[i]);
+        for (let i = 0; i < held.length; i++) this._part(held[i], true);
     }
 
     /* answer is that of a request that did not come in */
@@ -1448,7 +1449,7 @@ class HttpResponse {
             if (totalSize > WHOLE_BODY_LIMIT || this._headers?.some(isCoding)) this._begin();
         }
         const part = this._within(chunk);
-        if (this._waiting === null && this._controller === null) this._hold(part);
+        if (this._waiting === null && this._controller === null) this._hold(part, typeof chunk === 'string');
         else if (part.length !== 0) this._part(part);
         this._allTried = this._offset === this._total;
         const done = this._allTried && !this._blocked;
@@ -1587,13 +1588,23 @@ class HttpResponse {
     /* each chunk as it comes. The last one is known by the length, where there is none an empty one follows */
     async _readParts(left) {
         this._awaitBody();
-        for await (const chunk of this._request.body) {
-            /* paused while this one was on its way */
-            if (this._paused !== null) await this._paused;
-            left -= chunk.byteLength;
-            this._receive(arrayBuffer(chunk), left === 0);
-            /* paused by its handler: Bun is not asked for more meanwhile */
-            if (this._paused !== null) await this._paused;
+        /* Bun's async iterator keeps its last chunk while paused, even after the handler
+         * has copied it. Read directly so the chunk can go while the handler pauses. */
+        const reader = this._request.body.getReader();
+        try {
+            for (;;) {
+                let { value: chunk, done } = await reader.read();
+                if (done) break;
+                /* paused while this one was on its way */
+                if (this._paused !== null) await this._paused;
+                left -= chunk.byteLength;
+                this._receive(arrayBuffer(chunk), left === 0);
+                chunk = undefined;
+                /* paused by its handler: Bun is not asked for more meanwhile */
+                if (this._paused !== null) await this._paused;
+            }
+        } finally {
+            reader.releaseLock();
         }
         if (left !== 0) this._receive(EMPTY, true);
     }
