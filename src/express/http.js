@@ -1572,7 +1572,8 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         return;
     }
     if (chunk.byteLength !== 0) {
-        parts.push(borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
+        /* (the last of several is copied by concat() below, before the addon takes its memory back) */
+        parts.push(!borrowed ? chunk : isLast && parts.length !== 0 ? new Uint8Array(chunk) : Buffer.from(new Uint8Array(chunk)));
         req._parkedLength += chunk.byteLength;
     }
     if (isLast) {
