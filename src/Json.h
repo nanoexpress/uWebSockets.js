@@ -1659,7 +1659,6 @@ private:
             return false;
         }
         const std::string name = key(v);
-        NumberKeywords &number = keywords(node->number);
         StringKeywords &string = keywords(node->string);
         string.formatName = name;
         if (knownFormats.count(name) || name == "float" || name == "double" || name == "password" || name == "binary") return true;
@@ -1667,8 +1666,8 @@ private:
         else if (name == "date") string.format = Format::DATE;
         else if (name == "time") string.format = Format::TIME;
         else if (name == "uuid") string.format = Format::UUID;
-        else if (name == "int32") number.format = Format::INT32;
-        else if (name == "int64") number.format = Format::WHOLE;
+        else if (name == "int32") keywords(node->number).format = Format::INT32;
+        else if (name == "int64") keywords(node->number).format = Format::WHOLE;
         else if (name == "regex") {
             string.format = Format::REGEX;
             state.engine.enter(isolate);
@@ -1749,6 +1748,7 @@ private:
             return false;
         }
         uint8_t onlyType = 0;
+        bool hasFormat = false;
         int validating = 0;
         uint32_t nullable = t.n, required = t.n, dependentRequired = t.n, dependentSchemas = t.n;
         for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
@@ -1791,6 +1791,7 @@ private:
                 }
                 if (!(keywords(node->string).pattern = pattern(v))) return false;
             } else if (keyword == "format") {
+                hasFormat = true;
                 if (!format(node, i, v)) return false;
             } else if (keyword == "minItems" || keyword == "maxItems" || keyword == "minContains" || keyword == "maxContains") {
                 ArrayKeywords &array = keywords(node->array);
@@ -1937,7 +1938,7 @@ private:
                 onlyType = 0;
             }
         }
-        if ((onlyType == NUMBER_TYPE && node->number) || (onlyType == STRING_TYPE && node->string) || (onlyType == ARRAY_TYPE && node->array) || (onlyType == OBJECT_TYPE && node->object)) {
+        if ((onlyType == NUMBER_TYPE && (node->number || hasFormat)) || (onlyType == STRING_TYPE && node->string) || (onlyType == ARRAY_TYPE && node->array) || (onlyType == OBJECT_TYPE && node->object)) {
             node->lateType = onlyType;
         }
         if (!node->object) return true;
