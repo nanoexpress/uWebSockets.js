@@ -271,7 +271,9 @@ class SQLitePool {
             } else {
               changes = statement.run(values);
             }
-            if (text.includes(';')) tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
+            /* nothing follows a first semicolon that is the last character */
+            const semicolon = text.indexOf(';');
+            if (semicolon !== -1 && semicolon !== text.length - 1) tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
             /* SQLite takes an EXPLAIN for one that still runs until it is reset */
             isReusable = command !== 'EXPLAIN';
           }
