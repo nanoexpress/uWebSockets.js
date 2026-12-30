@@ -677,7 +677,7 @@ struct Pattern {
 };
 
 /* Formats that are not a pattern. WHOLE and INT32 are of numbers, the others of strings */
-enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, UUID, REGEX, WHOLE, INT32 };
+enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, UUID, HOSTNAME, REGEX, WHOLE, INT32 };
 
 /* The keywords of a schema, by the type of value they are about: a schema has those it uses only */
 struct NumberKeywords {
@@ -1191,6 +1191,8 @@ class Compiler {
     int64_t room;
     /* what is left of the work that its patterns may take: those past that are the engine's */
     int64_t patternWork = 4 * PatternCompiler::MAX_WORK;
+    /* whether what is compiled is kept: the patterns and formats of a definition that nothing refers to are not made */
+    bool keeping = true;
     /* where a schema leads that is only a $ref, past others like it, and how many those are with itself */
     struct Chain {
         uint32_t end, length;
@@ -1218,6 +1220,7 @@ public:
         if (!compileWaiting()) return false;
         /* a definition that nothing refers to is checked, not kept */
         const size_t used = schema.nodes.size();
+        keeping = false;
         for (size_t k = 0; k < definitions.size(); k++) {
             auto it = starts.lower_bound({definitions[k], ""});
             if (it != starts.end() && it->first.first == definitions[k]) continue;
@@ -1610,9 +1613,25 @@ private:
         return true;
     }
 
+    /* Whether the engine takes the source at i as a pattern. That is all a schema that is not kept needs of it */
+    bool isPattern(uint32_t i, Local<String> source) {
+        TryCatch tryCatch(isolate);
+        if (!RegExp::New(isolate->GetCurrentContext(), source, RegExp::kUnicode).IsEmpty()) return true;
+        Local<Value> message;
+        const bool has = tryCatch.Exception()->IsObject() &&
+            tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
+        String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
+        fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
+        return false;
+    }
+
     /* The pattern whose source is at i, or null */
     const Pattern *pattern(uint32_t i) {
         const std::string source = key(i);
+        if (!keeping) {
+            static const Pattern none;
+            return isPattern(i, v8String(isolate, source)) ? &none : nullptr;
+        }
         auto it = state.patterns.try_emplace(source).first;
         Pattern &pattern = it->second;
         if (!schema.patterns.insert(&pattern).second) return &pattern;
@@ -1620,18 +1639,7 @@ private:
         const bool added = !pattern.schemas++;
         pattern.source = it->first;
         Local<String> string = v8String(isolate, source);
-        if (added) {
-            /* the engine says whether it is one */
-            TryCatch tryCatch(isolate);
-            if (RegExp::New(isolate->GetCurrentContext(), string, RegExp::kUnicode).IsEmpty()) {
-                Local<Value> message;
-                const bool has = tryCatch.Exception()->IsObject() &&
-                    tryCatch.Exception().As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "message")).ToLocal(&message);
-                String::Utf8Value reason(isolate, has ? message : Null(isolate).As<Value>());
-                fail(i, "must be a regular expression: " + std::string(*reason, reason.length()));
-                return nullptr;
-            }
-        }
+        if (added && !isPattern(i, string)) return nullptr;
         /* another schema may have had no work left for it */
         if (pattern.parts.empty()) pattern.parts = PatternCompiler(source).compile(patternWork);
         if (pattern.parts.size()) {
@@ -1659,7 +1667,6 @@ private:
             return false;
         }
         const std::string name = key(v);
-        NumberKeywords &number = keywords(node->number);
         StringKeywords &string = keywords(node->string);
         string.formatName = name;
         if (knownFormats.count(name) || name == "float" || name == "double" || name == "password" || name == "binary") return true;
@@ -1667,11 +1674,12 @@ private:
         else if (name == "date") string.format = Format::DATE;
         else if (name == "time") string.format = Format::TIME;
         else if (name == "uuid") string.format = Format::UUID;
-        else if (name == "int32") number.format = Format::INT32;
-        else if (name == "int64") number.format = Format::WHOLE;
+        else if (name == "hostname") string.format = Format::HOSTNAME;
+        else if (name == "int32") keywords(node->number).format = Format::INT32;
+        else if (name == "int64") keywords(node->number).format = Format::WHOLE;
         else if (name == "regex") {
             string.format = Format::REGEX;
-            state.engine.enter(isolate);
+            if (keeping) state.engine.enter(isolate);
         } else {
             auto found = state.formats.find(name);
             if (found == state.formats.end()) {
@@ -1682,6 +1690,7 @@ private:
                     fail(v, "is \"" + name + "\", a format that is not known: name it in the option formats, or give its pattern");
                     return false;
                 }
+                if (!keeping) return true;
                 int64_t work = PatternCompiler::MAX_WORK;
                 found = state.formats.try_emplace(name).first;
                 found->second.parts = PatternCompiler(source).compile(work);
@@ -1749,6 +1758,7 @@ private:
             return false;
         }
         uint8_t onlyType = 0;
+        bool hasFormat = false;
         int validating = 0;
         uint32_t nullable = t.n, required = t.n, dependentRequired = t.n, dependentSchemas = t.n;
         for (uint32_t j = i + 1; t.at(j) != '}'; j = t.next(j + 2)) {
@@ -1791,6 +1801,7 @@ private:
                 }
                 if (!(keywords(node->string).pattern = pattern(v))) return false;
             } else if (keyword == "format") {
+                hasFormat = true;
                 if (!format(node, i, v)) return false;
             } else if (keyword == "minItems" || keyword == "maxItems" || keyword == "minContains" || keyword == "maxContains") {
                 ArrayKeywords &array = keywords(node->array);
@@ -1937,7 +1948,7 @@ private:
                 onlyType = 0;
             }
         }
-        if ((onlyType == NUMBER_TYPE && node->number) || (onlyType == STRING_TYPE && node->string) || (onlyType == ARRAY_TYPE && node->array) || (onlyType == OBJECT_TYPE && node->object)) {
+        if ((onlyType == NUMBER_TYPE && (node->number || hasFormat)) || (onlyType == STRING_TYPE && node->string) || (onlyType == ARRAY_TYPE && node->array) || (onlyType == OBJECT_TYPE && node->object)) {
             node->lateType = onlyType;
         }
         if (!node->object) return true;
@@ -2245,6 +2256,7 @@ private:
         case Format::TIME: ok = isTime(s); break;
         /* once more, as for a pattern */
         case Format::UUID: look(s.size() + 1); ok = isUuid(s); break;
+        case Format::HOSTNAME: look(s.size() + 1); ok = isHostname(s); break;
         case Format::REGEX: ok = isRegex(s); break;
         default: break;
         }
@@ -3380,13 +3392,14 @@ private:
     bool numbers(uint32_t i, Local<Value> &made) {
         double *doubles = shared();
         int32_t *integers = (int32_t *) (doubles + MANY);
-        uint32_t count = 0;
+        uint32_t count = 0, written = 0, total = 0;
         bool small = true;
         Local<Value> first = Undefined(isolate);
         auto write = [&]() {
-            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first};
+            Local<Value> call[] = {Integer::NewFromUnsigned(isolate, count), first, Integer::NewFromUnsigned(isolate, written), Integer::NewFromUnsigned(isolate, total)};
+            written += count;
             count = 0;
-            return args[small ? 3 : 2].As<Function>()->Call(context, Undefined(isolate), 2, call).ToLocal(&first);
+            return args[small ? 3 : 2].As<Function>()->Call(context, Undefined(isolate), 4, call).ToLocal(&first);
         };
         for (;;) {
             const double &read = doubles[count];
@@ -3402,9 +3415,21 @@ private:
                 for (uint32_t k = 0; k < count; k++) values.push_back(Local<Value>(Number::New(isolate, doubles[k])));
                 return true;
             }
-            if (count == MANY && !write()) return false;
+            if (count < MANY) continue;
+            if (first->IsUndefined()) {
+                /* the array is made as long as it will be: the numbers that follow are counted */
+                total = MANY;
+                for (uint32_t j = next;; j += 2) {
+                    if (j + 1 >= t.n || !isNumber(j)) return false;
+                    total++;
+                    if (t.at(j + 1) == ']') break;
+                    if (t.at(j + 1) != ',') return false;
+                }
+            }
+            if (!write()) return false;
         }
         t.close[i] = next - 1;
+        if (first->IsUndefined()) total = count;
         if (small && count < 16 && first->IsUndefined()) {
             Local<Value> items[16];
             for (uint32_t k = 0; k < count; k++) items[k] = Integer::New(isolate, integers[k]);

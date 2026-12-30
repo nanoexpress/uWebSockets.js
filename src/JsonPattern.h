@@ -66,16 +66,21 @@ class Automaton {
     }
 
 public:
+    /* s is UTF-8 or WTF-8, never other bytes: codePointAt() and columnAbove() take that for granted */
     bool test(std::string_view s) const {
         const uint8_t *p = (const uint8_t *) s.data(), *end = p + s.size();
         uint32_t row = first;
         while (p < end) {
-            const uint32_t next = rows[row + (*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p)))];
-            /* a branch, not an assignment: where a row repeats the processor does not wait for it */
-            if (next != row) {
-                row = next;
-                if (row <= width) break;
+            uint32_t next = rows[row + (*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p)))];
+            if (next == row) {
+                /* a loop of its own for the characters that lead back to the row: nothing in it waits for the row that
+                 * was read, as each step of one loop over all the characters would */
+                const uint16_t *cells = &rows[row];
+                while (p < end && (next = cells[*p < 0x80 ? ascii[*p++] : columnAbove(codePointAt(p))]) == row) {
+                }
             }
+            row = next;
+            if (row <= width) break;
         }
         return rows[row + width - 1] == width;
     }
@@ -87,9 +92,9 @@ class PatternCompiler {
 
     struct Term {
         enum : uint8_t { SET, SEQUENCE, ALTERNATIVES, REPEAT, START, END } kind;
+        /* the index of the SET or of the term to REPEAT, and how often */
+        uint32_t index = 0, min = 0, max = 0;
         std::vector<uint32_t> parts = {};
-        /* the index of the SET, or how often to REPEAT the only part */
-        uint32_t set = 0, min = 0, max = 0;
     };
     /* the pattern as a nondeterministic automaton: a SET goes to next after one character, a SPLIT to next and other
      * before any, START and END to next at that end of the string */
@@ -101,8 +106,7 @@ class PatternCompiler {
     const uint8_t *p, *end;
     std::vector<Term> terms;
     std::vector<State> states;
-    std::vector<CharacterSet> sets;
-    std::map<CharacterSet, uint32_t> setIndex;
+    std::map<CharacterSet, uint32_t> sets;
     /* something the engine has to do */
     bool unknown = false;
     uint32_t nesting = 0;
@@ -134,7 +138,6 @@ public:
             unknown = unknown || !determine(term, parts.back().automaton);
             terms.clear();
             sets.clear();
-            setIndex.clear();
         };
         if (end - p >= 4 && p[0] == '^' && p[1] == '(' && p[2] == '?' && (p[3] == '=' || p[3] == '!')) {
             p++;
@@ -162,21 +165,19 @@ private:
 
     uint32_t anchored(uint32_t term) {
         uint32_t start = add({Term::START});
-        return add({Term::SEQUENCE, {start, term}});
+        return add({.kind = Term::SEQUENCE, .parts = {start, term}});
     }
 
     uint32_t set(CharacterSet ranges) {
         std::sort(ranges.begin(), ranges.end());
-        CharacterSet merged;
-        for (auto &r : ranges) {
-            if (merged.size() && r.first <= merged.back().second + 1) merged.back().second = std::max(merged.back().second, r.second);
-            else merged.push_back(r);
+        size_t n = 0;
+        for (auto r : ranges) {
+            if (n && r.first <= ranges[n - 1].second + 1) ranges[n - 1].second = std::max(ranges[n - 1].second, r.second);
+            else ranges[n++] = r;
         }
-        auto [it, added] = setIndex.emplace(merged, (uint32_t) sets.size());
-        if (added) sets.push_back(merged);
-        Term term = {Term::SET};
-        term.set = it->second;
-        return add(term);
+        ranges.resize(n);
+        const uint32_t next = (uint32_t) sets.size();
+        return add({Term::SET, sets.try_emplace(std::move(ranges), next).first->second});
     }
 
     static CharacterSet complement(CharacterSet ranges) {
@@ -198,7 +199,7 @@ private:
             term.parts.push_back(sequence());
         } while (!unknown && p < end && *p == '|' && p++);
         nesting--;
-        return term.parts.size() == 1 ? term.parts[0] : add(term);
+        return term.parts.size() == 1 ? term.parts[0] : add(std::move(term));
     }
 
     uint32_t sequence() {
@@ -206,11 +207,11 @@ private:
         while (!unknown && p < end && *p != '|' && *p != ')') {
             term.parts.push_back(quantified(atom()));
         }
-        return add(term);
+        return add(std::move(term));
     }
 
     uint32_t quantified(uint32_t part) {
-        Term term = {Term::REPEAT, {part}};
+        Term term = {Term::REPEAT, part};
         if (p == end) return part;
         if (*p == '*') {
             term.max = UINT32_MAX;
@@ -269,7 +270,7 @@ private:
             CharacterSet ranges;
             uint32_t c = character(false, ranges);
             if (ranges.empty()) ranges.push_back({c, c});
-            return set(ranges);
+            return set(std::move(ranges));
         }
         }
     }
@@ -290,7 +291,7 @@ private:
             ranges.push_back({from, to});
         }
         p++;
-        return set(negated ? complement(ranges) : ranges);
+        return set(negated ? complement(std::move(ranges)) : std::move(ranges));
     }
 
     uint32_t hex(int digits) {
@@ -349,7 +350,7 @@ private:
         /* a character of the syntax */
         default: return c;
         }
-        if (c < 'a') several = complement(several);
+        if (c < 'a') several = complement(std::move(several));
         ranges.insert(ranges.end(), several.begin(), several.end());
         return 0;
     }
@@ -365,7 +366,7 @@ private:
         const Term &term = terms[index];
         if (--work < 0) unknown = true;
         switch (term.kind) {
-        case Term::SET: return state({State::SET, term.set, next, 0});
+        case Term::SET: return state({State::SET, term.index, next, 0});
         case Term::START: return state({State::START, 0, next, 0});
         case Term::END: return state({State::END, 0, next, 0});
         case Term::SEQUENCE:
@@ -380,7 +381,7 @@ private:
             uint32_t min = term.min, first = next;
             if (term.max == UINT32_MAX) {
                 first = state({State::SPLIT, 0, 0, next});
-                uint32_t body = build(term.parts[0], first);
+                uint32_t body = build(term.index, first);
                 if (unknown) return 0;
                 states[first].next = body;
                 /* the last of those that have to be there is the one that repeats */
@@ -389,9 +390,9 @@ private:
                     min--;
                 }
             } else {
-                for (uint32_t k = min; k < term.max && !unknown; k++) first = state({State::SPLIT, 0, build(term.parts[0], first), next});
+                for (uint32_t k = min; k < term.max && !unknown; k++) first = state({State::SPLIT, 0, build(term.index, first), next});
             }
-            while (min-- && !unknown) first = build(term.parts[0], first);
+            while (min-- && !unknown) first = build(term.index, first);
             return first;
         }
         }
@@ -434,7 +435,7 @@ private:
 
         /* the columns: the ranges between the edges of the sets, those that are in the same sets as one */
         std::vector<uint32_t> edges = {0, 0x80};
-        for (CharacterSet &ranges : sets) {
+        for (const auto &[ranges, index] : sets) {
             for (auto &r : ranges) {
                 edges.push_back(r.first);
                 edges.push_back(r.second + 1);
@@ -443,17 +444,18 @@ private:
         std::sort(edges.begin(), edges.end());
         edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
         std::map<std::vector<bool>, uint32_t> columns;
-        std::vector<std::vector<bool>> isIn;
+        /* the keys of columns */
+        std::vector<const std::vector<bool> *> isIn;
+        std::vector<bool> in(sets.size());
         for (uint32_t edge : edges) {
             if (edge > MAX_CODE_POINT) break;
-            std::vector<bool> in;
-            for (CharacterSet &ranges : sets) {
+            for (const auto &[ranges, index] : sets) {
                 auto after = std::upper_bound(ranges.begin(), ranges.end(), std::pair(edge, UINT32_MAX));
-                in.push_back(after != ranges.begin() && std::prev(after)->second >= edge);
+                in[index] = after != ranges.begin() && std::prev(after)->second >= edge;
             }
             work -= (int64_t) sets.size();
             auto [it, added] = columns.emplace(in, (uint32_t) columns.size());
-            if (added) isIn.push_back(in);
+            if (added) isIn.push_back(&it->first);
             if (columns.size() > UINT8_MAX || work < 0) return false;
             for (uint32_t c = edge; c < 0x80; c++) automaton.ascii[c] = (uint8_t) it->second;
             if (edge >= 0x80) automaton.above.push_back({edge, (uint8_t) it->second});
@@ -488,7 +490,7 @@ private:
                 reached.clear();
                 round++;
                 for (uint32_t s : *order[k]) {
-                    if (states[s].kind == State::SET && isIn[column][states[s].set]) reach(states[s].next, false, false, reached);
+                    if (states[s].kind == State::SET && (*isIn[column])[states[s].set]) reach(states[s].next, false, false, reached);
                 }
                 /* a match may start at any character */
                 reach(entry, false, false, reached);
@@ -542,11 +544,6 @@ static std::string formatPattern(std::string_view name) {
         const std::string atom = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", label = alphanumeric + "(?:[A-Za-z0-9-]*" + alphanumeric + ")?";
         return "^" + atom + "(?:\\." + atom + ")*@(?:" + label + "\\.)+" + label + "$";
     }
-    /* RFC 1123: labels of up to 63 characters, 253 in all but for a dot at the end */
-    if (name == "hostname") {
-        const std::string label = alphanumeric + "(?:[A-Za-z0-9-]{0,61}" + alphanumeric + ")?";
-        return "^(?=.{1,253}\\.?$)" + label + "(?:\\." + label + ")*\\.?$";
-    }
     if (name == "ipv4") return "^(?:(?:" + octet + ")\\.){3}(?:" + octet + ")$";
     if (name == "ipv6") return "^(?:" + address(octet) + ")$";
     if (name == "json-pointer") return "^(?:\\/(?:[^~/]|~[01])*)*$";
@@ -592,6 +589,25 @@ static bool isDate(std::string_view s) {
     if (month < 1 || month > 12 || day < 1) return false;
     if (month == 2) return day <= ((year ? year : century) % 4 ? 28 : 29);
     return day <= 30 + ((month + (month >> 3)) & 1);
+}
+
+/* RFC 1123: labels of 1 to 63 letters, digits and inner hyphens, 253 characters in all but for a dot at the end */
+static bool isHostname(std::string_view s) {
+    const size_t end = s.size() - (s.size() && s.back() == '.');
+    if (!end || end > 253) return false;
+    size_t label = 0;
+    bool isHyphen = false;
+    for (size_t k = 0; k <= end; k++) {
+        const uint8_t c = k < end ? (uint8_t) s[k] : '.', letter = c | 0x20;
+        if (c == '.') {
+            if (k == label || k - label > 63 || isHyphen) return false;
+            label = k + 1;
+            continue;
+        }
+        isHyphen = c == '-';
+        if (isHyphen ? k == label : !((c >= '0' && c <= '9') || (letter >= 'a' && letter <= 'z'))) return false;
+    }
+    return true;
 }
 
 /* RFC 3339, full-time, as ajv-formats reads it: the offset may be of hours only or have no colon, and a minute of 60
