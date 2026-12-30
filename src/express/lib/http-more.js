@@ -6,7 +6,7 @@
  * more() there: a server that never calls them starts sooner and is smaller without, most of all under Bun, which keeps more
  * of a function it has not run than V8 does. (In parentheses, for V8 to compile it in one go: it is called once, at once) */
 module.exports = (function (
-    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, NO_CONNECTION,
     ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
     closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
     headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
@@ -385,7 +385,7 @@ module.exports = (function (
         for (const field of listed(res)) head += linesOf(field.known, valueIn(res, field));
         const names = res._fieldNames;
         if (res.sendDate && !(names & DATE)) head += `Date: ${new Date().toUTCString()}\r\n`;
-        if (!(names & CONNECTION)) {
+        if (!(names & (CONNECTION | NO_CONNECTION))) {
             const close = closesAsAsked(res);
             head += close ? 'Connection: close\r\n' : 'Connection: keep-alive\r\n';
             const value = close || names & KEEP_ALIVE || res._server === null ? '' : keepAlive(res._server);

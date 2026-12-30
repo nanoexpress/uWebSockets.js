@@ -1837,6 +1837,8 @@ const CONTENT_TYPE = 512;
 const LAST_MODIFIED = 1024;
 /* nor this: the Content-Length is still to be made, see endCounted() */
 const COUNTED = 2048;
+/* nor this: the application removed Connection, which leaves out the one that uWS adds */
+const NO_CONNECTION = 4096;
 const NAME_BITS = new Map([['content-length', CONTENT_LENGTH], ['transfer-encoding', TRANSFER_ENCODING], ['trailer', TRAILER],
     ['connection', CONNECTION], ['keep-alive', KEEP_ALIVE], ['date', DATE], ['etag', ETAG],
     ['content-type', CONTENT_TYPE], ['last-modified', LAST_MODIFIED]]);
@@ -2268,8 +2270,10 @@ const givenStatus = (res) => {
 function headerLines(res, uws, framed) {
     const names = res._fieldNames;
     if (!res.sendDate || names & DATE) uws.omitDate();
-    const apart = framed ? CONNECTION | KEEP_ALIVE | INDEX : CONNECTION | KEEP_ALIVE | INDEX | CONTENT_LENGTH | TRANSFER_ENCODING;
+    const apart = framed ? CONNECTION | NO_CONNECTION | KEEP_ALIVE | INDEX
+        : CONNECTION | NO_CONNECTION | KEEP_ALIVE | INDEX | CONTENT_LENGTH | TRANSFER_ENCODING;
     if (!(names & apart)) return keptLines(res);
+    if (names & NO_CONNECTION) uws.omitKeepAlive();
     let lines = '';
     for (const field of listed(res)) {
         const { known } = field;
@@ -2334,7 +2338,7 @@ function keptHead(res) {
     const fields = res._fields;
     if (typeof fields.head === 'number' && ++fields.head === KEPT_USES) fields.head = headOfFields(fields);
     const { head } = fields;
-    if (head === null || typeof head === 'number' || !res.sendDate || res._fieldNames & (CONNECTION | KEEP_ALIVE | DATE | INDEX) || closesConnection(res)) return null;
+    if (head === null || typeof head === 'number' || !res.sendDate || res._fieldNames & (CONNECTION | NO_CONNECTION | KEEP_ALIVE | DATE | INDEX) || closesConnection(res)) return null;
     const isUtf8 = res._utf8Head === true;
     if (isUtf8 && !fields.isAscii) return null;
     for (let i = 0; i < head.own.length; i++) {
@@ -2349,7 +2353,7 @@ function keptHead(res) {
  * alone: then the former is the line this returns */
 function ownConnection(res, uws, bit) {
     uws.omitKeepAlive();
-    return bit === KEEP_ALIVE && !(res._fieldNames & CONNECTION) && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
+    return bit === KEEP_ALIVE && !(res._fieldNames & (CONNECTION | NO_CONNECTION)) && !closesAsAsked(res) ? 'Connection: keep-alive\r\n' : '';
 }
 
 /* The head of a body that follows in parts, or chunked. When the response closes the connection uWS
@@ -3291,7 +3295,14 @@ ServerResponse.prototype.removeHeader = function removeHeader(name) {
     validateLookup(name);
     if (this._headerSent) throw headersSentError('remove');
     if (this._fields.before !== null) removeField(this, nameOf(name));
+    if (name.length === 4 || name.length === 10) removeAdded(this, nameOf(name).bit);
 };
+
+/* As with Node, the Date or the Connection that the server adds goes too */
+function removeAdded(res, bit) {
+    if (bit === DATE) res.sendDate = false;
+    else if (bit === CONNECTION) ownerOf(res)._fieldNames |= NO_CONNECTION;
+}
 
 ServerResponse.prototype.getHeaders = function getHeaders() {
     const copy = Object.create(null);
@@ -3941,7 +3952,7 @@ let loaded = null;
 function more() {
     if (loaded !== null) return loaded;
     loaded = (fromText('http-more') ?? require('./lib/http-more.js'))(
-        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, NO_CONNECTION,
         ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
         closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
         headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
