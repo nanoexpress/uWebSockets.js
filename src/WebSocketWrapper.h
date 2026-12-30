@@ -244,8 +244,8 @@ struct WebSocketWrapper {
     /* Sends a short string of ASCII, or with no encoder in NativeString one of two-byte characters,
      * from a buffer on the stack and returns true: for these V8 copies or encodes the string faster
      * than NativeString does. Any other string returns false and is left to NativeString, which
-     * writes Latin-1 text faster than a widening of the bytes here (V8 13 and older itself, newer
-     * ones its encoder) */
+     * writes Latin-1 text faster than a widening of the bytes here (with its encoder, or else V8
+     * itself) */
     template <bool SSL>
     static bool sendShortString(uWS::WebSocket<SSL, true, PerSocketData> *ws, const FunctionCallbackInfo<Value> &args, bool isBinary, bool compress) {
         unsigned char buffer[4096];

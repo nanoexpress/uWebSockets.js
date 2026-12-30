@@ -32,12 +32,11 @@ const plainEnd = ServerResponse.prototype.end;
 const getterOf = Object.prototype.__lookupGetter__;
 const plainFresh = getterOf.call(request, 'fresh');
 /* Up to this many characters a body string goes to the addon as it is, which writes its UTF-8 once for the ETag and
- * the body. There is no limit under Bun, and on x64 from Node 24 on, where the addon writes any string in one pass of
- * its own: no Buffer is as cheap. Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a
- * longer string is made a Buffer once, as Express does */
+ * the body. There is no limit under Bun, and on x64, where the addon encodes any string itself: no Buffer is as cheap.
+ * Elsewhere V8 writes it, in two passes when it is longer than the addon's pool, and a longer string is made a Buffer
+ * once, as Express does */
 const isBun = process.versions.bun !== undefined;
-const STRING_BODY_MAX = isBun || (process.arch === 'x64' && parseInt(process.versions.v8) >= 13)
-    ? Infinity : 16384;
+const STRING_BODY_MAX = isBun || process.arch === 'x64' ? Infinity : 16384;
 const WEAK = { weak: true };
 const STRONG = { weak: false };
 
