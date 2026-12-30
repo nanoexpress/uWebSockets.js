@@ -111,7 +111,7 @@ module.exports = (function (
     };
 
     m.writeContinue = function writeContinue(cb) {
-        if (this._continued !== undefined) this._keepAlive = undefined;
+        if (this._awaitsContinue) this._awaitsContinue = false;
         if (this._continued && !this._headerSent && !this.destroyed) {
             if (typeof cb === 'function') process.nextTick(cb);
             return;
