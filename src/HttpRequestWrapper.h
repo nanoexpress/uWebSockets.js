@@ -1140,6 +1140,27 @@ struct HttpRequestWrapper {
         }
     }
 
+    /* For req.fresh of Express: the value of If-None-Match where it came once, without If-Modified-Since and without a
+     * Cache-Control that has "no-cache" in it, the only one that fresh() heeds (a reload sends max-age=0); else undefined */
+    template <int QUIC>
+    static void req_getLoneNoneMatch(const FunctionCallbackInfo<Value> &args) {
+        if (auto *req = getHttpRequest<QUIC>(args)) {
+            auto next = headersOf(req);
+            std::string_view noneMatch;
+            for (std::string_view key, value; next(key, value); ) {
+                if (key == "if-none-match" && !noneMatch.data()) {
+                    noneMatch = value;
+                } else if (key == "if-none-match" || key == "if-modified-since"
+                    || (key == "cache-control" && value.find("no-cache") != std::string_view::npos)) {
+                    return;
+                }
+            }
+            if (noneMatch.data()) {
+                args.GetReturnValue().Set(String::NewFromOneByte(args.GetIsolate(), (const uint8_t *) noneMatch.data(), NewStringType::kNormal, (int) noneMatch.length()).ToLocalChecked());
+            }
+        }
+    }
+
     /* The same of what getJoinedHeadersWithCapitals or getExpressHeaders returned, in args[1] */
     static void getField(const FunctionCallbackInfo<Value> &args) {
         returnField(args, JoinedHeaders(args.GetIsolate(), args[1]));
@@ -1278,6 +1299,7 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getCaseSensitiveMethod", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getCaseSensitiveMethod<QUIC>, methodsData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersObject", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeadersObject<QUIC>, headerObjects, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getField", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getField<QUIC>, Local<Value>(), signature));
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getLoneNoneMatch", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getLoneNoneMatch<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>, Local<Value>(), signature));
