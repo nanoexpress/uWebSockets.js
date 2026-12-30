@@ -955,6 +955,12 @@ class HttpResponse {
         this._idle(this._app._idleSeconds);
     }
 
+    /* The response has ended, and its connection is to be closed. Bun can be told only to do so after the shortest silence */
+    _closeSoon() {
+        this._closing = true;
+        this._idle(1);
+    }
+
     /* The end of a body in parts, once the client has taken them: Bun takes no time for the idle connection after it.
      * One that is to close has the shortest there is, as its head does not say so */
     _endParts() {
@@ -1341,14 +1347,21 @@ class HttpResponse {
         return true;
     }
 
-    /* respond() with the entity tag of the body as the last of the header lines; returns the tag. The head
-     * is read first, then the body, as the addon reads them: undefined is no body to tag */
-    respondWithETag(status, lines, body, weak, closeConnection, fast) {
+    /* respond() with the entity tag of the body as the last of the header lines, or a 304 without the body when
+     * noneMatch asks for it; returns the tag, or for the 304 what tells it, as the addon does. The head is read first,
+     * then the body, as the addon reads them: undefined is no body to tag */
+    respondWithETag(status, lines, body, weak, closeConnection, fast, noneMatch) {
         this._open();
         const line = status === undefined ? undefined : headText(status);
         const read = linesOf(lines);
         const code = line === undefined ? undefined : codeOf(line, STATUS_INVALID);
         const tag = etag(body ?? null, weak, fast);
+        if (noneMatch !== undefined && typeof noneMatch !== 'string') noneMatch = Buffer.from(bytes(noneMatch)).toString();
+        if (noneMatch !== undefined && isAsked(noneMatch, tag)) {
+            this._writeHead(304, { pairs: read.pairs.filter((pair) => !isType(pair)), templates: null }, closeConnection, tag);
+            this.endWithoutBody(undefined, closeConnection);
+            return noneMatch === tag ? 1 : tag === `W/${noneMatch}` ? 2 : [tag];
+        }
         if (typeof body !== 'string') body = bytes(body);
         this._writeHead(code, read, closeConnection, tag);
         this.end(BODILESS.has(this._status) ? undefined : body, closeConnection);
@@ -2550,6 +2563,13 @@ const etag = (entity, weak, fast) => {
     const hash = fast ? hashText(Bun.hash.xxHash64(entity)) : Bun.SHA1.hash(entity, 'base64').slice(0, 27);
     return `${weak ? 'W/' : ''}"${length.toString(16)}-${hash}"`;
 };
+
+/* Whether an If-None-Match is for a tag, as the addon tells it: weak or not, "*", or a list, without the spaces around
+ * its items */
+const strong = (tag) => (tag.startsWith('W/') ? tag.slice(2) : tag);
+const isSame = (item, tag) => item === tag || item === strong(tag) || strong(item) === tag;
+const isAsked = (noneMatch, tag) => isSame(noneMatch, tag) || noneMatch === '*'
+    || (noneMatch.includes(strong(tag)) && noneMatch.split(',').some((text) => isSame(text.replace(/^ +| +$/g, ''), tag)));
 
 /* The HMAC-SHA256 of the data in base64 without padding, as the addon makes it. undefined is refused, as for a tag */
 const hmac = (data, key) => {

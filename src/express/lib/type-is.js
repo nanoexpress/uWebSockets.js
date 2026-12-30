@@ -5,7 +5,7 @@
 const contentType = require('./content-type.js');
 const mime = require('./mime-types.js');
 const cached = require('./cached.js');
-const { hasNo, requestField, WITH_BODY } = require('../http.js');
+const { declaredBody, hasNo, requestField, WITH_BODY } = require('../http.js');
 
 const isBun = process.versions.bun !== undefined;
 const TYPE_ONLY = { parameters: false };
@@ -29,12 +29,18 @@ const isName = (str, start, end, flag) => {
     return true;
 };
 
-/* the media type of a Content-Type, lower case without parameters, or null */
-const normalizeType = (value) => {
-    if (!value) return null;
-    const type = contentType.parse(value, TYPE_ONLY).type;
+const typeOf = cached((media) => {
+    const type = contentType.parse(media, TYPE_ONLY).type;
     const slash = type.indexOf('/');
     return isName(type, 0, slash, 2) && isName(type, slash + 1, type.length, 4) ? type : null;
+});
+
+/* the media type of a Content-Type, lower case without parameters, or null. What is before the parameters is kept: a
+ * client sends the same one, while what follows may differ each time, as a multipart boundary does */
+const normalizeType = (value) => {
+    if (!value) return null;
+    const semicolon = value.indexOf(';');
+    return typeOf(semicolon === -1 ? value : value.slice(0, semicolon));
 };
 
 /* kept, as these come from the application: what a client sends is not, so that it can fill nothing */
@@ -89,8 +95,11 @@ const hasBody = isBun
 
 /* null for a request without a body */
 function typeofrequest(req, types) {
-    if (!hasBody(req)) return null;
-    return is(isBun ? requestField(req, 'content-type') : req.headers['content-type'], arguments.length > 2 ? Array.prototype.slice.call(arguments, 1) : types);
+    /* what the addon gave of most requests with a body, not on Bun: req.headers need not be made for these */
+    const declared = declaredBody(req);
+    if (declared === null && !hasBody(req)) return null;
+    const value = declared !== null ? declared[0] : isBun ? requestField(req, 'content-type') : req.headers['content-type'];
+    return is(value, arguments.length > 2 ? Array.prototype.slice.call(arguments, 1) : types);
 }
 
 typeofrequest.is = is;
