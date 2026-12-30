@@ -6,7 +6,7 @@
 const { resolve } = require('path');
 const Router = require('./router');
 const { handleApp } = Router;
-const { waiting, settle, takeRequest, takeResponse, MOUNT } = require('./prototypes');
+const { ownRouters, waiting, settle, takeRequest, takeResponse, MOUNT } = require('./prototypes');
 const View = require('./view');
 const { methods, compileETag, compileQueryParser, compileTrust } = require('./utils');
 
@@ -30,10 +30,13 @@ app.init = function init() {
         configurable: true,
         enumerable: true,
         get() {
-            router ??= new Router({
-                caseSensitive: this.enabled('case sensitive routing'),
-                strict: this.enabled('strict routing'),
-            });
+            if (router === null) {
+                router = new Router({
+                    caseSensitive: this.enabled('case sensitive routing'),
+                    strict: this.enabled('strict routing'),
+                });
+                ownRouters.set(this, router);
+            }
             return router;
         },
     });
