@@ -484,16 +484,17 @@ function stringFormat(name) {
 }
 
 /* The keywords of a schema, by the type of value they are about: a schema has those it uses only */
+const NONE = Object.freeze([]);
 const KEYWORDS = {
-  any: () => ({ ref: undefined, passed: 0, hasConst: false, const: undefined, enum: undefined, allOf: [], anyOf: [], oneOf: [], not: undefined, if: undefined, then: undefined, else: undefined }),
+  any: () => ({ ref: undefined, passed: 0, hasConst: false, const: undefined, enum: undefined, allOf: NONE, anyOf: NONE, oneOf: NONE, not: undefined, if: undefined, then: undefined, else: undefined }),
   number: () => ({ maximum: Infinity, minimum: -Infinity, exclusiveMaximum: Infinity, exclusiveMinimum: -Infinity, multipleOf: 0, format: undefined }),
   string: () => ({ minLength: 0, maxLength: Infinity, pattern: undefined, source: '', format: undefined, formatName: '' }),
   array: () => ({
-    minItems: 0, maxItems: Infinity, prefixItems: [], items: undefined, itemTypes: 0, contains: undefined, minContains: 1, maxContains: Infinity,
+    minItems: 0, maxItems: Infinity, prefixItems: NONE, items: undefined, itemTypes: 0, contains: undefined, minContains: 1, maxContains: Infinity,
     uniqueItems: false, unevaluatedItems: undefined, evaluatesAll: false, evaluatesRest: false,
   }),
   object: () => ({
-    minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: [], patternProperties: [], dependentRequired: [], dependentSchemas: [],
+    minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: NONE, patternProperties: NONE, dependentRequired: NONE, dependentSchemas: NONE,
     additionalProperties: undefined, propertyNames: undefined, unevaluatedProperties: undefined, evaluatesAll: false, evaluatesRest: false, hasMore: false, looks: 0, memberSteps: 0,
   }),
 };
@@ -642,7 +643,7 @@ class Compiler {
     }
     if (array) {
       if (array.items && !(array.items.types & (ARRAY_TYPE | OBJECT_TYPE))) array.itemTypes = array.items.types;
-      array.prefixItems = array.prefixItems.map(follow);
+      if (array.prefixItems.length) array.prefixItems = array.prefixItems.map(follow);
       array.contains = follow(array.contains);
       array.items = drop(array.items, ANY_TYPE);
       array.unevaluatedItems = drop(array.unevaluatedItems, ANY_TYPE);
@@ -950,10 +951,12 @@ class Compiler {
     /* names that are looked for come after those of properties */
     const { object } = node;
     if (required !== undefined) object.required = this.names(required, place + '/required').map((name) => this.slotOf(object, name));
+    if (dependentRequired !== undefined) object.dependentRequired = [];
     for (const name of Object.keys(dependentRequired ?? {})) {
       const names = this.names(dependentRequired[name], place + '/dependentRequired/' + pointerToken(name));
       object.dependentRequired.push({ property: name, required: names, deps: names.join(', ') });
     }
+    if (dependentSchemas !== undefined) object.dependentSchemas = [];
     for (const name of Object.keys(dependentSchemas ?? {})) {
       const dependent = this.compile(dependentSchemas[name], path + '/dependentSchemas/' + fragmentToken(name), place + '/dependentSchemas/' + pointerToken(name));
       object.dependentSchemas.push({ property: name, schema: dependent });
