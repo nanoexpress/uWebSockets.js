@@ -42,13 +42,14 @@ module.exports.Router = Router;
 const LOADERS = {
     static: () => require('./lib/serve-static'),
     compression: () => require('./lib/compression'),
+    cookieParser: () => require('./lib/cookie-parser'),
     multipart: () => require('./lib/multipart'),
     validate: () => require('./lib/validate'),
 };
 
-/* the body parsers, express.static, and express.compression, express.multipart and express.validate, which Express does
- * not have, are loaded when first read */
-for (const name of ['compression', 'json', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+/* the body parsers, express.static, and express.compression, express.cookieParser, express.multipart and
+ * express.validate, which Express does not have, are loaded when first read */
+for (const name of ['compression', 'cookieParser', 'json', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
     Object.defineProperty(module.exports, name, {
         configurable: true,
         enumerable: true,
