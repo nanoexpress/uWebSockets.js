@@ -134,11 +134,16 @@ struct HttpConnectionWrapper : SocketMethods<HttpConnectionWrapper> {
         return res;
     }
 
-    /* Takes nothing, returns nothing. Calls the close handlers */
+    /* Takes nothing, returns nothing. Calls the close handlers. The Express layer gives true for a request whose handler is
+     * running and has written: that is not sent. Another true behind it keeps it when answers in front of it wait */
     template <bool SSL>
     static void close(const FunctionCallbackInfo<Value> &args) {
         if (auto *res = getSocket<SSL>(args)) {
-            res->closeConnection();
+            if (args[0]->IsTrue()) {
+                res->closeConnectionWithoutResponse(args[1]->IsTrue());
+            } else {
+                res->closeConnection();
+            }
         }
     }
 

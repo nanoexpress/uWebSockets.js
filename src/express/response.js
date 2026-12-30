@@ -14,7 +14,7 @@ const vary = require('./lib/vary');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
-const { ServerResponse, endTagged, sendsTagged, hasPlainHeaders, typeBody, addValue } = require('./http');
+const { ServerResponse, endTagged, sendsTagged, endCounted, isCopied, takeCopySpace, leaveCopySpace, hasPlainHeaders, typeBody, addValue, setValid } = require('./http');
 const request = require('./request');
 const { fastETag } = require('../index.js');
 
@@ -140,6 +140,18 @@ const typesPlainly = (res) => res.get === plainGet && res.set === plainSet && re
  * send as well. (150 ns: too much for the answer to any GET) */
 const asksNobody = (req, res) => res.get === plainGet && hasPlainHeaders(res) && getterOf.call(req, 'fresh') === plainFresh;
 
+/* The same for the answer to a conditional request, for which send() may set the status as well */
+const freshAsksNobody = (req, res) => res.status === plainStatus && asksNobody(req, res);
+
+/* Whether the program put a req.fresh of its own in the place of the getter for all requests of an application, which
+ * send() then asks for each of them. Looked at once, for the first response */
+function replacesFresh(app) {
+    if (app._replacesFresh === undefined) {
+        Object.defineProperty(app, '_replacesFresh', { value: getterOf.call(app.request, 'fresh') !== plainFresh });
+    }
+    return app._replacesFresh;
+}
+
 /* The Content-Type of a text: the one it has in UTF-8, or HTML */
 function setTextType(res) {
     const type = res.get('Content-Type');
@@ -159,14 +171,21 @@ function sendBody(res, req, app, chunk, encoding) {
     const fast = etagFn === fastETag;
     const builtInETag = generateETag && (etagFn === weakETag || etagFn === strongETag || fast);
     let len;
+    let isFresh;
+    let space = null;
     if (chunk !== undefined) {
         if ((typeof chunk === 'string' || !Buffer.isBuffer(chunk)) && (generateETag || !(chunk.length < 1000))) {
-            if ((builtInETag || !generateETag) && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX
-                && res.end === plainEnd) {
+            const isUnseen = (builtInETag || !generateETag) && res.end === plainEnd;
+            if (isUnseen && typeof chunk === 'string' && chunk.length < STRING_BODY_MAX) {
                 /* Express makes a Buffer of the string here, for its ETag or its length. The string goes as it is,
                  * the same bytes, also for a lone surrogate; 'utf-8' has its head written as Node writes the head of a
                  * Buffer, in Latin-1 (see _utf8Head in http.js) */
                 encoding = 'utf-8';
+            } else if (isUnseen && isCopied(res, chunk)) {
+                const { length } = chunk;
+                space = takeCopySpace(length);
+                space.set(chunk);
+                chunk = space.subarray(0, length);
             } else {
                 chunk = Buffer.from(chunk, encoding);
                 encoding = undefined;
@@ -174,7 +193,19 @@ function sendBody(res, req, app, chunk, encoding) {
         }
         /* or uWS makes the tag, and counts the body, as it sends it, where nothing can tell (see endTagged) */
         /* not behind a res.set() that a program put in its place, which is called with the two fields */
-        if (builtInETag && res.set === plainSet && (req.method !== 'HEAD' || asksNobody(req, res)) && endTagged(res, chunk, encoding, etagFn === weakETag, fast)) return res;
+        if (builtInETag && res.set === plainSet && (req.method !== 'HEAD' || asksNobody(req, res)) && !replacesFresh(app)
+            && endTagged(res, chunk, encoding, etagFn === weakETag, fast, freshAsksNobody)) {
+            if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
+            return res;
+        }
+        /* the same without a tag: then all that is asked is req.fresh, now rather than with the length set */
+        if (!generateETag && hasPlainFields(res)) {
+            isFresh = req.fresh;
+            if (!isFresh && endCounted(res, chunk, encoding)) {
+                if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
+                return res;
+            }
+        }
 
         len = Buffer.byteLength(chunk, encoding);
         /* Content-Length and Transfer-Encoding do not go together */
@@ -186,7 +217,7 @@ function sendBody(res, req, app, chunk, encoding) {
         if (tag) res.set('ETag', tag);
     }
 
-    if (req.fresh) res.status(304);
+    if (isFresh ?? req.fresh) res.status(304);
 
     if (res.statusCode === 204 || res.statusCode === 304) {
         res.removeHeader('Content-Type');
@@ -203,10 +234,12 @@ function sendBody(res, req, app, chunk, encoding) {
 
     if (req.method === 'HEAD') res.end();
     else res.end(chunk, encoding);
+    if (space !== null && res.end === plainEnd) leaveCopySpace(res, space);
     return res;
 }
 
 const plainSend = res.send;
+const plainStatus = res.status;
 
 function stringify(value, replacer, spaces, escape) {
     const json = replacer || spaces ? JSON.stringify(value, replacer, spaces) : JSON.stringify(value);
@@ -289,7 +322,7 @@ const MESSAGE_TAGS = new Map([[weakETag, new Map()], [strongETag, new Map()], [f
 function sendMessage(res, message) {
     const { app, req } = res;
     if (app.get !== getSetting || app.set !== setSetting || res.removeHeader !== ServerResponse.prototype.removeHeader
-        || !sendsTagged(res) || req.method === 'HEAD') return false;
+        || sendsTagged(res) !== true || req.method === 'HEAD') return false;
     const etagFn = app.settings['etag fn'];
     const tags = MESSAGE_TAGS.get(etagFn);
     if (tags === undefined && typeof etagFn === 'function') return false;
@@ -427,8 +460,13 @@ const plainType = res.type;
 /* The one of the types that the request accepts, as the type of the response, or false */
 function negotiate(res, types) {
     const type = types.length > 0 ? res.req.accepts(types) : false;
-    res.vary('Accept');
-    if (type) res.set('Content-Type', normalizeType(type).value);
+    const isPlain = hasPlainFields(res);
+    if (isPlain && res.vary === plainVary && res.getHeader('Vary') === undefined) res.setHeader('Vary', 'Accept');
+    else res.vary('Accept');
+    if (!type) return type;
+    /* the name of a type: what res.set() makes of its type is known */
+    if (isPlain && type.indexOf('/') === -1) res.setHeader('Content-Type', namedContentType(type));
+    else res.set('Content-Type', normalizeType(type).value);
     return type;
 }
 
@@ -522,8 +560,12 @@ res.cookie = function (name, value, options) {
 };
 
 res.location = function location(url) {
-    return this.set('Location', encodeUrl(url));
+    const address = encodeUrl(url);
+    if (!hasPlainFields(this)) return this.set('Location', address);
+    setValid(this, 'Location', address);
+    return this;
 };
+const plainLocation = res.location;
 
 function redirectBody(type, status, address) {
     if (!type) return '';
@@ -544,7 +586,10 @@ res.redirect = function redirect(url) {
     if (!address) deprecate('Provide a url argument');
     if (typeof address !== 'string') deprecate('Url must be a string');
     if (typeof status !== 'number') deprecate('Status must be a number');
-    address = this.location(address).get('Location');
+    /* then the address is in ASCII, and so is the body */
+    const isPlain = this.location === plainLocation && hasPlainFields(this);
+    if (isPlain) setValid(this, 'Location', address = encodeUrl(address));
+    else address = this.location(address).get('Location');
     if (this.format === plainFormat) {
         body = redirectBody(negotiate(this, ['text', 'html']), status, address);
     } else {
@@ -555,7 +600,8 @@ res.redirect = function redirect(url) {
         });
     }
     this.status(status);
-    this.set('Content-Length', Buffer.byteLength(body));
+    if (isPlain) setValid(this, 'Content-Length', String(body.length));
+    else this.set('Content-Length', Buffer.byteLength(body));
     if (this.req.method === 'HEAD') this.end();
     else this.end(body);
 };
@@ -564,6 +610,7 @@ res.vary = function (field) {
     vary(this, field);
     return this;
 };
+const plainVary = res.vary;
 
 res.render = function render(view, options, callback) {
     const app = this.req.app;
