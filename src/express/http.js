@@ -2493,7 +2493,7 @@ const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
 function closesConnection(res) {
     const names = res._fieldNames;
     if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection', sentIn));
-    if (res._keepAlive !== undefined && !res._keepAlive) return true;
+    if (res._awaitsContinue || (res._keepAlive !== undefined && !res._keepAlive)) return true;
     if (isBun && res.req !== undefined && (res.req._headers != null || res.req._headersSkipped)) {
         const asked = res.req._headers == null ? bunHeaders(res.req).get('connection') : res.req._headers.connection;
         if (asked != null && asked !== 'keep-alive' && CONNECTION_CLOSE.test(asked)) return true;
@@ -2505,6 +2505,8 @@ function closesConnection(res) {
 
 /* What the application set shouldKeepAlive to, as NestJS does while it shuts down */
 ServerResponse.prototype._keepAlive = undefined;
+/* whether a listener of 'checkContinue' has the request and has not called writeContinue() yet: the body may come or not */
+ServerResponse.prototype._awaitsContinue = false;
 /* res.locals as Express has it, an object with no prototype, made only when an application reads it: most never do, and
  * Object.create(null) is a dictionary of some 200 bytes for every request. Not an own property, so not in Object.keys(res) */
 ServerResponse.prototype._locals = undefined;
@@ -3845,6 +3847,7 @@ Object.defineProperties(ServerResponse.prototype, {
         configurable: true,
         get() {
             if (this._keepAlive !== undefined) return this._keepAlive;
+            if (this._awaitsContinue) return false;
             const connection = this.req === undefined ? undefined : this.req.headers.connection;
             return typeof connection !== 'string' || !CONNECTION_CLOSE.test(connection);
         },

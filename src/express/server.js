@@ -340,7 +340,7 @@ class Server extends Listener {
             res._continued = ANSWERED.test(expect);
             if (this._front.listenerCount('checkContinue') !== 0) {
                 /* as Node, unless writeContinue() is called: the body may come or not */
-                res.shouldKeepAlive = false;
+                res._awaitsContinue = true;
                 this._front.emit('checkContinue', req, res);
             } else {
                 res.writeContinue();
