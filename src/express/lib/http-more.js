@@ -6,7 +6,7 @@
  * more() there: a server that never calls them starts sooner and is smaller without, most of all under Bun, which keeps more
  * of a function it has not run than V8 does. (In parentheses, for V8 to compile it in one go: it is called once, at once) */
 module.exports = (function (
-    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, NOT_TAGGING,
     ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
     closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
     headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
@@ -190,6 +190,7 @@ module.exports = (function (
             if (typeof callback === 'function') process.nextTick(callback);
             return true;
         }
+        if (this.strictContentLength) checkLength(this, bytesIn(chunk, encoding), false);
         const stream = this._stream;
         if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
             /* throws on an encoding there is not in this call, not when it is its turn */
@@ -220,6 +221,18 @@ module.exports = (function (
         const stream = res._stream;
         if (stream.waiting && !res._uwsDone) callbacksOf(stream).splice(stream.early++, 0, callback);
         else callback();
+    }
+
+    /* As Node with strictContentLength: a body that is not as long as its Content-Length says is an error, one too long before
+     * its last part goes out */
+    function checkLength(res, length, isLast) {
+        /* (while uWS makes the tag it counts the body as well, and the field goes out with that) */
+        if (!(res._fieldNames & CONTENT_LENGTH) || res._fieldNames & TRANSFER_ENCODING || res._tagging !== NOT_TAGGING || !res._hasBody()) return;
+        const announced = Number(res.getHeader('Content-Length'));
+        res._bodyLength += length;
+        if (res._bodyLength > announced || (isLast && res._bodyLength !== announced)) {
+            throw nodeError(Error, 'ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Response body's content-length of ${res._bodyLength} byte(s) does not match the content-length of ${announced} byte(s) set in header`);
+        }
     }
 
     const bytesIn = (chunk, encoding) => (typeof chunk === 'string' ? Buffer.byteLength(chunk, encoding) : byteLengthOf.call(chunk));
@@ -271,6 +284,7 @@ module.exports = (function (
         /* throws on an encoding there is not as Node does: at once, and with the response still open */
         if (chunk && encoding && encoding !== 'utf8' && !this.destroyed && this._hasBody()) chunk = bodyOf(chunk, encoding);
         if (typeof callback === 'function') this.once('finish', callback);
+        if (this.strictContentLength && !this.destroyed) checkLength(this, chunk ? bytesIn(chunk, encoding) : 0, true);
         this._ended = true;
         /* nothing goes out on a connection that was destroyed, and 'prefinish' comes, but no 'finish': its 'close' ends the
          * response, see socketClosed() */

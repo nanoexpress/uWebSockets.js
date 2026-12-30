@@ -2638,7 +2638,7 @@ function endTagged(res, chunk, encoding, weak, fast, freshAsksNobody) {
 /* Whether end() would go straight through to respondTagged(), and nothing sees it go. Under Bun end() also holds the
  * answer back while a body is to come, and corks one that is made after the handler */
 function isUntouched(res) {
-    return !res._headerSent && !res._ended && !res.destroyed && res._encoder === null
+    return !res._headerSent && !res._ended && !res.destroyed && res._encoder === null && !res.strictContentLength
         && res.statusMessage === undefined && Number.isInteger(res.statusCode)
         && res.writeHead === ownWriteHead && res._implicitHeader === implicitHeader
         && (!isBun || (current === res && !waitsForBody(res)));
@@ -3712,6 +3712,7 @@ for (const name of ['_send', '_writeRaw', '_storeHeader', '_flush', '_flushOutpu
 ServerResponse.prototype.writable = true;
 ServerResponse.prototype.useChunkedEncodingByDefault = true;
 ServerResponse.prototype.strictContentLength = false;
+ServerResponse.prototype._bodyLength = 0;
 /* set on each response; here for an object made of express.response alone */
 ServerResponse.prototype._owner = null;
 ServerResponse.prototype._fields = new Fields();
@@ -3941,7 +3942,7 @@ let loaded = null;
 function more() {
     if (loaded !== null) return loaded;
     loaded = (fromText('http-more') ?? require('./lib/http-more.js'))(
-        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, NOT_TAGGING,
         ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
         closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
         headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
