@@ -161,17 +161,34 @@ function parse(input) {
 
 const POINTER_ERROR = 'A JSON Pointer is a string, empty or of tokens that each start with /, with ~ only in ~0 and ~1.';
 
+/* A short slice in a cache can keep the entire source string alive.
+ * Joining two pieces gives the cache independent storage on V8 and JavaScriptCore. */
+function ownString(text) {
+  return [text.slice(0, 1), text.slice(1)].join('');
+}
+
 /* A JSON Pointer as its tokens, and as indices where a token is one. The pointers of a program are few: they are kept,
  * as a token sliced anew each time costs a lookup in the table of strings at each use as a key */
 const pathCache = new Map();
+/* Each slash can add a slot in both arrays. Limit their total length as well as the number of pointers. */
+const PATH_CHARS = 64 * 1024;
+let pathChars = 0;
 function pathOf(pointer) {
-  let path = pathCache.get(pointer);
-  if (path === undefined) {
-    const keys = parseTokens(pointer);
-    path = { keys, indices: keys.map((key) => (INDEX.test(key) ? +key : -1)) };
-    if (pathCache.size >= 1024) pathCache.clear();
-    pathCache.set(pointer, path);
+  return pathCache.get(pointer) ?? makePath(pointer);
+}
+
+/* Copy before slicing tokens so neither the key nor a token keeps the caller's whole string. */
+function makePath(pointer) {
+  if (typeof pointer === 'string' && pointer.length <= PATH_CHARS) pointer = ownString(pointer);
+  const keys = parseTokens(pointer);
+  const path = { keys, indices: keys.map((key) => (INDEX.test(key) ? +key : -1)) };
+  if (pointer.length > PATH_CHARS) return path;
+  if (pathCache.size >= 1024 || pathChars + pointer.length > PATH_CHARS) {
+    pathCache.clear();
+    pathChars = 0;
   }
+  pathChars += pointer.length;
+  pathCache.set(pointer, path);
   return path;
 }
 
@@ -274,6 +291,8 @@ const isDeeper = (value, depth) => typeof value === 'object' && value !== null &
 
 /* The length of a string in code points, a lone surrogate counting one */
 function codePoints(string) {
+  /* as many as code units where it is ASCII, which the engine tells sooner than this looks at a long one */
+  if (string.length >= 128 && Buffer.byteLength(string) === string.length) return string.length;
   let count = 0;
   for (let k = 0; k < string.length; k++, count++) {
     const unit = string.charCodeAt(k);
@@ -369,11 +388,6 @@ function formatPattern(name) {
       const atom = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", label = `${alphanumeric}(?:[A-Za-z0-9-]*${alphanumeric})?`;
       return `^${atom}(?:\\.${atom})*@(?:${label}\\.)+${label}$`;
     }
-    /* RFC 1123: labels of up to 63 characters, 253 in all but for a dot at the end */
-    case 'hostname': {
-      const label = `${alphanumeric}(?:[A-Za-z0-9-]{0,61}${alphanumeric})?`;
-      return `^(?=.{1,253}\\.?$)${label}(?:\\.${label})*\\.?$`;
-    }
     case 'ipv4': return `^(?:(?:${octet})\\.){3}(?:${octet})$`;
     case 'ipv6': return `^(?:${address(octet)})$`;
     case 'uuid': return `^(?:[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:)?${hex}{8}-(?:${hex}{4}-){3}${hex}{12}$`;
@@ -441,6 +455,25 @@ const isTime = (string) => isTimeAt(string, 0);
 /* RFC 3339, date-time: between the two ajv-formats takes a T or what is white space in JavaScript */
 const isDateTime = (string) => isDateAt(string, 0) && /^[Tt\s]$/.test(string[10]) && isTimeAt(string, 11);
 
+/* RFC 1123: labels of 1 to 63 letters, digits and inner hyphens, 253 characters in all but for a dot at the end */
+function isHostname(string) {
+  const end = string.length - (string.charCodeAt(string.length - 1) === 0x2e ? 1 : 0);
+  if (end === 0 || end > 253) return false;
+  /* where the label starts, and whether the last character was a hyphen */
+  let label = 0, isHyphen = false;
+  for (let k = 0; k <= end; k++) {
+    const c = k < end ? string.charCodeAt(k) : 0x2e;
+    if (c === 0x2e) {
+      if (k === label || k - label > 63 || isHyphen) return false;
+      label = k + 1;
+      continue;
+    }
+    isHyphen = c === 0x2d;
+    if (isHyphen ? k === label : !((c >= 0x30 && c <= 0x39) || ((c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a))) return false;
+  }
+  return true;
+}
+
 /* The format regex as ajv-formats has it: what new RegExp(string) takes, but for a \Z, which is of other languages */
 function isRegex(string) {
   if (/[^\\]\\Z/.test(string)) return false;
@@ -453,7 +486,7 @@ function isRegex(string) {
 }
 
 /* The check of each format, null for those that any value passes: of strings, and of numbers */
-const stringFormats = new Map([['date-time', isDateTime], ['date', isDate], ['time', isTime], ['regex', isRegex], ['password', null], ['binary', null]]);
+const stringFormats = new Map([['date-time', isDateTime], ['date', isDate], ['time', isTime], ['regex', isRegex], ['hostname', isHostname], ['password', null], ['binary', null]]);
 const numberFormats = new Map([['int32', (number) => (number | 0) === number], ['int64', (number) => Number.isInteger(number)], ['float', null], ['double', null]]);
 
 /* undefined when there is none of that name */
@@ -468,16 +501,17 @@ function stringFormat(name) {
 }
 
 /* The keywords of a schema, by the type of value they are about: a schema has those it uses only */
+const NONE = Object.freeze([]);
 const KEYWORDS = {
-  any: () => ({ ref: undefined, passed: 0, hasConst: false, const: undefined, enum: undefined, allOf: [], anyOf: [], oneOf: [], not: undefined, if: undefined, then: undefined, else: undefined }),
+  any: () => ({ ref: undefined, passed: 0, hasConst: false, const: undefined, enum: undefined, allOf: NONE, anyOf: NONE, oneOf: NONE, not: undefined, if: undefined, then: undefined, else: undefined }),
   number: () => ({ maximum: Infinity, minimum: -Infinity, exclusiveMaximum: Infinity, exclusiveMinimum: -Infinity, multipleOf: 0, format: undefined }),
   string: () => ({ minLength: 0, maxLength: Infinity, pattern: undefined, source: '', format: undefined, formatName: '' }),
   array: () => ({
-    minItems: 0, maxItems: Infinity, prefixItems: [], items: undefined, itemTypes: 0, contains: undefined, minContains: 1, maxContains: Infinity,
+    minItems: 0, maxItems: Infinity, prefixItems: NONE, items: undefined, itemTypes: 0, contains: undefined, minContains: 1, maxContains: Infinity,
     uniqueItems: false, unevaluatedItems: undefined, evaluatesAll: false, evaluatesRest: false,
   }),
   object: () => ({
-    minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: [], patternProperties: [], dependentRequired: [], dependentSchemas: [],
+    minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: NONE, patternProperties: NONE, dependentRequired: NONE, dependentSchemas: NONE,
     additionalProperties: undefined, propertyNames: undefined, unevaluatedProperties: undefined, evaluatesAll: false, evaluatesRest: false, hasMore: false, looks: 0, memberSteps: 0,
   }),
 };
@@ -626,7 +660,7 @@ class Compiler {
     }
     if (array) {
       if (array.items && !(array.items.types & (ARRAY_TYPE | OBJECT_TYPE))) array.itemTypes = array.items.types;
-      array.prefixItems = array.prefixItems.map(follow);
+      if (array.prefixItems.length) array.prefixItems = array.prefixItems.map(follow);
       array.contains = follow(array.contains);
       array.items = drop(array.items, ANY_TYPE);
       array.unevaluatedItems = drop(array.unevaluatedItems, ANY_TYPE);
@@ -758,11 +792,11 @@ class Compiler {
 
   format(node, { pattern, allOf }, name, place) {
     if (typeof name !== 'string') this.fail(place, 'must be a string');
-    const number = this.keywords(node, 'number'), string = this.keywords(node, 'string');
+    const string = this.keywords(node, 'string');
     string.formatName = name;
     if (this.knownFormats.has(name)) return;
     if (numberFormats.has(name)) {
-      number.format = numberFormats.get(name);
+      this.keywords(node, 'number').format = numberFormats.get(name);
       return;
     }
     string.format = stringFormat(name);
@@ -791,7 +825,7 @@ class Compiler {
       return;
     }
     if (!isObject(schema)) this.fail(place, 'must be an object or a boolean');
-    let only = 0, validating = 0;
+    let only = 0, validating = 0, hasFormat = false;
     for (const keyword of Object.keys(schema)) {
       const value = schema[keyword], at = path + '/' + keyword, here = place + '/' + pointerToken(keyword);
       validating++;
@@ -827,6 +861,7 @@ class Compiler {
           Object.assign(this.keywords(node, 'string'), { pattern: this.pattern(value, here), source: value });
           break;
         case 'format':
+          hasFormat = true;
           this.format(node, schema, value, here);
           break;
         case 'minItems': case 'maxItems': case 'minContains': case 'maxContains':
@@ -928,15 +963,17 @@ class Compiler {
         only = 0;
       }
     }
-    if ((only === NUMBER_TYPE && node.number) || (only === STRING_TYPE && node.string) || (only === ARRAY_TYPE && node.array) || (only === OBJECT_TYPE && node.object)) node.lateType = only;
+    if ((only === NUMBER_TYPE && (node.number || hasFormat)) || (only === STRING_TYPE && node.string) || (only === ARRAY_TYPE && node.array) || (only === OBJECT_TYPE && node.object)) node.lateType = only;
 
     /* names that are looked for come after those of properties */
     const { object } = node;
     if (required !== undefined) object.required = this.names(required, place + '/required').map((name) => this.slotOf(object, name));
+    if (dependentRequired !== undefined) object.dependentRequired = [];
     for (const name of Object.keys(dependentRequired ?? {})) {
       const names = this.names(dependentRequired[name], place + '/dependentRequired/' + pointerToken(name));
       object.dependentRequired.push({ property: name, required: names, deps: names.join(', ') });
     }
+    if (dependentSchemas !== undefined) object.dependentSchemas = [];
     for (const name of Object.keys(dependentSchemas ?? {})) {
       const dependent = this.compile(dependentSchemas[name], path + '/dependentSchemas/' + fragmentToken(name), place + '/dependentSchemas/' + pointerToken(name));
       object.dependentSchemas.push({ property: name, schema: dependent });
@@ -1120,7 +1157,9 @@ class Validation {
     if (any.not && this.passes(value, any.not) && !this.fail(node, 'not')) return false;
     if (any.anyOf.length) {
       const before = this.failures.length;
-      if (any.anyOf.some((schema) => this.branch(value, schema))) this.forget(before);
+      let matched = false;
+      for (let k = 0; k < any.anyOf.length && !matched; k++) matched = this.branch(value, any.anyOf[k]);
+      if (matched) this.forget(before);
       else if (!this.fail(node, 'anyOf')) return false;
     }
     if (any.oneOf.length) {
@@ -1320,7 +1359,8 @@ class Validation {
 
   /* apart from object(), which makes no closure then */
   inPatterns(key, patternProperties) {
-    return patternProperties.some(({ pattern }) => this.matches(pattern, key));
+    for (let k = 0; k < patternProperties.length; k++) if (this.matches(patternProperties[k].pattern, key)) return true;
+    return false;
   }
 
   moreOfMembers(value, node, keys) {
