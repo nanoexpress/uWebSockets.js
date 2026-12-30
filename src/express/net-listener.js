@@ -44,6 +44,9 @@ function acceptOn(handle, app) {
     handle.unref = () => uWS.us_listen_socket_unref(listenSocket);
 }
 
+/* The servers with connections left of an earlier listen() */
+const draining = new Set();
+
 class Listener extends net.Server {
     constructor() {
         super();
@@ -60,6 +63,7 @@ class Listener extends net.Server {
         this._sweep = undefined;
         /* of an app the caller gave, see _emitCloseIfDrained(): the connections there were when they were counted */
         this._left = 0;
+        this._drainingBindings = undefined;
     }
 
     /* net.Server puts the handle here that it has bound, or node:cluster got from the primary, and then has it
@@ -90,6 +94,19 @@ class Listener extends net.Server {
         super._listen2(...args);
         if (this._handle === null) return;
         if (this._handle.fd === undefined) this._handOver(app);
+        /* A new port does not release the connections of the last listen(). The app may
+         * also serve unrelated ports, so keep just the bindings that still have work. */
+        if (this._closing && (!this._ownApp || app !== this._uws)) {
+            const port = this._uwsPort();
+            const left = this._uws.getConnections(port);
+            if (left > 0) {
+                const previous = this._drainingBindings ??= [];
+                draining.add(this);
+                if (!previous.some((binding) => binding.app === this._uws && binding.port === port)) {
+                    previous.push({ app: this._uws, port, left });
+                }
+            }
+        }
         this._uws = app;
         this._ownApp = app === this._ownUws;
         this._ssl = isSslApp(app);
@@ -97,6 +114,8 @@ class Listener extends net.Server {
         this._path = typeof name === 'string' ? name : undefined;
         this._host = name?.address;
         this._port = name?.port;
+        /* uWS tells connections apart by their port: those there are of this server from now on */
+        for (const server of draining) if (server !== this) server._forget(app, this._uwsPort());
         this._stopClosing();
     }
 
@@ -127,7 +146,7 @@ class Listener extends net.Server {
     close(callback) {
         if (this._handle !== null) {
             this._closing = true;
-            this._left = 0;
+            this._countAnew();
             /* each request goes through _emitRequest() from now on */
             this._direct = null;
             this._closeConnections();
@@ -157,24 +176,50 @@ class Listener extends net.Server {
 
     _sweepIdle() {
         this.closeIdleConnections();
-        /* one that became a WebSocket has left, which uWS does not tell */
-        this._left = 0;
+        this._countAnew();
         if (!this._ownApp) this._emitCloseIfDrained();
+    }
+
+    /* A connection that became a WebSocket has left, which uWS does not tell: what was counted may be too much */
+    _countAnew() {
+        this._left = 0;
+        if (this._drainingBindings) for (const binding of this._drainingBindings) binding.left = 0;
     }
 
     /* Called by close(), and for each connection that closes after it. An app the caller gave counts more than the
      * connections of this server: those are counted, and not again before as many have closed as there were */
     _emitCloseIfDrained() {
+        /* Forget each port as soon as its last connection leaves. The caller may reuse
+         * it for an unrelated listener while this server listens elsewhere. */
+        let previous = 0;
+        if (this._drainingBindings) {
+            /* Closing a socket can call back here in the middle of closeAllConnections(). */
+            this._drainingBindings = this._drainingBindings.filter((binding) => {
+                const { app, port } = binding;
+                if (app === this._uws && port === this._uwsPort()) return false;
+                if (--binding.left < 1) binding.left = app.getConnections(port);
+                previous += binding.left;
+                return binding.left > 0;
+            });
+            this._forget();
+        }
         if (this._ownApp) {
             if (this._handle === null && this._connections === 0) this._stopClosing();
             super._emitCloseIfDrained();
         } else if (this._handle === null && --this._left < 1) {
-            this._left = this._uws.getConnections(this._uwsPort()) + this._upgrades;
+            this._left = this._uws.getConnections(this._uwsPort()) + this._upgrades + previous;
             if (this._left > 0) return;
             this._stopClosing();
             /* as in net.Server: a listen() that comes before it does not take it back */
             process.nextTick(() => this.emit('close'));
         }
+    }
+
+    /* Leaves the connections of an earlier listen() on that port of the app, if one is given, to another server */
+    _forget(app, port) {
+        const left = this._drainingBindings.filter((binding) => binding.app !== app || binding.port !== port);
+        this._drainingBindings = left.length > 0 ? left : undefined;
+        if (left.length === 0) draining.delete(this);
     }
 
     /* The port that tells the connections of this server from the others of an app the caller gave; a unix socket
@@ -187,11 +232,15 @@ class Listener extends net.Server {
         closeWhenSent(() => {
             destroyCurrent(this);
             this._uws?.closeAllConnections(this._uwsPort());
+            if (this._drainingBindings) for (const { app, port } of this._drainingBindings) app.closeAllConnections(port);
         });
     }
 
     closeIdleConnections() {
-        closeWhenSent(() => this._uws?.closeIdleConnections(this._uwsPort()));
+        closeWhenSent(() => {
+            this._uws?.closeIdleConnections(this._uwsPort());
+            if (this._drainingBindings) for (const { app, port } of this._drainingBindings) app.closeIdleConnections(port);
+        });
     }
 }
 
