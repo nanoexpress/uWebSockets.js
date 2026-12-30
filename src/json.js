@@ -161,17 +161,34 @@ function parse(input) {
 
 const POINTER_ERROR = 'A JSON Pointer is a string, empty or of tokens that each start with /, with ~ only in ~0 and ~1.';
 
+/* A short slice in a cache can keep the entire source string alive.
+ * Joining two pieces gives the cache independent storage on V8 and JavaScriptCore. */
+function ownString(text) {
+  return [text.slice(0, 1), text.slice(1)].join('');
+}
+
 /* A JSON Pointer as its tokens, and as indices where a token is one. The pointers of a program are few: they are kept,
  * as a token sliced anew each time costs a lookup in the table of strings at each use as a key */
 const pathCache = new Map();
+/* Each slash can add a slot in both arrays. Limit their total length as well as the number of pointers. */
+const PATH_CHARS = 64 * 1024;
+let pathChars = 0;
 function pathOf(pointer) {
-  let path = pathCache.get(pointer);
-  if (path === undefined) {
-    const keys = parseTokens(pointer);
-    path = { keys, indices: keys.map((key) => (INDEX.test(key) ? +key : -1)) };
-    if (pathCache.size >= 1024) pathCache.clear();
-    pathCache.set(pointer, path);
+  return pathCache.get(pointer) ?? makePath(pointer);
+}
+
+/* Copy before slicing tokens so neither the key nor a token keeps the caller's whole string. */
+function makePath(pointer) {
+  if (typeof pointer === 'string' && pointer.length <= PATH_CHARS) pointer = ownString(pointer);
+  const keys = parseTokens(pointer);
+  const path = { keys, indices: keys.map((key) => (INDEX.test(key) ? +key : -1)) };
+  if (pointer.length > PATH_CHARS) return path;
+  if (pathCache.size >= 1024 || pathChars + pointer.length > PATH_CHARS) {
+    pathCache.clear();
+    pathChars = 0;
   }
+  pathChars += pointer.length;
+  pathCache.set(pointer, path);
   return path;
 }
 
