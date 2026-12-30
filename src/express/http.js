@@ -1123,6 +1123,9 @@ function Awaited(length, scope, add, deliver, onData, onEnd, onAborted, onClose,
     /* where uWS collects the body: what it does that with, and what takes the parts instead, see receive() */
     this.collector = null;
     this.onPart = null;
+    this.holder = null;
+    this.held = null;
+    this.isGone = false;
 }
 /* whether one of length 0 flows, see readableEmpty(): set on those alone */
 Awaited.prototype.resumed = false;
@@ -1343,8 +1346,16 @@ function takeParts(req) {
     const { collector } = awaited;
     if (collector === null) return;
     awaited.collector = null;
-    const part = collector.take();
-    if (part !== undefined && part.byteLength !== 0) addPart(req, Buffer.from(part));
+    /* A sole parser only needs the byte count when the client has gone. */
+    const dropped = awaited.isGone && awaited.holder !== null && isAlone(req) ? collector._drop(65536) : undefined;
+    if (dropped !== undefined) {
+        req._received += dropped;
+        req._bodyStarted = true;
+        awaited.add(null, dropped);
+    } else {
+        const part = collector.take();
+        if (part !== undefined && part.byteLength !== 0) addPart(req, Buffer.from(part));
+    }
     collector.onData(awaited.onPart);
 }
 
@@ -1502,7 +1513,14 @@ function receiveWhole(req, uwsReq, onPart) {
     /* uWS collects it, and runs this once for all of its parts; but for a timer, which wants to know of each */
     if (awaited.length === null || req._response._timeout !== null) return false;
     const collector = uwsReq.collectBody(awaited.length, () => {
-        const body = takeWhole(collector, awaited.length);
+        if (awaited.held !== null) {
+            awaited.held.settle();
+            return;
+        }
+        const { holder, length } = awaited;
+        const holds = holder !== null && req._awaited === awaited && req._received === 0 && !req._response._heldEnd &&
+            isAlone(req) && collector._hold(length, holder.holdsAsciiOnly) === true;
+        const body = holds ? awaited.held = holder.hold(collector, length) : takeWhole(collector, length);
         awaited.collector = null;
         onPart(body, true);
     });
@@ -3779,7 +3797,10 @@ Object.defineProperties(ServerResponse.prototype, {
 IncomingMessage.prototype._uwsLeft = function clientLeft(req) {
     const res = req._response;
     /* while uWS has what it collected */
-    if (req._awaited !== null) startReadable(req);
+    if (req._awaited !== null) {
+        req._awaited.isGone = true;
+        startReadable(req);
+    }
     /* that of a socket that was destroyed comes with its 'close', see socketClosed() */
     if (res._socket === null || res._socket._error === undefined) aborted(res);
 };
