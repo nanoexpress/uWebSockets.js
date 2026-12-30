@@ -155,6 +155,8 @@ struct HttpRequestWrapper {
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
             std::string_view query;
+            /* Holds the decoded value, so that the query itself stays as it came */
+            std::string copy;
 
             /* Do we have a key argument? */
             if (args.Length() == 1) {
@@ -163,7 +165,7 @@ struct HttpRequestWrapper {
                     return;
                 }
 
-                query = req->getQuery(keyString.getString());
+                query = req->getQuery(keyString.getString(), &copy);
             } else {
                 query = req->getQuery();
             }
