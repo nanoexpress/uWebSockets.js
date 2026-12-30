@@ -122,11 +122,12 @@ struct HttpRequestWrapper {
             Local<Context> context = isolate->GetCurrentContext();
             Local<Object> global = context->Global();
 
+            HeaderNames *names = (HeaderNames *) Local<External>::Cast(args.Data())->Value();
             for (auto p : *req) {
-                /* The names recur from request to request and mostly end up as property keys, which
-                 * V8 internalizes: internalized here, a name is the same string every time and
-                 * headers[name] = value finds its key ready */
-                Local<Value> argv[] = {newUtf8String(isolate, p.first, NewStringType::kInternalized),
+                /* The names recur from request to request and mostly end up as property keys: they are the strings
+                 * that getHeaders gives. Not looked for in a table that is full, where a miss costs the most */
+                auto *entry = names->count < HeaderNames::SIZE / 2 ? names->find(isolate, p.first) : nullptr;
+                Local<Value> argv[] = {entry ? entry->string.Get(isolate) : newUtf8String(isolate, p.first, NewStringType::kInternalized),
                                        newUtf8String(isolate, p.second)};
                 /* This one is also called from JS so no need for CallJS. What it throws ends the loop */
                 if (cb->Call(context, global, 2, argv).IsEmpty()) {
@@ -1166,9 +1167,19 @@ struct HttpRequestWrapper {
         Isolate *isolate = args.GetIsolate();
         auto *req = getHttpRequest<QUIC>(args);
         if (req) {
+            /* The usual ones: each uppercase name of the table comes after its lowercase string */
+            std::string_view raw = req->getCaseSensitiveMethod();
+            for (size_t i = 1; i < std::size(MethodStrings::names); i += 2) {
+                if (raw == MethodStrings::names[i]) {
+                    MethodStrings *methods = (MethodStrings *) Local<External>::Cast(args.Data())->Value();
+                    args.GetReturnValue().Set(methods->strings[i - 1].Get(isolate));
+                    return;
+                }
+            }
+
             /* Lower-cased in a copy: HttpRequest::getMethod() does it in place, where the router and
              * getCaseSensitiveMethod() read the method as it came */
-            std::string method(req->getCaseSensitiveMethod());
+            std::string method(raw);
             for (char &c : method) {
                 if (c >= 'A' && c <= 'Z') {
                     c |= 32;
@@ -1284,7 +1295,6 @@ struct HttpRequestWrapper {
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getField", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getField<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getLoneNoneMatch", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getLoneNoneMatch<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getQuery", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getQuery<QUIC>, Local<Value>(), signature));
-            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>, Local<Value>(), signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setYield", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_setYield<QUIC>, Local<Value>(), signature));
             HeaderNames *names = new HeaderNames;
             for (std::string_view name : HeaderNames::common) {
@@ -1294,6 +1304,7 @@ struct HttpRequestWrapper {
                 delete (HeaderNames *) names;
             }, names);
             Local<External> namesData = External::New(isolate, names);
+            reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "forEach", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_forEach<QUIC>, namesData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, false>, namesData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getHeadersWithCapitals", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getHeaders<QUIC, true>, namesData, signature));
             reqTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "getJoinedHeaders", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, req_getJoinedHeaders<QUIC, false>, Local<Value>(), signature));
