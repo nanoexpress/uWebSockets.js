@@ -3657,7 +3657,14 @@ function cancelWrites(stream) {
     const callbacks = [...stream.callbacks, ...stream.endCallbacks ?? []];
     stream.callbacks = NONE;
     const err = Object.assign(new Error('write ECANCELED'), { errno: -require('os').constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' });
-    for (const callback of callbacks) callback(err);
+    for (const callback of callbacks) {
+        /* one that throws does not keep the others, the request and the response from being told */
+        try {
+            callback(err);
+        } catch (error) {
+            process.nextTick(() => { throw error; });
+        }
+    }
 }
 
 /* The client went away before the response was out */
