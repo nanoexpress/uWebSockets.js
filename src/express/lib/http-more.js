@@ -186,11 +186,16 @@ module.exports = (function (
         if (this._utf8Head === undefined && this._hasBody()) {
             this._utf8Head = typeof chunk === 'string' && (!encoding || encoding === 'utf8') && (chunk.length === 0 || !nodeChunked(this, false));
         }
+        const stream = this._stream;
         if (!this._hasBody() || this._uwsDone || chunk.length === 0) {
-            if (typeof callback === 'function') process.nextTick(callback);
+            if (typeof callback === 'function') {
+                /* behind the callbacks of the parts before it that wait */
+                if (stream === null || this._uwsDone) process.nextTick(callback);
+                else if (stream.waiting) callbacksOf(stream).push(callback);
+                else process.nextTick(wrote, this, callback);
+            }
             return true;
         }
-        const stream = this._stream;
         if (stream !== null && (stream.pending !== null || stream.queue.length !== 0)) {
             /* throws on an encoding there is not in this call, not when it is its turn */
             chunk = bodyOf(chunk, encoding);
