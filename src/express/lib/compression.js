@@ -139,24 +139,31 @@ function codecsOf(options) {
     const { [BROTLI_PARAM_QUALITY]: quality, [BROTLI_PARAM_LGWIN]: window, [BROTLI_PARAM_MODE]: mode, ...others } = brotli.params;
     const brotlis = hasOnly(brotli, 'params') && hasOnly(others);
 
+    /* A stream takes the memory of its whole window at once, for Brotli some 8 MB: for a body of known length, unless the
+     * application chose the window, one that reaches back over all of it is enough (a window reaches its size less 262 bytes
+     * back, that of Brotli less 16) */
+    const short = options.windowBits === undefined ? { ...options, windowBits: 13 } : options;
+    const forLength = (length) => (length > 0 && length <= 7930 ? short : options);
+    const shortBrotli = window === undefined ? { ...brotli, params: { ...brotli.params, [BROTLI_PARAM_LGWIN]: 16 } } : brotli;
+
     const codecs = {
         __proto__: null,
         gzip: {
             name: 'gzip',
-            stream: () => zlib.createGzip(options),
+            stream: (length) => zlib.createGzip(forLength(length)),
             /* (16 more for the format of gzip) */
             whole: wholeWith(DEFLATE, deflates ? [windowBits + 16, ...tuning] : null, zlib.gzipSync, zlib.gzip, options),
             now: 4096,
         },
         deflate: {
             name: 'deflate',
-            stream: () => zlib.createDeflate(options),
+            stream: (length) => zlib.createDeflate(forLength(length)),
             whole: wholeWith(DEFLATE, deflates ? [windowBits, ...tuning] : null, zlib.deflateSync, zlib.deflate, options),
             now: 4096,
         },
         br: {
             name: 'br',
-            stream: () => zlib.createBrotliCompress(brotli),
+            stream: (length) => zlib.createBrotliCompress(length > 0 && length <= 65520 ? shortBrotli : brotli),
             whole: wholeWith(BROTLI, brotlis ? [integer(quality, 0, 11), integer(window, 10, 24, 22), integer(mode, 0, 2, 0)] : null,
                 zlib.brotliCompressSync, zlib.brotliCompress, brotli),
             /* from 8 on it takes milliseconds, however short the body */
@@ -377,7 +384,7 @@ class Encoder {
     /* The stream for a body in parts: what the package makes for every response, and does with it */
     open(codec) {
         const { res, methods } = this;
-        const stream = this.stream = codec.stream();
+        const stream = this.stream = codec.stream(this.declared);
         /* who waits to write more waits for the stream, not for the client */
         for (const listener of res.rawListeners('drain').slice(this.drains)) {
             res.removeListener('drain', listener);
