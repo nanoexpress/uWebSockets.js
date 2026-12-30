@@ -274,14 +274,15 @@ class StaticPath {
 
 /* A path with parameters, compiled to one RegExp. Where each of them ends at a "/" or with the path,
  * `gaps` are the lengths of the texts before them and after the last, by which they are cut out; `wildcardGaps`, where the
- * last is a wildcard, which takes the rest of the path. Making the RegExp takes longer than all else of a route: that of a simple
- * path, which has no `tokens`, is made when it is first asked */
+ * last is a wildcard, which takes the rest of the path. `optional`: optional segments alone follow the text. Making the
+ * RegExp takes longer than all else of a route: that of a simple path, which has no `tokens`, is made when it is first asked */
 class PatternPath {
     /* private, as a program may freeze its layers with all that is in them, and prepare() comes later */
     #regexp = null;
     #keys = null;
     #gaps = null;
     #wildcardGaps = null;
+    #optional = false;
 
     constructor(path, tokens, { sensitive, end, trailing }) {
         this.kind = PATTERN;
@@ -306,6 +307,7 @@ class PatternPath {
         const gaps = sequences.length === 1 ? gapsOf(sequences[0]) : null;
         if (keys.at(-1)?.wildcard === undefined) this.#gaps = gaps;
         else this.#wildcardGaps = gaps;
+        this.#optional = this.end && sequences.length > 1 && isOptionalSegments(this.tokens);
     }
 
     /* for whoever looks at a layer, nothing here asks for them */
@@ -365,7 +367,7 @@ class PatternPath {
     otherParams(path, params) {
         const keys = this.#keys;
         const gaps = this.#wildcardGaps;
-        if (gaps === null) return this.paramsOf(this.#regexp.exec(path), params);
+        if (gaps === null) return this.#optional ? this.optionalParams(path, params) : this.paramsOf(this.#regexp.exec(path), params);
         const last = keys.length - 1;
         let end = 0;
         for (let i = 0; i < last; i++) {
@@ -377,6 +379,18 @@ class PatternPath {
         return params;
     }
 
+    /* The first alternative takes every segment, and its keys are in the order in which shorter matches fill them */
+    optionalParams(path, params) {
+        const keys = this.#keys;
+        let end = this.head.length;
+        for (let i = 0; end + 1 < path.length; i++) {
+            const start = end + 1;
+            end = endOfSegment(path, start);
+            params[keys[i].param] = path.slice(start, end);
+        }
+        return params;
+    }
+
     paramsOf(m, params = newParams()) {
         for (let i = 1; i < m.length; i++) {
             if (m[i] === undefined) continue;
@@ -385,6 +399,15 @@ class PatternPath {
         }
         return params;
     }
+}
+
+/* A fixed text followed by optional segments alone, "/users{/:id}{/:post}": what test() matched is cut at its slashes */
+function isOptionalSegments(tokens) {
+    for (let i = tokens[0].text === undefined ? 0 : 1; i < tokens.length; i++) {
+        const { group } = tokens[i];
+        if (group?.length !== 2 || group[0].text !== '/' || group[1].param === undefined) return false;
+    }
+    return true;
 }
 
 function endOfSegment(path, from) {
