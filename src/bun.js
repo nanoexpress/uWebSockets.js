@@ -343,7 +343,7 @@ const templateWith = (pairs, templates, status) => templates.get(status) ?? make
 const makeTemplate = (pairs, templates, status) => {
     if (templates.size === STATUSES_MAX) templates.clear();
     const response = new Response(null, templateOf(status));
-    const template = { response, headers: appendAll(response.headers, pairs.filter(([, value]) => value !== null)) };
+    const template = { response, headers: appendAll(response.headers, pairs.filter(([, value]) => value !== null)), tag: undefined };
     templates.set(status, template);
     return template;
 };
@@ -985,7 +985,8 @@ class HttpResponse {
             const isTagged = this._tag !== null && this._headers.length === begun + 1;
             const template = templateWith(lines.pairs, isTagged ? lines.tagged : lines.templates, status);
             if (isTagged) {
-                template.headers.set('ETag', this._tag);
+                /* that of the answer before, where the body is the same again: the store costs more than all else here */
+                if (template.tag !== this._tag) template.headers.set('ETag', template.tag = this._tag);
                 begun++;
             }
             response = new Response(body, template.response);
