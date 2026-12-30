@@ -175,10 +175,11 @@ class Node {
             this.end = head.search(/[^/]\/*$/);
             if (this.end > 0) {
                 this.ending = twoBits(head, this.end);
-                /* With no headless entries, a mismatch always leads to the same empty steps of this index. */
-                this.others = heads.length === entries.length
-                    ? (index.empty ??= new Node(index, [], from, room, false))
-                    : new Node(index, entries.filter((entry) => entry.head === ''), from, room, false);
+                /* Entries that take any path are in every node, so where those without a head are such, or none is there, one
+                 * node does for the index */
+                const headless = entries.filter((entry) => entry.head === '');
+                const make = () => new Node(index, headless, from, room, false);
+                this.others = headless.every(({ open, rest }) => open && rest === null) ? (index.others ??= make()) : make();
             }
         }
         this.skip = entries.reduce((least, entry) => Math.min(least, placeOf(entry)), Infinity);
@@ -233,7 +234,8 @@ class Index {
         this.layers = stack.slice();
         this.allOwn = this.layers.every(isOwn);
         this.root = null;
-        this.empty = null;
+        /* the node of the paths that lead to none of the layers with a head */
+        this.others = null;
         this.isUsed = false;
     }
 
@@ -297,7 +299,7 @@ class RegExpIndex extends Index {
         const { regexps } = this;
         for (let i = 0; i < regexps.length; i++) {
             if (!regexps[i].isChanged()) continue;
-            this.root = null;
+            this.root = this.others = null;
             break;
         }
         return super.find(path);
