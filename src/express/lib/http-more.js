@@ -6,27 +6,48 @@
  * more() there: a server that never calls them starts sooner and is smaller without, most of all under Bun, which keeps more
  * of a function it has not run than V8 does. (In parentheses, for V8 to compile it in one go: it is called once, at once) */
 module.exports = (function (
-    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+    AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, LENT,
     ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closedAfterAll, closesAsAsked,
     closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
     headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
-    keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
-    ownerOf, process, queueOf, readOn, statusLine, statuses, streamLength, validateChunk, validateHeaderName,
-    validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
+    keepAlive, keepClient, keepEndCallback, keepLists, leaveTimeout, linesOf, listed, listsNow, newStream, nodeChunked,
+    nodeError, ownEnd, ownWriteHead, ownerOf, process, queueOf, readOn, sentIn, sentLines, statusLine, statuses,
+    streamLength, validateChunk, validateHeaderName, validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
 ) {
     const m = {};
 
+    /* Whether a name of a list of names and values comes once more behind its place */
+    function comesAgain(headers, at) {
+        const name = headers[at];
+        if (typeof name !== 'string') return false;
+        for (let i = at + 2; i < headers.length; i += 2) {
+            const other = headers[i];
+            if (other === name || (typeof other === 'string' && other.length === name.length && other.toLowerCase() === name.toLowerCase())) return true;
+        }
+        return false;
+    }
+
     /* The fields given to writeHead(): an object, or a list of names and values, in which a name may come twice */
-    function setHeadFields(res, headers) {
+    function setHeadFields(res, headers, merge) {
         if (!Array.isArray(headers)) {
-            for (const key of Object.keys(headers)) if (key) res.setHeader(key, headers[key]);
+            for (const key of Object.keys(headers)) if (key || !merge) res.setHeader(key, headers[key]);
             return;
         }
         if (headers.length % 2 !== 0) {
             throw nodeError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'headers' is invalid.");
         }
-        if (res._fields.before !== null) for (let i = 0; i < headers.length; i += 2) res.removeHeader(headers[i]);
-        for (let i = 0; i < headers.length; i += 2) if (headers[i]) res.appendHeader(headers[i], headers[i + 1]);
+        if (merge) for (let i = 0; i < headers.length; i += 2) res.removeHeader(headers[i]);
+        let lent = 0;
+        for (let i = 0; i < headers.length; i += 2) {
+            let value = headers[i + 1];
+            if (!merge && Array.isArray(value)) {
+                /* only a merge adds the next value of a name to the caller's own list, as in Node */
+                if (comesAgain(headers, i)) value = value.slice();
+                else lent = LENT;
+            }
+            if (headers[i] || !merge) res.appendHeader(headers[i], value);
+        }
+        if (lent !== 0) ownerOf(res)._fieldNames |= lent;
     }
 
     m.writeHead = function writeHead(statusCode, reason, headers) {
@@ -47,22 +68,28 @@ module.exports = (function (
         this.statusCode = code;
         const fields = this._fields;
         const names = this._fieldNames;
+        /* Node still merges after the last header was removed. Only a merge skips empty names. */
+        const merge = this._owner !== null;
         try {
-            if (headers) setHeadFields(this, headers);
+            if (headers) setHeadFields(this, headers, merge);
             if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
                 throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
             }
             if (this._fieldNames & TRAILER) checkTrailer(this);
         } catch (err) {
             /* as with Node, which keeps nothing of a head that it refuses where no field was set before */
-            if (fields.before === null) {
-                const res = ownerOf(this);
-                res._fields = fields;
-                res._fieldNames = names;
+            if (!merge) {
+                this._fields = fields;
+                this._fieldNames = names;
+                this._owner = null;
+                /* where Node merges nothing it looks at the message first */
+                if (INVALID_HEADER_CHAR.test(this.statusMessage)) throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
             }
             throw err;
         }
-        this._head = { statusCode: code, statusMessage: this.statusMessage };
+        /* (end() sends it at once: _endChunk is set then) */
+        const sent = this._ownValues !== null && (this._endChunk === undefined || this.writeHead !== ownWriteHead) ? listsNow(this) : undefined;
+        this._head = sent === undefined ? { statusCode: code, statusMessage: this.statusMessage } : { statusCode: code, statusMessage: this.statusMessage, sent };
         this._headerSent = true;
         return this;
     };
@@ -279,6 +306,7 @@ module.exports = (function (
             return this;
         }
         if (isBun && this._heldEnd === null && waitsForBody(this)) {
+            keepLists(this);
             this._heldEnd = [chunk, encoding, this._tagging, new AsyncResource('uWS.HttpResponse')];
             /* read or not, all of it has to come now: onBody pauses it no more */
             if (!this._uwsDone) this._uws.resume();
@@ -382,7 +410,8 @@ module.exports = (function (
      * HTTP/1.0 Node frames nothing */
     function renderHead(res) {
         let head = `HTTP/1.1 ${statusLine(res)}\r\n`;
-        for (const field of listed(res)) head += linesOf(field.known, valueIn(res, field));
+        if (typeof res._head?.sent === 'string') head += sentLines(res);
+        else for (const field of listed(res)) head += linesOf(field.known, sentIn(res, field));
         const names = res._fieldNames;
         if (res.sendDate && !(names & DATE)) head += `Date: ${new Date().toUTCString()}\r\n`;
         if (!(names & CONNECTION)) {

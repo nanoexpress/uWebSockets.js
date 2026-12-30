@@ -1836,6 +1836,11 @@ const CONNECTION = 8;
 const KEEP_ALIVE = 16;
 const DATE = 32;
 const INDEX = 64;
+/* those with lines of their own beside the ones that a list of fields has */
+const TOLD_APART = CONNECTION | KEEP_ALIVE | INDEX;
+const IS_LIST = 4096;
+/* nor this: a list of the application was given to writeHead() for a response without fields, see ownLists() */
+const LENT = 8192;
 /* not a name: two of the fields are still in _tag, see respondTagged() */
 const TAGGED = 128;
 const ETAG = 256;
@@ -1857,6 +1862,8 @@ class HeaderName {
         this.name = name;
         this.key = asKey(name.toLowerCase());
         this.start = asKey(`${name}: `);
+        /* behind a line, for the next value of a list */
+        this.next = asKey(`\r\n${name}: `);
         this.bit = NAME_BITS.get(this.key) ?? (isIndex(this.key) ? INDEX : 0);
         this.value = null;
     }
@@ -1959,9 +1966,10 @@ class Fields {
 /* A field in a head: a line, or one for each value of a list */
 function linesOf(known, value) {
     if (!Array.isArray(value)) return `${known.start}${value}\r\n`;
-    let lines = '';
-    for (let i = 0; i < value.length; i++) lines += `${known.start}${value[i]}\r\n`;
-    return lines;
+    if (value.length === 0) return '';
+    let lines = `${known.start}${value[0]}`;
+    for (let i = 1; i < value.length; i++) lines = `${lines}${known.next}${value[i]}`;
+    return `${lines}\r\n`;
 }
 
 /* The list that ends with the field of a key, null when there is none */
@@ -1971,6 +1979,51 @@ function fieldOf(fields, key) {
 }
 
 const valueIn = (res, field) => (field.value === OWN ? res._ownValues[field.slot] : field.value);
+
+/* The same for the head that goes out: a list as it was at writeHead(), see listsNow(). (An object made of the response may
+ * have values of its own) */
+function sentIn(res, field) {
+    if (field.value !== OWN) return field.value;
+    const sent = res._head?.sent;
+    return (sent !== undefined && sent.of === res._ownValues ? sent.lists[field.slot] : undefined) ?? res._ownValues[field.slot];
+}
+
+/* Node writes the head in writeHead(): what is added to a list later is there for getHeader(), but does not go out. So where
+ * a response has a list its lines are made here, once, and end() sends them. Only where uWS is told of a field apart, whose
+ * lines are made then, a copy of each list is kept instead */
+function listsNow(res) {
+    const before = res._head?.sent;
+    if (typeof before === 'string') return before;
+    let lists = 0;
+    for (let { own } = res._fields; own !== null; own = own.before.own) {
+        if (Array.isArray(res._ownValues[own.slot])) lists |= own.known.bit | IS_LIST;
+    }
+    if (lists === 0) return before;
+    if (!(res._fieldNames & TOLD_APART || lists & (CONTENT_LENGTH | TRANSFER_ENCODING))) return keptLines(res);
+    const of = res._ownValues;
+    const kept = before?.of === of ? before.lists : [];
+    /* (behind those of the fields there may be one of a field that was removed) */
+    const { slots } = res._fields;
+    return { of, lists: of.map((value, slot) => kept[slot] ?? (slot < slots && Array.isArray(value) ? value.slice() : undefined)) };
+}
+
+/* The same where the head was made already, for a list that somebody can get only now */
+function keepLists(res) {
+    const owner = ownerOf(res);
+    const at = owner._head === null ? res : owner;
+    const sent = at._head === null ? undefined : listsNow(at);
+    if (sent !== undefined) at._head = { ...at._head, sent };
+}
+
+/* Node gives nobody a list that such a writeHead() was given: who asks here gets a copy, and the application's stays as it is */
+function ownLists(res) {
+    const owner = ownerOf(res);
+    owner._fieldNames &= ~LENT;
+    for (let { own } = owner._fields; own !== null; own = own.before.own) {
+        const value = owner._ownValues[own.slot];
+        if (Array.isArray(value)) owner._ownValues[own.slot] = value.slice();
+    }
+}
 
 /* The list with what follows `at` behind another list */
 function moveOnto(fields, at, onto) {
@@ -2190,7 +2243,10 @@ function joinValues(res, at) {
     const before = listBefore(at);
     for (let each = at; each !== before; each = each.before) values.unshift(valueIn(res, each));
     setField(res, at.known, values);
-    return fieldOf(res._fields, at.known.key);
+    const field = fieldOf(res._fields, at.known.key);
+    /* who gets the list now may add to it before the head is out */
+    if (res._headerSent && (!res._ended || res._heldEnd)) keepLists(res);
+    return field;
 }
 
 /* The fields of a response in the order they go out, as lists that end with each */
@@ -2221,10 +2277,11 @@ function fieldsOf(res) {
     return res._fields;
 }
 
-function valueOf(res, key) {
+function valueOf(res, key, read = valueIn) {
+    if (res._fieldNames & LENT && read === valueIn) ownLists(res);
     const field = fieldOf(fieldsOf(res), key);
     if (field === null) return undefined;
-    return valueIn(res, field.added ? joinValues(res, field) : field);
+    return read(res, field.added ? joinValues(res, field) : field);
 }
 
 /* ---- the response ---- */
@@ -2276,12 +2333,13 @@ function headerLines(res, uws, framed) {
     if (!res.sendDate || names & DATE) uws.omitDate();
     const apart = framed ? CONNECTION | KEEP_ALIVE | INDEX : CONNECTION | KEEP_ALIVE | INDEX | CONTENT_LENGTH | TRANSFER_ENCODING;
     if (!(names & apart)) return keptLines(res);
+    if (typeof res._head?.sent === 'string' && !(names & TOLD_APART)) return sentLines(res);
     let lines = '';
     for (const field of listed(res)) {
         const { known } = field;
         if (framed && known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING)) continue;
         if (known.bit & (CONNECTION | KEEP_ALIVE)) lines += ownConnection(res, uws, known.bit);
-        lines += linesOf(known, valueIn(res, field));
+        lines += linesOf(known, sentIn(res, field));
     }
     return lines;
 }
@@ -2289,14 +2347,32 @@ function headerLines(res, uws, framed) {
 /* The same when none of them is told to uWS apart: its lists have the lines already, but for those of its own values */
 function keptLines(res) {
     let fields = res._fields;
+    if (fields.own !== null && typeof res._head?.sent === 'string') return res._head.sent;
     let lines = inOnePiece(fields);
     while (fields.own !== null) {
         const { own } = fields;
         fields = own.before;
-        if (!(own.known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING))) lines = linesOf(own.known, valueIn(res, own)) + lines;
+        if (!(own.known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING))) lines = linesOf(own.known, sentIn(res, own)) + lines;
         lines = inOnePiece(fields) + lines;
     }
     return lines;
+}
+
+/* All lines of a head whose lines writeHead() kept, which are without Content-Length and Transfer-Encoding: these go in
+ * their place, also where a list before or behind them was changed since */
+function sentLines(res) {
+    const { sent } = res._head;
+    let front = '';
+    let framing = '';
+    let behind = '';
+    for (const field of listed(res)) {
+        const lines = linesOf(field.known, valueIn(res, field));
+        if (field.known.bit & (CONTENT_LENGTH | TRANSFER_ENCODING)) framing += lines;
+        else if (framing === '') front += lines;
+        else behind += lines;
+    }
+    const at = framing === '' ? 0 : sent.endsWith(behind) ? sent.length - behind.length : Math.min(front.length, sent.length);
+    return sent.slice(0, at) + framing + sent.slice(at);
 }
 
 /* The lines of a list that responses come to again and again are made one string, which V8 would put together from the
@@ -2392,7 +2468,7 @@ function hasAsciiHead(res) {
  * lengths and no length known when the head was stored (when not stored by end()), or trailers announced */
 function nodeChunked(res, lengthKnown) {
     const names = res._fieldNames;
-    if (names & TRANSFER_ENCODING) return CHUNKED.test(valueOf(res, 'transfer-encoding'));
+    if (names & TRANSFER_ENCODING) return CHUNKED.test(valueOf(res, 'transfer-encoding', sentIn));
     if (names & CONTENT_LENGTH) return false;
     return !lengthKnown || (names & TRAILER) !== 0;
 }
@@ -2425,7 +2501,7 @@ const CHUNKED = /(?:^|\W)chunked(?:$|\W)/i;
  * reading them costs where nothing else does (res.write()) */
 function closesConnection(res) {
     const names = res._fieldNames;
-    if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection'));
+    if (names & CONNECTION) return CONNECTION_CLOSE.test(valueOf(res, 'connection', sentIn));
     if (res._awaitsContinue || (res._keepAlive !== undefined && !res._keepAlive)) return true;
     if (isBun && res.req !== undefined && (res.req._headers != null || res.req._headersSkipped)) {
         const asked = res.req._headers == null ? bunHeaders(res.req).get('connection') : res.req._headers.connection;
@@ -2433,7 +2509,7 @@ function closesConnection(res) {
     }
     if (!(names & TRANSFER_ENCODING)) return false;
     const code = headCode(res);
-    return (code === 204 || code === 304) && CHUNKED.test(valueOf(res, 'transfer-encoding'));
+    return (code === 204 || code === 304) && CHUNKED.test(valueOf(res, 'transfer-encoding', sentIn));
 }
 
 /* What the application set shouldKeepAlive to, as NestJS does while it shuts down */
@@ -2792,7 +2868,7 @@ function respondTagged(res, uws, body) {
  * application makes the body chunked, as uWS sends a body of unknown length */
 function streamLength(res) {
     if ((res._fieldNames & (CONTENT_LENGTH | TRANSFER_ENCODING)) !== CONTENT_LENGTH) return -1;
-    const value = valueOf(res, 'content-length');
+    const value = valueOf(res, 'content-length', sentIn);
     const length = Number(Array.isArray(value) ? value[0] : value);
     return Number.isSafeInteger(length) && length >= 0 ? length : -1;
 }
@@ -3275,8 +3351,27 @@ ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     validateHeaderValue(name, value);
     const field = fieldOf(fields, key);
     if (field === null) return this.setHeader(name, value);
-    const previous = valueOf(this, key);
-    setField(this, field.known, (Array.isArray(previous) ? previous : [previous]).concat(value));
+    /* as res.append() does it: the list is made when somebody asks for it */
+    if (field === this._fields && typeof value === 'string' && addValue(this, name, value, true)) return this;
+    let values = valueOf(this, key);
+    /* Node appends to the same array that getHeader() returned. */
+    if (!Array.isArray(values)) {
+        if (!Array.isArray(value)) {
+            /* with room for two more, else V8 makes some for 17 with the next push() */
+            const list = [values, value, undefined, undefined];
+            list.length = 2;
+            setField(this, field.known, list);
+            return this;
+        }
+        values = [values];
+        setField(this, field.known, values);
+    }
+    if (Array.isArray(value)) {
+        const length = value.length;
+        for (let i = 0; i < length; i++) values.push(value[i]);
+    } else {
+        values.push(value);
+    }
     return this;
 };
 
@@ -3310,6 +3405,7 @@ ServerResponse.prototype.removeHeader = function removeHeader(name) {
 };
 
 ServerResponse.prototype.getHeaders = function getHeaders() {
+    if (this._fieldNames & LENT) ownLists(this);
     const copy = Object.create(null);
     for (const field of listed(this)) copy[field.known.key] = valueIn(this, field);
     return copy;
@@ -3407,8 +3503,9 @@ function linkNodeHttp() {
             return new Proxy(this, outHeaders);
         },
         /* res._headers = null does this on Node 22 */
-        set() {
+        set(value) {
             for (const name of this.getHeaderNames()) removeField(this, nameOf(name));
+            if (value === null) this._owner = null;
         },
     });
 }
@@ -3968,13 +4065,13 @@ let loaded = null;
 function more() {
     if (loaded !== null) return loaded;
     loaded = (fromText('http-more') ?? require('./lib/http-more.js'))(
-        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
+        AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE, LENT,
         ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closedAfterAll, closesAsAsked,
         closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
         headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
-        keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
-        ownerOf, process, queueOf, readOn, statusLine, statuses, streamLength, validateChunk, validateHeaderName,
-        validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
+        keepAlive, keepClient, keepEndCallback, keepLists, leaveTimeout, linesOf, listed, listsNow, newStream, nodeChunked,
+        nodeError, ownEnd, ownWriteHead, ownerOf, process, queueOf, readOn, sentIn, sentLines, statusLine, statuses,
+        streamLength, validateChunk, validateHeaderName, validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
     );
     /* (its own fields from now on, each set once: V8 takes a field that was never set again for a constant, as it took those
      * of the three when they were here, which a field that is set a second time is not) */
