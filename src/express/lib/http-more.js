@@ -7,7 +7,7 @@
  * of a function it has not run than V8 does. (In parentheses, for V8 to compile it in one go: it is called once, at once) */
 module.exports = (function (
     AsyncResource, BEFORE_NODE_24, Buffer, CONNECTION, CONTENT_LENGTH, DATE, FILE, INVALID_HEADER_CHAR, KEEP_ALIVE,
-    ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closesAsAsked,
+    ServerResponse, TRAILER, TRANSFER_ENCODING, bodyOf, byteLengthOf, callbacksOf, checkTrailer, closedAfterAll, closesAsAsked,
     closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
     headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
     keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
@@ -274,7 +274,7 @@ module.exports = (function (
         this._ended = true;
         /* nothing goes out on a connection that was destroyed, and 'prefinish' comes, but no 'finish': its 'close' ends the
          * response, see socketClosed() */
-        if (this._aborted || (this._socket !== null && this._socket._destroyed)) {
+        if (this._aborted || (this._socket !== null && this._socket._destroyed && !closedAfterAll(this))) {
             if (this._events !== undefined && this._events.prefinish !== undefined) this.emit('prefinish');
             return this;
         }
