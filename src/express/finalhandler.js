@@ -11,7 +11,7 @@ const onFinished = require('./lib/on-finished');
 const parseUrl = require('./lib/parseurl');
 const statuses = require('./lib/statuses');
 const { waiting, settle } = require('./prototypes');
-const { hasNo, WITH_BODY, isPlain: isPlainRequest, answerAfterHandler } = require('./http');
+const { declaredBody, hasNo, WITH_BODY, isNew, isPlain: isPlainRequest, answerAfterHandler } = require('./http');
 
 const BEFORE_MESSAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n<pre>';
 const AFTER_MESSAGE = '</pre>\n</body>\n</html>\n';
@@ -66,7 +66,8 @@ function encodedName(req) {
 }
 
 /* Whether a request has a body, as RFC 9112 6.3 says: a Transfer-Encoding, or a Content-Length but 0 */
-function hasBody(req) {
+function hasBody(req, declared) {
+    if (declared !== null) return declared.length !== 0;
     if (hasNo(req, WITH_BODY)) return false;
     const headers = req.headers;
     const length = headers['content-length'];
@@ -91,13 +92,15 @@ function write(req, res, status, headers, message, isPlain) {
 
 function send(req, res, status, headers, message, isPlain) {
     /* a request without a body has nothing to read: it is left alone, and the response goes when the handler returns */
-    if (res._uws !== undefined && !hasBody(req)) {
+    const declared = res._uws !== undefined ? declaredBody(req) : null;
+    if (res._uws !== undefined && !hasBody(req, declared)) {
         answerAfterHandler(res, () => {
             if (!res.headersSent) write(req, res, status, headers, message, isPlain);
         });
         return;
     }
-    if (onFinished.isFinished(req)) {
+    /* (not asked of a new one, for which its socket would be made) */
+    if ((res._uws === undefined || !isNew(req)) && onFinished.isFinished(req)) {
         write(req, res, status, headers, message, isPlain);
         return;
     }
@@ -107,10 +110,17 @@ function send(req, res, status, headers, message, isPlain) {
          * catches it, and end the process */
         if (!res.headersSent) write(req, res, status, headers, message, isPlain);
     };
-    if (isPlainRequest(req) && req._takeBody(Number(req.headers['content-length']), AsyncResource.bind(answer))) return;
-    req.unpipe();
-    onFinished(req, answer);
-    req.resume();
+    const read = () => {
+        req.unpipe();
+        onFinished(req, answer);
+        req.resume();
+    };
+    if (isPlainRequest(req)) {
+        const scope = new AsyncResource('bound-anonymous-fn');
+        if (req._takeBody(declared !== null ? declared.length : Number(req.headers['content-length']),
+            () => scope.runInAsyncScope(answer), undefined, undefined, () => scope.runInAsyncScope(read))) return;
+    }
+    read();
 }
 
 function logerror(app, err) {

@@ -15,6 +15,8 @@
  *   error(error)                                  a part has a malformed header; the parser goes on */
 'use strict';
 
+const { ownString } = require('./cached');
+
 /* RFC 9110 5.6.2, and what may be in a field value and in a quoted string */
 const TOKEN = new Uint8Array(256);
 for (const char of "!#$%&'*+-.^_`|~0123456789") TOKEN[char.charCodeAt(0)] = 1;
@@ -57,6 +59,11 @@ function addPiece(pieces, piece) {
 }
 
 /* ---- header values ---- */
+
+/* What is cut from the header of a part keeps all of it alive, up to 16 kB, for as long as the program keeps a name:
+ * from a header longer than those of browsers, the texts are copied */
+const SMALL_HEADER = 512;
+const ownText = (text) => (text === undefined ? undefined : ownString(text));
 
 const token = "[!#$%&'*+\\-.^_`|~0-9A-Za-z]";
 const TYPE = new RegExp(`${token}*`, 'y');
@@ -160,8 +167,13 @@ const basename = (path) => {
     return name === '.' || name === '..' ? '' : name;
 };
 
+/* The Content-Type as browsers and most clients write it */
+const USUAL_TYPE = new RegExp(`^multipart/form-data; boundary=(${token}+)$`);
+
 /* The boundary that the Content-Type of a request names. Throws where busboy does */
 function boundaryOf(contentType) {
+    const usual = USUAL_TYPE.exec(contentType);
+    if (usual !== null) return usual[1];
     const parsed = parseContentType(contentType, 'boundary');
     if (parsed === null) throw new Error('Malformed content type');
     if (parsed.type !== 'multipart/form-data') throw new Error(`Unsupported content type: ${contentType}`);
@@ -467,7 +479,7 @@ class MultipartParser {
         if (usual !== null && this.parameterEncoding !== undefined) {
             const [, name, filename, mediaType = 'text/plain'] = usual;
             this.name = decodeParameter(name, this.parameterEncoding) || undefined;
-            this.begin(this.filenameOf(filename && decodeParameter(filename, this.parameterEncoding)), '7bit', mediaType.toLowerCase());
+            this.begin(this.filenameOf(filename && decodeParameter(filename, this.parameterEncoding)), '7bit', mediaType.toLowerCase(), header.length);
             return;
         }
         let disposition;
@@ -510,11 +522,17 @@ class MultipartParser {
             mediaType = parsed.type;
             if (parsed.parameter !== undefined) this.partEncoding = encodingOf(parsed.parameter);
         }
-        this.begin(filename, encoding === undefined ? '7bit' : encoding.toLowerCase(), mediaType);
+        this.begin(filename, encoding === undefined ? '7bit' : encoding.toLowerCase(), mediaType, header.length);
     }
 
     /* The content of a part begins whose name and charset are known: a file, or a field */
-    begin(filename, transferEncoding, mediaType) {
+    begin(filename, transferEncoding, mediaType, headerLength) {
+        if (headerLength > SMALL_HEADER) {
+            this.name = ownText(this.name);
+            filename = ownText(filename);
+            transferEncoding = ownText(transferEncoding);
+            mediaType = ownText(mediaType);
+        }
         if (filename !== undefined || mediaType === 'application/octet-stream') {
             if (this.files === this.limits.files) {
                 if (!this.filesTold) {

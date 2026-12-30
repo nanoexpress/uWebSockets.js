@@ -1095,6 +1095,29 @@ IncomingMessage.prototype._takeBody = function _takeBody(length, deliver, a, b, 
     return true;
 };
 
+/* _takeBody() for a form too long for the pool of Buffer, which would get memory of its own: nothing is copied, and
+ * deliver(events, a) gets what parse(body, a) made of the object that uwsReq.collectBody() returns, while uWS has the body */
+IncomingMessage.prototype._takeForm = function _takeForm(length, parse, deliver, a, read) {
+    const uwsReq = this._uwsReq;
+    if (isBun || length < Buffer.poolSize >>> 1 || uwsReq === null || this._parkedBody !== null || isDerived(this)) return false;
+    if (this._response._uwsDone || this._streaming || this.complete || this._events !== undefined) return false;
+    const reader = { body: { length }, deliver: (events) => deliver(events, a), read: (req, size) => read(req, size, a) };
+    const body = uwsReq.takeBody(length, null, () => {
+        if (this._reader === null) {
+            onBody(this, Buffer.from(body.take()), true);
+            return;
+        }
+        this._reader = null;
+        reader.body = parse(body, a);
+        process.nextTick(deliverTaken, this, reader);
+    });
+    if (body === undefined) return false;
+    this.complete = true;
+    countAsRead(this);
+    this._reader = reader;
+    return true;
+};
+
 const isDestroyReplaced = (req) => req.destroy !== destroy || req._destroy !== _destroy;
 
 /* "end" of a taken body, after which autoDestroy destroys a stream made while the reader had the body, and calls what the
@@ -1572,7 +1595,8 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         return;
     }
     if (chunk.byteLength !== 0) {
-        parts.push(borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
+        /* (the last of several is copied by concat() below, before the addon takes its memory back) */
+        parts.push(!borrowed ? chunk : isLast && parts.length !== 0 ? new Uint8Array(chunk) : Buffer.from(new Uint8Array(chunk)));
         req._parkedLength += chunk.byteLength;
     }
     if (isLast) {

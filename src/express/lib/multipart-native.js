@@ -64,14 +64,25 @@ class NativeParser {
         this.isDestroyed = false;
     }
 
-    /* isLast: the body has no other piece */
+    /* isLast: the body has no other piece. It may be what parse() returned then */
     write(piece, isLast) {
         if (isLast && this.parser === null) {
-            this.deliver(native.parse(piece, this.boundary, settingsOf(this.options)), piece);
+            if (Array.isArray(piece)) {
+                this.next = 1;
+                this.deliver(piece, piece[0]);
+            } else {
+                this.deliver(native.parse(piece, this.boundary, settingsOf(this.options)), piece);
+            }
             return;
         }
         this.make();
         this.deliver(this.parser.write(piece), piece);
+    }
+
+    /* Reads a whole body that uWS has, for write(): the Buffer that small files are pieces of, and the events. The other files
+     * are Buffers that nobody else has */
+    parse(body) {
+        return body._parseForm(this.boundary, settingsOf(this.options));
     }
 
     make() {

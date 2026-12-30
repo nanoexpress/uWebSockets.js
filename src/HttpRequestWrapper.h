@@ -914,7 +914,8 @@ struct HttpRequestWrapper {
 
     /* For the layer of Express. Takes the length of the body, a TypedArray or DataView to copy it into or undefined for a new
      * ArrayBuffer, and a function, which is called without arguments when onData would have got the last part. Returns the
-     * body, or undefined, with nothing done, when it is not all here or of another length */
+     * body, or undefined, with nothing done, when it is not all here or of another length. With null nothing is copied: it
+     * returns the object that req.collectBody() does, of which the function can take the body */
     template <int SSL>
     static void req_takeBody(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
@@ -925,6 +926,9 @@ struct HttpRequestWrapper {
         std::optional<std::string_view> body = req->getBody();
         if (!body || !args[0]->IsNumber() || (double) body->length() != args[0].As<Number>()->Value()) {
             return;
+        }
+        if (args[1]->IsNull()) {
+            return receiveBody<SSL>(args, args[2], true);
         }
         if (!args[1]->IsArrayBufferView()) {
             args.GetReturnValue().Set(ArrayBuffer_NewCopy(isolate, (void *) body->data(), body->length()));
@@ -1012,6 +1016,17 @@ struct HttpRequestWrapper {
             parts.clear();
         }
         collected->last = {};
+    }
+
+    /* For the layer of Express: the events of the form that was collected, see parse() in FormReader.h, which are read where
+     * it lies. Takes the boundary and the limits. The body can still be taken */
+    static void body_parseForm(const FunctionCallbackInfo<Value> &args) {
+        CollectedBody *collected = getCollected(args.This());
+        if (!collected || !args[0]->IsString() || !args[1]->IsFloat64Array()) {
+            return;
+        }
+        std::string_view body = collected->parts.empty() ? collected->last : collected->parts;
+        args.GetReturnValue().Set(FormReader::parseWhole(args.GetIsolate(), body, false, args[0], args[1]));
     }
 
     /* Takes a function, which gets the parts from now on, as with req.onData(). What was collected and not taken is dropped */
@@ -1245,6 +1260,7 @@ struct HttpRequestWrapper {
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "resume", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_resume<SSL>, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "take", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_take, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onData", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_onData, Local<Value>(), signature));
+        bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_parseForm", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, body_parseForm, Local<Value>(), signature));
         bodyTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "_readForm", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, FormReader::readForm<SSL>, Local<Value>(), signature));
         Local<Object> bodyObjectLocal = bodyTemplateLocal->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()->NewInstance(isolate->GetCurrentContext()).ToLocalChecked();
         setInternalPointer(bodyObjectLocal, nullptr);

@@ -207,22 +207,25 @@ static bool readParameters(std::string_view text, size_t at, bool extended, Each
                 }
             }
         } else if (at < text.length() && text[at] == '"') {
-            for (at++; ; at++) {
+            /* Up to the next backslash, in one piece */
+            size_t from = ++at;
+            for (; ; at++) {
                 if (at == text.length()) {
                     return false;
                 }
                 if (text[at] == '"') {
+                    parameter.value += text.substr(from, at - from);
                     at++;
                     break;
                 }
                 if (text[at] == '\\') {
                     if (at + 1 < text.length() && (text[at + 1] == '"' || text[at + 1] == '\\')) {
-                        at++;
+                        parameter.value += text.substr(from, at - from);
+                        from = ++at;
                     }
                 } else if (!is(text[at], QUOTED)) {
                     return false;
                 }
-                parameter.value += text[at];
             }
         } else {
             size_t end = skip(text, at, TOKEN);
@@ -353,7 +356,7 @@ class Parser {
 public:
     /* boundary: the parameter of the Content-Type of the request */
     Parser(Handler &handler, const Options &options, std::string_view boundary)
-        : handler(handler), options(options), delimiter(std::string("\r\n--").append(boundary)), partCharset(options.charset) {}
+        : handler(handler), options(options), delimiter(std::move(std::string("\r\n--").append(boundary))), partCharset(options.charset) {}
 
     /* The next piece of the body */
     void write(const char *data, size_t length) {
@@ -589,6 +592,24 @@ private:
         return {name, nameEncoding, !name.empty()};
     }
 
+    /* Where the first character at or behind at is that is not of a value, or end */
+    static const char *skipText(const char *at, const char *end) {
+#ifdef __AVX2__
+        const __m256i lastControl = _mm256_set1_epi8(31), tab = _mm256_set1_epi8('\t'), del = _mm256_set1_epi8(127);
+        for (; end - at >= 32; at += 32) {
+            __m256i text = _mm256_loadu_si256((const __m256i *) at);
+            __m256i control = _mm256_andnot_si256(_mm256_cmpeq_epi8(text, tab), _mm256_cmpeq_epi8(_mm256_min_epu8(text, lastControl), text));
+            if (unsigned int stop = (unsigned int) _mm256_movemask_epi8(_mm256_or_si256(control, _mm256_cmpeq_epi8(text, del)))) {
+                return at + std::countr_zero(stop);
+            }
+        }
+#endif
+        while (at < end && is(*at, TEXT)) {
+            at++;
+        }
+        return at;
+    }
+
     /* Reads on in the header of a part. Returns where its content begins, or end */
     const char *header(const char *data, const char *end) {
         const char *at = data;
@@ -604,6 +625,10 @@ private:
                     if (!is(c, TOKEN)) {
                         valid = c == ':';
                         state = VALUE_START;
+                    } else {
+                        for (; at < end && is(*at, TOKEN); at++) {
+                            bytes++;
+                        }
                     }
                     break;
                 case NAME_START:
@@ -621,6 +646,10 @@ private:
                     if (!is(c, TEXT)) {
                         valid = c == '\r';
                         state = VALUE_CR;
+                    } else {
+                        const char *next = skipText(at, end);
+                        bytes += (size_t) (next - at);
+                        at = next;
                     }
                     break;
                 case VALUE_CR:

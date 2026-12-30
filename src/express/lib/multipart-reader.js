@@ -179,9 +179,13 @@ class FileCollector {
 
     end() {
         this.content.countRead();
-        /* (a copy, as the pieces are parts of larger ones) */
-        const pieces = this.pieces;
-        process.nextTick(this.callback, pieces.length === 1 ? Buffer.from(pieces[0]) : Buffer.concat(pieces));
+        /* (a copy where the pieces are parts of larger ones) */
+        const { pieces } = this;
+        const [piece] = pieces;
+        let file;
+        if (pieces.length !== 1) file = Buffer.concat(pieces);
+        else file = this.content.form.isParsed && piece.length === piece.buffer.byteLength ? piece : Buffer.from(piece);
+        process.nextTick(this.callback, file);
     }
 
     fail() {
@@ -435,8 +439,9 @@ class FormReader {
         this.isResting = false;
         this.whenResumed = null;
         this.whenRead = null;
-        /* the body came in one piece; the parser has it from the socket, which is paused */
+        /* the body came in one piece, and was parsed where uWS had it; the parser has it from the socket, which is paused */
         this.isWhole = false;
+        this.isParsed = false;
         this.isFed = false;
         this.isPaused = false;
         /* the parser is at work; is not to find anything any more; or gets no other piece, see FormStream */
@@ -473,6 +478,7 @@ class FormReader {
     /* A piece of the body; isLast: there is no other. Calls back when there may be more */
     write(piece, callback, isLast) {
         this.isWhole = isLast;
+        this.isParsed = Array.isArray(piece);
         this.run('write', piece, isLast);
         this.whenResumed = callback;
         this.goOn();
