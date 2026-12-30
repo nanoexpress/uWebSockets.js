@@ -3151,7 +3151,6 @@ const responseType = perPrototype((proto) => {
     function Response(uws, server, forHead) {
         this._events = undefined;
         this._eventsCount = 0;
-        this._maxListeners = undefined;
         this.statusCode = 200;
         this.statusMessage = undefined;
         this.req = undefined;
@@ -3192,7 +3191,6 @@ const requestType = perPrototype((proto) => {
     function Request(uwsReq, res, method, url, ancient, joined = null, declared = null) {
         this._events = undefined;
         this._eventsCount = 0;
-        this._maxListeners = undefined;
         this.method = method;
         this.url = url;
         this.originalUrl = undefined;
