@@ -60,6 +60,7 @@ const match = (expected, actual) => {
     const slash = actual.indexOf('/');
     const expectedSlash = expected.indexOf('/');
     if (slash === -1 || actual.includes('/', slash + 1) || expectedSlash === -1 || expected.includes('/', expectedSlash + 1)) return false;
+    if (expected === actual) return true;
     if (!(expectedSlash === 1 && expected[0] === '*') && expected.slice(0, expectedSlash) !== actual.slice(0, slash)) return false;
     const subtype = expected.slice(expectedSlash + 1);
     const actualSubtype = actual.slice(slash + 1);
