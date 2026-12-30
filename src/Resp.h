@@ -423,14 +423,16 @@ struct Builder {
     Local<Function> createError;
     /* Strings as Buffers */
     bool buffers;
+    /* kInternalized for the keys of a map: as names they are looked up anyway, and so they are not copied first */
+    NewStringType stringType = NewStringType::kNormal;
 
     Local<String> constant(const char *text) {
         return String::NewFromUtf8(isolate, text, NewStringType::kInternalized).ToLocalChecked();
     }
 
     MaybeLocal<String> string(std::string_view text) {
-        return isAscii(text) ? String::NewFromOneByte(isolate, (const uint8_t *) text.data(), NewStringType::kNormal, (int) text.length())
-            : String::NewFromUtf8(isolate, text.data(), NewStringType::kNormal, (int) text.length());
+        return isAscii(text) ? String::NewFromOneByte(isolate, (const uint8_t *) text.data(), stringType, (int) text.length())
+            : String::NewFromUtf8(isolate, text.data(), stringType, (int) text.length());
     }
 
     MaybeLocal<Value> text(std::string_view text) {
@@ -477,7 +479,7 @@ struct Builder {
         std::vector<Local<Name>> names((size_t) length);
         std::vector<Local<Value>> values((size_t) length);
         /* (a key is never a Buffer) */
-        Builder keys{isolate, context, createError, false};
+        Builder keys{isolate, context, createError, false, NewStringType::kInternalized};
         for (size_t i = 0; i < names.size(); i++) {
             /* A property of any value, as object[value] = ... makes it */
             Local<Value> key;
