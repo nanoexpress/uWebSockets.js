@@ -2041,9 +2041,13 @@ IncomingMessage.prototype.eventNames = ServerResponse.prototype.eventNames = fun
 
 const STATUS_LINES = Object.create(null);
 
+/* The status of the head: once writeHead() has made it, what is set later does not go out, as with Node */
+const headCode = (res) => (res._head ?? res).statusCode;
+const headMessage = (res) => (res._head ?? res).statusMessage;
+
 function statusLine(res) {
-    const code = res.statusCode;
-    const message = res.statusMessage;
+    const code = headCode(res);
+    const message = headMessage(res);
     if (message === undefined || message === statuses.message[code]) {
         return STATUS_LINES[code] ??= `${code} ${statuses.message[code] || 'unknown'}`;
     }
@@ -2056,7 +2060,10 @@ function statusLine(res) {
 }
 
 /* The same as uWS takes it, which writes the usual one by itself */
-const givenStatus = (res) => (res.statusCode === 200 && (res.statusMessage === undefined || res.statusMessage === 'OK') ? undefined : statusLine(res));
+const givenStatus = (res) => {
+    const message = headMessage(res);
+    return headCode(res) === 200 && (message === undefined || message === 'OK') ? undefined : statusLine(res);
+};
 
 /* The fields of the application as the header lines of uws.respond() and uws.writeHead(), which write
  * them as Latin-1, as Node does (UTF-8 where Node does, see _utf8Head). framed: uWS frames the body, with its Content-Length or in chunks, so
@@ -2217,7 +2224,7 @@ function closesConnection(res) {
         if (asked != null && asked !== 'keep-alive' && CONNECTION_CLOSE.test(asked)) return true;
     }
     if (!(names & TRANSFER_ENCODING)) return false;
-    const code = res.statusCode;
+    const code = headCode(res);
     return (code === 204 || code === 304) && CHUNKED.test(valueOf(res, 'transfer-encoding'));
 }
 
@@ -2286,7 +2293,7 @@ function corked(res, fn, chunk, encoding) {
 function writeEnd(res, chunk, encoding) {
     leaveTimeout(res);
     const uws = res._uws;
-    const code = res.statusCode;
+    const code = headCode(res);
     if (res._tagging === NOT_TAGGING && (code === 204 || code === 304 || code < 200 || res._forHead || (!chunk && headLength(res)))) {
         respond(res, uws, undefined);
     } else if (endsChunked(res)) {
@@ -2784,7 +2791,8 @@ function coldFields(proto, defaults) {
         Object.defineProperty(proto, name, { value, configurable: true, writable: true });
     }
 }
-coldFields(ServerResponse.prototype, { _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
+/* (_head: the status that writeHead() made the head with) */
+coldFields(ServerResponse.prototype, { _head: null, _aborted: false, _needDrain: false, _stream: null, _socket: null, _ownValues: null, _timeout: null, _headerText: null, _encoder: null });
 /* (whether end() was called, and destroy(), with what: null for nothing; whether 'close' was emitted) */
 coldFields(Socket.prototype, { _paused: false, _ended: false, _error: undefined, _closed: false });
 coldFields(IncomingMessage.prototype, { _lowerHeaders: null, _bunHeaders: null, _socket: undefined, _streaming: false, _paused: false, _parsedUrl: undefined, _queryText: null, _queryFound: 0, _parsedOriginalUrl: undefined, _bodyStarted: false, _taken: NOT_TAKEN, _extendedQuery: null });
@@ -2862,7 +2870,7 @@ const requestType = perPrototype((proto) => {
 });
 
 ServerResponse.prototype._hasBody = function _hasBody() {
-    const code = this.statusCode;
+    const code = headCode(this);
     if (code === 204 || code === 304 || (code >= 100 && code <= 199)) return false;
     return !this._forHead;
 };
@@ -3073,6 +3081,7 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
         throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
     }
     if (this._fieldNames & TRAILER) checkTrailer(this);
+    this._head = { statusCode: code, statusMessage: this.statusMessage };
     this._headerSent = true;
     return this;
 };
@@ -3419,6 +3428,7 @@ ServerResponse.prototype._sendFile = function _sendFile(path, offset, length, se
     }
     /* nothing is written yet, and an error has a head of its own */
     this._headerSent = false;
+    this._head = null;
     this._headerText = null;
     this.statusMessage = message;
     return false;
