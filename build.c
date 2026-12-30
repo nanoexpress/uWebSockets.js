@@ -193,7 +193,7 @@ void build_boringssl(const char *arch) {
 void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
 
     char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/lsquic/include -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -I uWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
-    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
+    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -I uWebSockets/uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL" OPT_FLAGS " -c -fPIC -std=c++20 -I uWebSockets/uSockets/src -I uWebSockets/src src/addon.cpp" SIMDJSON_FLAGS;
 
     /* x64 is built for AVX2, BMI2 and FMA: any Intel since Haswell (2013), any AMD since Excavator
      * (2015). On an older processor, or in a virtual machine that hides them (qemu64, kvm64), require() throws
@@ -209,6 +209,9 @@ void build(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const
 
     /* simdjson once for the architecture. Hidden: Node.js exports the symbols of a simdjson of its own */
     run("%s" OPT_FLAGS " -c -fPIC -std=c++20 -fvisibility=hidden -fvisibility-inlines-hidden" SIMDJSON_FLAGS "%s targets/simdjson.cpp -o simdjson.o", cpp_compiler, march);
+
+    /* uSockets' tree of server names once too: it knows no header of Node.js */
+    run("%s -pthread" OPT_FLAGS " -c -fPIC -std=c++20%s uWebSockets/uSockets/src/crypto/sni_tree.cpp -o sni_tree.o", cpp_compiler, march);
 
     for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
         run("%s %s%s -I targets/node-%s/include/node", compiler, c_shared, march, versions[i].name);
@@ -241,10 +244,11 @@ void copy_files() {
 void build_windows(char *compiler, char *cpp_compiler, char *cpp_linker, char *os, const char *arch) {
 
     char *c_shared = "-DWIN32_LEAN_AND_MEAN -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -IuWebSockets/uSockets/src uWebSockets/uSockets/src/*.c uWebSockets/uSockets/src/eventing/*.c uWebSockets/uSockets/src/crypto/*.c";
-    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -std=c++20 -IuWebSockets/uSockets/src -IuWebSockets/src src/addon.cpp uWebSockets/uSockets/src/crypto/sni_tree.cpp" SIMDJSON_FLAGS;
+    char *cpp_shared = "-DWIN32_LEAN_AND_MEAN -DUWS_WITH_PROXY -DUWS_HTTPRESPONSE_NO_WRITEMARK -DUWS_REMOTE_ADDRESS_USERSPACE -DLIBUS_USE_LIBUV -DLIBUS_USE_QUIC -IuWebSockets/uSockets/lsquic/include -IuWebSockets/uSockets/lsquic/wincompat -IuWebSockets/uSockets/boringssl/include -DLIBUS_USE_OPENSSL -O3 -c -std=c++20 -IuWebSockets/uSockets/src -IuWebSockets/src src/addon.cpp" SIMDJSON_FLAGS;
 
-    /* simdjson once */
+    /* simdjson and the tree of server names once */
     run("%s -O3 -c -std=c++20" SIMDJSON_FLAGS " targets/simdjson.cpp -o simdjson.o", cpp_compiler);
+    run("%s -O3 -c -std=c++20 uWebSockets/uSockets/src/crypto/sni_tree.cpp -o sni_tree.o", cpp_compiler);
 
     for (unsigned int i = 0; i < sizeof(versions) / sizeof(struct node_version); i++) {
         run("%s %s -Itargets/node-%s/include/node", compiler, c_shared, versions[i].name);
