@@ -2716,7 +2716,7 @@ function endCounted(res, chunk, encoding) {
     return true;
 }
 
-/* A Uint8Array that res.send() is given is the application's again when send() returns, or earlier, in whatever of the
+/* A typed array that res.send() is given is the application's again when send() returns, or earlier, in whatever of the
  * application runs before uWS has the bytes: Express copies it into a Buffer. Here the copy is made in memory that the next
  * one takes again, as new memory costs several times the copy. What is longer than COPIED_MAX is not worth the memory
  * kept for it, and for what is shorter than COPIED_MIN Buffer.from() needs no new memory: it has a pool */
@@ -2724,10 +2724,18 @@ const COPIED_MIN = 4096;
 const COPIED_MAX = 1024 * 1024;
 let copySpace = null;
 
+/* Buffer.from() takes one byte per element, just as Buffer.set() does. DataView and BigInt arrays are left to Buffer.from() */
+const numericViews = new Set([
+    Int8Array.prototype, Uint8ClampedArray.prototype, Int16Array.prototype, Uint16Array.prototype,
+    Int32Array.prototype, Uint32Array.prototype, Float32Array.prototype, Float64Array.prototype
+]);
+const lengthOf = lookupGetter.call(Uint8Array.prototype, 'length');
+
 /* (one that says another length or value, or is of a class of the application, is copied as Buffer.from() does) */
 function isCopied(res, chunk) {
-    if (Object.getPrototypeOf(chunk) !== Uint8Array.prototype || chunk.valueOf !== Object.prototype.valueOf || res._encoder !== null) return false;
-    const length = byteLengthOf.call(chunk);
+    const proto = Object.getPrototypeOf(chunk);
+    if ((proto !== Uint8Array.prototype && !numericViews.has(proto)) || chunk.valueOf !== Object.prototype.valueOf || res._encoder !== null) return false;
+    const length = lengthOf.call(chunk);
     return chunk.length === length && length >= COPIED_MIN && length <= COPIED_MAX;
 }
 
@@ -2956,6 +2964,14 @@ function writePart(res, chunk, encoding) {
     return sendRaw(res, partOf(chunk, encoding));
 }
 
+/* What uWS did not take of a part of so many bytes. Only in ASCII is the byte offset also a string offset: just the
+ * suffix is copied then, so that a slow client does not keep a Buffer for the whole write. A UTF-8 character may be only
+ * partly sent. (A function of its own: V8 inlines sendRaw() only while it is short) */
+function restOf(data, written, length) {
+    if (typeof data !== 'string') return data.subarray(written);
+    return data.length === length ? Buffer.from(data.slice(written)) : Buffer.from(data).subarray(written);
+}
+
 /* A text becomes bytes only when a part of it is left over */
 function sendRaw(res, data) {
     const uws = res._uws;
@@ -2976,7 +2992,7 @@ function sendRaw(res, data) {
     /* all of it when ok */
     const written = ok ? length : Math.min(uws.getWriteOffset() - start, length);
     stream.offset = start + written;
-    if (written < length) stream.pending = (typeof data === 'string' ? Buffer.from(data) : data).subarray(written);
+    if (written < length) stream.pending = restOf(data, written, length);
     if (!ok) waitWritable(res);
     return ok;
 }
