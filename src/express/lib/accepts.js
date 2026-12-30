@@ -66,20 +66,28 @@ const all = (entries) => entries.filter((entry) => entry.q > 0).sort((a, b) => (
 
 /* media ranges: no header takes everything. answers: see type(), null for a header that was not asked before */
 const mediaRanges = cached((accept) => {
-    const entries = parseList(accept === undefined ? '*/*' : accept || '');
-    const ranges = [];
-    for (let i = 0; i < entries.length; i++) {
-        const { type, parameters } = entries[i];
+    /* The parsed list is private. Replace entries with their ranges, skipping invalid ones. */
+    const ranges = parseList(accept === undefined ? '*/*' : accept || '');
+    let count = 0;
+    for (let i = 0; i < ranges.length; i++) {
+        const { type, parameters } = ranges[i];
         const slash = type.indexOf('/');
         if (slash === -1) continue;
         const name = type.slice(0, slash);
         const subtype = type.slice(slash + 1);
-        const others = Object.keys(parameters).filter((parameter) => parameter !== 'q');
-        ranges.push({
+        /* Keep the parser's own parameters instead of making parallel arrays of names and values. */
+        let params = null;
+        for (const key in parameters) {
+            if (key === 'q') continue;
+            parameters[key] = parameters[key].toLowerCase();
+            params = parameters;
+        }
+        ranges[count++] = {
             value: type, type: name, lowerType: name.toLowerCase(), subtype, lowerSubtype: subtype.toLowerCase(),
-            names: others, values: others.map((parameter) => (parameters[parameter] || '').toLowerCase()), q: quality(parameters), i,
-        });
+            params, q: quality(parameters), i,
+        };
     }
+    ranges.length = count;
     return { ranges, answers: null };
 });
 
@@ -96,11 +104,13 @@ const mediaSpecificity = (range, type) => {
     else if (range.type !== '*') return -1;
     if (range.lowerSubtype === type.subtype) s |= 2;
     else if (range.subtype !== '*') return -1;
-    const { names, values } = range;
-    for (let i = 0; i < names.length; i++) {
-        if (values[i] !== '*' && values[i] !== (type.params[names[i]] || '').toLowerCase()) return -1;
+    if (range.params === null) return s;
+    for (const key in range.params) {
+        if (key === 'q') continue;
+        const value = range.params[key];
+        if (value !== '*' && value !== (type.params[key] || '').toLowerCase()) return -1;
     }
-    return names.length !== 0 ? s | 1 : s;
+    return s | 1;
 };
 
 /* charsets and encodings: a name or "*" */
@@ -166,14 +176,10 @@ const extToMime = cached((type) => (type.indexOf('/') === -1 ? mime.lookup(type)
 
 const isMime = (type) => typeof type === 'string';
 
-/* the values offered: one array, or the arguments */
+/* the values offered: one array, or the arguments, which are an array of the caller's own */
 const offered = (args) => {
     const first = args[0];
-    if (!first || Array.isArray(first)) return first;
-    /* Array.from() takes longer than the answer */
-    const values = [];
-    for (let i = 0; i < args.length; i++) values.push(args[i]);
-    return values;
+    return !first || Array.isArray(first) ? first : args;
 };
 
 const ANSWERS_MAX = 8;
@@ -233,19 +239,19 @@ function Accepts(req) {
 }
 
 Accepts.prototype.type = Accepts.prototype.types = function (types_) {
-    return type(this.headers.accept, arguments);
+    return type(this.headers.accept, [...arguments]);
 };
 
 Accepts.prototype.encoding = Accepts.prototype.encodings = function (encodings_) {
-    return encoding(this.headers['accept-encoding'], arguments);
+    return encoding(this.headers['accept-encoding'], [...arguments]);
 };
 
 Accepts.prototype.charset = Accepts.prototype.charsets = function (charsets_) {
-    return charset(this.headers['accept-charset'], arguments);
+    return charset(this.headers['accept-charset'], [...arguments]);
 };
 
 Accepts.prototype.lang = Accepts.prototype.langs = Accepts.prototype.language = Accepts.prototype.languages = function (languages_) {
-    return language(this.headers['accept-language'], arguments);
+    return language(this.headers['accept-language'], [...arguments]);
 };
 
 /* Not of the accepts package: those of the encodings (in lower case) that an Accept-Encoding header takes rather than
