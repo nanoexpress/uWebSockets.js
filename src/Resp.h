@@ -84,6 +84,34 @@ static inline double specialDouble(std::string_view text) {
     return is("nan") ? NAN : 0;
 }
 
+/* The double of at most 15 digits without an exponent: those as an integer and the power of ten below them are both
+ * exact, so their quotient is rounded once, as Number() of JavaScript rounds. False for any other text */
+static inline bool shortDouble(std::string_view text, double &value) {
+    static constexpr double POWERS[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    /* a sign, a point and 15 digits */
+    if (text.length() > 17) {
+        return false;
+    }
+    bool negative = text.length() && text[0] == '-';
+    uint64_t digits = 0;
+    int count = 0, decimals = -1;
+    for (size_t i = negative || (text.length() && text[0] == '+'); i < text.length(); i++) {
+        if (text[i] == '.' && decimals < 0) {
+            decimals = 0;
+            continue;
+        }
+        unsigned digit = (unsigned) text[i] - '0';
+        if (digit > 9 || ++count > 15) {
+            return false;
+        }
+        digits = digits * 10 + digit;
+        decimals += decimals >= 0;
+    }
+    value = (double) digits / POWERS[decimals < 0 ? 0 : decimals];
+    value = negative ? -value : value;
+    return count;
+}
+
 static inline bool isDouble(std::string_view text) {
     size_t i = 0;
     auto digits = [&]() {
@@ -120,6 +148,10 @@ static inline bool isAscii(std::string_view text) {
             memcpy(&word, text.data() + i + j, 8);
             high |= word & 0x8080808080808080;
         }
+    }
+    for (; i + 8 <= text.length(); i += 8) {
+        memcpy(&word, text.data() + i, 8);
+        high |= word & 0x8080808080808080;
     }
     for (; i < text.length(); i++) {
         high |= text[i] & 0x80;
@@ -395,14 +427,16 @@ struct Builder {
     Local<Function> createError;
     /* Strings as Buffers */
     bool buffers;
+    /* kInternalized for the keys of a map: as names they are looked up anyway, and so they are not copied first */
+    NewStringType stringType = NewStringType::kNormal;
 
     Local<String> constant(const char *text) {
         return String::NewFromUtf8(isolate, text, NewStringType::kInternalized).ToLocalChecked();
     }
 
     MaybeLocal<String> string(std::string_view text) {
-        return isAscii(text) ? String::NewFromOneByte(isolate, (const uint8_t *) text.data(), NewStringType::kNormal, (int) text.length())
-            : String::NewFromUtf8(isolate, text.data(), NewStringType::kNormal, (int) text.length());
+        return isAscii(text) ? String::NewFromOneByte(isolate, (const uint8_t *) text.data(), stringType, (int) text.length())
+            : String::NewFromUtf8(isolate, text.data(), stringType, (int) text.length());
     }
 
     MaybeLocal<Value> text(std::string_view text) {
@@ -449,7 +483,7 @@ struct Builder {
         std::vector<Local<Name>> names((size_t) length);
         std::vector<Local<Value>> values((size_t) length);
         /* (a key is never a Buffer) */
-        Builder keys{isolate, context, createError, false};
+        Builder keys{isolate, context, createError, false, NewStringType::kInternalized};
         for (size_t i = 0; i < names.size(); i++) {
             /* A property of any value, as object[value] = ... makes it */
             Local<Value> key;
@@ -513,6 +547,10 @@ struct Builder {
             std::string_view text = reader.text(type);
             if (double special = specialDouble(text)) {
                 return Number::New(isolate, special);
+            }
+            double exact;
+            if (shortDouble(text, exact)) {
+                return Number::New(isolate, exact);
             }
             Local<String> value;
             Local<Number> number;
