@@ -17,6 +17,7 @@
 
 #include "App.h"
 #include "Utilities.h"
+#include "FileReader.h"
 #include "FileSender.h"
 #include "FormReader.h"
 #include "HttpConnectionWrapper.h"
@@ -88,6 +89,11 @@ struct HttpResponseWrapper {
             }
         }
     };
+
+    /* BooleanValue(), which is a call into V8 as IsTrue() is, only for what is neither true nor false */
+    static inline bool isTruthy(Isolate *isolate, Local<Value> value) {
+        return value == v8::True(isolate) || (value != v8::False(isolate) && value->BooleanValue(isolate));
+    }
 
     /* RFC 9112 4: what follows "HTTP/1.1 " in a status line begins with a code of three digits from 100 up,
      * alone or before a space and the reason */
@@ -391,13 +397,19 @@ struct HttpResponseWrapper {
         }
     }
 
-    /* Takes nothing, returns nothing. Cb wants nothing returned. */
-    template <int SSL>
+    /* Takes nothing, returns nothing. Cb wants nothing returned. OF_OBJECT: takes an object, whose _uwsLeft(object) is
+     * called: it stands in the place of a function that the layer of Express would make for each response */
+    template <int SSL, bool OF_OBJECT = false>
     static void res_onAborted(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *res = getHttpResponse<SSL>(args);
         if (res) {
-            if (notAFunction(args, 0)) {
+            if constexpr (OF_OBJECT) {
+                if (!args[0]->IsObject()) {
+                    args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8Literal(isolate, "tellAborted takes an object"))));
+                    return;
+                }
+            } else if (notAFunction(args, 0)) {
                 return;
             }
             /* The callback lives in internal field 1 of res, so one global handle per request instead of two */
@@ -415,9 +427,17 @@ struct HttpResponseWrapper {
                 setInternalPointer(resLocal, nullptr);
 
                 /* With null in its place the object tells why, see FormReader::isAborted() */
-                Local<Function> handler = Local<Function>::Cast(resLocal->GetInternalField(1).As<Value>());
+                Local<Value> handler = resLocal->GetInternalField(1).As<Value>();
                 resLocal->SetInternalField(1, Null(isolate));
-                CallJS(isolate, handler, 0, nullptr);
+                if constexpr (OF_OBJECT) {
+                    Local<Value> object = handler;
+                    /* (an application may have put something else there, or a getter that throws) */
+                    if (object.As<Object>()->Get(isolate->GetCurrentContext(), String::NewFromUtf8Literal(isolate, "_uwsLeft", NewStringType::kInternalized)).ToLocal(&handler) && handler->IsFunction()) {
+                        CallJS(isolate, handler.As<Function>(), 1, &object);
+                    }
+                } else {
+                    CallJS(isolate, handler.As<Function>(), 0, nullptr);
+                }
             });
 
             args.GetReturnValue().Set(args.This());
@@ -564,22 +584,26 @@ struct HttpResponseWrapper {
     template <int SSL>
     static void res_writeStatus(const FunctionCallbackInfo<Value> &args) {
         auto *res = getHttpResponse<SSL>(args);
-            if (res) {
-            NativeString<true> data(args.GetIsolate(), args[0]);
-            if (data.isInvalid(args)) {
+        if (res) {
+            bool valid = false;
+            if (!withAsciiString(args, args[0], [&](std::string_view status) {
+                valid = isStatus(status);
+                if (!valid) [[unlikely]] {
+                    return;
+                }
+                assumeCorked();
+                if (hasLineBreak(status)) [[unlikely]] {
+                    res->writeStatus(withSpaces(status));
+                } else {
+                    res->writeStatus(status);
+                }
+            }, true)) {
                 return;
             }
             /* Anything else would be no status line */
-            if (!isStatus(data.getString())) [[unlikely]] {
+            if (!valid) [[unlikely]] {
                 args.GetReturnValue().Set(args.GetIsolate()->ThrowException(v8::Exception::RangeError(String::NewFromUtf8(args.GetIsolate(), "uWS.HttpResponse.writeStatus: the status must begin with a code from 100 to 999, as \"200 OK\".", NewStringType::kNormal).ToLocalChecked())));
                 return;
-            }
-
-            assumeCorked();
-            if (hasLineBreak(data.getString())) [[unlikely]] {
-                res->writeStatus(withSpaces(data.getString()));
-            } else {
-                res->writeStatus(data.getString());
             }
 
             args.GetReturnValue().Set(args.This());
@@ -821,7 +845,7 @@ struct HttpResponseWrapper {
         }
 
         bool hasBody = !args[2]->IsUndefined();
-        bool closeConnection = args.Length() > 3 && args[3]->BooleanValue(isolate);
+        bool closeConnection = isTruthy(isolate, args[3]);
         if (!withAsciiString(args, args[2], [&](std::string_view body) {
             invalidateResObject(args);
             writeResponse<SSL>(res, head, hasBody, body, closeConnection);
@@ -854,22 +878,38 @@ struct HttpResponseWrapper {
         }
     }
 
+    /* Takes status, header lines, offset, length and closeConnection: respond() with that part of the bytes that
+     * uWS.readFile() lends to its callback, which is running. Returns this */
+    template <int SSL>
+    static void res_respondWithLent(const FunctionCallbackInfo<Value> &args) {
+        Isolate *isolate = args.GetIsolate();
+        auto *res = getHttpResponse<SSL>(args);
+        Head *head = Head::ofThread();
+        if (!res || !head->read(args)) {
+            return;
+        }
+        if (!args[2]->IsNumber() || !args[3]->IsNumber()) {
+            args.GetReturnValue().Set(isolate->ThrowException(v8::Exception::TypeError(String::NewFromUtf8Literal(isolate, "offset and length must be numbers"))));
+            return;
+        }
+        std::string_view body = FileReader::getLent(args[2].As<Number>()->Value(), args[3].As<Number>()->Value());
+        invalidateResObject(args);
+        writeResponse<SSL>(res, head, true, body, args[4]->BooleanValue(isolate));
+        args.GetReturnValue().Set(args.This());
+    }
+
     /* What respond() and respondWithETag() write, corked: the head read, then the body, or none */
     template <int SSL>
     static void writeResponse(uWS::HttpResponse<SSL != 0> *res, Head *head, bool hasBody, std::string_view body, bool closeConnection) {
-        struct Response {
-            uWS::HttpResponse<SSL != 0> *res;
-            Head *head;
-            bool hasBody;
-            std::string_view body;
-            bool closeConnection;
-        } response = {res, head, hasBody, body, closeConnection};
-        res->cork([r = &response]() {
-            r->head->write(r->res, r->closeConnection);
-            if (r->hasBody) {
-                r->res->end(r->body, r->closeConnection);
+        res->cork([&]() {
+            if (hasBody && !closeConnection && res->tryEndWhole(head->hasStatus ? head->getStatus() : uWS::HTTP_200_OK, head->getLines(), body)) {
+                return;
+            }
+            head->write(res, closeConnection);
+            if (hasBody) {
+                res->end(body, closeConnection);
             } else {
-                r->res->endWithoutBody(std::nullopt, r->closeConnection);
+                res->endWithoutBody(std::nullopt, closeConnection);
             }
         });
     }
@@ -887,8 +927,8 @@ struct HttpResponseWrapper {
 
         /* NativeString takes undefined for nothing, which is no body to tag */
         std::string_view tag;
-        bool weak = args[3]->BooleanValue(isolate), fast = args[5]->BooleanValue(isolate);
-        bool closeConnection = args.Length() > 4 && args[4]->BooleanValue(isolate);
+        bool weak = isTruthy(isolate, args[3]), fast = isTruthy(isolate, args[5]);
+        bool closeConnection = isTruthy(isolate, args[4]);
         withAsciiString(args, args[2]->IsUndefined() ? Local<Value>(Null(isolate)) : args[2], [&](std::string_view body) {
             tag = {room, entityTag(body, weak, fast, room)};
             head->appendLine("ETag", tag);
@@ -1207,19 +1247,56 @@ struct HttpResponseWrapper {
         }
     }
 
+    /* Writes the header of writeHeader() from where V8 holds its two strings: a name of at most 64 characters that is a token,
+     * and a value of ASCII without a line break, as nearly all are. Returns false, with nothing written, for any other */
+    template <class RES>
+    static V8_INLINE bool writeAsciiHeader(RES *res, const FunctionCallbackInfo<Value> &args) {
+#if (V8_MAJOR_VERSION >= 13)
+        if (!args[0]->IsString() || !args[1]->IsString()) {
+            return false;
+        }
+        /* Copied, as making the view of the value may move the name */
+        char name[64];
+        size_t nameLength;
+        {
+            String::ValueView view(args.GetIsolate(), Local<String>::Cast(args[0]));
+            nameLength = view.length();
+            if (!view.is_one_byte() || nameLength > sizeof(name)) {
+                return false;
+            }
+            memcpy(name, view.data8(), nameLength);
+        }
+        String::ValueView view(args.GetIsolate(), Local<String>::Cast(args[1]));
+        if (!view.is_one_byte()) {
+            return false;
+        }
+        std::string_view value((const char *) view.data8(), view.length());
+        if (!isToken({name, nameLength}) || !isAscii(value.data(), value.length()) || hasLineBreak(value)) {
+            return false;
+        }
+        assumeCorked();
+        res->writeHeader({name, nameLength}, value);
+        return true;
+#else
+        return false;
+#endif
+    }
+
     /* Takes key, value. Returns this */
     template <int PROTOCOL>
     static void res_writeHeader(const FunctionCallbackInfo<Value> &args) {
         Isolate *isolate = args.GetIsolate();
         auto *res = getHttpResponse<PROTOCOL>(args);
         if (res) {
-            // Optimization: writeHeader never calls JS or allocated on the GC
-            // use zero copy string view in best case
-            NativeString<true> header(args.GetIsolate(), args[0]);
+            if (writeAsciiHeader(res, args)) {
+                args.GetReturnValue().Set(args.This());
+                return;
+            }
+            NativeString<true> header(isolate, args[0]);
             if (header.isInvalid(args)) {
                 return;
             }
-            NativeString<true> value(args.GetIsolate(), args[1]);
+            NativeString<true> value(isolate, args[1]);
             if (value.isInvalid(args)) {
                 return;
             }
@@ -1418,6 +1495,7 @@ struct HttpResponseWrapper {
         /* Register our functions (the most common go here) */
         resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "end", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_end<SSL>, Local<Value>(), signature));
         resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "onAborted", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_onAborted<SSL>, Local<Value>(), signature));
+        resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "tellAborted", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_onAborted<SSL, true>, Local<Value>(), signature));
         if constexpr (SSL != 2) {
             resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "cork", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_cork<SSL>, Local<Value>(), signature));
         }
@@ -1435,6 +1513,7 @@ struct HttpResponseWrapper {
             /* QUIC has a lot of functions unimplemented */
             if constexpr (SSL != 2) {
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respond", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respond<SSL>, Local<Value>(), signature));
+                resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithLent", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithLent<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "respondWithETag", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_respondWithETag<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "endWithTrailers", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_endWithTrailers<SSL>, Local<Value>(), signature));
                 resTemplateLocal->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "endShort", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, res_endShort<SSL>, Local<Value>(), signature));

@@ -12,6 +12,8 @@
 const has = Object.prototype.hasOwnProperty;
 const toStr = Object.prototype.toString;
 const isArray = Array.isArray;
+const { Buffer } = require('buffer');
+const isBun = process.versions.bun !== undefined;
 
 /* ---- formats ---- */
 
@@ -356,6 +358,117 @@ const withBrackets = (str) => str.replace(BRACKET_OPEN, '[').replace(BRACKET_CLO
 const PLUS = /\+/g;
 const LATIN1_ESCAPE = /%[0-9a-f]{2}/gi;
 
+/* the value of each hexadecimal digit, by its byte */
+const HEX = new Int8Array(256).fill(-1);
+for (let i = 0; i < 16; ++i) HEX[i.toString(16).charCodeAt(0)] = HEX[i.toString(16).toUpperCase().charCodeAt(0)] = i;
+
+/* the byte that the escape at `at` stands for, less than 0 for none */
+const escapedByte = (bytes, at) => (at + 2 < bytes.length && bytes[at] === 0x25 ? (HEX[bytes[at + 1]] << 4) | HEX[bytes[at + 2]] : -1);
+
+/* How many escapes, from the one at `at` on, are one character of UTF-8 past ASCII; 0 when they are none, as
+ * decodeURIComponent() has it */
+function escapedLength(bytes, at) {
+    const first = escapedByte(bytes, at);
+    if (first < 0xC2 || first > 0xF4) return 0;
+    /* no form longer than it needs to be, no surrogate and nothing past U+10FFFF */
+    const second = escapedByte(bytes, at + 3);
+    if (second < (first === 0xE0 ? 0xA0 : first === 0xF0 ? 0x90 : 0x80) || second > (first === 0xED ? 0x9F : first === 0xF4 ? 0x8F : 0xBF)) return 0;
+    const length = first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+    for (let i = 2; i < length; ++i) if ((escapedByte(bytes, at + i * 3) & -0x40) !== 0x80) return 0;
+    return length;
+}
+
+/* The longest form for decodeParts(), and the bytes of the one it is at, of up to three for a character: a Buffer for each form
+ * would stay outside the heap until the next collection, and take more memory than the strings it saves */
+const MAX_DECODED = 16 * 1024;
+let formBytes = null;
+
+/* A form with '+' as a space and its escapes, of UTF-8, decoded, with `separator` (a byte) in the place of each "&", to tell it from
+ * those that were escaped. undefined where the result would not tell: that byte in a key or value, or an escaped "=" in a key.
+ * A key or a value with a malformed escape stays as it is but for the '+' and its brackets. One loop over the bytes, where
+ * decode() is a call for each part and an exception for each malformed one */
+function decodeParts(str, separator) {
+    formBytes ??= Buffer.allocUnsafeSlow(MAX_DECODED * 3);
+    const decoded = formBytes.subarray(0, formBytes.write(str));
+    const { length } = decoded;
+    /* the same for both: what is decoded is never longer than what was read, until a part has to be read again */
+    let bytes = decoded;
+    let size = 0;
+    /* where the key or value began in both, and whether it is left as it is */
+    let start = 0;
+    let decodedStart = 0;
+    let isMalformed = false;
+    let inKey = true;
+    for (let i = 0; i < length; ++i) {
+        const byte = bytes[i];
+        /* (past "=", the last byte that means something) */
+        if (byte > 0x3D) {
+            decoded[size++] = byte;
+            continue;
+        }
+        if (byte === 0x25) {
+            const escaped = escapedByte(bytes, i);
+            if (isMalformed ? escaped === 0x5B || escaped === 0x5D : escaped >= 0 && escaped < 0x80) {
+                if (escaped === separator || (escaped === 0x3D && inKey)) return undefined;
+                decoded[size++] = escaped;
+                i += 2;
+                continue;
+            }
+            if (!isMalformed) {
+                const escapes = escapedLength(bytes, i);
+                if (escapes === 0) {
+                    isMalformed = true;
+                    if (bytes === decoded) bytes = Buffer.from(str);
+                    i = start - 1;
+                    size = decodedStart;
+                    continue;
+                }
+                for (let j = 0; j < escapes; ++j, i += 3) decoded[size++] = escapedByte(bytes, i);
+                --i;
+                continue;
+            }
+        }
+        if (byte === 0x26 || (byte === 0x3D && inKey)) {
+            inKey = byte === 0x26;
+            isMalformed = false;
+            decoded[size++] = inKey ? separator : byte;
+            start = i + 1;
+            decodedStart = size;
+            continue;
+        }
+        if (byte === separator) return undefined;
+        decoded[size++] = byte === 0x2B ? 0x20 : byte;
+    }
+    return decoded.toString('utf8', 0, size);
+}
+
+/* A value cut from what decodeParts() gave, which an application may keep long after the request: without the rest of the form.
+ * V8 copies one of less than 13 characters itself */
+const ownValue = (value) => (value.length < 13 ? value : (' ' + value).slice(1));
+
+/* Whether decodeParts(), which costs by the byte, is the way that takes less: with escapes close to each other and in short
+ * parts. Else each part that has one is decoded by itself. Looks at one escape in 32 characters, and ends at the first long part
+ * and as soon as they are too few. Not on Bun, whose peak of memory with many clients grew by it. The brackets of a key do not count: splitKey() knows the key as it stands */
+function hasShortEscapes(str) {
+    const { length } = str;
+    /* (of a few fields it saves less than it takes to look) */
+    if (isBun || length < 300 || length > MAX_DECODED) return false;
+    let seen = 0;
+    for (let at = str.indexOf('%'), next; at !== -1; at = str.indexOf('%', next)) {
+        if (at > (seen + 1) * 46) return false;
+        if (str.startsWith('5B', at + 1)) {
+            next = str.indexOf('=', at);
+            if (next === -1) return false;
+            continue;
+        }
+        next = at + 32;
+        const end = str.indexOf('&', at);
+        if ((end === -1 ? length : end) - at > 80) return false;
+        ++seen;
+    }
+    return seen * 46 >= length;
+}
+
 /* the default decoder: '+' is a space, then percent-decoding (as escape sequences of bytes for
  * iso-8859-1); malformed UTF-8 leaves the string as it is, but for its brackets, which parse() decodes first */
 function decode(str, defaultDecoder, charset) {
@@ -505,6 +618,10 @@ const parseArrayValue = (val, options, currentArrayLength) => {
 /* a duplicate key's value added to the earlier ones: in place into an array this parse made (listed in
  * `made`) while it fits, through combine() otherwise */
 const combineDuplicate = (existing, val, made, options) => {
+    if (typeof val === 'string' && isArray(existing) && existing.length < options.arrayLimit && made.has(existing)) {
+        existing[existing.length] = val;
+        return existing;
+    }
     const values = isArray(val) ? val : [val];
     if (isArray(existing) && made.has(existing) && !isOverflow(val) && existing.length + values.length <= options.arrayLimit) {
         const offset = existing.length;
@@ -853,7 +970,10 @@ let misses = 0;
 /* An entry has in next the one that followed it the last time, this one the first of a string: mostly the same key follows
  * again, and comparing it in place takes less than cutting it out and looking it up. Only entries of the map are linked, and
  * the links go when it starts over */
-const beforeFirst = { text: '', path: null, next: null };
+const beforeFirst = { text: '', path: null, isPlain: true, next: null };
+
+/* Whether a key is the same decoded */
+const isPlainKey = (key) => key.indexOf('%') === -1 && key.indexOf('+') === -1;
 
 /* A key as it stands in the string, with its steps: a[b][0][] -> ['a', 'b', 0, null], the last for []. null for a key that
  * takes the full way: brackets that do not follow each other to its end or are more than depth, a [] that is not the
@@ -888,7 +1008,7 @@ function splitKey(raw, depth, last) {
         path.push(segment === '' ? null : index === -1 ? segment : index);
         open = next;
     }
-    const split = { text: own, path, next: null };
+    const split = { text: own, path, isPlain: isPlainKey(own), next: null };
     if (isKept) {
         paths.set(own, split);
         last.next = split;
@@ -937,14 +1057,15 @@ const BRACKET_EQUALS = /(?:\]|%5D)=/i;
  * (the keys keep their order: integer keys first, then the others as they come) and compactTree() (the arrays
  * made here have neither holes nor undefined). undefined when a part needs the full way: a key that splitKey()
  * does not split or containerOf() has no place for, a value where another key made a container, a ']=' after
- * the first '=', a key dropped (with throwOnLimitExceeded) or with a dot (with allowDots). */
-function parseDirectly(raw, options) {
-    const { delimiter, charset, duplicates, allowDots, arrayLimit, depth } = options;
+ * the first '=', a key dropped (with throwOnLimitExceeded) or with a dot (with allowDots).
+ * isDecoded: raw is what decodeParts() gave, with delimiter as its separator */
+function parseDirectly(raw, options, delimiter, isDecoded) {
+    const { charset, duplicates, allowDots, arrayLimit, depth } = options;
     const limit = options.parameterLimit;
     const throwOnLimit = options.throwOnLimitExceeded;
     /* (too many parameters are for parseValues() to refuse) */
     if (throwOnLimit && limit !== Infinity && raw.split(delimiter, limit + 1).length > limit) return undefined;
-    const isEncoded = raw.indexOf('%') !== -1 || raw.indexOf('+') !== -1;
+    const isEncoded = !isDecoded && (raw.indexOf('%') !== -1 || raw.indexOf('+') !== -1);
     /* the options of express.urlencoded() and the query parser */
     const isNested = raw.indexOf('[') !== -1 || (isEncoded && raw.indexOf('%5') !== -1);
     if (isNested && (!options.allowPrototypes || options.plainObjects || allowDots || !options.parseArrays
@@ -974,14 +1095,17 @@ function parseDirectly(raw, options) {
                 equals = raw.indexOf('=', end);
             }
             if (isEncoded) val = decode(val, decode, charset);
+            else if (isDecoded) val = ownValue(val);
         }
         let container = obj;
         let key;
         let split = isNested ? last.next : null;
-        if (split === null || split.text.length !== keyEnd - start || !raw.startsWith(split.text, start)) {
+        if (split === null || split.text.length !== keyEnd - start || !raw.startsWith(split.text, start) || (isDecoded && !split.isPlain)) {
             key = raw.slice(start, keyEnd);
             split = null;
             if (isNested && (key.indexOf('[') !== -1 || key.indexOf('%') !== -1)) {
+                /* (splitKey() would decode it once more) */
+                if (isDecoded && !isPlainKey(key)) return undefined;
                 split = splitKey(key, depth, last);
                 if (split === null) return undefined;
             }
@@ -1082,14 +1206,34 @@ function parseInput(input, options) {
 const isPlainDelimiter = (delimiter) => typeof delimiter === 'string' && delimiter !== ''
     && delimiter.indexOf('[') === -1 && delimiter.indexOf(']') === -1 && delimiter.indexOf('%') === -1;
 
-function parse(str, opts) {
+const parse = (str, opts) => parseWith(str, normalizeParseOptions(opts));
+
+/* A parse() of one set of options, looked at once, but for the two that a string may bring (not an export: qs has none) */
+parse.prepare = (opts) => {
     const options = normalizeParseOptions(opts);
+    const { charset: usualCharset, arrayLimit: usualLimit } = options;
+    return (str, charset = usualCharset, arrayLimit = usualLimit) => {
+        options.charset = charset;
+        options.arrayLimit = arrayLimit;
+        return parseWith(str, options);
+    };
+};
+
+/* parse() with options that normalizeParseOptions() gave */
+function parseWith(str, options) {
     if (str === '' || str === null || typeof str === 'undefined') return options.plainObjects ? { __proto__: null } : {};
     if (typeof str !== 'string') return parseInput(str, options);
     const raw = options.ignoreQueryPrefix && str.charCodeAt(0) === 0x3F ? str.slice(1) : str;
     if (options.decoder === decode && !options.comma && !options.charsetSentinel && !options.decodeDotInKeys
         && !(options.interpretNumericEntities && options.charset === 'iso-8859-1') && isPlainDelimiter(options.delimiter)) {
-        const direct = parseDirectly(raw, options);
+        /* all parts decoded at once where that takes less, else one by one */
+        if (options.delimiter === '&' && options.charset === 'utf-8' && hasShortEscapes(raw) && raw.isWellFormed()) {
+            const separator = raw.indexOf('%26') === -1 ? '&' : '\0';
+            const decoded = decodeParts(raw, separator.charCodeAt(0));
+            const whole = decoded === undefined ? undefined : parseDirectly(decoded, options, separator, true);
+            if (whole !== undefined) return whole;
+        }
+        const direct = parseDirectly(raw, options, options.delimiter, false);
         if (direct !== undefined) return direct;
     }
     const clean = raw.indexOf('%5') === -1 ? raw : withBrackets(raw);

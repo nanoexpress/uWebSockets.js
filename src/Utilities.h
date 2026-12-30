@@ -20,6 +20,7 @@
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <algorithm>
 #include <bit>
 #include <map>
 #include <memory>
@@ -112,10 +113,27 @@ Local<v8::ArrayBuffer> ArrayBuffer_NewCopy(Isolate *isolate, void *data, size_t 
 
 /* v8::Global's move constructor is not noexcept, so a lambda capturing one fails
  * MoveOnlyFunction's small-object test and heap-allocates. The underlying move is
- * a pointer swap and cannot throw, this wrapper only restores the noexcept */
+ * a pointer swap and cannot throw, this wrapper restores the noexcept. And it moves the pointer itself: V8 is
+ * told of a move by a call, on each of the several moves of a callback into its response, for handles made weak
+ * by SetWeak() without a callback, which these must not be */
 template <class T>
 struct NoexceptPersistent {
-    Global<T> p;
+    struct Handle : Global<T> {
+        using Global<T>::Global;
+        Handle() = default;
+        Handle(Handle &&other) noexcept {
+            take(other);
+        }
+        Handle &operator=(Handle &&other) noexcept {
+            this->Reset();
+            take(other);
+            return *this;
+        }
+        void take(Handle &other) {
+            this->slot() = other.slot();
+            other.Clear();
+        }
+    } p;
 
     NoexceptPersistent() : p() {}
     NoexceptPersistent(Isolate *isolate, const Local<T> &v) : p(isolate, v) {}
@@ -153,12 +171,15 @@ struct PerSocketData {
 
 struct PerContextData {
     Isolate *isolate;
+    /* The templates of a kind of app are made with the first one, see makeTemplates */
     NoexceptPersistent<Object> reqTemplate[3]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> resTemplate[4]; // 0 = non-SSL, 1 = SSL, 2 = Http3
     NoexceptPersistent<Object> bodyTemplate[2]; // 0 = non-SSL, 1 = SSL
     NoexceptPersistent<Object> wsTemplate[2];
     NoexceptPersistent<Object> rawTemplate[2]; // 0 = non-SSL, 1 = SSL
     NoexceptPersistent<Object> connectionTemplate[2]; // 0 = non-SSL, 1 = SSL
+    /* What HttpRequestWrapper::initHeaderObjects made */
+    NoexceptPersistent<External> headerObjects;
     /* The internal pointer the template object above has now, which its clones start with. Only compared,
      * but for the one of res while a route handler runs: that is the response of its request, which
      * req.onData() has from here, also when the response is sent. Null where the request has none */
@@ -298,6 +319,25 @@ static inline Local<Array> fieldsArray(Isolate *isolate, const std::vector<std::
     return Array::New(isolate, elements.data(), elements.size());
 }
 
+/* No byte above 127 */
+static V8_INLINE bool isAscii(const char *p, size_t length) {
+    uint64_t bits = 0, chunk;
+    if (length >= 8) {
+        for (size_t i = 0; i + 8 < length; i += 8) {
+            memcpy(&chunk, p + i, 8);
+            bits |= chunk;
+        }
+        /* The last 8 bytes, over again where they overlap, in place of a loop over the rest */
+        memcpy(&chunk, p + length - 8, 8);
+        bits |= chunk;
+    } else {
+        for (size_t i = 0; i < length; i++) {
+            bits |= (unsigned char) p[i];
+        }
+    }
+    return !(bits & 0x8080808080808080ull);
+}
+
 struct Callback {
     bool invalid = false;
     NoexceptPersistent<Function> f;
@@ -375,6 +415,9 @@ class NativeString {
     }
 
 #ifdef NATIVE_STRING_ENCODER
+    /* The most bytes that are read or written at a time below */
+    static constexpr size_t VECTOR_MAX = 32;
+
     /* UTF-8 as V8 writes it with kReplaceInvalidUtf8: Latin-1 bytes from 0x80 take 2 bytes, a
      * surrogate pair 4 and a lone surrogate the 3 bytes of U+FFFD. Runs of ASCII are copied
      * a vector at a time (V8 goes through two-byte strings one character at a time); the rest is
@@ -410,6 +453,19 @@ class NativeString {
         return i;
     }
 
+#if (V8_MAJOR_VERSION < 13)
+    /* How many of the n characters are ASCII before the first that is not. Reads up to VECTOR_MAX bytes behind them */
+    static size_t asciiLength(const char *src, size_t n) {
+        for (size_t i = 0; i < n; i += 32) {
+            __m128i a = _mm_loadu_si128((const __m128i *) (src + i)), b = _mm_loadu_si128((const __m128i *) (src + i + 16));
+            if (_mm_movemask_epi8(_mm_or_si128(a, b))) {
+                return std::min(n, i + std::countr_zero((unsigned) _mm_movemask_epi8(a) | (unsigned) _mm_movemask_epi8(b) << 16));
+            }
+        }
+        return n;
+    }
+#endif
+
     static size_t asciiRun(const uint16_t *src, size_t n, char *dst) {
         size_t i = 0;
         const __m128i high = _mm_set1_epi16((short) 0xFF80);
@@ -424,6 +480,41 @@ class NativeString {
         return i;
     }
 
+#if defined(__AVX2__)
+    /* For each set of Latin-1 characters from 0x80 on among eight: which bytes of eight pairs to keep, the first of
+     * each and the second of those */
+    struct KeptBytes {
+        alignas(16) uint8_t indexes[256][16];
+        constexpr KeptBytes() : indexes() {
+            for (int high = 0; high < 256; high++) {
+                int at = 0;
+                for (int i = 0; i < 8; i++) {
+                    indexes[high][at++] = (uint8_t) (2 * i);
+                    if (high >> i & 1) {
+                        indexes[high][at++] = (uint8_t) (2 * i + 1);
+                    }
+                }
+                while (at < 16) {
+                    indexes[high][at++] = 0x80;
+                }
+            }
+        }
+    };
+
+    /* Writes sixteen Latin-1 characters, of which those in high are from 0x80 on, and returns the end of them */
+    static char *sixteenToUtf8(__m128i characters, unsigned high, char *dst) {
+        static constexpr KeptBytes kept;
+        /* 0xC2 leads the characters up to 0xBF, which are the lowest signed ones, and 0xC3 the others */
+        __m128i lead = _mm_sub_epi8(_mm_set1_epi8((char) 0xC2), _mm_cmpgt_epi8(characters, _mm_set1_epi8((char) 0xBF)));
+        __m128i first = _mm_blendv_epi8(characters, lead, characters);
+        __m128i second = _mm_and_si128(characters, _mm_set1_epi8((char) 0xBF));
+        _mm_storeu_si128((__m128i *) dst, _mm_shuffle_epi8(_mm_unpacklo_epi8(first, second), _mm_load_si128((const __m128i *) kept.indexes[high & 0xFF])));
+        dst += 8 + std::popcount(high & 0xFF);
+        _mm_storeu_si128((__m128i *) dst, _mm_shuffle_epi8(_mm_unpackhi_epi8(first, second), _mm_load_si128((const __m128i *) kept.indexes[high >> 8])));
+        return dst + 8 + std::popcount(high >> 8);
+    }
+#endif
+
     template <class T>
     static size_t toUtf8(const T *src, size_t n, char *dst) {
         char *d = dst;
@@ -435,6 +526,20 @@ class NativeString {
             if (i == n) {
                 break;
             }
+        #if defined(__AVX2__)
+            /* Accents stand close to each other in a text: sixteen characters at a time while there are any among them */
+            if constexpr (sizeof(T) == 1) {
+                unsigned high = 1;
+                for (; high && i + 16 <= n; i += 16) {
+                    __m128i characters = _mm_loadu_si128((const __m128i *) (src + i));
+                    high = (unsigned) _mm_movemask_epi8(characters);
+                    d = sixteenToUtf8(characters, high, d);
+                }
+                if (i == n || src[i] < 0x80) {
+                    continue;
+                }
+            }
+        #endif
             /* The characters from here up to the next ASCII one */
             do {
                 uint32_t c = src[i++];
@@ -479,43 +584,53 @@ public:
             Local<String> string = Local<String>::Cast(value);
 
         #ifdef NATIVE_STRING_ENCODER
-        #if (V8_MAJOR_VERSION >= 13)
             /* Written from the characters in place, in one pass, into room for the most it can take: up to 2 bytes per
              * Latin-1 unit and 3 per two-byte unit. What is left of it in the pool is given back; from malloc, for a long
-             * string, it is memory that is never touched. The view lives only while we copy out of it, nothing in that
-             * time allocates on the V8 heap */
+             * string, it is memory that is never touched */
             {
+                size_t offset = pool->offset;
+            #if (V8_MAJOR_VERSION >= 13)
+                /* The view lives only while we copy out of it, nothing in that time allocates on the V8 heap */
                 String::ValueView view(isolate, string);
                 size_t n = view.length();
-                size_t offset = pool->offset;
                 data = alloc(n * (view.is_one_byte() ? 2 : 3));
                 length = view.is_one_byte() ? toUtf8(view.data8(), n, data) : toUtf8(view.data16(), n, data);
-                if (pool->offset != offset) {
-                    pool->offset = offset + ((length + 7) & ~(size_t) 7);
-                }
-            }
-        #else
-            /* Without ValueView the characters are copied out first, behind where their UTF-8 goes: V8 writes Latin-1
-             * and two-byte strings as UTF-8 a character at a time. The encoder reads each character before its output
-             * gets there */
-            {
+            #else
+                /* V8 12 has no view: it copies the characters out first, to the end of the room. What is written from its
+                 * begin on never gets to a character that is still to be read, nor does a vector stored past it */
                 size_t n = (size_t) string->Length();
-                bool oneByte = string->IsOneByte();
-                size_t offset = pool->offset;
-                data = alloc(n * (oneByte ? 2 : 3) + 1);
-                char *characters = data + n + (n & 1);
-                if (oneByte) {
-                    string->WriteOneByte(isolate, (uint8_t *) characters, 0, (int) n, String::NO_NULL_TERMINATION);
-                    length = toUtf8((const uint8_t *) characters, n, data);
+                if (string->IsOneByte()) {
+                    size_t room = n * 2 + VECTOR_MAX;
+                    data = alloc(room);
+                    /* ASCII is its own UTF-8 already: only what follows it is moved to the end */
+                    string->WriteOneByte(isolate, (uint8_t *) data, 0, (int) n, String::NO_NULL_TERMINATION);
+                    length = asciiLength(data, n);
+                    size_t rest = n - length;
+                #if defined(__AVX2__)
+                    if (rest && rest <= 16) {
+                        /* All of it is read before any is written, nothing has to be moved */
+                        __m128i characters = _mm_loadu_si128((const __m128i *) (data + length));
+                        unsigned high = (unsigned) _mm_movemask_epi8(characters) & ((1u << rest) - 1);
+                        sixteenToUtf8(characters, high, data + length);
+                        length += rest + std::popcount(high);
+                    } else
+                #endif
+                    if (rest) {
+                        char *characters = data + room - rest;
+                        memmove(characters, data + length, rest);
+                        length += toUtf8((const uint8_t *) characters, rest, data + length);
+                    }
                 } else {
-                    string->Write(isolate, (uint16_t *) characters, 0, (int) n, String::NO_NULL_TERMINATION);
-                    length = toUtf8((const uint16_t *) characters, n, data);
+                    size_t characters = (n + VECTOR_MAX + 1) & ~(size_t) 1;
+                    data = alloc(characters + n * 2);
+                    string->Write(isolate, (uint16_t *) (data + characters), 0, (int) n, String::NO_NULL_TERMINATION);
+                    length = toUtf8((const uint16_t *) (data + characters), n, data);
                 }
+            #endif
                 if (pool->offset != offset) {
                     pool->offset = offset + ((length + 7) & ~(size_t) 7);
                 }
             }
-        #endif
         #else
             /* One pass: write straight into what is left of the pool and keep the bytes written.
              * When not all characters fit, measure the string and write it again.

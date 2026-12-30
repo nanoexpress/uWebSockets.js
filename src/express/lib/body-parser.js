@@ -11,7 +11,7 @@
 
 const { AsyncResource } = require('node:async_hooks');
 const { internal } = require('../../json.js');
-const { declaredBody, isNew, requestField } = require('../http');
+const { declaredBody, draining, isNew, requestField } = require('../http');
 const contentType = require('./content-type');
 const onFinished = require('./on-finished');
 const typeis = require('./type-is');
@@ -303,15 +303,26 @@ function createInflater(contentEncoding) {
  * length checked at the end; an abort reported. `failure` is an error to report instead of reading, after the checks
  * that come first. Calls `callback` once, in the async context of the call: (null, Buffer), or (error) once the
  * request has finished. The one place that takes bytes from the request. */
-function readBody(req, inflater, declaredLength, limit, failure, callback) {
+function readBody(req, inflater, declaredLength, limit, failure, reading) {
     const scope = new AsyncResource('bodyParser');
     const length = declaredLength != null && !isNaN(declaredLength) ? parseInt(declaredLength, 10) : null;
     /* A request of the uWS layer hands over a body that came whole with its head without being a stream
-     * (_takeBody in ../http.js): what reading it would come to, in the same order of events */
-    const takes = inflater === null && failure === null && (length === null || length <= limit) && !req._decoder && typeof req._takeBody === 'function';
-    if (takes && length !== null && req._takeBody(length, deliverTaken, scope, callback, readTaken)) return;
-    readStream(req, inflater, length, limit, failure, callback, scope, takes);
+     * (_takeWhole in ../http.js): what reading it would come to, in the same order of events */
+    const takes = inflater === null && failure === null && (length === null || length <= limit) && !req._decoder && typeof req._takeWhole === 'function';
+    if (takes && length !== null) {
+        const body = req._takeWhole(length);
+        if (body !== undefined) {
+            reading.scope = scope;
+            reading.body = body;
+            req._giveTo(reading);
+            return;
+        }
+    }
+    readStream(req, inflater, length, limit, failure, doneOf(reading), scope, takes);
 }
+
+/* Not made in readBody(), which would then make a context for it on each call */
+const doneOf = (reading) => (error, body) => reading.done(error, body);
 
 /* Keep the stream listener closures and chunk state out of the context of a
  * request whose complete body was available with its headers. */
@@ -380,9 +391,11 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
             type: 'request.aborted',
         }));
     };
-    const add = (chunk) => {
-        received += chunk.length;
+    const add = (chunk, size = chunk.length) => {
+        /* A sole reader gets just the size of a part already known to exceed the limit. */
+        received += size;
         if (received > limit) {
+            draining.add(req);
             complete = true;
             finish(createError(413, 'request entity too large', { limit, received, type: 'entity.too.large' }));
         } else {
@@ -439,6 +452,7 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
     const state = stream._readableState;
     let early = failure;
     if (length !== null && length > limit) {
+        draining.add(req);
         early = createError(413, 'request entity too large', {
             expected: length,
             length,
@@ -462,14 +476,33 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
     stream.on('error', onEnd);
 }
 
-/* As the "end" of a request read whole by readBody calls back */
-function deliverTaken(body, scope, callback) {
-    scope.runInAsyncScope(callback, null, null, body);
-}
+/* What a parser goes on with once it has the body of a request, and the reader of one that was taken whole, see _giveTo() in
+ * ../http.js: an object, not functions, which would keep all of this in a context of their own */
+class Reading {
+    constructor(parser, req, res, next, encoding, decode) {
+        this.parser = parser;
+        this.req = req;
+        this.res = res;
+        this.next = next;
+        this.encoding = encoding;
+        this.decode = decode;
+        this.scope = null;
+        this.body = null;
+    }
 
-/* The same body from the stream, where somebody else reads the request too, whose AsyncLocalStorage is not the one of this */
-function readTaken(req, length, scope, callback) {
-    scope.runInAsyncScope(readStream, null, req, null, length, length, null, callback, scope, false);
+    done(error, body) {
+        if (error === null) this.parser.parseBody(this.req, this.res, this.next, body, this.encoding, this.decode);
+        else this.next.call(undefined, error);
+    }
+
+    deliver(body) {
+        this.scope.runInAsyncScope(this.done, this, null, body);
+    }
+
+    /* The same body from the stream, where somebody else reads the request too, whose AsyncLocalStorage is not the one of this */
+    read(req, length) {
+        this.scope.runInAsyncScope(readStream, null, req, null, length, length, null, doneOf(this), this.scope, false);
+    }
 }
 
 /* One parser: the options all four share, checked and defaulted as body-parser does, and the reading of a request */
@@ -500,10 +533,14 @@ class BodyParser {
     /* The charset parameter of the request's Content-Type in lowercase ('' when it has none, and for raw bodies),
      * or null when this parser does not take the type */
     charsetOf(req, declared) {
-        const header = declared === null ? fieldOf(req, 'content-type') : declared[0];
+        const header = declared === null ? fieldOf(req, 'content-type') : declared.type;
         if (this.typeMatches !== null) {
             const matches = this.typeMatches;
-            return matches(req) ? this.charsetParameter(header) : null;
+            if (!matches(req)) return null;
+            /* Express reads Content-Type before calling type, then looks up the charset on the possibly changed headers. */
+            if (this.validCharset === null) return '';
+            const current = fieldOf(req, 'content-type');
+            return typeof current === 'string' && !current.includes(';') ? '' : this.charsetParameter(current);
         }
         let charset = this.contentTypes.get(header);
         if (charset === undefined) {
@@ -565,17 +602,14 @@ class BodyParser {
                     type: 'encoding.unsupported',
                 });
             }
-            if (contentEncoding === 'identity') length = declared === null ? fieldOf(req, 'content-length') : declared[1];
+            if (contentEncoding === 'identity') length = declared === null ? fieldOf(req, 'content-length') : declared.length;
             else inflater = createInflater(contentEncoding);
         } catch (error) {
             next(error);
             return;
         }
         const failure = encoding !== null && decode === null ? unsupportedCharset(encoding) : null;
-        readBody(req, inflater, length, this.limit, failure, (error, body) => {
-            if (error === null) this.parseBody(req, res, next, body, encoding, decode);
-            else next(error);
-        });
+        readBody(req, inflater, length, this.limit, failure, new Reading(this, req, res, next, encoding, decode));
     }
 
     parseBody(req, res, next, body, encoding, decode) {
@@ -697,21 +731,13 @@ function urlencoded(options) {
     const depth = extended ? (options?.depth !== undefined ? options.depth : 32) : 0;
     const charsetSentinel = options?.charsetSentinel;
     const interpretNumericEntities = options?.interpretNumericEntities;
+    let parseForm;
     const parse = (text, charset) => {
         if (!text.length) return {};
         const count = parameterCount(text, parameterLimit);
         if (count === undefined) throw createError(413, 'too many parameters', { type: 'parameters.too.many' });
         try {
-            return qs.parse(text, {
-                allowPrototypes: true,
-                arrayLimit: extended ? Math.max(100, count) : count,
-                depth,
-                charsetSentinel,
-                interpretNumericEntities,
-                charset,
-                parameterLimit,
-                strictDepth: true,
-            });
+            return parseForm(text, charset, extended ? Math.max(100, count) : count);
         } catch (error) {
             if (error instanceof RangeError) {
                 throw createError(400, 'The input exceeded the depth', { type: 'querystring.parse.rangeError' });
@@ -728,6 +754,14 @@ function urlencoded(options) {
     }
     if (isNaN(depth) || depth < 0) throw new TypeError('option depth must be a zero or a positive number');
     if (isFinite(parameterLimit)) parameterLimit |= 0;
+    parseForm = qs.parse.prepare({
+        allowPrototypes: true,
+        depth,
+        charsetSentinel,
+        interpretNumericEntities,
+        parameterLimit,
+        strictDepth: true,
+    });
     return function urlencodedParser(req, res, next) {
         parser.read(req, res, next);
     };

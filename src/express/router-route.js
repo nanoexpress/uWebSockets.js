@@ -18,6 +18,8 @@ function Route(path) {
     this.stack = [path];
     this.stack.pop();
     this.methods = withoutPrototype({});
+    /* whether its handlers read req.query again, see utils.js; no key of the route to a program */
+    Object.defineProperty(this, '_queryReads', { value: { score: 0 }, configurable: true });
 }
 
 /* The name of a method in this.methods. HEAD is for the handlers of GET unless it has its own */
