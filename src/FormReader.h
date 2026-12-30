@@ -19,6 +19,8 @@
  * same with the parser in JavaScript where there is no addon:
  *
  *   parse(body, boundary, limits)      the events of a body that came whole, in one call
+ *   body._parseForm(boundary, limits)  the same of one that uWS collected, where it lies: a file is a Buffer of its own, small
+ *                                      ones are pieces of one Buffer, which comes before the events
  *   new Parser(boundary, limits)       a body in pieces: write(piece) and end() return the events, if any
  *   res._readForm(parser, callback)    ... from the socket: callback(events, isLast) is called when there are events, and
  *                                      with the last piece; callback(null) when the connection closed before that.
@@ -64,6 +66,9 @@ using namespace v8;
 
 /* How much may wait for the disk */
 constexpr size_t MAX_QUEUED = 512 * 1024;
+
+/* A file from this size on is worth memory of its own. (Half the pool that Buffer had before Node 24) */
+constexpr size_t MIN_OWN_BUFFER = 4 * 1024;
 
 /* What the parser tells, as in multipart-native.js. (FILE_BEGIN and FILE_END are macros of Windows) */
 enum Event {
@@ -317,6 +322,8 @@ struct Form {
     std::vector<Local<Value>> *events = nullptr;
     /* What JavaScript has the bytes of already */
     std::string_view piece;
+    /* Of a body that JavaScript does not have: the small pieces of its files, put together */
+    std::string *small = nullptr;
     /* Takes the file being read; or nobody wants it */
     Sink *sink = nullptr;
     bool isDropped = false;
@@ -423,6 +430,11 @@ struct Form {
             push(isCut ? LAST_PIECE : PIECE);
             events->push_back(Number::New(isolate(), (double) (data - piece.data())));
             events->push_back(Number::New(isolate(), (double) (data - piece.data() + length)));
+        } else if (small && length < MIN_OWN_BUFFER) {
+            push(isCut ? LAST_PIECE : PIECE);
+            events->push_back(Number::New(isolate(), (double) small->length()));
+            small->append(data, length);
+            events->push_back(Number::New(isolate(), (double) small->length()));
         } else {
             push(isCut ? LAST_BYTES : BYTES);
             Local<Object> buffer;
@@ -632,22 +644,40 @@ static Local<Value> arrayOf(Isolate *isolate, std::vector<Local<Value>> &events)
     return Array::New(isolate, events.data(), events.size());
 }
 
+/* The events of a whole body, which JavaScript has or not */
+static Local<Array> parseWhole(Isolate *isolate, std::string_view body, bool isKnown, Local<Value> boundary, Local<Value> limits) {
+    Form form(threadState, optionsOf(limits.As<Float64Array>()), stringOf(isolate, boundary));
+    std::vector<Local<Value>> events;
+    events.reserve(64);
+    form.events = &events;
+    std::string small;
+    if (isKnown) {
+        form.piece = body;
+    } else {
+        form.small = &small;
+        events.push_back(Undefined(isolate));
+    }
+    form.parser.write(body.data(), body.length());
+    /* (what the end finds is told when the pieces are gone) */
+    form.small = nullptr;
+    form.push(END);
+    Multipart::EndError error = form.parser.end();
+    events.push_back(Integer::New(isolate, error));
+    Local<Object> buffer;
+    if (!small.empty() && node::Buffer::Copy(isolate, small.data(), small.length()).ToLocal(&buffer)) {
+        events[0] = buffer;
+    }
+    return Array::New(isolate, events.data(), events.size());
+}
+
 /* parse(body: Buffer, boundary: string, limits: Float64Array) */
 static void parse(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
     if (!args[0]->IsUint8Array() || !args[1]->IsString() || !args[2]->IsFloat64Array()) {
         return throwTypeError(isolate, "parse: expects a Buffer, a string and a Float64Array");
     }
-    Form form(threadState, optionsOf(args[2].As<Float64Array>()), stringOf(isolate, args[1]));
-    std::vector<Local<Value>> events;
-    events.reserve(64);
-    form.events = &events;
-    form.piece = {node::Buffer::Data(args[0]), node::Buffer::Length(args[0])};
-    form.parser.write(form.piece.data(), form.piece.length());
-    form.push(END);
-    Multipart::EndError error = form.parser.end();
-    events.push_back(Integer::New(isolate, error));
-    args.GetReturnValue().Set(Array::New(isolate, events.data(), events.size()));
+    std::string_view body = {node::Buffer::Data(args[0]), node::Buffer::Length(args[0])};
+    args.GetReturnValue().Set(parseWhole(isolate, body, true, args[1], args[2]));
 }
 
 /* new Parser(boundary: string, limits: Float64Array) */
