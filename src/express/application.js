@@ -310,7 +310,7 @@ handleNoting.noting = handleNoting;
 app.listen = function listen(...args) {
     const nodeHttpServer = require('../index.js')[Symbol.for('uWS.nodeHttpServer')];
     /* the server of the layer is loaded by the first listen() */
-    const server = nodeHttpServer === undefined ? new (require('./server'))(this, undefined, handleOwn) : nodeHttpServer(this, args);
+    const server = nodeHttpServer?.(this, args) ?? new (require('./server'))(this, undefined, handleOwn);
     const last = args.length - 1;
     if (typeof args[last] === 'function') {
         const callback = args[last];

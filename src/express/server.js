@@ -90,11 +90,7 @@ class Server extends Listener {
         /* on Bun, whether 'connection' was listened for, see _connect(): noted then, as a look into the listeners at
          * each request costs about 130 instructions */
         this._connects = false;
-        if (isBun) {
-            this.on('newListener', (name) => {
-                if (name === 'connection') this._connects = true;
-            });
-        }
+        if (isBun) this._noteListeners();
         /* the constructors of requests and responses, for the prototypes of the application */
         this._requestProto = null;
         this._responseProto = null;

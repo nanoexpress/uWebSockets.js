@@ -2682,6 +2682,11 @@ module.exports = {
     us_socket_local_port: (socket) => (closedServers.has(socket) ? -1 : socket.port),
     getParts: (body, contentType) => require('./express/lib/bun-parts.js')({ arrayBuffer, bytes, text })(body, contentType),
     LIBUS_LISTEN_EXCLUSIVE_PORT: EXCLUSIVE_PORT,
+    /* the server of app.listen(...args) where the application asks for that of node:http, which can emit 'upgrade': Bun.serve
+     * cannot. Undefined where it does not, or gives an app of uWS (express/application.js) */
+    [Symbol.for('uWS.nodeHttpServer')](app, args) {
+        if (app.enabled('node http') && !require('./express/uws-app.js').isUwsApp(args[0])) return require('http').createServer(app);
+    },
     DISABLED: 0,
     SHARED_COMPRESSOR: 1,
     SHARED_DECOMPRESSOR: 256,
