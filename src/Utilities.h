@@ -93,7 +93,8 @@ static inline bool cannotCallJS(Isolate *isolate) {
 }
 
 Local<v8::ArrayBuffer> ArrayBuffer_New(Isolate *isolate, void *data, size_t length) {
-    std::unique_ptr<BackingStore> backingStore = ArrayBuffer::NewBackingStore(data, length, [](void* data, size_t length, void* deleter_data) {}, nullptr);
+    /* V8 knows this deleter: the memory is not its own, and stays valid until the buffer is detached */
+    std::unique_ptr<BackingStore> backingStore = ArrayBuffer::NewBackingStore(data, length, BackingStore::EmptyDeleter, nullptr);
     return ArrayBuffer::New(isolate, std::shared_ptr<BackingStore>(backingStore.release()));
 }
 
