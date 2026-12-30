@@ -116,6 +116,21 @@ defineGetter('ips', function ips() {
     return addresses;
 });
 
+/* Two or more labels, for req.subdomains: apart from it, which V8 puts into its callers only while it is small */
+function moreLabels(hostname, end, first) {
+    /* A literal has room for just its labels. Reuse both boundaries for longer names. */
+    const second = hostname.indexOf('.', first + 1);
+    if (second === -1 || second === end) return [hostname.slice(first + 1, end), hostname.slice(0, first)];
+    const labels = [];
+    while (end > second) {
+        const dot = hostname.lastIndexOf('.', end - 1);
+        labels.push(hostname.slice(dot + 1, end));
+        end = dot;
+    }
+    labels.push(hostname.slice(first + 1, second), hostname.slice(0, first));
+    return labels;
+}
+
 defineGetter('subdomains', function subdomains() {
     const hostname = this.hostname;
     if (!hostname) return [];
@@ -123,15 +138,16 @@ defineGetter('subdomains', function subdomains() {
     /* an address ends in a digit where it has no brackets, which isIP() does not take */
     const last = hostname.charCodeAt(hostname.length - 1);
     if (last >= 0x30 && last <= 0x39 && (net ??= process.getBuiltinModule?.('net') ?? require('net')).isIP(hostname)) return [hostname].slice(offset);
-    /* hostname.split('.').reverse().slice(offset), without the two lists on the way for the offsets it is mostly given */
-    const from = Number.isInteger(offset) && offset >= 0 ? offset : 0;
-    const labels = [];
-    for (let end = hostname.length, index = 0; end >= 0; index++) {
-        const dot = end === 0 ? -1 : hostname.lastIndexOf('.', end - 1);
-        if (index >= from) labels.push(hostname.slice(dot + 1, end));
-        end = dot;
+    if (!Number.isInteger(offset) || offset < 0) return hostname.split('.').reverse().slice(offset);
+    let end = hostname.length;
+    for (let index = 0; index < offset; index++) {
+        if (end === 0) return [];
+        end = hostname.lastIndexOf('.', end - 1);
+        if (end === -1) return [];
     }
-    return from === offset ? labels : labels.slice(offset);
+    const first = hostname.indexOf('.');
+    if (first === -1 || first === end) return [hostname.slice(0, end)];
+    return moreLabels(hostname, end, first);
 });
 
 /* Express's router leaves what parseurl() gives on every request. This one parses nothing, so it is done when first asked for */
