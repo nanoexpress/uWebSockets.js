@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
+const { IncomingMessage, ServerResponse, requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
 const tracing = require('./router-tracing');
 const { waiting, settle, beginWaiting, hidesFields } = require('./prototypes');
 const { methods } = require('./utils');
@@ -264,9 +264,15 @@ class Server extends Listener {
             this._responseProto = response;
             this._Response = responseType(response);
         }
-        const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
         const declared = bodyLength === undefined ? null : new Declared(bodyType, bodyLength);
-        const req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
+        let res;
+        let req;
+        try {
+            res = new this._Response(uwsRes, this, !get && method === 'HEAD');
+            req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
+        } catch {
+            [req, res] = this._makeApart(uwsRes, uwsReq, method, url, ancient, headers, declared);
+        }
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
@@ -294,6 +300,21 @@ class Server extends Listener {
             setCurrent(null);
             if (res._uwsDone) release(req);
             else attachLate(req, res, uwsReq);
+        }
+    }
+
+    /* A request and its response where a prototype of the application has a field of theirs that cannot be set, as a getter
+     * alone: made without it and given it then, as Express does it. What the router sets first it sets then, and throws */
+    _makeApart(uwsRes, uwsReq, method, url, ancient, headers, declared) {
+        try {
+            const res = new (responseType(ServerResponse.prototype))(uwsRes, this, method === 'HEAD');
+            const req = new (requestType(IncomingMessage.prototype))(uwsReq, res, method, url, ancient, headers, declared);
+            for (const name of ['originalUrl', 'baseUrl', 'params', 'next']) delete req[name];
+            return [Object.setPrototypeOf(req, this._requestProto), Object.setPrototypeOf(res, this._responseProto)];
+        } catch (err) {
+            /* as Node leaves the connection when its constructors throw: open, and without an answer */
+            uwsRes.onAborted(() => {});
+            throw err;
         }
     }
 
