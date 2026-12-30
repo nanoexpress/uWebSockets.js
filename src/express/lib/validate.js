@@ -11,6 +11,7 @@
 
 const createError = require('./http-errors');
 const { internal } = require('../../json.js');
+const { bodies } = require('./body-parser');
 
 /* Of the body of a request: its value, the number it is kept under in the addon, 0 once it was read and for one that came
  * another way than from there, and the length of its text if that is known. On the request itself: on Node 22 an object
@@ -37,7 +38,7 @@ function keepBodies() {
     });
     /* req.body was set just now: where that did not come here, the request is one of node:http that a parser was called
      * with, or has a property of its own */
-    internal.keep = (req, value, number, length) => {
+    bodies.keep = (req, value, number, length) => {
         if (req[VALUE] !== value) return;
         req[NUMBER] = number;
         req[LENGTH] = length;
@@ -58,7 +59,7 @@ module.exports = function validate(schemas, options) {
         throw new TypeError('express.validate() takes an object with the JSON Schema of the body: { body: schema }');
     }
     const validator = internal.validatorOf(schemas.body, options);
-    if (internal.keep === null) keepBodies();
+    if (bodies.keep === null) keepBodies();
     return function validateBody(req, res, next) {
         const errors = errorsOf(req, validator);
         if (errors === null) next();
