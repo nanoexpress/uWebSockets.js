@@ -252,6 +252,15 @@ void uWS_hmac(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) text, NewStringType::kNormal, (int) encodeDigest(digest, text)).ToLocalChecked());
 }
 
+/* Whether a value is a promise that is fulfilled. V8 calls the second straight from optimized code */
+void uWS_isFulfilled(const FunctionCallbackInfo<Value> &args) {
+    args.GetReturnValue().Set(args[0]->IsPromise() && args[0].As<Promise>()->State() == Promise::kFulfilled);
+}
+
+static bool uWS_isFulfilledFast(Local<Value> receiver, Local<Value> value) {
+    return value->IsPromise() && value.As<Promise>()->State() == Promise::kFulfilled;
+}
+
 /* Faster setTimeout, clearTimeout */
 
 //#include "FastTimers.h"
@@ -658,6 +667,9 @@ PerContextData *Main(Isolate *isolate, Local<Object> exports) {
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.isTellingOfBody", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::isTellingOfBody, External::New(isolate, perContextData))->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.getField", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::getField)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.getHeaderList", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, HttpRequestWrapper::getHeaderList, headerObjects)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
+    /* For src/express/router-layer.js only */
+    static const CFunction isFulfilledFast = CFunction::Make(uWS_isFulfilledFast);
+    exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.isFulfilled", NewStringType::kNormal).ToLocalChecked()), FunctionTemplate::New(isolate, uWS_isFulfilled, Local<Value>(), Local<Signature>(), 1, ConstructorBehavior::kThrow, SideEffectType::kHasNoSideEffect, &isFulfilledFast)->GetFunction(isolate->GetCurrentContext()).ToLocalChecked()).ToChecked();
     /* For src/express/lib/multipart-native.js only */
     exports->Set(isolate->GetCurrentContext(), Symbol::For(isolate, String::NewFromUtf8(isolate, "uWS.forms", NewStringType::kNormal).ToLocalChecked()), FormReader::init(isolate)).ToChecked();
 
