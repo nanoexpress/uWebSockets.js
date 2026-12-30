@@ -1570,6 +1570,11 @@ const internal = {
     return value;
   },
 
+  /* The value of a held body, without keeping its bytes. */
+  parseCollected(collector) {
+    return collector._parse(undefined, memory, arrayOfDoubles, arrayOfIntegers, arrayOfRows, copyOf);
+  },
+
   /* The errors that a schema finds in a body, null for none: in one that is kept, undefined when it is not any more, or
    * in a value, of a text of length bytes, undefined where that is not known */
   validatorOf(schema, options) {
