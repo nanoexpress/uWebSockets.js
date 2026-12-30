@@ -311,6 +311,23 @@ function assignConnection(res, connection) {
     if (socket !== undefined) assignSocket(res, socket);
 }
 
+const responseFinish = isBun ? { hasSubscribers: false } : require('diagnostics_channel').channel('http.server.response.finish');
+/* Loaded only for an observed request. Its timing state is kept off the response. */
+let diagnostics = null;
+let timing = null;
+function setTiming(value) { timing = value; }
+/* The response announced by the diagnostics channels has no socket yet. */
+let announced = null;
+function setAnnounced(res) {
+    const previous = announced;
+    announced = res;
+    return previous;
+}
+
+function timeHeadOnly(res) {
+    if (timing !== null) timing.headOnly(res);
+}
+
 /* Before a response is out that somebody listens to: a listener of 'finish', such as a logger, may be the first to ask for
  * the client, and uWS may have closed the connection by then */
 function keepClient(res) {
@@ -3458,7 +3475,7 @@ function endLater(res, callback) {
     res._stream.ending = true;
     if (typeof callback === 'function') keepEndCallback(res._stream, callback);
     /* of a file that is being sent by fileSent() */
-    if (res._stream.pending !== FILE && res._events !== undefined && res._events.prefinish !== undefined) res.emit('prefinish');
+    if (res._stream.pending !== FILE) prefinish(res);
     return res;
 }
 
@@ -3546,8 +3563,14 @@ function finishWithBodyOrEvents(res, req) {
         else finish(res);
         return;
     }
-    if (events.prefinish !== undefined) res.emit('prefinish');
+    prefinish(res);
     finish(res);
+}
+
+/* Node records the performance entry before it emits prefinish. */
+function prefinish(res) {
+    if (timing !== null) timing.end(res);
+    if (res._events !== undefined && res._events.prefinish !== undefined) res.emit('prefinish');
 }
 
 /* (a tick later, where a look in the next tick still sees the body flow by, as with Node's server) */
@@ -3561,8 +3584,10 @@ function dropParked(req) {
 /* 'finish', then 'close' on a later tick, as Node's server emits them, after it dropped what the
  * application did not read of the request. With no one listening, all at once */
 function finish(res) {
+    if (responseFinish.hasSubscribers && res._events === undefined) watchLate(res);
     if (res._stream !== null) callBack(res);
     if (res._events === undefined) {
+        if (timing !== null) timing.end(res);
         res._finished = true;
         res._closed = turn();
         dump(res.req);
@@ -3586,6 +3611,12 @@ for (const name of ['on', 'addListener', 'prependListener']) {
     };
 }
 
+function watchLate(res) {
+    if (res !== null && res._server != null && res.req !== undefined) {
+        (diagnostics ??= require('./http-diagnostics')).watchLate(res, socketOf(res));
+    }
+}
+
 function emitFinish(res) {
     if (res._closed) return;
     res._finished = true;
@@ -3594,6 +3625,7 @@ function emitFinish(res) {
     if (req !== undefined && req._parkedTaken && req._streaming === false && req.resume !== resume) startReadable(req);
     else dump(req);
     process.nextTick(emitClose, res);
+    if (responseFinish.hasSubscribers) watchLate(res);
     res.emit('finish');
 }
 
@@ -3761,7 +3793,7 @@ Object.defineProperties(ServerResponse.prototype, {
     socket: {
         configurable: true,
         get() {
-            return socketOf(this);
+            return this === announced ? null : socketOf(this);
         },
         set(value) {
             this._socket = value;
@@ -3770,7 +3802,7 @@ Object.defineProperties(ServerResponse.prototype, {
     connection: {
         configurable: true,
         get() {
-            return socketOf(this);
+            return this === announced ? null : socketOf(this);
         },
         set(value) {
             this._socket = value;
@@ -3825,23 +3857,29 @@ function attachLate(req, res, uwsReq) {
  * request until then only: headers nobody read yet are kept now, for a listener of 'finish' (a logger) or a
  * timer that asks later */
 function release(req) {
-    const uwsReq = req._uwsReq;
     if (req._ancient === undefined) isAncient(req);
     if (req._joinedHeaders === null) keepHeaders(req);
-    req._uwsReq = null;
     const res = isDeferred ? req._response : null;
     isDeferred = false;
-    /* _serve inlines this: what most responses need is here, the rest is not called */
-    if (req._streaming || (res !== null && res._events !== undefined)) {
-        inScope(req, releaseRest, req, res, uwsReq);
-    } else {
-        /* nobody looked at the body: uWS drops it */
-        req.complete = true;
-        if (res !== null) {
-            res._finished = true;
-            res._closed = true;
-        }
+    /* A subscription made even after synchronous end() sees this response. */
+    if (req._streaming || (res !== null && (res._events !== undefined || responseFinish.hasSubscribers))) {
+        releaseObserved(req, res);
+        return;
     }
+    req._uwsReq = null;
+    /* nobody looked at the body: uWS drops it */
+    req.complete = true;
+    if (res !== null) {
+        res._finished = true;
+        res._closed = true;
+    }
+}
+
+function releaseObserved(req, res) {
+    const uwsReq = req._uwsReq;
+    if (responseFinish.hasSubscribers) watchLate(res);
+    req._uwsReq = null;
+    inScope(req, releaseRest, req, res, uwsReq);
 }
 
 const NO_BYTES = new Uint8Array(0);
@@ -3946,7 +3984,7 @@ function more() {
         closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
         headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
         keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
-        ownerOf, process, queueOf, readOn, statusLine, statuses, streamLength, validateChunk, validateHeaderName,
+        ownerOf, prefinish, process, queueOf, readOn, statusLine, statuses, streamLength, timeHeadOnly, validateChunk, validateHeaderName,
         validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
     );
     /* (its own fields from now on, each set once: V8 takes a field that was never set again for a constant, as it took those
@@ -3994,6 +4032,9 @@ module.exports = {
     conditionsOf,
     requestType,
     responseType,
+    responseFinish,
+    setTiming,
+    setAnnounced,
     attachLate,
     release,
     readOn,

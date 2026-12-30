@@ -11,7 +11,7 @@ module.exports = (function (
     closesConnection, corked, describe, endGathered, endLater, endParts, fileSent, finished, gatherPart, givenStatus,
     headerLines, headersSentError, isAncient, isBun, isGathered, isHeld, isKept, isLarge, isQueuedByUws, isUntouched,
     keepAlive, keepClient, keepEndCallback, leaveTimeout, linesOf, listed, newStream, nodeChunked, nodeError, ownEnd,
-    ownerOf, process, queueOf, readOn, statusLine, statuses, streamLength, validateChunk, validateHeaderName,
+    ownerOf, prefinish, process, queueOf, readOn, statusLine, statuses, streamLength, timeHeadOnly, validateChunk, validateHeaderName,
     validateHeaderValue, valueIn, waitsForBody, writeEnd, writeKept, writePart
 ) {
     const m = {};
@@ -47,6 +47,7 @@ module.exports = (function (
         this.statusCode = code;
         const fields = this._fields;
         const names = this._fieldNames;
+        const headOnly = headers && fields.before === null;
         try {
             if (headers) setHeadFields(this, headers);
             if (this.statusMessage !== standard && INVALID_HEADER_CHAR.test(this.statusMessage)) {
@@ -62,6 +63,7 @@ module.exports = (function (
             }
             throw err;
         }
+        if (headOnly) timeHeadOnly(this);
         this._head = { statusCode: code, statusMessage: this.statusMessage };
         this._headerSent = true;
         return this;
@@ -275,7 +277,7 @@ module.exports = (function (
         /* nothing goes out on a connection that was destroyed, and 'prefinish' comes, but no 'finish': its 'close' ends the
          * response, see socketClosed() */
         if (this._aborted || (this._socket !== null && this._socket._destroyed)) {
-            if (this._events !== undefined && this._events.prefinish !== undefined) this.emit('prefinish');
+            prefinish(this);
             return this;
         }
         if (isBun && this._heldEnd === null && waitsForBody(this)) {
