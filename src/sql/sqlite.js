@@ -73,7 +73,21 @@ const NEXT = [
   /* SEMI    */ [5, 5, 4, 4, 4, 4, 4, 6],
   /* END     */ [0, 6, 4, 4, 4, 4, 4, 4],
 ];
-const KEYWORDS = { __proto__: null, explain: EXPLAIN, create: CREATE, temp: TEMP, temporary: TEMP, trigger: TRIGGER, end: END };
+const KEYWORDS = [];
+for (const [word, token] of [['explain', EXPLAIN], ['create', CREATE], ['temp', TEMP], ['temporary', TEMP], ['trigger', TRIGGER], ['end', END]]) {
+  (KEYWORDS[word.length] ??= []).push({ word, token });
+}
+/* The token of a word, in capitals or not, compared where it is */
+function keywordAt(text, start, end) {
+  const words = KEYWORDS[end - start];
+  if (words === undefined) return OTHER;
+  for (const { word, token } of words) {
+    let i = 0;
+    while (i < word.length && (text.charCodeAt(start + i) | 32) === word.charCodeAt(i)) i++;
+    if (i === word.length) return token;
+  }
+  return OTHER;
+}
 const isSpace = c => c === 32 || (c >= 9 && c <= 13);
 const isNameChar = c => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c >= 128;
 
@@ -101,7 +115,7 @@ function firstStatement(text, start) {
       end = close + 1;
     } else if (isNameChar(c)) {
       while (end < text.length && isNameChar(text.charCodeAt(end))) end++;
-      token = KEYWORDS[text.slice(i, end).toLowerCase()] ?? OTHER;
+      token = keywordAt(text, i, end);
     }
     /* what is not closed goes on to the end */
     if (close === -1) return [text.length, state !== START || token === OTHER];
