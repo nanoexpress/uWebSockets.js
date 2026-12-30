@@ -26,6 +26,7 @@ const { SQLResultArray, cancelled, CANCELLED } = require('./query.js');
 const { Undecodable, MALFORMED, isBinary, readFrom, decoderOf, MAX_COLUMNS } = require('./decode.js');
 const { Writer, typeOf, needsTypes, convert, tailOf } = require('./encode.js');
 const { Transport } = require('./transport.js');
+const { ownString } = require('../express/lib/cached.js');
 
 /* The states of a connection */
 const CONNECTING = 0, STARTED = 1, CONNECTED = 2, CLOSED = 3;
@@ -176,6 +177,8 @@ class Statements {
     return undefined;
   }
   add(text, declared) {
+    /* kept as long as the connection: the text must not keep the larger string it was cut from */
+    text = ownString(text);
     const statement = new Statement(`P${this.lastName++}`, text, declared);
     const variants = this.byText.get(text);
     if (variants === undefined) this.byText.set(text, [statement]);
