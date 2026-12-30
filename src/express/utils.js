@@ -106,6 +106,14 @@ let namesDiffering = 0;
 /* The characters of a value that are looked at one by one, for each of which V8 looks up what the text is a slice of.
  * indexOf() finds the end of a longer value sooner */
 const LOOKED_AT_MAX = 16;
+/* Object.create(null) is a hash table to V8; made in the other way it is a plain object without a prototype, which takes less
+ * memory and whose names are read sooner. But each new name costs that a hidden class, and a client can send names that never
+ * come again: so it is made only behind so many parses in a row that found each name at its place. On Bun it takes five times
+ * as long */
+const SAME_MIN = process.versions.bun === undefined ? 64 : Infinity;
+const NOTHING = {};
+let same = 0;
+const newQuery = () => (same >= SAME_MIN ? { ...NOTHING, __proto__: null } : Object.create(null));
 const isNodes = (fn) => typeof fn === 'function' && fn.name === 'qsUnescape' && /\bunescapeBuffer\(/.test(Function.prototype.toString.call(fn));
 const nodeUnescape = isNodes(querystring.unescape) ? querystring.unescape : null;
 const decode = decodeURIComponent;
@@ -124,7 +132,7 @@ function decodeValue(value) {
 }
 
 function queryOfFound(text) {
-    const query = Object.create(null);
+    const query = newQuery();
     for (let n = 0, at = 0; at <= text.length; n++) {
         const name = namesSeen[n];
         const end = Math.abs(valueEnds[n]);
@@ -141,7 +149,8 @@ const parsePlainQuery = exports.parsePlainQuery = function parsePlainQuery(text,
     if (!isParserUnchanged()) return undefined;
     if (req !== null && req._queryFound === parses && req._queryText === text) return queryOfFound(text);
     parses++;
-    const query = Object.create(null);
+    const query = newQuery();
+    same++;
     /* on a request of node:http nothing is kept, and on Bun simpleQueryOf() keeps the parse itself where that pays */
     let isFound = req !== null && req._uwsReq !== undefined && process.versions.bun === undefined;
     const { length } = url;
@@ -161,6 +170,7 @@ const parsePlainQuery = exports.parsePlainQuery = function parsePlainQuery(text,
             if (end === at || end === length) return undefined;
             name = url.slice(at, end);
             namesDiffering = 0;
+            same = 0;
         }
         const start = end + 1;
         let isEncoded = false;
