@@ -3574,13 +3574,16 @@ function finish(res) {
 /* The callback that is running, as a number other than 0. All jobs of promises are one, and on Bun, which does not tell, none */
 const turn = isBun ? () => true : () => -1 - (executionAsyncId() | 0);
 
-/* Who called end() may listen behind it in the same callback: then 'finish' and 'close' come as if one had listened before */
+/* Who called end() may listen behind it in the same callback: then 'finish' and 'close' come as if one had listened before,
+ * and behind a response that finishes when the handler returns in the AsyncLocalStorage of the handler */
 for (const name of ['on', 'addListener', 'prependListener']) {
     const add = EventEmitter.prototype[name];
     ServerResponse.prototype[name] = function (event, listener) {
         if ((event === 'finish' || event === 'close') && typeof this._closed === 'number' && this._closed === turn()) {
             this._finished = this._closed = false;
             process.nextTick(emitFinish, this);
+        } else if (isDeferred && current === this && this.req._scope === null) {
+            this.req._scope = new AsyncResource('uWS.HttpRequest');
         }
         return add.call(this, event, listener);
     };
