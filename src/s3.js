@@ -1450,13 +1450,11 @@ const child = (element, name) => {
     }
     return undefined;
 };
-/* The text of an element in it; undefined when there is none, or when that has more than text in it */
-const childText = (element, name) => {
-    const entry = child(element, name);
-    return entry === undefined || !entry.plain ? undefined : entry.text;
-};
-const childNumber = (element, name) => {
-    const text = childText(element, name);
+/* The text of an element; undefined when there is none, or when it has more than text in it */
+const plainText = (entry) => (entry === undefined || !entry.plain ? undefined : entry.text);
+const childText = (element, name) => plainText(child(element, name));
+const childNumber = (element, name) => numberOf(childText(element, name));
+const numberOf = (text) => {
     if (text !== undefined && /^\d{1,15}$/.test(text)) return +text;
     if (text === undefined || !/^\s*[+-]?\d+\s*$/.test(text)) return undefined;
     /* as Bun: what a signed integer of 64 bits holds */
@@ -1515,20 +1513,31 @@ const listingOf = (body) => {
             }
         }
         if (element.name !== 'Contents') continue;
-        const key = childText(element, 'Key');
-        if (key === undefined) return null;
-        const object = { key };
-        optional(object, 'eTag', childText(element, 'ETag'));
-        const algorithm = childText(element, 'ChecksumAlgorithm');
-        if (algorithm !== undefined) {
-            object.checksumAlgorithm = algorithm;
-            define(object, 'checksumAlgorithme', algorithm, false);
+        /* the first of each name, in one walk */
+        let key, eTag, algorithm, checksumType, lastModified, size, storageClass, owner;
+        for (const entry of element.children) {
+            switch (entry.name) {
+                case 'Key': key ??= entry; break;
+                case 'ETag': eTag ??= entry; break;
+                case 'ChecksumAlgorithm': algorithm ??= entry; break;
+                case 'ChecksumType': checksumType ??= entry; break;
+                case 'LastModified': lastModified ??= entry; break;
+                case 'Size': size ??= entry; break;
+                case 'StorageClass': storageClass ??= entry; break;
+                case 'Owner': owner ??= entry; break;
+            }
         }
-        optional(object, 'checksumType', childText(element, 'ChecksumType'));
-        optional(object, 'lastModified', childText(element, 'LastModified'));
-        optional(object, 'size', childNumber(element, 'Size'));
-        optional(object, 'storageClass', childText(element, 'StorageClass'));
-        const owner = child(element, 'Owner');
+        if (plainText(key) === undefined) return null;
+        const object = { key: key.text };
+        optional(object, 'eTag', plainText(eTag));
+        if (plainText(algorithm) !== undefined) {
+            object.checksumAlgorithm = algorithm.text;
+            define(object, 'checksumAlgorithme', algorithm.text, false);
+        }
+        optional(object, 'checksumType', plainText(checksumType));
+        optional(object, 'lastModified', plainText(lastModified));
+        optional(object, 'size', numberOf(plainText(size)));
+        optional(object, 'storageClass', plainText(storageClass));
         if (owner !== undefined) {
             const id = childText(owner, 'ID') || undefined;
             const displayName = childText(owner, 'DisplayName') || undefined;
