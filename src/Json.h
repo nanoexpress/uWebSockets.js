@@ -677,7 +677,7 @@ struct Pattern {
 };
 
 /* Formats that are not a pattern. WHOLE and INT32 are of numbers, the others of strings */
-enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, UUID, REGEX, WHOLE, INT32 };
+enum class Format : uint8_t { NONE, PATTERN, DATE_TIME, DATE, TIME, UUID, HOSTNAME, REGEX, WHOLE, INT32 };
 
 /* The keywords of a schema, by the type of value they are about: a schema has those it uses only */
 struct NumberKeywords {
@@ -1666,6 +1666,7 @@ private:
         else if (name == "date") string.format = Format::DATE;
         else if (name == "time") string.format = Format::TIME;
         else if (name == "uuid") string.format = Format::UUID;
+        else if (name == "hostname") string.format = Format::HOSTNAME;
         else if (name == "int32") keywords(node->number).format = Format::INT32;
         else if (name == "int64") keywords(node->number).format = Format::WHOLE;
         else if (name == "regex") {
@@ -2246,6 +2247,7 @@ private:
         case Format::TIME: ok = isTime(s); break;
         /* once more, as for a pattern */
         case Format::UUID: look(s.size() + 1); ok = isUuid(s); break;
+        case Format::HOSTNAME: look(s.size() + 1); ok = isHostname(s); break;
         case Format::REGEX: ok = isRegex(s); break;
         default: break;
         }

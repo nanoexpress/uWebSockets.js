@@ -388,11 +388,6 @@ function formatPattern(name) {
       const atom = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+", label = `${alphanumeric}(?:[A-Za-z0-9-]*${alphanumeric})?`;
       return `^${atom}(?:\\.${atom})*@(?:${label}\\.)+${label}$`;
     }
-    /* RFC 1123: labels of up to 63 characters, 253 in all but for a dot at the end */
-    case 'hostname': {
-      const label = `${alphanumeric}(?:[A-Za-z0-9-]{0,61}${alphanumeric})?`;
-      return `^(?=.{1,253}\\.?$)${label}(?:\\.${label})*\\.?$`;
-    }
     case 'ipv4': return `^(?:(?:${octet})\\.){3}(?:${octet})$`;
     case 'ipv6': return `^(?:${address(octet)})$`;
     case 'uuid': return `^(?:[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:)?${hex}{8}-(?:${hex}{4}-){3}${hex}{12}$`;
@@ -460,6 +455,25 @@ const isTime = (string) => isTimeAt(string, 0);
 /* RFC 3339, date-time: between the two ajv-formats takes a T or what is white space in JavaScript */
 const isDateTime = (string) => isDateAt(string, 0) && /^[Tt\s]$/.test(string[10]) && isTimeAt(string, 11);
 
+/* RFC 1123: labels of 1 to 63 letters, digits and inner hyphens, 253 characters in all but for a dot at the end */
+function isHostname(string) {
+  const end = string.length - (string.charCodeAt(string.length - 1) === 0x2e ? 1 : 0);
+  if (end === 0 || end > 253) return false;
+  /* where the label starts, and whether the last character was a hyphen */
+  let label = 0, isHyphen = false;
+  for (let k = 0; k <= end; k++) {
+    const c = k < end ? string.charCodeAt(k) : 0x2e;
+    if (c === 0x2e) {
+      if (k === label || k - label > 63 || isHyphen) return false;
+      label = k + 1;
+      continue;
+    }
+    isHyphen = c === 0x2d;
+    if (isHyphen ? k === label : !((c >= 0x30 && c <= 0x39) || ((c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a))) return false;
+  }
+  return true;
+}
+
 /* The format regex as ajv-formats has it: what new RegExp(string) takes, but for a \Z, which is of other languages */
 function isRegex(string) {
   if (/[^\\]\\Z/.test(string)) return false;
@@ -472,7 +486,7 @@ function isRegex(string) {
 }
 
 /* The check of each format, null for those that any value passes: of strings, and of numbers */
-const stringFormats = new Map([['date-time', isDateTime], ['date', isDate], ['time', isTime], ['regex', isRegex], ['password', null], ['binary', null]]);
+const stringFormats = new Map([['date-time', isDateTime], ['date', isDate], ['time', isTime], ['regex', isRegex], ['hostname', isHostname], ['password', null], ['binary', null]]);
 const numberFormats = new Map([['int32', (number) => (number | 0) === number], ['int64', (number) => Number.isInteger(number)], ['float', null], ['double', null]]);
 
 /* undefined when there is none of that name */
