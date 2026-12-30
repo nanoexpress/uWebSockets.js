@@ -1467,6 +1467,16 @@ void uWS_App_filter(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(args.This());
 }
 
+/* Whether the handlers get the requests that expect something other than 100-continue. Returns this */
+template <typename APP>
+void uWS_App_leaveExpectations(const FunctionCallbackInfo<Value> &args) {
+    APP *app = (APP *) getInternalPointer(args.This());
+
+    app->leaveExpectations(args[0]->BooleanValue(args.GetIsolate()));
+
+    args.GetReturnValue().Set(args.This());
+}
+
 /* Takes uWS::HttpTimeouts as an object: whole seconds, and the value of Keep-Alive. Returns this */
 template <typename APP>
 void uWS_App_setTimeouts(const FunctionCallbackInfo<Value> &args) {
@@ -2152,6 +2162,7 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "closeAllConnections", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_connections<APP, CLOSE_ALL>, args.Data(), signature));
 
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "setTimeouts", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_setTimeouts<APP>, args.Data(), signature));
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "leaveExpectations", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_leaveExpectations<APP>, args.Data(), signature));
 
         /* load balancing */
         appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "removeChildAppDescriptor", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_removeChildApp<APP>, args.Data(), signature));

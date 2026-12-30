@@ -46,7 +46,7 @@ let https = null;
 
 /* An expectation node:http knows, and what uWS answers of it itself, before the request is here: Bun the field alone */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
-const ANSWERED = isBun ? /^100-continue$/i : /(?:^|,)[ \t]*100-continue[ \t]*(?:$|,)/i;
+const ANSWERED = isBun ? /^100-continue$/i : /^[ \t,]*100-continue(?:[ \t]*,[ \t,]*100-continue)*[ \t,]*$/i;
 
 /* Whether the request expects something that uWS has not answered, or 'checkContinue' is listened for. Asked of a
  * request that can have a body, which reads its headers anyway, unless the addon tells that this field is not there: not of
@@ -151,6 +151,13 @@ class Server extends Listener {
         }
         this._routed = app;
         this._setTimeouts();
+        this._leaveExpectations();
+    }
+
+    /* The app hands over the requests that expect something other than 100-continue too: they are answered here as by
+     * node:http, and tools that trace the server see them */
+    _leaveExpectations() {
+        if (typeof this._routed?.leaveExpectations === 'function') this._routed.leaveExpectations(true);
     }
 
     /* Called when the server begins to listen and when one of its timeouts is set. uWS keeps them, for all connections
