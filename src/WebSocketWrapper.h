@@ -87,8 +87,8 @@ struct WebSocketWrapper {
                 return;
             }
 
-            bool isBinary = args[2]->BooleanValue(isolate);
-            bool compress = args[3]->BooleanValue(isolate);
+            bool isBinary = args.Length() > 2 && args[2]->BooleanValue(isolate);
+            bool compress = args.Length() > 3 && args[3]->BooleanValue(isolate);
 
             NativeString<true> topic(isolate, args[0]);
             if (topic.isInvalid(args)) {
@@ -306,8 +306,8 @@ struct WebSocketWrapper {
         auto *ws = getWebSocket<SSL>(args);
         if (ws) {
 
-            bool isBinary = args[1]->BooleanValue(isolate);
-            bool compress = args[2]->BooleanValue(isolate);
+            bool isBinary = args.Length() > 1 && args[1]->BooleanValue(isolate);
+            bool compress = args.Length() > 2 && args[2]->BooleanValue(isolate);
 
             if (args[0]->IsString() && sendShortString<SSL>(ws, args, isBinary, compress)) {
                 return;
