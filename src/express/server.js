@@ -181,7 +181,7 @@ class Server extends Listener {
         this._counted += count;
         if (count < 0) {
             noteClose();
-            return this._closing;
+            return this._closing || this._drainingBindings !== undefined;
         }
         /* with no code of the application, which could queue: not listenerCount(), and maxConnections may be a getter */
         return this._events.connection !== undefined || 'maxConnections' in this || connected.hasSubscribers;
