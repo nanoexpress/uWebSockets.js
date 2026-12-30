@@ -2058,7 +2058,7 @@ const publishTo = (server, topic, message, compress) => server.publish(topic, me
 const siblings = new WeakMap();
 /* a server is the listen socket listen() gives. Closed, by us_listen_socket_close or by its app, it has
  * no port, and closing it again does nothing, as with the addon */
-const closedServers = new WeakSet();
+const closedServers = new WeakMap();
 /* by the behaviors of ws(), the contexts that upgrade() takes: the #route of the WebSockets that came last */
 const contexts = new WeakMap();
 /* Whether there is such a context, which any app may upgrade with. Until then Bun is given no handlers of WebSockets,
@@ -2517,6 +2517,11 @@ class TemplatedApp {
         return this._listen({ unix: text(path) }, callback(cb));
     }
 
+    /* The layer waits for the last response to be sent before it emits close. */
+    _stopped(server) {
+        return closedServers.get(server);
+    }
+
     _listen(address, cb) {
         const options = this._options;
         let server = false;
@@ -2597,7 +2602,7 @@ class TemplatedApp {
 
     close() {
         for (const server of this._servers.splice(0)) {
-            closedServers.add(server);
+            closedServers.set(server, undefined);
             listening.delete(server);
             server.stop(true);
         }
@@ -2673,15 +2678,26 @@ module.exports = {
     SSLApp: (options) => new TemplatedApp(options),
     us_listen_socket_close: (listenSocket) => {
         if (closedServers.has(listenSocket)) return;
-        closedServers.add(listenSocket);
         listening.delete(listenSocket);
-        listenSocket.stop();
+        const stopped = listenSocket.stop();
+        closedServers.set(listenSocket, stopped);
+        /* the app keeps it as long as it has connections */
+        stopped?.then(() => {
+            const servers = siblings.get(listenSocket);
+            const index = servers.indexOf(listenSocket);
+            if (index !== -1) servers.splice(index, 1);
+        });
     },
     us_listen_socket_ref: (listenSocket) => listenSocket.ref(),
     us_listen_socket_unref: (listenSocket) => listenSocket.unref(),
     us_socket_local_port: (socket) => (closedServers.has(socket) ? -1 : socket.port),
     getParts: (body, contentType) => require('./express/lib/bun-parts.js')({ arrayBuffer, bytes, text })(body, contentType),
     LIBUS_LISTEN_EXCLUSIVE_PORT: EXCLUSIVE_PORT,
+    /* the server of app.listen(...args) where the application asks for that of node:http, which can emit 'upgrade': Bun.serve
+     * cannot. Undefined where it does not, or gives an app of uWS (express/application.js) */
+    [Symbol.for('uWS.nodeHttpServer')](app, args) {
+        if (app.enabled('node http') && !require('./express/uws-app.js').isUwsApp(args[0])) return require('http').createServer(app);
+    },
     DISABLED: 0,
     SHARED_COMPRESSOR: 1,
     SHARED_DECOMPRESSOR: 256,
