@@ -520,9 +520,9 @@ let loneType;
  * longer. On Bun it is singleValue() of the field: to look for the ", " takes longer than all else here, so not in the
  * Content-Type that the last request had too, nor in what is as short as most a Content-Length. All in one function, which is
  * too large then for JavaScriptCore to copy it into its callers: into BodyParser.read() it went four times, and to compile that
- * took 200 million instructions more */
-function requestField(req, name) {
-    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
+ * took 200 million instructions more. "headers" is an accessor to ask instead of that of the application */
+function requestField(req, name, headers) {
+    if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return headers === undefined ? req.headers[name] : headers.call(req)[name];
     if (!isBun) return keptField(req, name);
     const value = bunHeaders(req).get(name);
     if (value === null) return undefined;
@@ -785,7 +785,8 @@ Object.defineProperties(IncomingMessage.prototype, {
         configurable: true,
         enumerable: true,
         get() {
-            return this.socket;
+            /* (none of an object made of express.request alone) */
+            return this._response === undefined ? undefined : this.socket;
         },
         set(value) {
             Object.defineProperty(this, 'client', { value, writable: true, enumerable: true, configurable: true });
@@ -1234,7 +1235,7 @@ for (const name of ['prependListener', 'removeAllListeners']) {
         }
         const result = Object.getPrototypeOf(IncomingMessage.prototype)[name].apply(this, args);
         /* a stream emits what the listener waits for: as on() of Readable, which has none of these, makes it behind the listener */
-        if (name === 'prependListener' && args[0] !== 'timeout' && this._streaming === false) startReadable(this);
+        if (name === 'prependListener' && args[0] !== 'timeout' && this._streaming === false && this._response !== undefined) startReadable(this);
         return result;
     };
 }
@@ -3372,7 +3373,8 @@ function linkNodeHttp() {
     /* what a handler has answered before it calls process.exit() is sent, as node:http has sent it by then */
     process.on('exit', () => givenConnection()?.close());
     Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
-    Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
+    listening = http.ServerResponse.prototype;
+    Object.setPrototypeOf(ServerResponse.prototype, listening);
     makeFast(http.IncomingMessage.prototype);
     makeFast(http.ServerResponse.prototype);
     if ('signal' in http.IncomingMessage.prototype) {
@@ -3571,15 +3573,17 @@ function finish(res) {
 /* The callback that is running, as a number other than 0. All jobs of promises are one, and on Bun, which does not tell, none */
 const turn = isBun ? () => true : () => -1 - (executionAsyncId() | 0);
 
+/* What a response inherits these from, once linkNodeHttp() has run http.ServerResponse.prototype: a tool may patch them there */
+let listening = EventEmitter.prototype;
+
 /* Who called end() may listen behind it in the same callback: then 'finish' and 'close' come as if one had listened before */
 for (const name of ['on', 'addListener', 'prependListener']) {
-    const add = EventEmitter.prototype[name];
     ServerResponse.prototype[name] = function (event, listener) {
         if ((event === 'finish' || event === 'close') && typeof this._closed === 'number' && this._closed === turn()) {
             this._finished = this._closed = false;
             process.nextTick(emitFinish, this);
         }
-        return add.call(this, event, listener);
+        return listening[name].call(this, event, listener);
     };
 }
 
@@ -3641,7 +3645,14 @@ function cancelWrites(stream) {
     const callbacks = [...stream.callbacks, ...stream.endCallbacks ?? []];
     stream.callbacks = NONE;
     const err = Object.assign(new Error('write ECANCELED'), { errno: -require('os').constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' });
-    for (const callback of callbacks) callback(err);
+    for (const callback of callbacks) {
+        /* one that throws does not keep the others, the request and the response from being told */
+        try {
+            callback(err);
+        } catch (error) {
+            process.nextTick(() => { throw error; });
+        }
+    }
 }
 
 /* The client went away before the response was out */

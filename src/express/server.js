@@ -10,7 +10,7 @@ const { channel } = require('diagnostics_channel');
 const { emit } = require('events').prototype;
 const isBun = process.versions.bun !== undefined;
 const Listener = isBun || process.platform === 'win32' ? require('./uws-listener') : require('./net-listener');
-const { requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
+const { IncomingMessage, ServerResponse, requestType, responseType, attachLate, release, setCurrent, setIdleTimeout, seconds, keepAlive, socketOn, assignConnection, noteClose, requestField, hasNo, WITH_BODY, Declared } = require('./http');
 const tracing = require('./router-tracing');
 const { waiting, settle, beginWaiting, hidesFields } = require('./prototypes');
 const { methods } = require('./utils');
@@ -48,17 +48,19 @@ let https = null;
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
 const ANSWERED = isBun ? /^100-continue$/i : /(?:^|,)[ \t]*100-continue[ \t]*(?:$|,)/i;
 
+/* The headers that came with a request */
+const { get: cameWith } = Object.getOwnPropertyDescriptor(IncomingMessage.prototype, 'headers');
+
 /* Whether the request expects something that uWS has not answered, or 'checkContinue' is listened for. Asked of a
  * request that can have a body, which reads its headers anyway, unless the addon tells that this field is not there: not of
  * GET and HEAD. One that has none as a rule may not: there it is the one field, as on Bun, where a field costs a twentieth
- * of them all. An application's own req.headers is not looked for: node:http asks before the application sees the request,
- * and the look costs more than all else here */
+ * of them all. An application's own req.headers is not asked: node:http looks before the application sees the request */
 function unexpected(req, front) {
     if (req._headers === null && req._rawHeaders === null && (req._declared !== null || hasNo(req, WITH_BODY))) {
         req._headersSkipped = true;
         return false;
     }
-    const expect = isBun || req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect') : req.headers.expect;
+    const expect = isBun || req.method === 'OPTIONS' || req.method === 'DELETE' ? requestField(req, 'expect', cameWith) : cameWith.call(req).expect;
     /* as node:http, which reads Expect of HTTP/1.1 only */
     return expect !== undefined && req.httpVersionMinor === 1 && !(ANSWERED.test(expect) && front.listenerCount('checkContinue') === 0);
 }
@@ -264,9 +266,15 @@ class Server extends Listener {
             this._responseProto = response;
             this._Response = responseType(response);
         }
-        const res = new this._Response(uwsRes, this, !get && method === 'HEAD');
         const declared = bodyLength === undefined ? null : new Declared(bodyType, bodyLength);
-        const req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
+        let res;
+        let req;
+        try {
+            res = new this._Response(uwsRes, this, !get && method === 'HEAD');
+            req = new this._Request(uwsReq, res, method, url, ancient, headers, declared);
+        } catch {
+            [req, res] = this._makeApart(uwsRes, uwsReq, method, url, ancient, headers, declared);
+        }
         res.req = req;
         this._requests++;
         if (this._timeout > 0) setIdleTimeout(res, this._timeout);
@@ -294,6 +302,21 @@ class Server extends Listener {
             setCurrent(null);
             if (res._uwsDone) release(req);
             else attachLate(req, res, uwsReq);
+        }
+    }
+
+    /* A request and its response where a prototype of the application has a field of theirs that cannot be set, as a getter
+     * alone: made without it and given it then, as Express does it. What the router sets first it sets then, and throws */
+    _makeApart(uwsRes, uwsReq, method, url, ancient, headers, declared) {
+        try {
+            const res = new (responseType(ServerResponse.prototype))(uwsRes, this, method === 'HEAD');
+            const req = new (requestType(IncomingMessage.prototype))(uwsReq, res, method, url, ancient, headers, declared);
+            for (const name of ['originalUrl', 'baseUrl', 'params', 'next']) delete req[name];
+            return [Object.setPrototypeOf(req, this._requestProto), Object.setPrototypeOf(res, this._responseProto)];
+        } catch (err) {
+            /* as Node leaves the connection when its constructors throw: open, and without an answer */
+            uwsRes.onAborted(() => {});
+            throw err;
         }
     }
 
@@ -335,7 +358,7 @@ class Server extends Listener {
      * listener of checkContinue has the request instead of the application */
     _expectation(req, res) {
         if (waiting.req === req) settle();
-        const expect = requestField(req, 'expect');
+        const expect = requestField(req, 'expect', cameWith);
         if (CONTINUE.test(expect)) {
             res._continued = ANSWERED.test(expect);
             if (this._front.listenerCount('checkContinue') !== 0) {
