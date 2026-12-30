@@ -367,6 +367,11 @@ export interface TemplatedApp {
     trace(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
     /** Registers an HTTP handler matching specified URL pattern on any HTTP method. */
     any(pattern: RecognizedString, handler: (res: HttpResponse, req: HttpRequest) => void | Promise<void>) : TemplatedApp;
+    /** Registers a handler that runs before those of get, post, any and so on, and before a WebSocket upgrade, on any HTTP method.
+     * All matching handlers run, the widest pattern first: at every segment of the URL a wildcard before a parameter before a static one ("/*", then "/api/*", then "/api/user").
+     * A handler calls req.setYield(true) to let the request go on to the next handler, or responds. Passing null removes the handler of the pattern.
+     */
+    use(pattern: RecognizedString, handler: ((res: HttpResponse, req: HttpRequest) => void | Promise<void>) | null) : TemplatedApp;
     /** Registers a handler matching specified URL pattern where WebSocket upgrade requests are caught. */
     ws<UserData>(pattern: RecognizedString, behavior: WebSocketBehavior<UserData>) : TemplatedApp;
     /** Publishes a message under topic, for all WebSockets under this app. See WebSocket.publish. */

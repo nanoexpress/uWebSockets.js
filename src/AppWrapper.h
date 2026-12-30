@@ -1081,6 +1081,13 @@ void uWS_App(const FunctionCallbackInfo<Value> &args) {
         uWS_App_get<APP>(&APP::any, args);
     }, args.Data()));
 
+    /* Handlers that run before all of the above, WebSocket upgrades included */
+    if constexpr (!std::is_same<APP, uWS::H3App>::value) {
+        appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "use", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, [](auto &args) {
+            uWS_App_get<APP>(&APP::use, args);
+        }, args.Data()));
+    }
+
     appTemplate->PrototypeTemplate()->Set(String::NewFromUtf8(isolate, "listen", NewStringType::kNormal).ToLocalChecked(), FunctionTemplate::New(isolate, uWS_App_listen<APP>, args.Data()));
     
     if constexpr (!std::is_same<APP, uWS::H3App>::value) {
