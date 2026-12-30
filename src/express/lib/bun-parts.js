@@ -49,7 +49,9 @@ const getParts = (body, contentType) => {
     const at = type.startsWith('multipart/') ? type.indexOf('=', 10) : -1;
     const boundary = Buffer.from(`--${type.slice(at + 1)}`);
     if (at === -1 || boundary.length < 3 || boundary.length > 72) return undefined;
-    const all = Buffer.from(typeof body === 'string' ? body : bytes(body));
+    /* the bytes where they are: each part is copied out of them */
+    const data = typeof body === 'string' ? Buffer.from(body) : bytes(body);
+    const all = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const parts = [];
     let start = all.indexOf(boundary);
     while (start !== -1) {

@@ -1456,7 +1456,8 @@ function _destroy(err, callback) {
 
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
     if (callback) this.on('timeout', callback);
-    this.socket.setTimeout(msecs);
+    /* (Bun's request has none once a loop over its body was left, and sets no timer then) */
+    if (!isBun || this.socket !== null) this.socket.setTimeout(msecs);
     return this;
 };
 
@@ -1550,6 +1551,10 @@ function copyWhole(req, uwsReq, onPart) {
 /* Whether the body has parts that a stream made now would have had already */
 const hasParked = (req) => (req._parkedParts !== null && req._parkedParts.length !== 0) || req._parkedBody !== null;
 
+/* A part of a body as a Buffer to keep. The addon takes its ArrayBuffer back: a view of it is copied into the pool of Buffer,
+ * as an ArrayBuffer for every byte a client sends is dear. Under Bun it is this part's own, and is not copied */
+const ownPart = isBun ? (chunk) => (chunk.byteLength > 4096 ? Buffer.from(chunk) : Buffer.from(new Uint8Array(chunk))) : (chunk) => Buffer.from(new Uint8Array(chunk));
+
 /* A part of a parked body from uWS: kept, unless there is a reader now, see onBody() */
 function parkedPart(req, onPart, chunk, isLast, trailers) {
     const parts = req._parkedParts;
@@ -1569,7 +1574,7 @@ function parkedPart(req, onPart, chunk, isLast, trailers) {
         return;
     }
     if (chunk.byteLength !== 0) {
-        parts.push(borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
+        parts.push(borrowed ? ownPart(chunk) : chunk);
         req._parkedLength += chunk.byteLength;
     }
     if (isLast) {
@@ -1729,8 +1734,7 @@ function discardPart(req) {
 }
 
 function pushBody(req, chunk, isFirst) {
-    /* a view is copied into the pool of Buffer: an ArrayBuffer for every byte a client sends is dear */
-    const part = chunk instanceof ArrayBuffer ? Buffer.from(new Uint8Array(chunk)) : chunk;
+    const part = chunk instanceof ArrayBuffer ? ownPart(chunk) : chunk;
     /* who reads the body has its own AsyncLocalStorage in Node for what came with the head */
     return isFirst ? inScope(req, pushPart, req, part) : req.push(part);
 }
@@ -1755,7 +1759,7 @@ function onBody(req, chunk, isLast, trailers) {
         /* (of an empty one the end may come before the stream would flow, under Bun) */
         const isExpected = length === null ? received <= limit && (received !== 0 || req._consuming) : isLast ? received === length : received <= length;
         if (isExpected && trailers === undefined && !res._heldEnd && isAlone(req)) {
-            if (chunk.byteLength !== 0) addPart(req, borrowed ? Buffer.from(new Uint8Array(chunk)) : chunk);
+            if (chunk.byteLength !== 0) addPart(req, borrowed ? ownPart(chunk) : chunk);
             if (isLast) {
                 req.complete = true;
                 process.nextTick(endAwaited, req);

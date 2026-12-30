@@ -15,6 +15,8 @@
  *   error(error)                                  a part has a malformed header; the parser goes on */
 'use strict';
 
+const { ownString } = require('./cached');
+
 /* RFC 9110 5.6.2, and what may be in a field value and in a quoted string */
 const TOKEN = new Uint8Array(256);
 for (const char of "!#$%&'*+-.^_`|~0123456789") TOKEN[char.charCodeAt(0)] = 1;
@@ -58,6 +60,11 @@ function addPiece(pieces, piece) {
 
 /* ---- header values ---- */
 
+/* What is cut from the header of a part keeps all of it alive, up to 16 kB, for as long as the program keeps a name:
+ * from a header longer than those of browsers, the texts are copied */
+const SMALL_HEADER = 512;
+const ownText = (text) => (text === undefined ? undefined : ownString(text));
+
 const token = "[!#$%&'*+\\-.^_`|~0-9A-Za-z]";
 const TYPE = new RegExp(`${token}*`, 'y');
 const MEDIA_TYPE = new RegExp(`${token}+/${token}+`, 'y');
@@ -73,6 +80,9 @@ const PERCENT = /%(..)/g;
 const END = /[ \t]*$/y;
 /* The whole header of a part as browsers write it, of which all characters are known to be allowed */
 const PART = new RegExp(`^content-disposition: form-data; name="([^"\\\\]*)"(?:; filename="([^"\\\\]*)"\\r\\ncontent-type: (${token}+/${token}+))?\\r\\n\\r\\n$`, 'i');
+
+/* The value of a Content-Disposition as most clients write it, in a header with other lines than those of PART */
+const DISPOSITION = /^form-data; name="([^"\\]*)"(?:; filename="([^"\\]*)")?$/;
 
 const matchAt = (pattern, text, at) => {
     pattern.lastIndex = at;
@@ -467,7 +477,7 @@ class MultipartParser {
         if (usual !== null && this.parameterEncoding !== undefined) {
             const [, name, filename, mediaType = 'text/plain'] = usual;
             this.name = decodeParameter(name, this.parameterEncoding) || undefined;
-            this.begin(this.filenameOf(filename && decodeParameter(filename, this.parameterEncoding)), '7bit', mediaType.toLowerCase());
+            this.begin(this.filenameOf(filename && decodeParameter(filename, this.parameterEncoding)), '7bit', mediaType.toLowerCase(), header.length);
             return;
         }
         let disposition;
@@ -510,11 +520,17 @@ class MultipartParser {
             mediaType = parsed.type;
             if (parsed.parameter !== undefined) this.partEncoding = encodingOf(parsed.parameter);
         }
-        this.begin(filename, encoding === undefined ? '7bit' : encoding.toLowerCase(), mediaType);
+        this.begin(filename, encoding === undefined ? '7bit' : encoding.toLowerCase(), mediaType, header.length);
     }
 
     /* The content of a part begins whose name and charset are known: a file, or a field */
-    begin(filename, transferEncoding, mediaType) {
+    begin(filename, transferEncoding, mediaType, headerLength) {
+        if (headerLength > SMALL_HEADER) {
+            this.name = ownText(this.name);
+            filename = ownText(filename);
+            transferEncoding = ownText(transferEncoding);
+            mediaType = ownText(mediaType);
+        }
         if (filename !== undefined || mediaType === 'application/octet-stream') {
             if (this.files === this.limits.files) {
                 if (!this.filesTold) {
@@ -547,6 +563,11 @@ class MultipartParser {
     /* Reads the name of the part and returns its filename, undefined without one, or null for a part to be skipped: it is
      * not form-data, or malformed. The first parameter of a name counts, and filename* before filename */
     disposition(value) {
+        const usual = DISPOSITION.exec(value);
+        if (usual !== null && this.parameterEncoding !== undefined) {
+            this.name = decodeParameter(usual[1], this.parameterEncoding) || undefined;
+            return this.filenameOf(usual[2] && decodeParameter(usual[2], this.parameterEncoding));
+        }
         const type = matchAt(TYPE, value, 0)[0];
         if (type.toLowerCase() !== 'form-data') return null;
         let name;
