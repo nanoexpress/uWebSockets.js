@@ -25,6 +25,7 @@
 const net = require('net');
 const crypto = require('crypto');
 const { isAscii, isUtf8 } = require('buffer');
+const { ownString } = require('./express/lib/cached.js');
 
 const MIB = 1024 * 1024;
 
@@ -1574,9 +1575,10 @@ class S3Stat {
 
     constructor(response) {
         this.#size = response.length === -1 ? 0 : response.length;
-        this.#etag = response.etag;
+        /* copies, which do not keep all of the head */
+        this.#etag = ownString(response.etag);
         this.#lastModified = new Date(response.lastModified);
-        this.#type = response.type;
+        this.#type = ownString(response.type);
     }
 
     get size() { return this.#size; }
