@@ -1224,10 +1224,12 @@ struct HttpRequestWrapper {
             if (args.Length() == 1) {
                 if (!withKey(args, [&](std::string_view key) {
                     std::string_view rawQuery = req->getQuery();
-                    if (rawQuery.data()) {
-                        /* from the '?' */
-                        rawQuery = {rawQuery.data() - 1, rawQuery.length() + 1};
+                    /* no query, and memcpy() takes no null pointer */
+                    if (!rawQuery.data()) {
+                        return;
                     }
+                    /* from the '?' */
+                    rawQuery = {rawQuery.data() - 1, rawQuery.length() + 1};
                     if (rawQuery.length() <= sizeof(shortCopy)) {
                         memcpy(shortCopy, rawQuery.data(), rawQuery.length());
                         query = uWS::getDecodedQueryValue(key, {shortCopy, rawQuery.length()});

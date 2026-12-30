@@ -23,6 +23,7 @@ const { AsyncResource, executionAsyncId } = require('async_hooks');
 const { Readable, Stream } = require('stream');
 const EventEmitter = require('events');
 const statuses = require('./lib/statuses');
+const { ownOnBun } = require('./lib/cached');
 const { etag, getHeadersObject, [Symbol.for('uWS.isTellingOfBody')]: isTellingOfBody, [Symbol.for('uWS.getField')]: getField,
     [Symbol.for('uWS.getHeaderList')]: getHeaderList } = require('../index.js');
 
@@ -647,9 +648,22 @@ const FIRSTS = new Map([
     ['proxy-authorization', CREDENTIALS],
 ]);
 const singleValue = (key, value) => {
-    const first = FIRSTS.get(key);
-    return first !== undefined && value?.includes(', ') ? first.exec(value)?.[0] ?? value : value;
+    if (typeof value !== 'string' || !value.includes(', ')) return value;
+    return FIRSTS.get(key)?.exec(value)?.[0] ?? value;
 };
+
+/* The same for each field that is read alone. To look for the ", " takes longer than all else here, so not in the Content-Type
+ * that the last request had too, nor in what is as short as most a Content-Length */
+let loneType;
+function valueAlone(key, value) {
+    if (value === null) return undefined;
+    if (value === loneType || (value.length < 4 && value.charCodeAt(0) !== 44 && value.charCodeAt(1) !== 44)) return value;
+    if (key === 'content-type' && !value.includes(', ')) {
+        loneType = ownOnBun(value);
+        return value;
+    }
+    return singleValue(key, value);
+}
 
 /* lowercase: false for names as uWS gives them, in lowercase already */
 function headersOf(rawHeaders, lowercase) {
@@ -747,7 +761,7 @@ function hasNo(req, headers) {
  * longer */
 function requestField(req, name) {
     if (req._uwsReq === undefined || req._lowerHeaders !== null || !skipHeaders(req, true)) return req.headers[name];
-    if (isBun) return singleValue(name, bunHeaders(req).get(name) ?? undefined);
+    if (isBun) return valueAlone(name, bunHeaders(req).get(name));
     return keptField(req, name);
 }
 
@@ -1833,9 +1847,10 @@ const NAMES_MAX = 256;
 function nameOf(name) {
     let known = NAMES.get(name);
     if (known === undefined) {
-        known = new HeaderName(name);
+        const own = ownOnBun(name);
+        known = new HeaderName(own);
         /* Using a slice as a property key on V8 releases its backing string. */
-        if (NAMES.size < NAMES_MAX && TOKEN.test(name)) NAMES.set(isBun ? name : asKey(name), known);
+        if (NAMES.size < NAMES_MAX && TOKEN.test(own)) NAMES.set(isBun ? own : asKey(own), known);
     }
     return known;
 }
@@ -1982,7 +1997,7 @@ function setField(response, known, value, added = false) {
         const isOwn = !isShared(known, value) || replaced > 16384 || (added && at.value === OWN)
             || (step !== null && step.value !== REMOVED && !hasRoom(step, value)) || !hasRoomForLong(value);
         const isLast = at === null || added;
-        const field = new Fields(isLast ? fields : listBefore(at), known, isOwn ? OWN : value, isOwn ? fields.slots : replaced, added);
+        const field = new Fields(isLast ? fields : listBefore(at), known, isOwn ? OWN : ownOnBun(value), isOwn ? fields.slots : replaced, added);
         list = isLast ? field : moveOnto(fields, at, field);
         keepStep(fields, name, field.value, list);
     }
@@ -2654,6 +2669,9 @@ function countLater(res, chunk) {
     ownerOf(res)._fieldNames |= CONTENT_LENGTH | COUNTED;
 }
 
+/* Whether endCounted() may take the response: under Bun not one made after the handler, as those to a body that was read are */
+const mayCount = (res) => !isBun || current === res;
+
 /* res.end(chunk, encoding) of res.send() that makes no tag, for a response that is not fresh: uWS alone counts the body, a
  * text or a Buffer, where nothing sees it go, as in endTagged(). False if not. Not for HEAD, whose length goes where
  * the program's would */
@@ -3156,7 +3174,7 @@ function setNew(res, name, value) {
     if (known.value !== value) {
         validateHeaderValue(name, value);
         /* one that is another each time is not looked for the next time */
-        if (!isOwn && isShared(known, value)) known.value = value;
+        if (!isOwn && isShared(known, value)) known.value = ownOnBun(value);
     }
     if (isOwn) setOwn(ownerOf(res), step.list, known, value);
     else setField(res, known, value);
@@ -4217,6 +4235,7 @@ module.exports = {
     endTagged,
     sendsTagged,
     countLater,
+    mayCount,
     endCounted,
     fieldsOf,
     isCopied,
