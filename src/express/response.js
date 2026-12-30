@@ -291,6 +291,8 @@ res.json = function json(obj) {
     return this.send(body);
 };
 
+const JSONP_INVALID = /[^[\]\w$.]/g;
+
 res.jsonp = function jsonp(obj) {
     const { app } = this;
     let body = appJson(app, obj);
@@ -310,7 +312,7 @@ res.jsonp = function jsonp(obj) {
         this.set('X-Content-Type-Options', 'nosniff');
         this.set('Content-Type', 'text/javascript');
         isTyped = true;
-        callback = callback.replace(/[^[\]\w$.]/g, '');
+        callback = callback.replace(JSONP_INVALID, '');
         if (body === undefined) {
             body = '';
         } else if (typeof body === 'string') {
@@ -436,39 +438,10 @@ res.sendFile = function sendFile(filePath, options, callback) {
     });
 };
 
+let downloadFile;
+
 res.download = function download(filePath, filename, options, callback) {
-    let done = callback;
-    let name = filename;
-    let opts = options || null;
-    if (typeof filename === 'function') {
-        done = filename;
-        name = null;
-        opts = null;
-    } else if (typeof options === 'function') {
-        done = options;
-        opts = null;
-    }
-    /* the options may be where the filename is */
-    if (typeof filename === 'object' && (typeof options === 'function' || options === undefined)) {
-        name = null;
-        opts = filename;
-    }
-    const headers = { 'Content-Disposition': (contentDisposition ??= require('./lib/content-disposition')).create(path.basename(name || filePath)) };
-    if (opts && opts.headers) {
-        for (const key of Object.keys(opts.headers)) {
-            if (key.toLowerCase() !== 'content-disposition') headers[key] = opts.headers[key];
-        }
-    }
-    /* The options of a plain object are copied: as the prototype of another, a new one for each request has a layout of
-     * its own in V8, and each look for an option behind it is a slow one. */
-    if (!opts || Object.getPrototypeOf(opts) === Object.prototype) {
-        opts = { ...opts, headers };
-    } else {
-        opts = Object.create(opts);
-        opts.headers = headers;
-    }
-    const fullPath = !opts.root ? path.resolve(filePath) : filePath;
-    return this.sendFile(fullPath, opts, done);
+    return (downloadFile ??= require('./lib/download')).call(this, filePath, filename, options, callback);
 };
 
 res.contentType = res.type = function contentType(type) {
@@ -567,11 +540,17 @@ res.clearCookie = function clearCookie(name, options) {
     /* expires in the past, and no maxAge to override it */
     const opts = { path: '/', ...options, expires: new Date(1) };
     if ('maxAge' in opts) delete opts.maxAge;
-    return this.cookie(name, '', opts);
+    /* Pass the private copy on directly unless an application wraps cookie(). */
+    const set = this.cookie;
+    if (set === plainCookie) return set.call(this, name, fieldsOf, opts);
+    /* what is no function throws the engine's own error of such a call */
+    return typeof set === 'function' ? Reflect.apply(set, this, [name, '', opts]) : this.cookie(name, '', opts);
 };
 
-res.cookie = function (name, value, options) {
-    const opts = { ...options };
+const plainCookie = res.cookie = function (name, value, options) {
+    /* fieldsOf, which no application has, as the value: the options are clearCookie()'s own */
+    const opts = value === fieldsOf ? options : { ...options };
+    if (value === fieldsOf) value = '';
     const secret = this.req.secret;
     const signed = opts.signed;
     if (signed && !secret) throw new Error('cookieParser("secret") required for signed cookies');
