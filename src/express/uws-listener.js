@@ -30,11 +30,13 @@ function listenArguments(args) {
     let port = 0;
     let host;
     let path;
+    let exclusive = false;
     const first = args[0];
     if (first !== null && typeof first === 'object') {
         if (first.path !== undefined) path = String(first.path);
         else port = first.port ?? 0;
         host = first.host;
+        exclusive = Boolean(first.exclusive);
     } else if (typeof first === 'string' && first !== '' && !/^\d+$/.test(first)) {
         path = first;
     } else if (first !== undefined && first !== null) {
@@ -46,7 +48,7 @@ function listenArguments(args) {
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
         throw errorOf(RangeError, 'ERR_SOCKET_BAD_PORT', `options.port should be >= 0 and < 65536. Received ${port}.`);
     }
-    return { port, host, path, callback };
+    return { port, host, path, exclusive, callback };
 }
 
 /* The listen socket of the app on port and host, or on path; false when it cannot listen there */
@@ -76,6 +78,7 @@ class Listener extends EventEmitter {
         this._port = undefined;
         this._host = undefined;
         this._path = undefined;
+        this._exclusive = false;
         this._ssl = false;
         this._closing = false;
         this._unref = false;
@@ -98,11 +101,12 @@ class Listener extends EventEmitter {
      * last, as a server of https stays one when it listens again */
     listen(...args) {
         const given = isUwsApp(args[0]) ? args.shift() : this._givenApp;
-        const { port, host, path, callback } = listenArguments(args);
+        const { port, host, path, exclusive, callback } = listenArguments(args);
         if (this._listenSocket !== null) {
             throw errorOf(Error, 'ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
         }
         this._givenApp = given;
+        this._exclusive = exclusive;
         linkNodeHttp();
         if (callback) this.once('listening', callback);
         const id = ++this._listeningId;
@@ -151,8 +155,21 @@ class Listener extends EventEmitter {
         /* cluster knows nothing of this listen socket: a worker that is disconnected ends when the server closes */
         if (isClusterWorker()) process.once('disconnect', this._onDisconnect);
         process.nextTick(() => {
-            if (this._listenSocket !== null) this.emit('listening');
+            if (this._listenSocket === null) return;
+            this.emit('listening');
+            /* a listener may have closed it */
+            if (typeof Bun !== 'undefined' && this._listenSocket !== null && this._port !== undefined && !this._exclusive && isClusterWorker()) this._tellPrimary();
         });
+    }
+
+    /* The primary of a cluster is told that a worker listens ('listening', worker.state) in a message that on Bun only its
+     * own http.Server can send: one says it with the address of this server, and listens for a moment on a free port */
+    _tellPrimary() {
+        const address = this.address();
+        const server = new http.Server();
+        server.address = () => address;
+        server.once('error', () => {});
+        server.listen({ port: 0, host: this._host, exclusive: true }, () => setImmediate(() => server.close()));
     }
 
     /* uWS tells that it could not listen, not why: Node's net is asked, with the same listen() */
