@@ -1456,7 +1456,8 @@ function _destroy(err, callback) {
 
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
     if (callback) this.on('timeout', callback);
-    this.socket.setTimeout(msecs);
+    /* (Bun's request has none once a loop over its body was left, and sets no timer then) */
+    if (!isBun || this.socket !== null) this.socket.setTimeout(msecs);
     return this;
 };
 
