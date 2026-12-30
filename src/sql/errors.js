@@ -34,7 +34,8 @@ class PostgresError extends SQLError {
     super(message);
     this.name = 'PostgresError';
     this.code = options.code;
-    for (const field of FIELDS) {
+    for (let i = 0; i < FIELDS.length; i++) {
+      const field = FIELDS[i];
       if (options[field] !== undefined) this[field] = options[field];
     }
   }

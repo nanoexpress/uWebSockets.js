@@ -80,6 +80,7 @@ class Dialer {
     const { connection } = this;
     this.connection = null;
     if (!this.isOpen) {
+      if (connection?.isSASL && this.pool) this.pool.scramCache = null;
       if (this.hasOther && error?.errno === '28P01' && connection?.isSASL) {
         this.hasOther = false;
         this.isPrepared = !this.isPrepared;
@@ -185,6 +186,8 @@ class Pool {
     this.waiting = 0;
     /* queries and reservations that have a connection */
     this.running = 0;
+    /* Only the WeakMap key lives here. Drop it on a failed login or close. */
+    this.scramCache = null;
     /* which form of the password logged in last, undefined before the first time (Dialer) */
     this.isPrepared = undefined;
     /* one login finds that out, and nothing else is dialed meanwhile */
@@ -446,7 +449,7 @@ class Pool {
     if (this.isGone) return;
     this.isGone = true;
     this.closeTimers.forEach(clearTimeout);
-    this.refuseAll(connectionClosed());
+    if (this.first !== null) this.refuseAll(connectionClosed());
     for (const connection of this.connections.slice()) connection.destroy();
     this.closing.resolve();
   }
@@ -455,6 +458,7 @@ class Pool {
   async close(options) {
     const timeout = closeTimeout(options);
     if (this.closing === null) {
+      this.scramCache = null;
       const closing = this.closing = {};
       closing.promise = new Promise(resolve => {
         closing.resolve = resolve;

@@ -55,11 +55,39 @@ function refused(message) {
   return postgresError('CHANNEL_BINDING_REQUIRED', message);
 }
 
+/* Concurrent logins can share the derivation, but each needs its own nonce, proof and signature.
+ * Only cache a password the pool already keeps, never the result of a password callback. */
+const derivations = new WeakMap();
+function derive(pool, password, salt, salt64, iterations, done) {
+  if (!pool || pool.isClosed || pool.settings.password !== password) {
+    return crypto.pbkdf2(password, salt, iterations, 32, 'sha256', done);
+  }
+  const { username } = pool.settings;
+  const key = pool.scramCache ??= {};
+  const previous = derivations.get(key);
+  if (previous && previous.username === username && previous.password === password
+    && previous.iterations === iterations && previous.salt64 === salt64) {
+    if (previous.waiting) previous.waiting.push(done);
+    else queueMicrotask(() => done(null, previous.salted));
+    return;
+  }
+  const entry = { username, password, salt64, iterations, waiting: [done], salted: null };
+  crypto.pbkdf2(password, salt, iterations, 32, 'sha256', (error, salted) => {
+    if (error && derivations.get(key) === entry) derivations.delete(key);
+    const { waiting } = entry;
+    entry.waiting = null;
+    entry.salted = salted;
+    for (const callback of waiting) callback(error, salted);
+  });
+  derivations.set(key, entry);
+}
+
 /* One exchange. Every step throws what the connection is to fail with. `binding` is disable, prefer or require */
 class Scram {
   constructor(mechanisms, binding, transport) {
     const { socket, isEncrypted } = transport;
     const plain = mechanisms.includes('SCRAM-SHA-256'), plus = mechanisms.includes('SCRAM-SHA-256-PLUS');
+    this.pool = transport.user.user.pool;
     this.nonce = crypto.randomBytes(18).toString('base64');
     this.isBound = false;
     /* "n": the client binds no channel. "y": it would, and the server has not offered it */
@@ -115,10 +143,12 @@ class Scram {
     }
     if (salt64.length > 2048) throw invalid();
     const salt = Buffer.from(salt64, 'base64');
-    if (salt.toString('base64').replace(/=+$/, '') !== salt64.replace(/=+$/, '')) throw invalid('SASL_SIGNATURE_INVALID_BASE64');
+    /* Keep the canonical string instead of pinning the slab that contains the decoded salt. */
+    const canonical = salt.toString('base64');
+    if (canonical.replace(/=+$/, '') !== salt64.replace(/=+$/, '')) throw invalid('SASL_SIGNATURE_INVALID_BASE64');
     if (salt.length === 0 || salt.length > 1024) throw invalid();
 
-    crypto.pbkdf2(password, salt, iterations, 32, 'sha256', (error, salted) => {
+    derive(this.pool, password, salt, canonical, iterations, (error, salted) => {
       if (error) return done(error);
       const last = `c=${this.header.toString('base64')},r=${nonce}`;
       const text = `n=*,r=${this.nonce},${challenge},${last}`;
