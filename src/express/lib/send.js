@@ -19,7 +19,7 @@ const { EXTENSION_OF, precompressedOption, rankedEncodings } = require('./precom
 const parseRange = require('./range-parser');
 const statuses = require('./statuses');
 const vary = require('./vary');
-const { CONDITIONAL, hasNo, hasValidators, requestField, ServerResponse } = require('../http');
+const { CONDITIONAL, hasNo, hasValidators, kShapeMode, requestField, ServerResponse } = require('../http');
 
 /* a ".." segment, between either separator */
 const UP_PATH = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
@@ -41,9 +41,15 @@ const readFile = (() => {
     }
 })();
 
+/* Whether it can lend the bytes until its callback returns, for respondWithLent(), without an ArrayBuffer of them: not under
+ * Bun, nor on Windows, where index.js has a function in its place */
+const CAN_LEND = readFile?.takeLent !== undefined;
+
 /* Up to this many bytes a file is read with its stat and sent in one piece with the head; a larger one is sent from the
  * file by uWS, or streamed */
 const WHOLE_MAX = 64 * 1024;
+
+const isBun = process.versions.bun !== undefined;
 
 /* Under Bun a body of up to this many bytes is held until all of it is there, and then goes out in one piece
  * (WHOLE_BODY_LIMIT of src/bun.js): so it is read in one piece too, unless it is compressed on its way, or somebody
@@ -69,68 +75,70 @@ const NOT_FOUND = { code: 'ENOENT' };
  * ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs, then the nanoseconds of the four times within their
  * second): the prototype of fs.Stats and the own fields, set in the order the engine sets them. Node has them in
  * the order of the numbers, Node 26 the nanoseconds after them under four symbols of its own; Bun starts dev, ino,
- * mode. null on an engine whose stats are made otherwise, where files are stated with fs.stat and streamed */
+ * mode. Constructors, as V8 gives an object of Object.create() a larger list for its fields at every third of them */
 const StatsPrototype = fs.Stats.prototype;
 let atimeNs, mtimeNs, ctimeNs, birthtimeNs;
 
-function nodeStats(values) {
-    const stat = Object.create(StatsPrototype);
-    stat.dev = values[0];
-    stat.mode = values[1];
-    stat.nlink = values[2];
-    stat.uid = values[3];
-    stat.gid = values[4];
-    stat.rdev = values[5];
-    stat.blksize = values[6];
-    stat.ino = values[7];
-    stat.size = values[8];
-    stat.blocks = values[9];
-    stat.atimeMs = values[10];
-    stat.mtimeMs = values[11];
-    stat.ctimeMs = values[12];
-    stat.birthtimeMs = values[13];
+function NodeStats(values) {
+    this.dev = values[0];
+    this.mode = values[1];
+    this.nlink = values[2];
+    this.uid = values[3];
+    this.gid = values[4];
+    this.rdev = values[5];
+    this.blksize = values[6];
+    this.ino = values[7];
+    this.size = values[8];
+    this.blocks = values[9];
+    this.atimeMs = values[10];
+    this.mtimeMs = values[11];
+    this.ctimeMs = values[12];
+    this.birthtimeMs = values[13];
     if (atimeNs !== undefined) {
-        stat[atimeNs] = values[14];
-        stat[mtimeNs] = values[15];
-        stat[ctimeNs] = values[16];
-        stat[birthtimeNs] = values[17];
+        this[atimeNs] = values[14];
+        this[mtimeNs] = values[15];
+        this[ctimeNs] = values[16];
+        this[birthtimeNs] = values[17];
     }
-    return stat;
 }
+NodeStats.prototype = StatsPrototype;
 
-function bunStats(values) {
-    const stat = Object.create(StatsPrototype);
-    stat.dev = values[0];
-    stat.ino = values[7];
-    stat.mode = values[1];
-    stat.nlink = values[2];
-    stat.uid = values[3];
-    stat.gid = values[4];
-    stat.rdev = values[5];
-    stat.size = values[8];
-    stat.blksize = values[6];
-    stat.blocks = values[9];
-    stat.atimeMs = values[10];
-    stat.mtimeMs = values[11];
-    stat.ctimeMs = values[12];
-    stat.birthtimeMs = values[13];
-    return stat;
+function BunStats(values) {
+    this.dev = values[0];
+    this.ino = values[7];
+    this.mode = values[1];
+    this.nlink = values[2];
+    this.uid = values[3];
+    this.gid = values[4];
+    this.rdev = values[5];
+    this.size = values[8];
+    this.blksize = values[6];
+    this.blocks = values[9];
+    this.atimeMs = values[10];
+    this.mtimeMs = values[11];
+    this.ctimeMs = values[12];
+    this.birthtimeMs = values[13];
 }
+BunStats.prototype = StatsPrototype;
 
-const statsOf = (() => {
+/* The one of them for this engine, null where stats are made otherwise: there files are stated with fs.stat and streamed */
+const FileStats = (() => {
     const model = fs.statSync(__dirname);
     const fields = Object.keys(model).join();
     const symbols = Object.getOwnPropertySymbols(model);
     if (fields === 'dev,ino,mode,nlink,uid,gid,rdev,size,blksize,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') {
-        return symbols.length === 0 ? bunStats : null;
+        return symbols.length === 0 ? BunStats : null;
     }
     if (fields !== 'dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs') return null;
-    if (symbols.length === 0) return nodeStats;
+    if (symbols.length === 0) return NodeStats;
     const times = ['atime', 'mtime', 'ctime', 'birthtime'];
     if (symbols.length !== 4 || symbols.some((symbol, i) => !String(symbol.description).toLowerCase().includes(times[i] + 'ns'))) return null;
     [atimeNs, mtimeNs, ctimeNs, birthtimeNs] = symbols;
-    return nodeStats;
+    return NodeStats;
 })();
+
+/* The stat of a file that nobody but the methods here gets to see: they are done with it when the callback of the lookup returns */
+const ownStat = FileStats === null ? null : new FileStats(new Array(18).fill(0));
 
 /* The time value of the Date stat.mtime is, from stat.mtimeMs, without the getter, which keeps the Date it makes on
  * the stat at a cost: Node rounds the milliseconds, Bun leaves out their fraction (a Date's time value is NaN beyond
@@ -181,6 +189,18 @@ function tagOf(size, time) {
         text.tag = 'W/"' + size.toString(16) + '-' + text.hex + '"';
     }
     return text.tag;
+}
+
+/* Cache-Control of the last max-age: a server has few of them, and sends the same text again */
+let lastMaxAge = -1;
+let lastCacheControl = '';
+
+function cacheControlOf(maxAge, immutable) {
+    if (maxAge !== lastMaxAge) {
+        lastMaxAge = maxAge;
+        lastCacheControl = 'public, max-age=' + Math.floor(maxAge / 1000);
+    }
+    return immutable ? lastCacheControl + ', immutable' : lastCacheControl;
 }
 
 /* Options a read stream takes from send's options, which change what it reads or sends, or that it may throw on:
@@ -250,7 +270,36 @@ function maxAgeOption(value) {
     return isNaN(ms) ? 0 : Math.min(Math.max(0, ms), MAX_MAXAGE);
 }
 
-class SendStream extends Stream {
+/* The listeners of a SendStream, in the order of express.static(). An emitter makes itself an object without a prototype for
+ * them, which in V8 is a hash table of three times the size; one that has its _events already keeps them */
+function Listeners() {
+    this.directory = undefined;
+    this.headers = undefined;
+    this.error = undefined;
+}
+Listeners.prototype = Object.create(null);
+
+/* Puts the object that an emitter makes itself in the place of them, before somebody else gets the stream */
+function showListeners(stream) {
+    const { _events: listeners } = stream;
+    if (Object.getPrototypeOf(listeners) !== Listeners.prototype) return;
+    stream._events = { __proto__: null };
+    for (const name of Object.keys(listeners)) if (listeners[name] !== undefined) stream._events[name] = listeners[name];
+}
+
+/* What a SendStream calls as Stream: the same fields come of it, in the same order and with the same values */
+function SendEvents() {
+    if (!isBun) {
+        this._events = new Listeners();
+        this._eventsCount = 0;
+    }
+    Stream.call(this);
+    if (!isBun && kShapeMode !== undefined) this[kShapeMode] = false;
+}
+
+const { emit } = Stream.prototype;
+
+class SendStream extends SendEvents {
     constructor(req, path, options) {
         super();
         this.options = options || {};
@@ -259,7 +308,7 @@ class SendStream extends Stream {
         this.res = undefined;
         this.settings = new Settings(this.options);
         /* the file found: its path, its stat as uWS.readFile gives it, and its bytes when they were read with it (a
-         * Buffer), or why they could not be (the error of open or read) */
+         * Buffer, or their number while uWS.readFile lends them), or why they could not be (the error of open or read) */
         this.foundPath = undefined;
         this.statValues = undefined;
         this.content = undefined;
@@ -277,6 +326,20 @@ class SendStream extends Stream {
         this.formStat = undefined;
         /* Cache-Control says what the option `cache` does */
         this.policySet = false;
+        /* set by res.sendFile() without a callback: the listeners it adds itself tell nobody of the end */
+        this.isSilent = false;
+    }
+
+    /* Whether the application hears how the response ends: only src/bun.js asks. The listeners of a silent res.sendFile() are
+     * one for 'end' here, and those of one call of on-finished */
+    isEndHeard() {
+        if (HELD_MAX === 0) return true;
+        const own = this.isSilent ? 1 : 0;
+        const res = this.res;
+        const listens = (emitter, ours) => emitter != null && emitter._events !== undefined
+            && emitter.eventNames().some((name) => emitter.listenerCount(name) > (ours.includes(name) ? own : 0));
+        return this.listenerCount('end') > own || (res.__onFinished?.queue?.length ?? 0) > own
+            || listens(res, ['end', 'finish']) || listens(res._socket, ['error', 'close']) || listens(this.req, []);
     }
 
     /* Emits the error when there are listeners, else answers with a page of the status */
@@ -471,7 +534,7 @@ class SendStream extends Stream {
                     this.readAndSend(file, offset, len);
                     return;
                 }
-                if (res._sendFile(file, offset, len, () => this.emit('end'))) {
+                if (res._sendFile(file, offset, len, () => this.emit('end'), this.isEndHeard())) {
                     this.streaming = true;
                     return;
                 }
@@ -479,8 +542,35 @@ class SendStream extends Stream {
         }
         const readOptions = this.readOptions(offset, len);
         if (len > WHOLE_MAX && len <= HELD_MAX && res._encoder === null && res.write === ServerResponse.prototype.write
-            && this.listenerCount('stream') === 0) readOptions.highWaterMark ??= len;
+            && this.listenerCount('stream') === 0) {
+            if (file === this.foundPath && res.end === ServerResponse.prototype.end && res.listenerCount('pipe') === 0 && isRegularFile(this.statValues)) {
+                this.readPart(file, offset, len);
+                return;
+            }
+            readOptions.highWaterMark ??= len;
+        }
         this.stream(file, readOptions);
+    }
+
+    /* Under Bun: a part that would be held is read into the bytes that are sent, without the copies that holding it takes.
+     * One that is not there whole is streamed, as far as it goes */
+    readPart(path, offset, len) {
+        const stream = () => this.stream(path, this.readOptions(offset, len));
+        fs.open(path, 'r', (err, fd) => {
+            if (err) {
+                stream();
+                return;
+            }
+            const data = Buffer.allocUnsafeSlow(len);
+            fs.read(fd, data, 0, len, offset, (err, n) => fs.close(fd, () => {
+                if (err || n !== len) {
+                    stream();
+                    return;
+                }
+                this.content = data;
+                this.sendContent(0, len);
+            }));
+        });
     }
 
     /* The read stream gets the options too, own and inherited, as the reference passes them on */
@@ -495,22 +585,25 @@ class SendStream extends Stream {
 
     /* Sends `path`, or the first of path.<extension> that is a file when `path` does not exist */
     sendFile(path) {
-        this.lookup(path, (err, stat) => {
-            const endsWithSep = path[path.length - 1] === sep;
-            if (stat === undefined) {
-                if (err.code === 'ENOENT' && this.settings.extensions.length !== 0 && !extname(path) && !endsWithSep) {
-                    this.sendWithExtension(path, 0, err);
-                } else {
-                    this.onStatError(err);
-                }
-            } else if (stat.isDirectory()) {
-                this.redirect(path);
-            } else if (endsWithSep) {
-                this.error(404);
+        this.lookup(path, null);
+    }
+
+    /* What sendFile() goes on with, without a function of its own for each file */
+    lookedUp(path, err, stat) {
+        const endsWithSep = path[path.length - 1] === sep;
+        if (stat === undefined) {
+            if (err.code === 'ENOENT' && this.settings.extensions.length !== 0 && !extname(path) && !endsWithSep) {
+                this.sendWithExtension(path, 0, err);
             } else {
-                this.found(path, stat);
+                this.onStatError(err);
             }
-        });
+        } else if (stat.isDirectory()) {
+            this.redirect(path);
+        } else if (endsWithSep) {
+            this.error(404);
+        } else {
+            this.found(path, stat);
+        }
     }
 
     /* Tries extension `i` on; `err` is the error of the last try, null when it was a directory */
@@ -553,43 +646,66 @@ class SendStream extends Stream {
         });
     }
 
-    /* Stats `path`: found(err, stat), stat undefined when the stat failed. A file that may go in one piece is read in
+    /* Stats `path`: found(err, stat), or lookedUp() when that is null, stat undefined when the stat failed. A file that may go in one piece is read in
      * the same call, into this.content (this.contentError when it could not be opened or read),
      * but for a request that mostly sends none of it (wholeMax), and with options for the read stream that change what
      * it sends (hasStreamOptions). Only for a response of the layer (_uws, set when it is made): one of Node's own,
      * where an application is a server of Node's, is answered as the reference answers it, the file stated and
      * streamed. A path with a null byte makes fs.stat throw, as it does for the reference */
     lookup(path, found) {
-        if (readFile === undefined || statsOf === null || this.res._uws === undefined || path.indexOf('\0') !== -1 || hasStreamOptions(this.options)) {
-            fs.stat(path, (err, stat) => found(err, stat));
+        if (readFile === undefined || FileStats === null || this.res._uws === undefined || path.indexOf('\0') !== -1 || hasStreamOptions(this.options)) {
+            fs.stat(path, (err, stat) => (found === null ? this.lookedUp(path, err, stat) : found(err, stat)));
             return;
         }
         /* the compressed files beside a regular file are looked for in the same call: the first there is is told in its
          * place, with the stat of the file at the path after it */
         const encodings = this.encodings !== null && this.encoding === null ? this.encodings : null;
-        const answer = (err, data, values, form, pathValues) => {
-            if (values === undefined) {
-                found(err === undefined ? NOT_FOUND : err, undefined);
-                return;
-            }
-            this.statValues = values;
-            this.content = data === undefined ? undefined : Buffer.from(data);
-            this.contentError = err;
-            if (form === undefined || form < 0) {
-                this.foundPath = path;
-                if (encodings !== null) this.formStat = null;
-                found(null, statsOf(values));
-                return;
-            }
-            this.encoding = encodings[form];
-            this.foundPath = path + EXTENSION_OF[this.encoding];
-            this.formStat = statsOf(values);
-            found(null, statsOf(pathValues));
-        };
+        /* one for each lookup: to async hooks it is the resource, on which AsyncLocalStorage of Node 22 has its stores */
+        const answer = (err, data, values, form, pathValues) => this.answered(path, found, encodings, err, data, values, form, pathValues);
         /* with nothing to tell but that there is no such file, it is called with nothing: while the request may fall
          * through, and for a compressed file, which is looked for, and whose error nobody gets to see */
         readFile(toNamespacedPath(path), this.wholeMax(), answer, this.fallThrough === null && this.encoding === null ? undefined : answer,
-            encodings === null ? undefined : formsOf(encodings));
+            encodings === null ? undefined : formsOf(encodings), CAN_LEND && !this.isStatSeen());
+    }
+
+    /* What the lookup of `path` found, see uWS.readFile */
+    answered(path, found, encodings, err, data, values, form, pathValues) {
+        if (values === undefined) {
+            this.tell(path, found, err === undefined ? NOT_FOUND : err, undefined);
+            return;
+        }
+        this.statValues = values;
+        const isSeen = this.isStatSeen();
+        this.content = typeof data === 'object' ? Buffer.from(data) : data;
+        if (isSeen && typeof data === 'number') this.takeContent();
+        this.contentError = err;
+        if (form === undefined || form < 0) {
+            this.foundPath = path;
+            if (encodings !== null) this.formStat = null;
+            this.tell(path, found, null, isSeen ? new FileStats(values) : FileStats.call(ownStat, values) ?? ownStat);
+            /* not sent yet: the bytes are lent for no longer than this */
+            if (typeof this.content === 'number') this.takeContent();
+            return;
+        }
+        this.encoding = encodings[form];
+        this.foundPath = path + EXTENSION_OF[this.encoding];
+        this.formStat = new FileStats(values);
+        this.tell(path, found, null, new FileStats(pathValues));
+    }
+
+    /* Makes a Buffer of the bytes that uWS.readFile lends */
+    takeContent() {
+        this.content = Buffer.from(readFile.takeLent());
+    }
+
+    tell(path, found, err, stat) {
+        if (found === null) this.lookedUp(path, err, stat);
+        else found(err, stat);
+    }
+
+    /* Whether somebody may get the stat, or it is needed for longer than the callback of the lookup runs */
+    isStatSeen() {
+        return this.encodings !== null || mtimeOf === null || this.emit !== emit || this.listenerCount('headers') !== 0 || this.listenerCount('file') !== 0;
     }
 
     /* What the lookup reads of a file at most: nothing for HEAD, which sends no body, nor for a request with
@@ -603,7 +719,10 @@ class SendStream extends Stream {
      * same stat), else stream it as the reference does */
     readAndSend(path, offset, len) {
         const values = this.statValues;
+        /* a close before the bytes are there is still an abort for res.sendFile */
+        this.streaming = true;
         readFile(toNamespacedPath(path), WHOLE_MAX, (err, data, now) => {
+            this.streaming = false;
             if (data !== undefined && sameFile(values, now)) {
                 this.content = Buffer.from(data);
                 this.sendContent(offset, len);
@@ -621,9 +740,22 @@ class SendStream extends Stream {
             this.streaming = true;
             return;
         }
+        if (typeof this.content === 'number') {
+            const start = Math.min(offset, this.content);
+            if (res._endLent(start, Math.min(len, this.content - start))) {
+                this.content = undefined;
+                this.emit('end');
+                return;
+            }
+            this.takeContent();
+        }
         const content = this.content;
+        const isWhole = offset === 0 && len >= content.length;
         const start = Math.min(offset, content.length);
-        res.end(content.subarray(start, Math.min(start + len, content.length)));
+        /* nobody writes into these bytes, so src/bun.js needs no copy of them; but who sees them go might. A small one is
+         * copied: that takes no time to speak of, and less memory at the peak */
+        if (HELD_MAX !== 0 && len > WHOLE_MAX && res._encoder === null && res.end === ServerResponse.prototype.end) res._uws._ownsBody = true;
+        res.end(isWhole ? content : content.subarray(start, Math.min(start + len, content.length)));
         this.emit('end');
     }
 
@@ -677,6 +809,8 @@ class SendStream extends Stream {
     setHeader(path, stat) {
         const res = this.res;
         const settings = this.settings;
+        /* (setHeaders of express.static() is called with the stream as this) */
+        if (!isBun && this._events.headers !== undefined) showListeners(this);
         this.emit('headers', res, path, stat);
         if (settings.precompressed !== null) vary(res, 'Accept-Encoding');
         if (this.encoding !== null) res.setHeader('Content-Encoding', this.encoding);
@@ -688,8 +822,7 @@ class SendStream extends Stream {
                 res.setHeader('Cache-Control', settings.cache.control);
                 this.policySet = true;
             } else {
-                const cacheControl = 'public, max-age=' + Math.floor(settings.maxAge / 1000);
-                res.setHeader('Cache-Control', settings.immutable ? cacheControl + ', immutable' : cacheControl);
+                res.setHeader('Cache-Control', cacheControlOf(settings.maxAge, settings.immutable));
             }
         }
         /* the time of stat.mtime, which a 'headers' listener may have read or set: the reference's way then */
@@ -753,6 +886,9 @@ class SendStream extends Stream {
         res.end();
     }
 }
+
+/* (the constructor alone is that of SendEvents) */
+Object.setPrototypeOf(SendStream.prototype, Stream.prototype);
 
 /* By the numbers of its stat */
 function isRegularFile(values) {

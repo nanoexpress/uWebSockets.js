@@ -98,7 +98,7 @@ function typeofrequest(req, types) {
     /* what the addon gave of most requests with a body, not on Bun: req.headers need not be made for these */
     const declared = declaredBody(req);
     if (declared === null && !hasBody(req)) return null;
-    const value = declared !== null ? declared[0] : isBun ? requestField(req, 'content-type') : req.headers['content-type'];
+    const value = declared !== null ? declared.type : isBun ? requestField(req, 'content-type') : req.headers['content-type'];
     return is(value, arguments.length > 2 ? Array.prototype.slice.call(arguments, 1) : types);
 }
 
