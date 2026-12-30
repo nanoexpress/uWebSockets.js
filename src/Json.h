@@ -1187,6 +1187,8 @@ class Compiler {
     std::vector<Node *> waiting;
     /* the members of $defs */
     std::vector<uint32_t> definitions;
+    /* false once those that nothing refers to are looked at */
+    bool isKept = true;
     /* how many tokens the schemas may take that a $ref leads to: one is compiled again for each other path it has */
     int64_t room;
     /* what is left of the work that its patterns may take: those past that are the engine's */
@@ -1218,6 +1220,7 @@ public:
         if (!compileWaiting()) return false;
         /* a definition that nothing refers to is checked, not kept */
         const size_t used = schema.nodes.size();
+        isKept = false;
         for (size_t k = 0; k < definitions.size(); k++) {
             auto it = starts.lower_bound({definitions[k], ""});
             if (it != starts.end() && it->first.first == definitions[k]) continue;
@@ -1632,6 +1635,8 @@ private:
                 return nullptr;
             }
         }
+        /* nothing is matched with one of a definition that is not kept: another schema that is, makes the automaton */
+        if (!isKept) return &pattern;
         /* another schema may have had no work left for it */
         if (pattern.parts.empty()) pattern.parts = PatternCompiler(source).compile(patternWork);
         if (pattern.parts.size()) {
