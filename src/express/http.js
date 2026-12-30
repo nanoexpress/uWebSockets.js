@@ -3365,6 +3365,9 @@ function makeFast(prototype) {
     Object.create(prototype).fast = true;
 }
 
+/* the emit() of a response that nobody replaced: Bun's ServerResponse has one of its own */
+let givenEmit = emit;
+
 function linkNodeHttp() {
     if (linked) return;
     linked = true;
@@ -3373,6 +3376,7 @@ function linkNodeHttp() {
     process.on('exit', () => givenConnection()?.close());
     Object.setPrototypeOf(IncomingMessage.prototype, http.IncomingMessage.prototype);
     Object.setPrototypeOf(ServerResponse.prototype, http.ServerResponse.prototype);
+    givenEmit = http.ServerResponse.prototype.emit;
     makeFast(http.IncomingMessage.prototype);
     makeFast(http.ServerResponse.prototype);
     if ('signal' in http.IncomingMessage.prototype) {
@@ -3510,6 +3514,8 @@ let isDeferred = false;
  * is running and no one listens, the rest when the handler returns, for what listens by then */
 function finished(res) {
     settle(res);
+    /* an own emit() hears of the end, also where nobody listens */
+    if (res._events === undefined && res.emit !== givenEmit) res._events = { __proto__: null };
     /* A listener can still be added after end(). release checks again when
      * the handler returns, before marking this response finished. While it runs, no body is parked or awaited
      * without a stream, or the place of one. */
@@ -3543,7 +3549,7 @@ function finishWithBodyOrEvents(res, req) {
         else finish(res);
         return;
     }
-    if (events.prefinish !== undefined) res.emit('prefinish');
+    if (events.prefinish !== undefined || res.emit !== givenEmit) res.emit('prefinish');
     finish(res);
 }
 
