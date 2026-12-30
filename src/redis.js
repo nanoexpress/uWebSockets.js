@@ -20,6 +20,7 @@
 
 const { isAnyArrayBuffer, isStringObject } = require('util').types;
 const { isIP } = require('net');
+const { ownString } = require('./express/lib/cached.js');
 
 const addon = (() => {
   /* as index.js */
@@ -795,7 +796,7 @@ class Client {
     for (const channel of toChannels(channels, 'subscribe')) {
       args.push(argument(channel, 'channel', 'subscribe', 'string'));
       if (listeners.has(channel)) listeners.get(channel).push(listener);
-      else listeners.set(channel, [listener]);
+      else listeners.set(ownString(channel), [listener]);
     }
     return sendAll(connection, 'SUBSCRIBE', args, flagsOf('SUBSCRIBE'));
   }
