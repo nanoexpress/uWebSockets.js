@@ -102,6 +102,26 @@ function number(text) {
   return value;
 }
 
+/* The same of a float. As a whole number and as a power of ten, up to 15 digits are exact, so that their quotient is
+ * rounded once, as Number() does it. It gets the longer ones, those with an exponent, and what is no number */
+function decimal(p, e) {
+  const negative = bytes[p] === 45;
+  const start = negative ? p + 1 : p;
+  /* longer, or with an exponent of two digits */
+  if (e - start > 15 || e - start < 1 || bytes[e - 4] === 101) return number(ascii(p, e));
+  let value = 0, scale = 0;
+  for (let i = start; i < e; i++) {
+    const digit = bytes[i] - 48;
+    if (digit >= 0 && digit <= 9) {
+      value = value * 10 + digit;
+      scale *= 10;
+    } else if (digit === -2 && scale === 0 && e - start > 1) scale = 1;
+    else return number(ascii(p, e));
+  }
+  if (scale !== 0) value /= scale;
+  return negative ? -value : value;
+}
+
 /* Its own memory, not a view of the bytes of the socket, but for a value that is most of a message */
 function buffer(p, e) {
   if (limit === bytes.length && (e - p) * 2 > limit && limit > 65536) return bytes.subarray(p, e);
@@ -115,6 +135,20 @@ function bytea(text) {
   const value = Buffer.from(text.slice(2), 'hex');
   if (value.length * 2 !== text.length - 2) throw new Undecodable('INVALID_BYTE_SEQUENCE');
   return value;
+}
+/* The same without a string in between, for the short ones */
+function shortBytea(p, e) {
+  if (e - p > 66 || e - p < 2 || (e - p) % 2 !== 0 || bytes[p] !== 92 || bytes[p + 1] !== 120) return bytea(bytes.latin1Slice(p, e));
+  const value = Buffer.allocUnsafe((e - p) / 2 - 1);
+  for (let i = 0, at = p + 2; i < value.length; i++, at += 2) {
+    const high = nibble(bytes[at]), low = nibble(bytes[at + 1]);
+    if (high < 0 || low < 0) throw new Undecodable('INVALID_BYTE_SEQUENCE');
+    value[i] = high << 4 | low;
+  }
+  return value;
+}
+function nibble(c) {
+  return c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1;
 }
 
 /* Microseconds since 2000, as milliseconds since 1970 rounded down. A double cannot hold all of the 64 bits */
@@ -253,45 +287,81 @@ function fromText(type, text, bigint) {
 }
 
 /* {1,NULL,"a \"b\"",{...}}, [0:1]={...} */
-function parseArray(type, text, bigint) {
-  const element = ELEMENTS.get(type), delimiter = type === BOX_ARRAY ? ';' : ',';
-  let at = text[0] === '[' ? text.indexOf('=') + 1 : 0;
-  const malformed = () => new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
-  const level = depth => {
-    if (depth > 6 || text[at++] !== '{') throw malformed();
-    const values = [];
-    if (text[at] === '}') {
-      at++;
-      return values;
-    }
-    for (;;) {
-      if (text[at] === '{') {
-        values.push(level(depth + 1));
-      } else if (text[at] === '"') {
-        let start = ++at, value = '';
-        for (; text[at] !== '"'; at++) {
-          if (at >= text.length) throw malformed();
-          if (text[at] === '\\') {
-            value += text.slice(start, at);
-            start = ++at;
-          }
+let arrayAt = 0;
+function parseArrayLevel(text, element, delimiter, bigint, depth) {
+  if (depth > 6 || text.charCodeAt(arrayAt++) !== 123) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+  const values = [];
+  if (text.charCodeAt(arrayAt) === 125) {
+    arrayAt++;
+    return values;
+  }
+  const { length } = text;
+  for (;;) {
+    const ch = text.charCodeAt(arrayAt);
+    if (ch === 123) {
+      values.push(parseArrayLevel(text, element, delimiter, bigint, depth + 1));
+    } else if (ch === 34) {
+      let start = ++arrayAt, value = '';
+      for (; text.charCodeAt(arrayAt) !== 34; arrayAt++) {
+        if (arrayAt >= length) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+        if (text.charCodeAt(arrayAt) === 92) {
+          value += text.slice(start, arrayAt);
+          start = ++arrayAt;
         }
-        values.push(fromText(element, value + text.slice(start, at++), bigint));
-      } else {
-        const start = at;
-        while (at < text.length && text[at] !== delimiter && text[at] !== '}') at++;
-        if (at === start) throw malformed();
-        const value = text.slice(start, at);
-        values.push(value === 'NULL' ? null : fromText(element, value, bigint));
       }
-      const next = text[at++];
-      if (next === '}') return values;
-      if (next !== delimiter) throw malformed();
+      values.push(fromText(element, value + text.slice(start, arrayAt++), bigint));
+    } else {
+      const start = arrayAt;
+      while (arrayAt < length) {
+        const c = text.charCodeAt(arrayAt);
+        if (c === delimiter || c === 125) break;
+        arrayAt++;
+      }
+      if (arrayAt === start) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+      const value = text.slice(start, arrayAt);
+      values.push(value === 'NULL' ? null : fromText(element, value, bigint));
     }
-  };
-  const array = level(1);
-  if (at !== text.length) throw malformed();
-  return array;
+    const next = text.charCodeAt(arrayAt++);
+    if (next === 125) return values;
+    if (next !== delimiter) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+  }
+}
+
+function parseArray(type, text, bigint) {
+  const element = ELEMENTS.get(type), delimiter = type === BOX_ARRAY ? 59 : 44;
+  const savedAt = arrayAt;
+  arrayAt = text.charCodeAt(0) === 91 ? text.indexOf('=') + 1 : 0;
+  try {
+    const array = parseArrayLevel(text, element, delimiter, bigint, 1);
+    if (arrayAt !== text.length) throw new Undecodable('UNSUPPORTED_ARRAY_FORMAT');
+    return array;
+  } finally {
+    arrayAt = savedAt;
+  }
+}
+
+let binArrayAt = 0;
+function readBinaryArrayLevel(dimensions, lengths, size, read, e, depth) {
+  const values = [];
+  if (depth === dimensions) return values;
+  const count = lengths[depth];
+  if (count > (e - binArrayAt) / 4) throw new Undecodable('INVALID_BINARY_DATA');
+  for (let i = 0; i < count; i++) {
+    if (depth + 1 < dimensions) {
+      values.push(readBinaryArrayLevel(dimensions, lengths, size, read, e, depth + 1));
+      continue;
+    }
+    const length = binArrayAt + 4 <= e ? view.getInt32(binArrayAt) : 0;
+    binArrayAt += 4;
+    if (length === -1) {
+      values.push(null);
+      continue;
+    }
+    if (length !== size || binArrayAt + size > e) throw new Undecodable('INVALID_BINARY_DATA');
+    values.push(read(binArrayAt));
+    binArrayAt += size;
+  }
+  return values;
 }
 
 /* What array_send() of the server writes, for int2, int4, float4 and float8 */
@@ -299,50 +369,42 @@ function binaryArray(type) {
   const element = ELEMENTS.get(type);
   const size = element === TYPE.int2 ? 2 : element === TYPE.float8 ? 8 : 4;
   const Typed = element === TYPE.int4 ? Int32Array : element === TYPE.float4 ? Float32Array : null;
-  const invalid = () => new Undecodable('INVALID_BINARY_DATA');
-  const read = element === TYPE.int2 ? p => view.getInt16(p) : element === TYPE.int4 ? p => view.getInt32(p)
+  const isInt4 = element === TYPE.int4;
+  const read = element === TYPE.int2 ? p => view.getInt16(p) : isInt4 ? p => view.getInt32(p)
     : element === TYPE.float4 ? p => view.getFloat32(p) : p => view.getFloat64(p);
   return (p, e) => {
-    if (e - p < 12) throw invalid();
+    if (e - p < 12) throw new Undecodable('INVALID_BINARY_DATA');
     const dimensions = view.getUint32(p);
-    if (dimensions > 6 || view.getUint32(p + 8) !== element || e - p < 12 + dimensions * 8) throw invalid();
-    const lengths = [];
+    if (dimensions > 6 || view.getUint32(p + 8) !== element || e - p < 12 + dimensions * 8) throw new Undecodable('INVALID_BINARY_DATA');
+    /* one dimension without a NULL is a typed array */
+    if (Typed !== null && dimensions <= 1) {
+      if (dimensions === 0) {
+        if (e - p !== 12) throw new Undecodable('INVALID_BINARY_DATA');
+        return new Typed(0);
+      }
+      const len0 = view.getInt32(p + 12);
+      if (len0 <= 0) throw new Undecodable('INVALID_BINARY_DATA');
+      const at = p + 20;
+      if (e - at === len0 * 8) {
+        const values = new Typed(len0);
+        let i = 0;
+        if (isInt4) {
+          for (; i < len0 && view.getInt32(at + i * 8) === 4; i++) values[i] = view.getInt32(at + i * 8 + 4);
+        } else {
+          for (; i < len0 && view.getInt32(at + i * 8) === 4; i++) values[i] = view.getFloat32(at + i * 8 + 4);
+        }
+        if (i === len0) return values;
+      }
+    }
+    const lengths = new Array(dimensions);
     for (let i = 0; i < dimensions; i++) {
       const length = view.getInt32(p + 12 + i * 8);
-      if (length <= 0) throw invalid();
-      lengths.push(length);
+      if (length <= 0) throw new Undecodable('INVALID_BINARY_DATA');
+      lengths[i] = length;
     }
-    let at = p + 12 + dimensions * 8;
-    /* one dimension without a NULL is a typed array */
-    if (Typed !== null && dimensions <= 1 && e - at === (lengths[0] ?? 0) * 8) {
-      const values = new Typed((e - at) / 8);
-      let i = 0;
-      for (; i < values.length && view.getInt32(at + i * 8) === 4; i++) values[i] = read(at + i * 8 + 4);
-      if (i === values.length) return values;
-    }
-    const level = depth => {
-      const values = [];
-      if (depth === dimensions) return values;
-      if (lengths[depth] > (e - at) / 4) throw invalid();
-      for (let i = 0; i < lengths[depth]; i++) {
-        if (depth + 1 < dimensions) {
-          values.push(level(depth + 1));
-          continue;
-        }
-        const length = at + 4 <= e ? view.getInt32(at) : 0;
-        at += 4;
-        if (length === -1) {
-          values.push(null);
-          continue;
-        }
-        if (length !== size || at + size > e) throw invalid();
-        values.push(read(at));
-        at += size;
-      }
-      return values;
-    };
-    const array = level(0);
-    if (at !== e) throw invalid();
+    binArrayAt = p + 12 + dimensions * 8;
+    const array = readBinaryArrayLevel(dimensions, lengths, size, read, e, 0);
+    if (binArrayAt !== e) throw new Undecodable('INVALID_BINARY_DATA');
     return array;
   };
 }
@@ -390,7 +452,7 @@ function readerOf(type, binary, bigint) {
       return int;
     case TYPE.float4:
     case TYPE.float8:
-      return (p, e) => number(ascii(p, e));
+      return decimal;
     case TYPE.int8:
       return bigint ? (p, e) => BigInt(ascii(p, e)) : ascii;
     case TYPE.numeric:
@@ -406,7 +468,7 @@ function readerOf(type, binary, bigint) {
     case TYPE.timestamptz:
       return (p, e) => p === e ? null : commonDateTime(p, e) ?? dateTime(ascii(p, e));
     case TYPE.bytea:
-      return (p, e) => bytea(bytes.latin1Slice(p, e));
+      return shortBytea;
     default:
       return ELEMENTS.has(type) ? (p, e) => parseArray(type, bytes.utf8Slice(p, e), bigint) : string;
   }
@@ -568,16 +630,24 @@ class Decoder {
 
 /* Statements that return the same columns, on whatever connection, share a decoder */
 const MAX_DECODERS = 500;
+/* Of so many columns together: a result can have 1,664 of them, of which 500 decoders would hold 100 MB */
+const MAX_COLUMNS = 32768;
 const decoders = new Map();
+let columnsKept = 0;
 function decoderOf(fields, mode, isAsked, bigint) {
   let key = `${mode}${isAsked ? 'b' : 't'}${bigint ? 'n' : ''}`;
   for (const { name, type, binary } of fields) key += `${binary ? ';' : ','}${type}${JSON.stringify(name)}`;
   let decoder = decoders.get(key);
   if (decoder === undefined) {
-    if (decoders.size >= MAX_DECODERS) decoders.delete(decoders.keys().next().value);
+    columnsKept += fields.length;
+    for (const [oldest, { columns }] of decoders) {
+      if (decoders.size < MAX_DECODERS && columnsKept <= MAX_COLUMNS) break;
+      decoders.delete(oldest);
+      columnsKept -= columns.length;
+    }
     decoders.set(key, decoder = new Decoder(fields, mode, isAsked, bigint));
   }
   return decoder;
 }
 
-module.exports = { TYPE, ELEMENTS, BOX_ARRAY, MALFORMED, Undecodable, isBinary, readFrom, decoderOf };
+module.exports = { TYPE, ELEMENTS, BOX_ARRAY, MALFORMED, Undecodable, isBinary, readFrom, decoderOf, MAX_COLUMNS };

@@ -130,14 +130,20 @@ function helperPlace(text) {
   return '';
 }
 
-/* ($1, $2),($3, $4), or (?, ?),(?, ?): kept for the next insert of as many rows */
+/* ($1, $2),($3, $4), or (?, ?),(?, ?): kept for the next insert of as many rows, and those of a few more shapes for a
+ * program that takes turns with them */
 let tuples = { columns: 0, rows: 0, isSQLite: false, text: '' };
+const MAX_SHAPES = 4, MAX_SHAPE_TEXT = 64 * 1024;
+const shapes = new Map();
 /* Every valid list of parameters is below this: more would be refused before it is sent */
 const MAX_CACHED_TUPLES = 1024 * 1024;
 function tuplesOf(columns, rows, isSQLite) {
   if (tuples.columns !== columns || tuples.rows !== rows || tuples.isSQLite !== isSQLite) {
-    let text;
-    if (isSQLite) {
+    const shape = `${columns},${rows},${isSQLite}`;
+    let text = shapes.get(shape);
+    if (text !== undefined) {
+      /* found in the map */
+    } else if (isSQLite) {
       const row = `(?${', ?'.repeat(columns - 1)})`;
       text = row + `,${row}`.repeat(rows - 1);
     } else {
@@ -151,6 +157,10 @@ function tuplesOf(columns, rows, isSQLite) {
       text = parts.join(',');
     }
     if (text.length > MAX_CACHED_TUPLES) return text;
+    if (text.length <= MAX_SHAPE_TEXT && !shapes.has(shape)) {
+      if (shapes.size === MAX_SHAPES) shapes.delete(shapes.keys().next().value);
+      shapes.set(shape, text);
+    }
     tuples = { columns, rows, isSQLite, text };
   }
   return tuples.text;
@@ -210,6 +220,7 @@ class Builder {
     const to = this.transform?.column.to;
     name = String(to === undefined ? name : to(String(name)));
     if (name.includes('\0')) throw invalidArgValue('name', name, 'must not contain null bytes');
+    if (!name.includes('"') && !name.includes('.')) return `"${name}"`;
     return `"${name.replaceAll('"', '""').replaceAll('.', '"."')}"`;
   }
 

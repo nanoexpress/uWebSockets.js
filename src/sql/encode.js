@@ -181,6 +181,9 @@ function dateText(date, type) {
  * before any of it counts as written: its length would wrap around, and what is in a value would be read as messages */
 const SIZE = 16384, MAX_MESSAGE = 0x3fffffff;
 const free = [];
+/* One that has grown, for the next long message */
+const MAX_SPARE = 256 * 1024;
+let spare = null;
 class Writer {
   constructor() {
     this.bytes = Buffer.allocUnsafeSlow(SIZE);
@@ -189,11 +192,15 @@ class Writer {
   }
 
   static take() {
-    return free.pop() ?? new Writer();
+    const writer = free.pop() ?? spare ?? new Writer();
+    if (writer === spare) spare = null;
+    return writer;
   }
   giveBack() {
     this.length = 0;
-    if (this.bytes.length === SIZE && free.length < 16) free.push(this);
+    if (this.bytes.length === SIZE) {
+      if (free.length < 16) free.push(this);
+    } else if (this.bytes.length <= MAX_SPARE) spare = this;
   }
 
   reserve(size) {

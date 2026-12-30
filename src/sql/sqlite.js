@@ -73,7 +73,21 @@ const NEXT = [
   /* SEMI    */ [5, 5, 4, 4, 4, 4, 4, 6],
   /* END     */ [0, 6, 4, 4, 4, 4, 4, 4],
 ];
-const KEYWORDS = { __proto__: null, explain: EXPLAIN, create: CREATE, temp: TEMP, temporary: TEMP, trigger: TRIGGER, end: END };
+const KEYWORDS = [];
+for (const [word, token] of [['explain', EXPLAIN], ['create', CREATE], ['temp', TEMP], ['temporary', TEMP], ['trigger', TRIGGER], ['end', END]]) {
+  (KEYWORDS[word.length] ??= []).push({ word, token });
+}
+/* The token of a word, in capitals or not, compared where it is */
+function keywordAt(text, start, end) {
+  const words = KEYWORDS[end - start];
+  if (words === undefined) return OTHER;
+  for (const { word, token } of words) {
+    let i = 0;
+    while (i < word.length && (text.charCodeAt(start + i) | 32) === word.charCodeAt(i)) i++;
+    if (i === word.length) return token;
+  }
+  return OTHER;
+}
 const isSpace = c => c === 32 || (c >= 9 && c <= 13);
 const isNameChar = c => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c >= 128;
 
@@ -101,7 +115,7 @@ function firstStatement(text, start) {
       end = close + 1;
     } else if (isNameChar(c)) {
       while (end < text.length && isNameChar(text.charCodeAt(end))) end++;
-      token = KEYWORDS[text.slice(i, end).toLowerCase()] ?? OTHER;
+      token = keywordAt(text, i, end);
     }
     /* what is not closed goes on to the end */
     if (close === -1) return [text.length, state !== START || token === OTHER];
@@ -271,7 +285,9 @@ class SQLitePool {
             } else {
               changes = statement.run(values);
             }
-            if (text.includes(';')) tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
+            /* nothing follows a first semicolon that is the last character */
+            const semicolon = text.indexOf(';');
+            if (semicolon !== -1 && semicolon !== text.length - 1) tailChanges = runTail(db, text, firstStatement(text, 0)[0]);
             /* SQLite takes an EXPLAIN for one that still runs until it is reset */
             isReusable = command !== 'EXPLAIN';
           }
@@ -322,8 +338,16 @@ class SQLitePool {
   objects(statement, values) {
     const from = this.options.transform?.column.from;
     if (from === undefined) return statement.all(values);
-    const names = statement.columnNames.map(name => from(name));
+    const columns = statement.columnNames;
+    const names = columns.map(name => from(name));
     const rows = statement.values(values);
+    /* When another connection has changed the tables, SQLite compiles the statement again as it runs, and the columns can
+     * be others. (Not only renamed here: what `from` throws is thrown before anything is written) */
+    const current = statement.columnNames;
+    names.length = current.length;
+    for (let c = 0; c < current.length; c++) {
+      if (current[c] !== columns[c]) names[c] = from(current[c]);
+    }
     /* Assignment is enough unless a key can run user code or meet a property on the prototype */
     const assign = names.every(name => typeof name === 'string' && !(name in Object.prototype));
     for (let r = 0; r < rows.length; r++) {
