@@ -1239,13 +1239,14 @@ const parseHead = (text) => {
     while (at !== -1) {
         const from = at + 2;
         at = text.indexOf('\r\n', from);
-        const line = at === -1 ? text.slice(from) : text.slice(from, at);
-        const colon = line.indexOf(':');
-        if (colon < 1 || line.charCodeAt(0) <= 32 || line.charCodeAt(colon - 1) <= 32) return 'Malformed_HTTP_Response';
+        const end = at === -1 ? text.length : at;
+        /* the length of the name. One of a later line where this line has none */
+        const colon = text.indexOf(':', from) - from;
+        if (colon < 1 || from + colon >= end || text.charCodeAt(from) <= 32 || text.charCodeAt(from + colon - 1) <= 32) return 'Malformed_HTTP_Response';
         /* the names that matter differ in their length */
         if (colon !== 4 && colon !== 8 && colon !== 10 && (colon < 12 || colon > 17)) continue;
-        const name = line.slice(0, colon).toLowerCase();
-        const value = line.slice(colon + 1).trim();
+        const name = text.slice(from, from + colon).toLowerCase();
+        const value = text.slice(from + colon + 1, end).trim();
         switch (name) {
             case 'etag':
                 response.etag = value;
