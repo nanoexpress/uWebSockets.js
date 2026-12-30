@@ -2956,6 +2956,14 @@ function writePart(res, chunk, encoding) {
     return sendRaw(res, partOf(chunk, encoding));
 }
 
+/* What uWS did not take of a part of so many bytes. Only in ASCII is the byte offset also a string offset: just the
+ * suffix is copied then, so that a slow client does not keep a Buffer for the whole write. A UTF-8 character may be only
+ * partly sent. (A function of its own: V8 inlines sendRaw() only while it is short) */
+function restOf(data, written, length) {
+    if (typeof data !== 'string') return data.subarray(written);
+    return data.length === length ? Buffer.from(data.slice(written)) : Buffer.from(data).subarray(written);
+}
+
 /* A text becomes bytes only when a part of it is left over */
 function sendRaw(res, data) {
     const uws = res._uws;
@@ -2976,7 +2984,7 @@ function sendRaw(res, data) {
     /* all of it when ok */
     const written = ok ? length : Math.min(uws.getWriteOffset() - start, length);
     stream.offset = start + written;
-    if (written < length) stream.pending = (typeof data === 'string' ? Buffer.from(data) : data).subarray(written);
+    if (written < length) stream.pending = restOf(data, written, length);
     if (!ok) waitWritable(res);
     return ok;
 }
