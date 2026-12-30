@@ -11,6 +11,7 @@ const onFinished = require('./lib/on-finished');
 const mime = require('./lib/mime-types');
 const statuses = require('./lib/statuses');
 const vary = require('./lib/vary');
+const { ownString } = require('./lib/cached');
 const etag = require('./lib/etag');
 const { normalizeType, normalizeTypes, setCharset, etag: strongETag, wetag: weakETag } = require('./utils');
 const { get: getSetting, set: setSetting } = require('./application');
@@ -56,8 +57,10 @@ function contentTypeOf(value) {
     if (value === 'application/json') return 'application/json; charset=utf-8';
     let type = CONTENT_TYPES.get(value);
     if (type === undefined) {
-        type = mime.contentType(value);
-        if (CONTENT_TYPES.size < TYPES_MAX) CONTENT_TYPES.set(value, type);
+        if (typeof value !== 'string' || CONTENT_TYPES.size === TYPES_MAX) return mime.contentType(value);
+        const own = ownString(value);
+        type = mime.contentType(own);
+        CONTENT_TYPES.set(own, type);
     }
     return type;
 }
@@ -67,9 +70,10 @@ function utf8Type(type) {
     if (value === undefined) {
         /* a type with no parameter but the wanted charset, as most have, needs no parser: V8 would compile that one of
          * content-type at the first response */
-        const bare = type.endsWith(UTF8) ? type.slice(0, -UTF8.length) : type;
-        value = BARE_TYPE.test(bare) ? bare + UTF8 : setCharset(type, 'utf-8');
-        if (UTF8_TYPES.size < TYPES_MAX) UTF8_TYPES.set(type, value);
+        const own = UTF8_TYPES.size < TYPES_MAX ? ownString(type) : type;
+        const bare = own.endsWith(UTF8) ? own.slice(0, -UTF8.length) : own;
+        value = BARE_TYPE.test(bare) ? bare + UTF8 : setCharset(own, 'utf-8');
+        if (UTF8_TYPES.size < TYPES_MAX) UTF8_TYPES.set(own, value);
     }
     return value;
 }
@@ -81,8 +85,10 @@ const namedType = (name) => (name.indexOf('/') === -1 ? mime.contentType(name) |
 function namedContentType(name) {
     let type = NAMED_TYPES.get(name);
     if (type === undefined) {
-        type = contentTypeOf(namedType(name));
-        if (NAMED_TYPES.size < TYPES_MAX) NAMED_TYPES.set(name, type);
+        if (NAMED_TYPES.size === TYPES_MAX) return contentTypeOf(namedType(name));
+        const own = ownString(name);
+        type = contentTypeOf(namedType(own));
+        NAMED_TYPES.set(own, type);
     }
     return type;
 }
