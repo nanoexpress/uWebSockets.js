@@ -11,6 +11,7 @@
  * its IPv4 address. */
 
 const { skipHeaders, bunField, trustsSocket } = require('../http.js');
+const { trustNone } = require('../utils');
 
 const isBun = process.versions.bun !== undefined;
 
@@ -213,10 +214,6 @@ function parseNotation(note) {
     else range = null;
     if (range <= 0 || range > max) throw new TypeError('invalid range on address: ' + note);
     return [kind, address, range];
-}
-
-function trustNone() {
-    return false;
 }
 
 /* The subnets as tests: IPv4 subnets, and IPv4-mapped ones whose prefix covers the ::ffff: marker, on
