@@ -665,12 +665,12 @@ class Exchange {
 
     /* Bytes of the body for the sink. False when it has enough for now. */
     deliver(response, bytes) {
-        if (response.encoding === '') return this.sink.data(new Uint8Array(bytes));
+        if (response.encoding === '') return this.sink.data(bytes);
         if (this.inflate === null) {
             const { stream, failure } = decompressor(response.encoding, bytes);
             const inflate = (this.inflate = stream());
             inflate.on('data', (chunk) => {
-                if (!this.settled && !this.sink.data(new Uint8Array(chunk))) inflate.pause();
+                if (!this.settled && !this.sink.data(chunk)) inflate.pause();
             });
             inflate.on('drain', () => {
                 if (this.connection !== null) this.connection.resume();
@@ -1625,7 +1625,8 @@ const isDownload = (status) => status === 200 || status === 204 || status === 20
 
 const download = (config, key, offset, length, read) => call(config, 'GET', key, key, '', rangeOf(offset, length), null, true, (response) => (isDownload(response.status) ? read(response.body) : undefined));
 
-/* A download for whoever takes it piece by piece. `sink.data()` gets the bytes, `done` the error or null. */
+/* A download for whoever takes it piece by piece. `sink.data()` gets the bytes, which are
+ * its only until it returns, `done` the error or null. */
 const downloadTo = (config, key, offset, length, sink, done) => request(config, 'GET', key, '', rangeOf(offset, length), null, sink, (failure, response) => {
     if (failure === null) {
         if (isDownload(response.status)) return done(null);
@@ -1647,7 +1648,7 @@ class StreamSink {
 
     data(chunk) {
         const { wanted } = this;
-        wanted.enqueue(chunk);
+        wanted.enqueue(new Uint8Array(chunk));
         if (wanted.desiredSize > 0) return true;
         this.full = new WeakRef(wanted);
         this.wanted = null;
