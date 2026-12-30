@@ -24,7 +24,8 @@
 
 const net = require('net');
 const crypto = require('crypto');
-const { isUtf8 } = require('buffer');
+const { isAscii, isUtf8 } = require('buffer');
+const { ownString } = require('./express/lib/cached.js');
 
 const MIB = 1024 * 1024;
 
@@ -321,7 +322,7 @@ const typeOfKey = (key) => {
         type = /^[a-z0-9_-]+$/.test(extension) && require('./express/lib/mime-types.js').lookup('.' + extension) || 'application/octet-stream';
         type = TYPES.get(type) || type;
         /* only so many, as a name can end in anything */
-        if (extensions.size < 2000) extensions.set(extension, type);
+        if (extensions.size < 2000) extensions.set(ownString(extension), type);
     }
     return type;
 };
@@ -367,7 +368,12 @@ const signerOf = (secret, region) => {
         let key = Buffer.from('AWS4' + secret);
         for (const part of [day, region, 's3', 'aws4_request']) key = crypto.createHmac('sha256', key).update(part).digest();
         /* The text that is signed is 124 characters and the region */
-        signer = { inner: keyBlock(key, 0x36, 124 + Buffer.byteLength(region)), outer: keyBlock(key, 0x5c, 32) };
+        const hashAt = 124 + Buffer.byteLength(region);
+        const inner = keyBlock(key, 0x36, hashAt);
+        /* All of it but the time and the hash is the same for each request */
+        inner.latin1Write('AWS4-HMAC-SHA256\n', 64);
+        inner.write(`\n${day}/${region}/s3/aws4_request\n`, 97);
+        signer = { inner, outer: keyBlock(key, 0x5c, 32), hashAt, second: 0 };
         signers.set(name, signer);
     }
     return signer;
@@ -376,8 +382,12 @@ const signerOf = (secret, region) => {
 const sign = (config, region, canonical) => {
     const signer = signerOf(config.secretAccessKey, region);
     const block = signer.inner;
-    const length = block.write(`AWS4-HMAC-SHA256\n${timestamp}\n${day}/${region}/s3/aws4_request\n${crypto.hash('sha256', canonical, 'hex')}`, 64);
-    signer.outer.latin1Write(crypto.hash('sha256', block.subarray(0, 64 + length), 'latin1'), 64);
+    if (signer.second !== second) {
+        signer.second = second;
+        block.latin1Write(timestamp, 81);
+    }
+    block.latin1Write(crypto.hash('sha256', canonical, 'hex'), signer.hashAt);
+    signer.outer.latin1Write(crypto.hash('sha256', block, 'latin1'), 64);
     return crypto.hash('sha256', signer.outer, 'hex');
 };
 
@@ -655,12 +665,12 @@ class Exchange {
 
     /* Bytes of the body for the sink. False when it has enough for now. */
     deliver(response, bytes) {
-        if (response.encoding === '') return this.sink.data(new Uint8Array(bytes));
+        if (response.encoding === '') return this.sink.data(bytes);
         if (this.inflate === null) {
             const { stream, failure } = decompressor(response.encoding, bytes);
             const inflate = (this.inflate = stream());
             inflate.on('data', (chunk) => {
-                if (!this.settled && !this.sink.data(new Uint8Array(chunk))) inflate.pause();
+                if (!this.settled && !this.sink.data(chunk)) inflate.pause();
             });
             inflate.on('drain', () => {
                 if (this.connection !== null) this.connection.resume();
@@ -1238,13 +1248,14 @@ const parseHead = (text) => {
     while (at !== -1) {
         const from = at + 2;
         at = text.indexOf('\r\n', from);
-        const line = at === -1 ? text.slice(from) : text.slice(from, at);
-        const colon = line.indexOf(':');
-        if (colon < 1 || line.charCodeAt(0) <= 32 || line.charCodeAt(colon - 1) <= 32) return 'Malformed_HTTP_Response';
+        const end = at === -1 ? text.length : at;
+        /* the length of the name. One of a later line where this line has none */
+        const colon = text.indexOf(':', from) - from;
+        if (colon < 1 || from + colon >= end || text.charCodeAt(from) <= 32 || text.charCodeAt(from + colon - 1) <= 32) return 'Malformed_HTTP_Response';
         /* the names that matter differ in their length */
         if (colon !== 4 && colon !== 8 && colon !== 10 && (colon < 12 || colon > 17)) continue;
-        const name = line.slice(0, colon).toLowerCase();
-        const value = line.slice(colon + 1).trim();
+        const name = text.slice(from, from + colon).toLowerCase();
+        const value = text.slice(from + colon + 1, end).trim();
         switch (name) {
             case 'etag':
                 response.etag = value;
@@ -1352,8 +1363,10 @@ const validAttributes = (text) => {
 /* The elements of a document, as { name, children, text, plain }; null when it is not well-formed, or has a DOCTYPE.
  * `plain` is whether there is only text in it */
 const parseXml = (body) => {
-    if (!isUtf8(body)) return null;
-    const text = body.utf8Slice();
+    /* then a place in the text is the same place in the bytes */
+    const ascii = isAscii(body);
+    if (!ascii && !isUtf8(body)) return null;
+    const text = ascii ? body.latin1Slice() : body.utf8Slice();
     if (NOT_XML.test(text)) return null;
     const returns = text.includes('\r');
     /* Where the next reference is, or one that was passed */
@@ -1395,7 +1408,8 @@ const parseXml = (body) => {
             from = text.indexOf('<', end);
             const after = from + 2 + name.length;
             if (from !== -1 && text.charCodeAt(from + 1) === 47 && text.charCodeAt(after) === 62 && text.startsWith(name, from + 2)) {
-                const run = text.slice(end + 1, from);
+                /* What a caller keeps: V8 makes a slice of 13 characters or more a view, which keeps all of the text */
+                const run = ascii && from - end > 13 ? body.latin1Slice(end + 1, from) : text.slice(end + 1, from);
                 element.text = run;
                 if (returns || reference !== -1 && reference < from) {
                     element.text = characters(run);
@@ -1446,14 +1460,17 @@ const child = (element, name) => {
     }
     return undefined;
 };
-/* The text of an element in it; undefined when there is none, or when that has more than text in it */
-const childText = (element, name) => {
-    const entry = child(element, name);
-    return entry === undefined || !entry.plain ? undefined : entry.text;
-};
-const childNumber = (element, name) => {
-    const text = childText(element, name);
-    if (text !== undefined && /^\d{1,15}$/.test(text)) return +text;
+/* The text of an element; undefined when there is none, or when it has more than text in it */
+const plainText = (entry) => (entry === undefined || !entry.plain ? undefined : entry.text);
+const childText = (element, name) => plainText(child(element, name));
+const childNumber = (element, name) => numberOf(childText(element, name));
+const numberOf = (text) => {
+    if (text !== undefined && text.length <= 15) {
+        let number = 0;
+        let at = 0;
+        for (let digit; at < text.length && (digit = text.charCodeAt(at) - 48) >= 0 && digit <= 9; at++) number = number * 10 + digit;
+        if (at === text.length && at > 0) return number;
+    }
     if (text === undefined || !/^\s*[+-]?\d+\s*$/.test(text)) return undefined;
     /* as Bun: what a signed integer of 64 bits holds */
     const number = BigInt(text.trim().replace('+', ''));
@@ -1511,20 +1528,31 @@ const listingOf = (body) => {
             }
         }
         if (element.name !== 'Contents') continue;
-        const key = childText(element, 'Key');
-        if (key === undefined) return null;
-        const object = { key };
-        optional(object, 'eTag', childText(element, 'ETag'));
-        const algorithm = childText(element, 'ChecksumAlgorithm');
-        if (algorithm !== undefined) {
-            object.checksumAlgorithm = algorithm;
-            define(object, 'checksumAlgorithme', algorithm, false);
+        /* the first of each name, in one walk */
+        let key, eTag, algorithm, checksumType, lastModified, size, storageClass, owner;
+        for (const entry of element.children) {
+            switch (entry.name) {
+                case 'Key': key ??= entry; break;
+                case 'ETag': eTag ??= entry; break;
+                case 'ChecksumAlgorithm': algorithm ??= entry; break;
+                case 'ChecksumType': checksumType ??= entry; break;
+                case 'LastModified': lastModified ??= entry; break;
+                case 'Size': size ??= entry; break;
+                case 'StorageClass': storageClass ??= entry; break;
+                case 'Owner': owner ??= entry; break;
+            }
         }
-        optional(object, 'checksumType', childText(element, 'ChecksumType'));
-        optional(object, 'lastModified', childText(element, 'LastModified'));
-        optional(object, 'size', childNumber(element, 'Size'));
-        optional(object, 'storageClass', childText(element, 'StorageClass'));
-        const owner = child(element, 'Owner');
+        if (plainText(key) === undefined) return null;
+        const object = { key: key.text };
+        optional(object, 'eTag', plainText(eTag));
+        if (plainText(algorithm) !== undefined) {
+            object.checksumAlgorithm = algorithm.text;
+            define(object, 'checksumAlgorithme', algorithm.text, false);
+        }
+        optional(object, 'checksumType', plainText(checksumType));
+        optional(object, 'lastModified', plainText(lastModified));
+        optional(object, 'size', numberOf(plainText(size)));
+        optional(object, 'storageClass', plainText(storageClass));
         if (owner !== undefined) {
             const id = childText(owner, 'ID') || undefined;
             const displayName = childText(owner, 'DisplayName') || undefined;
@@ -1571,9 +1599,10 @@ class S3Stat {
 
     constructor(response) {
         this.#size = response.length === -1 ? 0 : response.length;
-        this.#etag = response.etag;
+        /* copies, which do not keep all of the head */
+        this.#etag = ownString(response.etag);
         this.#lastModified = new Date(response.lastModified);
-        this.#type = response.type;
+        this.#type = ownString(response.type);
     }
 
     get size() { return this.#size; }
@@ -1596,7 +1625,8 @@ const isDownload = (status) => status === 200 || status === 204 || status === 20
 
 const download = (config, key, offset, length, read) => call(config, 'GET', key, key, '', rangeOf(offset, length), null, true, (response) => (isDownload(response.status) ? read(response.body) : undefined));
 
-/* A download for whoever takes it piece by piece. `sink.data()` gets the bytes, `done` the error or null. */
+/* A download for whoever takes it piece by piece. `sink.data()` gets the bytes, which are
+ * its only until it returns, `done` the error or null. */
 const downloadTo = (config, key, offset, length, sink, done) => request(config, 'GET', key, '', rangeOf(offset, length), null, sink, (failure, response) => {
     if (failure === null) {
         if (isDownload(response.status)) return done(null);
@@ -1618,7 +1648,7 @@ class StreamSink {
 
     data(chunk) {
         const { wanted } = this;
-        wanted.enqueue(chunk);
+        wanted.enqueue(new Uint8Array(chunk));
         if (wanted.desiredSize > 0) return true;
         this.full = new WeakRef(wanted);
         this.wanted = null;
