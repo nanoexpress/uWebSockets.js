@@ -503,10 +503,16 @@ function declaredToBun(headers) {
 
 const CONDITIONS = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
 
-/* Whether a request has none of those headers, where that is known without req.headers. On Bun its Headers are asked, for
- * the fields that make a request conditional alone; they count as read there too, see closesConnection() */
+const FRAMING = ['content-length', 'transfer-encoding'];
+
+/* Whether a request has none of those headers, where that is known without req.headers. On Bun its Headers are asked for
+ * each, but not for Expect, and for a body only with GET and HEAD, which hardly have one; they count as read there too, see
+ * closesConnection() */
 function hasNo(req, headers) {
-    if (isBun) return headers === CONDITIONAL && skipHeaders(req) && !CONDITIONS.some((name) => bunHeaders(req).has(name));
+    if (isBun) {
+        if (headers !== CONDITIONAL && req.method !== 'GET' && req.method !== 'HEAD') return false;
+        return skipHeaders(req) && !(headers === CONDITIONAL ? CONDITIONS : FRAMING).some((name) => bunHeaders(req).has(name));
+    }
     if (!skipHeaders(req)) return false;
     keepHeaders(req);
     return req._joinedHeaders !== null && (req._joinedHeaders.charCodeAt(1) & headers) === 0;

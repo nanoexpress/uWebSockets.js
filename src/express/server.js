@@ -54,7 +54,7 @@ const ANSWERED = isBun ? /^100-continue$/i : /(?:^|,)[ \t]*100-continue[ \t]*(?:
  * of them all. An application's own req.headers is not looked for: node:http asks before the application sees the request,
  * and the look costs more than all else here */
 function unexpected(req, front) {
-    if (req._headers === null && req._rawHeaders === null && (req._declared !== null || hasNo(req, WITH_BODY))) {
+    if (!isBun && req._headers === null && req._rawHeaders === null && (req._declared !== null || hasNo(req, WITH_BODY))) {
         req._headersSkipped = true;
         return false;
     }
