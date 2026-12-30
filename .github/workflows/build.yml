@@ -99,4 +99,5 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git commit -a -m "[GitHub Actions] Updated ${{ matrix.os }} musl binaries" || true
           git remote set-url --push origin "https://x-access-token:${{ github.token }}@github.com/nanoexpress/uWebSockets.js"
-          for i in 1 2 3 4; do git push origin binaries && break; git pull --rebase -X theirs origin binaries; done
+          # four refused pushes fail the job: without the last exit it would end with the result of the pull
+          for i in 1 2 3 4; do git push origin binaries && exit 0; git pull --rebase -X theirs origin binaries; done; exit 1
