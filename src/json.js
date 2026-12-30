@@ -82,8 +82,8 @@ function validate(input) {
 }
 
 /* Arrays of numbers for the addon (Builder in Json.h), which reads the numbers into this memory, up to MANY at a time.
- * They become what JSON.parse makes, an array of doubles or one of small integers: one is copied, as long as it has to
- * be, then filled. The second call for an array appends to it */
+ * They become what JSON.parse makes, an array of doubles or one of small integers: one is copied, as long as the array
+ * will be in all, then filled. The second call for an array goes on from start */
 const MANY = 2048;
 const memory = new ArrayBuffer(12 * MANY);
 const doubles = new Float64Array(memory, 0, MANY), integers = new Int32Array(memory, 8 * MANY, MANY);
@@ -94,25 +94,25 @@ function manyOf(value) {
   for (let k = 0; k < MANY; k++) array.push(value);
   return array;
 }
-const { slice } = Array.prototype;
+const { slice, concat } = Array.prototype;
 
-function arrayOfDoubles(count, array) {
-  if (array !== undefined) {
-    for (let k = 0; k < count; k++) array.push(doubles[k]);
-    return array;
-  }
-  array = slice.call(someDoubles ??= manyOf(0.5), 0, count);
-  for (let k = 0; k < count; k++) array[k] = doubles[k];
+/* An array of total elements like those of some, which has MANY: made once, where push would grow it by half again and
+ * again. Past the limit it grows after all: each MANY of them is an argument */
+function copyOfLength(some, total) {
+  if (total <= MANY) return slice.call(some, 0, total);
+  total = Math.min(total, 1 << 25);
+  return concat.apply(slice.call(some, 0, total % MANY), new Array(Math.floor(total / MANY)).fill(some));
+}
+
+function arrayOfDoubles(count, array, start, total) {
+  array ||= copyOfLength(someDoubles ??= manyOf(0.5), total);
+  for (let k = 0; k < count; k++) array[start + k] = doubles[k];
   return array;
 }
 
-function arrayOfIntegers(count, array) {
-  if (array !== undefined) {
-    for (let k = 0; k < count; k++) array.push(integers[k]);
-    return array;
-  }
-  array = slice.call(someIntegers ??= manyOf(0), 0, count);
-  for (let k = 0; k < count; k++) array[k] = integers[k];
+function arrayOfIntegers(count, array, start, total) {
+  array ||= copyOfLength(someIntegers ??= manyOf(0), total);
+  for (let k = 0; k < count; k++) array[start + k] = integers[k];
   return array;
 }
 
