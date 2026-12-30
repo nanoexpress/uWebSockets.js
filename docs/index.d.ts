@@ -215,7 +215,9 @@ export interface HttpResponse {
     write(chunk: RecognizedString) : boolean;
     /** Begins chunked encoding mode and flushes headers immediately. */
     beginWrite() : HttpResponse;
-    /** Ends this response by copying the contents of body. */
+    /** Ends this response by copying the contents of body.
+     * On Node.js a slow client can cause end() to buffer the entire unsent body in memory, so use tryEnd() with
+     * onWritable() for large bodies or respondWithFile() for files where supported. */
     end(body?: RecognizedString, closeConnection?: boolean) : HttpResponse;
     /** Ends this response without a body. An undefined reportedContentLength writes no Content-Length; any other that is no
      * whole number from 0 to 2^53 - 1 throws a RangeError. */

@@ -496,7 +496,7 @@ class SendStream extends SendEvents {
         }
 
         let range = requestField(req, 'range');
-        if (this.settings.acceptRanges && BYTES_RANGE.test(range)) {
+        if (this.settings.acceptRanges && range !== undefined && BYTES_RANGE.test(range)) {
             range = parseRange(len, range, { combine: true });
             if (!this.isRangeFresh()) range = -2;
             if (range === -1) {
@@ -634,7 +634,9 @@ class SendStream extends SendEvents {
             else this.error(404);
             return;
         }
-        const file = join(path, index[i]);
+        /* `path` is normalized and ends with a slash; the name of an index may have segments of its own */
+        const name = index[i];
+        const file = sep === '/' && name === 'index.html' && path.endsWith('/') ? path + name : join(path, name);
         this.lookup(file, (err, stat) => {
             if (stat === undefined) {
                 this.sendIndex(path, i + 1, err);
