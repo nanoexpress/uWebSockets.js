@@ -464,8 +464,8 @@ export var DEDICATED_DECOMPRESSOR: CompressOptions;
  * These can be set in the process environment before starting the server.
  */
 export namespace EnvironmentVariables {
-    /** Maximum total byte size of HTTP request headers. This is a runtime env variable. Default: 4096. */
+    /** Maximum total byte size of HTTP request headers. A request with more is answered with 431 and the connection closed. This is a runtime env variable. Default: 16384. */
     const UWS_HTTP_MAX_HEADERS_SIZE: string | undefined;
-    /** Maximum number of HTTP request headers. This is a compile-time define, not a runtime env variable. Default: 100. */
+    /** Maximum number of HTTP request headers. A request with more is answered with 431 and the connection closed. This is a compile-time define, not a runtime env variable. Default: 1000. */
     const UWS_HTTP_MAX_HEADERS_COUNT: string | undefined;
 }
