@@ -23,7 +23,7 @@
 const { performance } = require('perf_hooks');
 const { PostgresError, postgresError } = require('./errors.js');
 const { SQLResultArray, cancelled, CANCELLED } = require('./query.js');
-const { Undecodable, MALFORMED, isBinary, readFrom, decoderOf } = require('./decode.js');
+const { Undecodable, MALFORMED, isBinary, readFrom, decoderOf, MAX_COLUMNS } = require('./decode.js');
 const { Writer, typeOf, needsTypes, convert, tailOf } = require('./encode.js');
 const { Transport } = require('./transport.js');
 
@@ -98,9 +98,10 @@ const columnsOf = fields => ({ fields, tails: [null, null], decoders: new Array(
 const NOTHING = columnsOf([]);
 
 /* By their description, for the statements of all connections. Without prepared statements each query has them described
- * again */
+ * again. No more than so many, and of MAX_COLUMNS columns together */
 const MAX_DESCRIBED = 500;
 const described = new Map();
+let columnsDescribed = 0;
 
 /* A text with the types declared for its parameters. `name` is empty for a statement that one query uses only */
 const NEW = 0, PARSING = 1, READY = 2, REFUSED = 3;
@@ -1039,7 +1040,12 @@ class Connection {
     }
     const columns = columnsOf(fields);
     if (rename === undefined) {
-      if (described.size === MAX_DESCRIBED) described.delete(described.keys().next().value);
+      columnsDescribed += count;
+      for (const [oldest, { fields }] of described) {
+        if (described.size < MAX_DESCRIBED && columnsDescribed <= MAX_COLUMNS) break;
+        described.delete(oldest);
+        columnsDescribed -= fields.length;
+      }
       described.set(key, columns);
     }
     statement.setColumns(columns);

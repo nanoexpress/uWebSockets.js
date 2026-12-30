@@ -568,16 +568,24 @@ class Decoder {
 
 /* Statements that return the same columns, on whatever connection, share a decoder */
 const MAX_DECODERS = 500;
+/* Of so many columns together: a result can have 1,664 of them, of which 500 decoders would hold 100 MB */
+const MAX_COLUMNS = 32768;
 const decoders = new Map();
+let columnsKept = 0;
 function decoderOf(fields, mode, isAsked, bigint) {
   let key = `${mode}${isAsked ? 'b' : 't'}${bigint ? 'n' : ''}`;
   for (const { name, type, binary } of fields) key += `${binary ? ';' : ','}${type}${JSON.stringify(name)}`;
   let decoder = decoders.get(key);
   if (decoder === undefined) {
-    if (decoders.size >= MAX_DECODERS) decoders.delete(decoders.keys().next().value);
+    columnsKept += fields.length;
+    for (const [oldest, { columns }] of decoders) {
+      if (decoders.size < MAX_DECODERS && columnsKept <= MAX_COLUMNS) break;
+      decoders.delete(oldest);
+      columnsKept -= columns.length;
+    }
     decoders.set(key, decoder = new Decoder(fields, mode, isAsked, bigint));
   }
   return decoder;
 }
 
-module.exports = { TYPE, ELEMENTS, BOX_ARRAY, MALFORMED, Undecodable, isBinary, readFrom, decoderOf };
+module.exports = { TYPE, ELEMENTS, BOX_ARRAY, MALFORMED, Undecodable, isBinary, readFrom, decoderOf, MAX_COLUMNS };
