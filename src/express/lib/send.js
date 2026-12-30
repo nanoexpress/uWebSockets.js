@@ -7,6 +7,7 @@
 const fs = require('fs');
 const { extname, join, normalize, resolve, sep, toNamespacedPath } = require('path');
 const Stream = require('stream');
+const { ownOnBun } = require('./cached');
 const { cachePolicy, durationOf, MAX_MAXAGE } = require('./cache-policy');
 const createError = require('./http-errors');
 const encodeUrl = require('./encodeurl');
@@ -203,7 +204,7 @@ const resolvedRoots = new Set();
 function resolveRoot(root) {
     if (resolvedRoots.has(root)) return root;
     const resolved = resolve(root);
-    if (resolvedRoots.size < ROOTS_MAX) resolvedRoots.add(resolved);
+    if (resolvedRoots.size < ROOTS_MAX) resolvedRoots.add(ownOnBun(resolved));
     return resolved;
 }
 

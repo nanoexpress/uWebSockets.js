@@ -5,6 +5,7 @@
 'use strict';
 
 const { inspect } = require('util');
+const { ownOnBun } = require('./cached');
 
 const MAX_MAXAGE = 365 * 24 * 60 * 60 * 1000;
 
@@ -145,7 +146,7 @@ function cachePolicy(options) {
         const text = textOf(cache);
         return objectPolicies.get(text) ?? remember(objectPolicies, text, policyOf(cache));
     }
-    return simplePolicies.get(cache) ?? remember(simplePolicies, cache, simplePolicy(cache));
+    return simplePolicies.get(cache) ?? remember(simplePolicies, ownOnBun(cache), simplePolicy(cache));
 }
 
 function remember(policies, key, policy) {
