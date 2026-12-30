@@ -3513,6 +3513,8 @@ let isDeferred = false;
  * is running and no one listens, the rest when the handler returns, for what listens by then */
 function finished(res) {
     settle(res);
+    /* an own emit() hears of the end, also where nobody listens */
+    if (res._events === undefined && res.emit !== emit) res._events = { __proto__: null };
     /* A listener can still be added after end(). release checks again when
      * the handler returns, before marking this response finished. While it runs, no body is parked or awaited
      * without a stream, or the place of one. */
@@ -3546,7 +3548,7 @@ function finishWithBodyOrEvents(res, req) {
         else finish(res);
         return;
     }
-    if (events.prefinish !== undefined) res.emit('prefinish');
+    if (events.prefinish !== undefined || res.emit !== emit) res.emit('prefinish');
     finish(res);
 }
 
