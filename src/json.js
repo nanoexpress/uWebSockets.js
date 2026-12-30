@@ -512,6 +512,8 @@ const KEYWORDS = {
   object: () => ({
     minProperties: 0, maxProperties: Infinity, properties: [], propertyIndex: new Map(), required: [], patternProperties: [], dependentRequired: [], dependentSchemas: [],
     additionalProperties: undefined, propertyNames: undefined, unevaluatedProperties: undefined, evaluatesAll: false, evaluatesRest: false, hasMore: false, looks: 0, memberSteps: 0,
+    /* how many of the properties have a schema */
+    described: 0,
   }),
 };
 
@@ -811,7 +813,7 @@ class Compiler {
 
   /* The index of a property by its name, whether or not it is in properties */
   slotOf({ properties, propertyIndex }, name) {
-    if (!propertyIndex.has(name)) propertyIndex.set(name, properties.push({ name, schema: undefined }) - 1);
+    if (!propertyIndex.has(name)) propertyIndex.set(name, properties.push({ name, schema: undefined, isRequired: false }) - 1);
     return propertyIndex.get(name);
   }
 
@@ -885,6 +887,7 @@ class Compiler {
         case 'properties': {
           if (!isObject(value)) this.fail(here, 'must be an object of schemas');
           const object = this.keywords(node, 'object');
+          object.described = Object.keys(value).length;
           for (const name of Object.keys(value)) {
             /* Ajv leaves it out of properties: its verdict and this one would differ */
             if (name === '__proto__') this.fail(here, 'names the property "__proto__", which is not supported');
@@ -966,7 +969,10 @@ class Compiler {
 
     /* names that are looked for come after those of properties */
     const { object } = node;
-    if (required !== undefined) object.required = this.names(required, place + '/required').map((name) => this.slotOf(object, name));
+    if (required !== undefined) {
+      object.required = this.names(required, place + '/required').map((name) => this.slotOf(object, name));
+      for (const k of object.required) object.properties[k].isRequired = true;
+    }
     for (const name of Object.keys(dependentRequired ?? {})) {
       const names = this.names(dependentRequired[name], place + '/dependentRequired/' + pointerToken(name));
       object.dependentRequired.push({ property: name, required: names, deps: names.join(', ') });
@@ -1313,20 +1319,30 @@ class Validation {
     const keys = Object.keys(value), additional = [];
     const complete = isComplete(keys, properties);
     if (additionalProperties && !complete) object.propertyIndex ??= new Map(properties.map(({ name }, k) => [name, k]));
+    /* Where each key is looked up, the members that are required and those with a schema are counted: when all are there,
+     * none is asked for by its name */
+    let required = 0, described = 0;
     this.look(object.looks);
     if (complete) this.steps -= object.memberSteps;
     else for (const key of keys) {
       this.steps -= 1 + (key.length >> 6);
       if (!additionalProperties) continue;
-      /* a name that is only looked for is not in properties: another member all the same */
       const k = object.propertyIndex.get(key);
-      if (k !== undefined && properties[k].schema) continue;
+      if (k !== undefined) {
+        const property = properties[k];
+        if (property.isRequired) required++;
+        /* a name that is only looked for is not in properties: another member all the same */
+        if (property.schema) {
+          described++;
+          continue;
+        }
+      }
       if (refusesOthers) return false;
       additional.push(key);
     }
     if (keys.length > maxProperties && !this.fail(node, 'maxProperties', '', maxProperties)) return false;
     if (keys.length < minProperties && !this.fail(node, 'minProperties', '', minProperties)) return false;
-    if (!complete) for (const k of object.required) {
+    if (!complete && required < object.required.length) for (const k of object.required) {
       if (!own.call(value, properties[k].name) && !this.fail(node, 'required', properties[k].name)) return false;
     }
     if (propertyNames) {
@@ -1346,8 +1362,9 @@ class Validation {
         return false;
       }
     }
+    const hasAll = complete || described === object.described;
     for (const { name, schema } of properties) {
-      if (schema && (complete || own.call(value, name)) && !this.inner(value, name, schema) && !this.all) return false;
+      if (schema && (hasAll || own.call(value, name)) && !this.inner(value, name, schema) && !this.all) return false;
     }
     return !object.hasMore || this.moreOfMembers(value, node, keys);
   }
