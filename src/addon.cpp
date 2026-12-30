@@ -116,7 +116,9 @@ void uWS_getParts(const FunctionCallbackInfo<Value> &args) {
 }
 
 #include <openssl/sha.h>
-#include <openssl/hmac.h>
+#include <openssl/mem.h>
+#include <openssl/rand.h>
+#include <openssl/siphash.h>
 
 /* Writes a digest in base64 without padding, returns the length. EVP_EncodeBlock takes as long for a SHA-1 as the hash of
  * a small body does: it is made to take the same time whatever the bytes are, which are no secret here */
@@ -241,6 +243,79 @@ void uWS_etag(const FunctionCallbackInfo<Value> &args) {
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
 }
 
+/* The two hashes of an HMAC-SHA256 once they have read the key, which is half the work for a short text. A program signs with
+ * the same key again and again, or checks with it and the one before it, so each thread keeps those of the last two keys, until
+ * another comes or the thread ends. A key itself is not kept: it is recognized by two SipHashes, under random secrets of the
+ * thread, that no other key is found to have */
+struct MacKey {
+    uint64_t tags[2];
+    SHA256_CTX inner, outer;
+
+    /* Random tags are those of no key */
+    MacKey() {
+        RAND_bytes((uint8_t *) tags, sizeof(tags));
+    }
+
+    ~MacKey() {
+        OPENSSL_cleanse(this, sizeof(*this));
+    }
+
+    void begin(std::string_view key) {
+        uint8_t block[SHA256_CBLOCK] = {};
+        if (key.length() > sizeof(block)) {
+            SHA256((const uint8_t *) key.data(), key.length(), block);
+        } else {
+            key.copy((char *) block, key.length());
+        }
+        for (uint8_t &byte : block) byte ^= 0x36;
+        SHA256_Init(&inner);
+        SHA256_Update(&inner, block, sizeof(block));
+        for (uint8_t &byte : block) byte ^= 0x36 ^ 0x5c;
+        SHA256_Init(&outer);
+        SHA256_Update(&outer, block, sizeof(block));
+        OPENSSL_cleanse(block, sizeof(block));
+    }
+
+    void sign(std::string_view data, uint8_t (&digest)[SHA256_DIGEST_LENGTH]) const {
+        SHA256_CTX hash = inner;
+        SHA256_Update(&hash, data.data(), data.length());
+        SHA256_Final(digest, &hash);
+        hash = outer;
+        SHA256_Update(&hash, digest, sizeof(digest));
+        SHA256_Final(digest, &hash);
+        OPENSSL_cleanse(&hash, sizeof(hash));
+    }
+};
+
+struct LastKeys {
+    uint64_t secrets[2][2];
+    MacKey keys[2];
+    int latest = 0;
+
+    LastKeys() {
+        RAND_bytes((uint8_t *) secrets, sizeof(secrets));
+    }
+
+    ~LastKeys() {
+        OPENSSL_cleanse(secrets, sizeof(secrets));
+    }
+
+    const MacKey &of(std::string_view key) {
+        const uint64_t first = SIPHASH_24(secrets[0], (const uint8_t *) key.data(), key.length());
+        const uint64_t second = SIPHASH_24(secrets[1], (const uint8_t *) key.data(), key.length());
+        for (int i : {latest, 1 - latest}) {
+            if (keys[i].tags[0] != first || keys[i].tags[1] != second) continue;
+            latest = i;
+            return keys[i];
+        }
+        MacKey &oldest = keys[latest = 1 - latest];
+        oldest.tags[0] = first;
+        oldest.tags[1] = second;
+        oldest.begin(key);
+        return oldest;
+    }
+};
+
 /* Takes data and key, returns the HMAC-SHA256 of the data in base64 without padding. Strings are taken as UTF-8 */
 void uWS_hmac(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
@@ -251,8 +326,8 @@ void uWS_hmac(const FunctionCallbackInfo<Value> &args) {
         return;
     }
     uint8_t digest[SHA256_DIGEST_LENGTH];
-    std::string_view keyBytes = key.getString(), dataBytes = data.getString();
-    HMAC(EVP_sha256(), keyBytes.data(), keyBytes.length(), (const uint8_t *) dataBytes.data(), dataBytes.length(), digest, nullptr);
+    static thread_local LastKeys lastKeys;
+    lastKeys.of(key.getString()).sign(data.getString(), digest);
     char text[44];
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) text, NewStringType::kNormal, (int) encodeDigest(digest, text)).ToLocalChecked());
 }
