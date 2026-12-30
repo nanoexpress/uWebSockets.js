@@ -2398,7 +2398,8 @@ const isBodiless = (res) => res.statusCode === 204 || res.statusCode === 304;
 
 /* res.end(chunk, encoding) of res.send() with the tag of chunk made by uWS, if sendsTagged(res); false if not */
 function endTagged(res, chunk, encoding, weak, fast) {
-    /* (of no body uWS says no length to HTTP/1.0, and to HEAD Express says it) */
+    /* (of no body uWS says no length to HTTP/1.0, and to HEAD Express says it). Of a request that came as HEAD no body is
+     * sent, so none waits, however long */
     if (!sendsTagged(res) || (res._forHead ? chunk.length === 0 : isKept(chunk))) return false;
     if (isBodiless(res)) {
         if (res._encoder !== null || res.statusMessage !== undefined || res.removeHeader !== ServerResponse.prototype.removeHeader) return false;
@@ -3850,6 +3851,7 @@ module.exports = {
     noteClose,
     linkNodeHttp,
     endTagged,
+    sendsTagged,
     hasPlainHeaders,
     typeBody,
     addValue,
