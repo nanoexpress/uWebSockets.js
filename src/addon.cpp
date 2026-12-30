@@ -231,12 +231,29 @@ size_t entityTag(std::string_view data, bool weak, bool fast, char *tag) {
 /* Takes data, weak and fast, returns the entity tag of the data. A string is hashed as the UTF-8 that end() sends */
 void uWS_etag(const FunctionCallbackInfo<Value> &args) {
     Isolate *isolate = args.GetIsolate();
+    char tag[ENTITY_TAG_MAX];
+#if (V8_MAJOR_VERSION >= 13)
+    /* A long ASCII string is hashed where it is: nothing here gets V8 to move it */
+    if (args[0]->IsString() && args[0].As<String>()->Length() >= 64 * 1024) {
+        const bool weak = args[1]->BooleanValue(isolate), fast = args[2]->BooleanValue(isolate);
+        size_t length = 0;
+        {
+            String::ValueView text(isolate, args[0].As<String>());
+            if (text.is_one_byte() && isAscii((const char *) text.data8(), text.length())) {
+                length = entityTag({(const char *) text.data8(), (size_t) text.length()}, weak, fast, tag);
+            }
+        }
+        if (length) {
+            args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
+            return;
+        }
+    }
+#endif
     /* NativeString takes undefined for nothing, which is no body to tag */
     NativeString<true> entity(isolate, args[0].As<Value>()->IsUndefined() ? Local<Value>(Null(isolate)) : args[0]);
     if (entity.isInvalid(args)) {
         return;
     }
-    char tag[ENTITY_TAG_MAX];
     size_t length = entityTag(entity.getString(), args[1]->BooleanValue(isolate), args[2]->BooleanValue(isolate), tag);
     args.GetReturnValue().Set(String::NewFromOneByte(isolate, (const uint8_t *) tag, NewStringType::kNormal, (int) length).ToLocalChecked());
 }
