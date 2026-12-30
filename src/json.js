@@ -777,11 +777,11 @@ class Compiler {
 
   format(node, { pattern, allOf }, name, place) {
     if (typeof name !== 'string') this.fail(place, 'must be a string');
-    const number = this.keywords(node, 'number'), string = this.keywords(node, 'string');
+    const string = this.keywords(node, 'string');
     string.formatName = name;
     if (this.knownFormats.has(name)) return;
     if (numberFormats.has(name)) {
-      number.format = numberFormats.get(name);
+      this.keywords(node, 'number').format = numberFormats.get(name);
       return;
     }
     string.format = stringFormat(name);
@@ -810,7 +810,7 @@ class Compiler {
       return;
     }
     if (!isObject(schema)) this.fail(place, 'must be an object or a boolean');
-    let only = 0, validating = 0;
+    let only = 0, validating = 0, hasFormat = false;
     for (const keyword of Object.keys(schema)) {
       const value = schema[keyword], at = path + '/' + keyword, here = place + '/' + pointerToken(keyword);
       validating++;
@@ -846,6 +846,7 @@ class Compiler {
           Object.assign(this.keywords(node, 'string'), { pattern: this.pattern(value, here), source: value });
           break;
         case 'format':
+          hasFormat = true;
           this.format(node, schema, value, here);
           break;
         case 'minItems': case 'maxItems': case 'minContains': case 'maxContains':
@@ -947,7 +948,7 @@ class Compiler {
         only = 0;
       }
     }
-    if ((only === NUMBER_TYPE && node.number) || (only === STRING_TYPE && node.string) || (only === ARRAY_TYPE && node.array) || (only === OBJECT_TYPE && node.object)) node.lateType = only;
+    if ((only === NUMBER_TYPE && (node.number || hasFormat)) || (only === STRING_TYPE && node.string) || (only === ARRAY_TYPE && node.array) || (only === OBJECT_TYPE && node.object)) node.lateType = only;
 
     /* names that are looked for come after those of properties */
     const { object } = node;
