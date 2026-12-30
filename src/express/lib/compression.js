@@ -246,7 +246,8 @@ class Encoder {
             || (res.getHeader('Content-Encoding') || 'identity') !== 'identity' || req.method === 'HEAD';
         const codec = stays ? null : this.accepted();
 
-        if (codec !== null && body !== undefined) res.setHeader('ETag', etag(body, weak, fast));
+        /* (the fast tag is a weak one) */
+        if (codec !== null && body !== undefined) res.setHeader('ETag', etag(body, weak || fast, fast));
         if (res.getHeader('Vary') === undefined) res.setHeader('Vary', 'Accept-Encoding');
         else vary(res, 'Accept-Encoding');
         return codec;

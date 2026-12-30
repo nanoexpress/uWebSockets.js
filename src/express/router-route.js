@@ -14,7 +14,9 @@ const NAMES = withoutPrototype(Object.fromEntries(methods.map((name) => [name.to
 
 function Route(path) {
     this.path = path;
-    this.stack = [];
+    /* with room for one handler, where V8 makes room for 17 at the first push(). Not of a constant: V8 on Node 22 drops the room then */
+    this.stack = [path];
+    this.stack.pop();
     this.methods = withoutPrototype({});
 }
 

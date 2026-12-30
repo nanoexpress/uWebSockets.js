@@ -385,6 +385,8 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
             complete = true;
             finish(createError(413, 'request entity too large', { limit, received, type: 'entity.too.large' }));
         } else {
+            /* (somebody called setEncoding() meanwhile) */
+            if (typeof chunk === 'string') chunk = Buffer.from(chunk);
             if (first === null) {
                 first = chunk;
                 small = chunk.length < 1024 ? 1 : 0;
@@ -403,7 +405,7 @@ function readStream(req, inflater, length, limit, failure, callback, scope, take
         }
     };
     const whole = () => chunks === null ? (first ?? Buffer.alloc(0)) :
-        (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received));
+        (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
     const onData = (chunk) => {
         if (complete) return;
         look();

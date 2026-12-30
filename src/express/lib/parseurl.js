@@ -36,11 +36,17 @@ const isCurrent = (url, parsed) => parsed instanceof Url && parsed._raw === url;
 const parseurl = (req) => {
     const url = req.url;
     if (url === undefined) return undefined;
-    let parsed = req._parsedUrl;
+    /* null on a request of ../http.js without one. On another object it is where the parseurl package has it, but not when
+     * that is the accessor of ../request.js, which comes here */
+    let parsed = req._parsed;
+    const isOwn = parsed !== undefined;
+    if (!isOwn && Object.hasOwn(req, '_parsedUrl')) parsed = req._parsedUrl;
     if (isCurrent(url, parsed)) return parsed;
     parsed = parsePath(url);
     parsed._raw = url;
-    return (req._parsedUrl = parsed);
+    if (isOwn) req._parsed = parsed;
+    else req._parsedUrl = parsed;
+    return parsed;
 };
 
 parseurl.original = (req) => {
