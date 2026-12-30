@@ -64,15 +64,18 @@ function trace(message, next, call) {
     };
     start.runStores(message, () => {
         let returned;
+        let isPromise;
         try {
             returned = call(tracedNext);
+            /* (a getter of then may throw) */
+            isPromise = (Layer ??= require('./router-layer')).isPromise(returned);
         } catch (err) {
             failed(err);
             if (isSignal(err)) message.result = undefined;
             end.publish(message);
             return;
         }
-        if ((Layer ??= require('./router-layer')).isPromise(returned)) {
+        if (isPromise) {
             traceSettled(message, returned, failed);
         } else {
             message.result = returned;
