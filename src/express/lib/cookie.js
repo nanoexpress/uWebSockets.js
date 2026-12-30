@@ -57,15 +57,23 @@ const tryDecode = (str, decode) => {
     }
 };
 
+/* Whether the last parse() may have made a text that begins with "j:" or "s:", as JSON and signed cookies do: without one
+ * cookie-parser has nothing to look for in the object. Always true with a decode, whose values are not looked at, and on
+ * Bun, where looking costs more than the walks over the object */
+const isBun = !!process.versions.bun;
+let lastPrefixed = true;
+
 /* The first occurrence of a name wins. Pairs are separated by ';', name and value by the first '=';
  * a pair without '=' is skipped; spaces and tabs around name and value are dropped */
 function parse(str, options) {
     if (typeof str !== 'string') throw new TypeError('argument str must be a string');
     const obj = {};
     const len = str.length;
+    lastPrefixed = false;
     /* the shortest cookie is a one-character name and '=' */
     if (len < 2) return obj;
     const decode = options && options.decode;
+    let prefixed = isBun || !!decode;
     let index = 0;
     do {
         const eq = str.indexOf('=', index);
@@ -91,10 +99,12 @@ function parse(str, options) {
                 valEnd--;
             }
             const val = str.slice(valStart, valEnd);
-            obj[key] = decode ? tryDecode(val, decode) : decodeValue(val);
+            const value = obj[key] = decode ? tryDecode(val, decode) : decodeValue(val);
+            if (!prefixed && value.charCodeAt(1) === 0x3A && (value.charCodeAt(0) === 0x6A || value.charCodeAt(0) === 0x73)) prefixed = true;
         }
         index = end + 1;
     } while (index < len);
+    lastPrefixed = prefixed;
     return obj;
 }
 
@@ -171,5 +181,6 @@ const isPlain = (name, options) => typeof name === 'string' && typeof options.pa
     && (!options.domain || typeof options.domain === 'string') && (!options.expires || isPlainDate(options.expires));
 
 exports.parse = parse;
+exports.mayHavePrefixed = () => lastPrefixed;
 exports.serialize = serialize;
 exports.isPlain = isPlain;

@@ -350,6 +350,18 @@ app.post('/users', express.validate({ body: userSchema }), (req, res) => res.jso
 
 How both work, what a schema may have in it, and the measurements: [json.md](../benchmark/optimizations/json.md).
 
+## Beyond Express: cookieParser
+
+`express.cookieParser(secret, options)` goes where an application has `cookie-parser`, with the same results, errors and
+statics (`JSONCookie`, `JSONCookies`, `signedCookie`, `signedCookies`):
+
+```js
+app.use(express.cookieParser('secret'));   // was: app.use(cookieParser('secret'))
+```
+
+Take `require('cookie-parser')` out; `req.cookies`, `req.signedCookies` and `req.secret` are what they were. Only a request
+with signed cookies or many of them costs less than with the package.
+
 ## Beyond Express: compression
 
 `express.compression()` goes where an application has `compression()` of the npm package, with the options, the filter

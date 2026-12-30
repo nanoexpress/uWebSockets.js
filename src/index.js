@@ -163,7 +163,7 @@ const lazy = (name, load) => {
   });
 };
 
-for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
+for (const name of ['application', 'request', 'response', 'Route', 'Router', 'compression', 'cookieParser', 'multipart', 'raw', 'static', 'text', 'urlencoded', 'validate']) {
   lazy(name, () => loadLayer()[name]);
 }
 /* express.json(), with the JSON functions of ./json.js on it: json.parse(), json.validate(), json.compile(), json.get() */

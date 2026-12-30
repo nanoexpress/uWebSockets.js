@@ -2568,6 +2568,12 @@ export interface CompressionOptions {
     finishFlush?: number | undefined;
 }
 
+/** The options of express.cookieParser(). */
+export interface CookieParseOptions {
+    /** Decodes a value. Default decodeURIComponent. Where it throws, the value stays as it is. */
+    decode?: ((value: string) => string) | undefined;
+}
+
 /** What express.validate() checks of a request. */
 export interface ValidateSchemas {
     /** The JSON Schema of req.body, as json.compile() takes it. */
@@ -2669,6 +2675,23 @@ export function compression(options?: CompressionOptions): RequestHandler;
 export namespace compression {
     /** Whether the Content-Type of the response is one that compresses: the filter there is without the option. */
     function filter(req: core.Request, res: core.Response): boolean;
+}
+/**
+ * A middleware that reads the Cookie header into req.cookies and, with a secret, the signed cookies into req.signedCookies,
+ * in place of the npm package cookie-parser, with its results and errors. Express does not have it.
+ *
+ *     app.use(express.cookieParser('secret'));
+ */
+export function cookieParser(secret?: string | string[], options?: CookieParseOptions): RequestHandler;
+export namespace cookieParser {
+    /** The value of a "j:" cookie, else undefined. */
+    function JSONCookie(value: string): any;
+    /** The same for each value of an object, in place. */
+    function JSONCookies<T extends object>(cookies: T): T;
+    /** The value of an "s:" cookie that one of the secrets signed, false where none did; other texts as they are. */
+    function signedCookie(value: string, secret: string | string[]): string | false | undefined;
+    /** Moves the signed cookies out of an object into the one it returns, verified. */
+    function signedCookies(cookies: object, secret: string | string[]): { [name: string]: string | false };
 }
 /** Serves the files under root. */
 export var static: (root: string, options?: ServeStaticOptions) => RequestHandler;
